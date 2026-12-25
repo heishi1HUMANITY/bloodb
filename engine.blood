@@ -4785,7 +4785,7 @@ pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
         i = i + 1u64
     }
     let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
-    set_field(mut out, "engine", DocValue.Str("BlooDB 0.1.1"))
+    set_field(mut out, "engine", DocValue.Str("BlooDB 0.1.2"))
     set_field(mut out, "dataDir", DocValue.Str(eng.data_dir.clone()))
     set_field(mut out, "lastLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
     set_field(mut out, "checkpointGen", DocValue.Int(eng.state.checkpoint_gen.to_i64()))

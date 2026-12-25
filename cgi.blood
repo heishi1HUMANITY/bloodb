@@ -128,7 +128,7 @@ pub fn run_cgi() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, 
             let body = if method == "HEAD" { "" } else { STUDIO_HTML.clone() }
             write_cgi_response(200u16, "OK", "text/html; charset=utf-8", body)
         } else {
-            let body = if method == "HEAD" { "" } else { "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.1.1\",\"mode\":\"cgi\"}}" }
+            let body = if method == "HEAD" { "" } else { "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.1.2\",\"mode\":\"cgi\"}}" }
             write_cgi_response(200u16, "OK", "application/json; charset=utf-8", body)
         }
         return

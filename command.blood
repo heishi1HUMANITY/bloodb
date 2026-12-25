@@ -2093,7 +2093,7 @@ pub fn execute_command_result(
     if action == "ping" || action == "health" {
         let r = doc_empty_obj()
         set_field(mut r, "status", DocValue.Str("ok"))
-        set_field(mut r, "engine", DocValue.Str("BlooDB 0.1.1"))
+        set_field(mut r, "engine", DocValue.Str("BlooDB 0.1.2"))
         set_field(mut r, "role", DocValue.Str(if eng.state.is_replica { "replica" } else { "primary" }))
         return ok_envelope(move r)
     }
