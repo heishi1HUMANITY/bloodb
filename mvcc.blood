@@ -1,0 +1,105 @@
+namespace bloodb
+
+/// Maximum retained MVCC undo pre-images in memory before pruning oldest versions.
+pub const MAX_MVCC_ENTRIES: u64 = 16_384u64
+
+/// One pre-image recorded immediately before a committed `PutDoc` or `DelDoc` mutates a document.
+pub struct MvccEntry {
+    pub lsn: u64,
+    pub col: str,
+    pub id_key: str,
+    pub prev_doc: Option<DocValue>,
+}
+
+/// Append a pre-image to the MVCC undo log without pruning (caller calls `mvcc_prune` once per frame).
+pub fn mvcc_push_raw_entry(mut log: Vec<MvccEntry>, move entry: MvccEntry) {
+    log.push(entry)
+}
+
+/// Prune oldest entries past `MAX_MVCC_ENTRIES` without splitting any LSN boundary.
+/// Returns `.Some(split_lsn)` if entries up through `split_lsn` were dropped (clearing the log if all share `split_lsn`).
+pub fn mvcc_prune(mut log: Vec<MvccEntry>) -> Option<u64> {
+    if log.len() <= MAX_MVCC_ENTRIES + 512u64 {
+        return .None
+    }
+    let drop_n = log.len() - MAX_MVCC_ENTRIES
+    let split_lsn = log[drop_n - 1u64].lsn
+    while drop_n < log.len() && log[drop_n].lsn <= split_lsn {
+        drop_n = drop_n + 1u64
+    }
+    if drop_n >= log.len() {
+        log = []
+    } else {
+        log = log.slice(drop_n, log.len())
+    }
+    .Some(split_lsn)
+}
+
+/// Append a pre-image to the MVCC undo log and prune oldest whole LSNs past `MAX_MVCC_ENTRIES`.
+pub fn mvcc_record(
+    mut log: Vec<MvccEntry>,
+    lsn: u64,
+    col: str,
+    id_key: str,
+    prev_doc: Option<DocValue>,
+) {
+    mvcc_push_raw_entry(mut log, MvccEntry {
+        lsn,
+        col: col.clone(),
+        id_key: id_key.clone(),
+        prev_doc: prev_doc.clone(),
+    })
+    let _ = mvcc_prune(mut log)
+}
+
+/// Reconstruct the historical state of `(col, id_key)` as of `target_lsn`.
+pub fn mvcc_doc_at_lsn(
+    log: Vec<MvccEntry>,
+    col: str,
+    id_key: str,
+    cur_doc: Option<DocValue>,
+    target_lsn: u64,
+) -> Option<DocValue> {
+    let result = cur_doc.clone()
+    let i = log.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let e = log[i]
+        if e.lsn <= target_lsn {
+            break
+        }
+        if e.col == col && e.id_key == id_key {
+            result = e.prev_doc.clone()
+        }
+    }
+    result
+}
+
+/// Roll back a materialized map of `col` documents back to `target_lsn` using the MVCC undo chain.
+pub fn mvcc_rollback_col_docs(
+    log: Vec<MvccEntry>,
+    col: str,
+    mut docs: std.Map<str, DocValue>,
+    target_lsn: u64,
+) {
+    let i = log.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let e = log[i]
+        if e.lsn <= target_lsn {
+            break
+        }
+        if e.col == col {
+            match e.prev_doc {
+                .Some(prev) => docs.insert(e.id_key.clone(), prev.clone())
+                .None => { let _ = docs.remove(e.id_key) }
+            }
+        }
+    }
+}
+
+/// Earliest LSN safely readable from the current MVCC undo buffer.
+pub fn mvcc_min_lsn(log: Vec<MvccEntry>, current_lsn: u64) -> u64 {
+    if log.is_empty() { return current_lsn }
+    if log[0].lsn > 0u64 { log[0].lsn - 1u64 } else { 0u64 }
+}

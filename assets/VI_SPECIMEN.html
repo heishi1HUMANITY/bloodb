@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlooDB — Visual Identity Specimen</title>
+<style>
+  :root {
+    --bg: #090909;
+    --panel: #121317;
+    --line: #23252d;
+    --ink: #e3e1dd;
+    --muted: #8e8a84;
+    --crimson: #dc1f3a;
+    --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.6 var(--sans);
+    padding: 40px 24px 72px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  .eyebrow {
+    font: 600 11px/1 var(--mono);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--crimson);
+    margin-bottom: 10px;
+  }
+  h1 {
+    font: 700 28px/1.2 var(--mono);
+    margin: 0 0 8px;
+    letter-spacing: -0.02em;
+  }
+  .lead { color: var(--muted); margin: 0 0 36px; max-width: 680px; }
+  h2 {
+    font: 600 13px/1 var(--mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 10px;
+    margin: 40px 0 18px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 16px;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 14px;
+  }
+  .stage {
+    border: 1px solid var(--line);
+    padding: 36px 28px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 190px;
+    position: relative;
+  }
+  .stage.dark { background: #090909; }
+  .stage.light { background: #faf9f7; color: #090909; border-color: #dcd8d0; }
+  .stage.panel { background: #151821; }
+  .stage svg { max-width: 100%; height: auto; }
+  .tag {
+    position: absolute;
+    top: 10px;
+    left: 12px;
+    font: 11px/1 var(--mono);
+    color: var(--muted);
+  }
+  .stage.light .tag { color: #6e6a64; }
+  .swatch {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    padding: 14px;
+  }
+  .chip {
+    height: 52px;
+    margin-bottom: 10px;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .swatch code { font: 600 13px var(--mono); display: block; }
+  .swatch span { font-size: 12px; color: var(--muted); }
+  .scale-row {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    padding: 22px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 32px;
+  }
+  .scale-item { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .scale-item span { font: 11px var(--mono); color: var(--muted); }
+  .spec-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .spec-table th, .spec-table td {
+    border-bottom: 1px solid var(--line);
+    padding: 10px 12px;
+    text-align: left;
+  }
+  .spec-table th { font: 600 12px var(--mono); color: var(--muted); }
+  .spec-table code { font-family: var(--mono); color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow">heishi1HUMANITY / bloodb — Visual Identity System v1.0</div>
+  <h1>BlooDB Brand &amp; Parametric Vector Kit</h1>
+  <p class="lead">1:1 equal-height (74px) lockup uniting the blood-lang rounded-tip viscous bitangent droplet, 45° stepped BPAG slotted-page cuts, and 45° chamfered industrial BLOODB typography.</p>
+
+  <h2>01 / Primary Lockups (Pure Outlined Vector)</h2>
+  <div class="grid-2">
+    <div class="stage dark">
+      <span class="tag">DARK PRIMARY (#090909)</span>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 418 108" width="418" height="108" role="img" aria-label="BlooDB">
+  <g>
+    <path d="M41.06 18.7A3.4 3.4 0 0 1 46.94 18.7L66.34 52.3A25.8 25.8 0 0 1 69.8 65.2H48.2L43.2 60.2H18.69A25.8 25.8 0 0 1 21.66 52.3ZM18.23 64H41.63L46.63 69H69.52A25.8 25.8 0 0 1 65.92 78.8H38.5L33.5 73.8H19.68A25.8 25.8 0 0 1 18.23 64ZM21.38 77.6H31.93L36.93 82.6H63.05A25.8 25.8 0 0 1 21.38 77.6Z" fill="#dc1f3a"/>
+    <path d="M90 17L121.07 17L134 29.93L134 48.07L128.07 54L134 59.93L134 78.07L121.07 91L90 91ZM100 49L118.93 49L124 43.93L124 34.07L116.93 27L100 27ZM100 81L116.93 81L124 73.93L124 64.07L118.93 59L100 59ZM143 17L153 17L153 81L183 81L183 91L143 91ZM203.93 17L224.07 17L237 29.93L237 78.07L224.07 91L203.93 91L191 78.07L191 29.93ZM201 34.07L201 73.93L208.07 81L219.93 81L227 73.93L227 34.07L219.93 27L208.07 27ZM257.93 17L278.07 17L291 29.93L291 78.07L278.07 91L257.93 91L245 78.07L245 29.93ZM255 34.07L255 73.93L262.07 81L273.93 81L281 73.93L281 34.07L273.93 27L262.07 27Z" fill="#e3e1dd"/>
+    <path d="M300 17L327.07 17L346 35.93L346 72.07L327.07 91L300 91ZM310 81L322.93 81L336 67.93L336 40.07L322.93 27L310 27ZM355 17L386.07 17L399 29.93L399 48.07L393.07 54L399 59.93L399 78.07L386.07 91L355 91ZM365 49L383.93 49L389 43.93L389 34.07L381.93 27L365 27ZM365 81L381.93 81L389 73.93L389 64.07L383.93 59L365 59Z" fill="#dc1f3a"/>
+  </g>
+</svg>
+    </div>
+    <div class="stage light">
+      <span class="tag">LIGHT ADAPTIVE (#FAF9F7)</span>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 418 108" width="418" height="108" role="img" aria-label="BlooDB">
+  <g>
+    <path d="M41.06 18.7A3.4 3.4 0 0 1 46.94 18.7L66.34 52.3A25.8 25.8 0 0 1 69.8 65.2H48.2L43.2 60.2H18.69A25.8 25.8 0 0 1 21.66 52.3ZM18.23 64H41.63L46.63 69H69.52A25.8 25.8 0 0 1 65.92 78.8H38.5L33.5 73.8H19.68A25.8 25.8 0 0 1 18.23 64ZM21.38 77.6H31.93L36.93 82.6H63.05A25.8 25.8 0 0 1 21.38 77.6Z" fill="#c81932"/>
+    <path d="M90 17L121.07 17L134 29.93L134 48.07L128.07 54L134 59.93L134 78.07L121.07 91L90 91ZM100 49L118.93 49L124 43.93L124 34.07L116.93 27L100 27ZM100 81L116.93 81L124 73.93L124 64.07L118.93 59L100 59ZM143 17L153 17L153 81L183 81L183 91L143 91ZM203.93 17L224.07 17L237 29.93L237 78.07L224.07 91L203.93 91L191 78.07L191 29.93ZM201 34.07L201 73.93L208.07 81L219.93 81L227 73.93L227 34.07L219.93 27L208.07 27ZM257.93 17L278.07 17L291 29.93L291 78.07L278.07 91L257.93 91L245 78.07L245 29.93ZM255 34.07L255 73.93L262.07 81L273.93 81L281 73.93L281 34.07L273.93 27L262.07 27Z" fill="#090909"/>
+    <path d="M300 17L327.07 17L346 35.93L346 72.07L327.07 91L300 91ZM310 81L322.93 81L336 67.93L336 40.07L322.93 27L310 27ZM355 17L386.07 17L399 29.93L399 48.07L393.07 54L399 59.93L399 78.07L386.07 91L355 91ZM365 49L383.93 49L389 43.93L389 34.07L381.93 27L365 27ZM365 81L381.93 81L389 73.93L389 64.07L383.93 59L365 59Z" fill="#c81932"/>
+  </g>
+</svg>
+    </div>
+  </div>
+
+  <h2>02 / Stamp Ink-Bleed Variant (#bs-ink Filter) &amp; Monochrome</h2>
+  <div class="grid-2">
+    <div class="stage dark">
+      <span class="tag">HERO STAMP BLEED (logo-dark-ink.svg)</span>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 418 108" width="418" height="108" role="img" aria-label="BlooDB">
+  <defs>
+    <filter id="bs-ink" x="-8%" y="-8%" width="116%" height="116%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.9" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <rect width="418" height="108" fill="#090909"/>
+  <g filter="url(#bs-ink)">
+    <path d="M41.06 18.7A3.4 3.4 0 0 1 46.94 18.7L66.34 52.3A25.8 25.8 0 0 1 69.8 65.2H48.2L43.2 60.2H18.69A25.8 25.8 0 0 1 21.66 52.3ZM18.23 64H41.63L46.63 69H69.52A25.8 25.8 0 0 1 65.92 78.8H38.5L33.5 73.8H19.68A25.8 25.8 0 0 1 18.23 64ZM21.38 77.6H31.93L36.93 82.6H63.05A25.8 25.8 0 0 1 21.38 77.6Z" fill="#dc1f3a"/>
+    <path d="M90 17L121.07 17L134 29.93L134 48.07L128.07 54L134 59.93L134 78.07L121.07 91L90 91ZM100 49L118.93 49L124 43.93L124 34.07L116.93 27L100 27ZM100 81L116.93 81L124 73.93L124 64.07L118.93 59L100 59ZM143 17L153 17L153 81L183 81L183 91L143 91ZM203.93 17L224.07 17L237 29.93L237 78.07L224.07 91L203.93 91L191 78.07L191 29.93ZM201 34.07L201 73.93L208.07 81L219.93 81L227 73.93L227 34.07L219.93 27L208.07 27ZM257.93 17L278.07 17L291 29.93L291 78.07L278.07 91L257.93 91L245 78.07L245 29.93ZM255 34.07L255 73.93L262.07 81L273.93 81L281 73.93L281 34.07L273.93 27L262.07 27Z" fill="#e3e1dd"/>
+    <path d="M300 17L327.07 17L346 35.93L346 72.07L327.07 91L300 91ZM310 81L322.93 81L336 67.93L336 40.07L322.93 27L310 27ZM355 17L386.07 17L399 29.93L399 48.07L393.07 54L399 59.93L399 78.07L386.07 91L355 91ZM365 49L383.93 49L389 43.93L389 34.07L381.93 27L365 27ZM365 81L381.93 81L389 73.93L389 64.07L383.93 59L365 59Z" fill="#dc1f3a"/>
+  </g>
+</svg>
+    </div>
+    <div class="stage panel">
+      <span class="tag">MONOCHROME WHITE (logo-mono-white.svg)</span>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 418 108" width="418" height="108" role="img" aria-label="BlooDB">
+  <g>
+    <path d="M41.06 18.7A3.4 3.4 0 0 1 46.94 18.7L66.34 52.3A25.8 25.8 0 0 1 69.8 65.2H48.2L43.2 60.2H18.69A25.8 25.8 0 0 1 21.66 52.3ZM18.23 64H41.63L46.63 69H69.52A25.8 25.8 0 0 1 65.92 78.8H38.5L33.5 73.8H19.68A25.8 25.8 0 0 1 18.23 64ZM21.38 77.6H31.93L36.93 82.6H63.05A25.8 25.8 0 0 1 21.38 77.6Z" fill="#ffffff"/>
+    <path d="M90 17L121.07 17L134 29.93L134 48.07L128.07 54L134 59.93L134 78.07L121.07 91L90 91ZM100 49L118.93 49L124 43.93L124 34.07L116.93 27L100 27ZM100 81L116.93 81L124 73.93L124 64.07L118.93 59L100 59ZM143 17L153 17L153 81L183 81L183 91L143 91ZM203.93 17L224.07 17L237 29.93L237 78.07L224.07 91L203.93 91L191 78.07L191 29.93ZM201 34.07L201 73.93L208.07 81L219.93 81L227 73.93L227 34.07L219.93 27L208.07 27ZM257.93 17L278.07 17L291 29.93L291 78.07L278.07 91L257.93 91L245 78.07L245 29.93ZM255 34.07L255 73.93L262.07 81L273.93 81L281 73.93L281 34.07L273.93 27L262.07 27ZM300 17L327.07 17L346 35.93L346 72.07L327.07 91L300 91ZM310 81L322.93 81L336 67.93L336 40.07L322.93 27L310 27ZM355 17L386.07 17L399 29.93L399 48.07L393.07 54L399 59.93L399 78.07L386.07 91L355 91ZM365 49L383.93 49L389 43.93L389 34.07L381.93 27L365 27ZM365 81L381.93 81L389 73.93L389 64.07L383.93 59L365 59Z" fill="#ffffff"/>
+  </g>
+</svg>
+    </div>
+  </div>
+
+  <h2>03 / Standalone Symbol &amp; UI Scale Verification (64px → 16px Favicon)</h2>
+  <div class="scale-row">
+    <div class="scale-item">
+      <div style="width:96px;height:96px"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="96" height="96" role="img" aria-label="BlooDB Icon">
+  <rect width="96" height="96" fill="#090909"/>
+  <path d="M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z" fill="#dc1f3a"/>
+</svg></div>
+      <span>96×96 Tile</span>
+    </div>
+    <div class="scale-item">
+      <div style="width:64px;height:64px"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="64" height="64" role="img" aria-label="BlooDB Icon">
+  <path d="M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z" fill="#dc1f3a"/>
+</svg></div>
+      <span>64×64 Symbol</span>
+    </div>
+    <div class="scale-item">
+      <div style="width:32px;height:32px"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="32" height="32" role="img" aria-label="BlooDB Icon">
+  <rect width="32" height="32" fill="#090909"/>
+  <path d="M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z" fill="#dc1f3a"/>
+</svg></div>
+      <span>32×32 Tab</span>
+    </div>
+    <div class="scale-item">
+      <div style="width:20px;height:20px"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="20" height="20" role="img" aria-label="BlooDB Icon">
+  <path d="M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z" fill="#dc1f3a"/>
+</svg></div>
+      <span>20px Studio Header</span>
+    </div>
+    <div class="scale-item">
+      <div style="width:16px;height:16px"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="16" height="16" role="img" aria-label="BlooDB Icon">
+  <rect width="16" height="16" fill="#090909"/>
+  <path d="M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z" fill="#dc1f3a"/>
+</svg></div>
+      <span>16×16 Favicon</span>
+    </div>
+  </div>
+
+  <h2>04 / Official Color Tokens</h2>
+  <div class="grid-4">
+    <div class="swatch">
+      <div class="chip" style="background:#dc1f3a"></div>
+      <code>#dc1f3a</code>
+      <span>Arterial Crimson (Dark Accent / Drop / DB)</span>
+    </div>
+    <div class="swatch">
+      <div class="chip" style="background:#090909"></div>
+      <code>#090909</code>
+      <span>Obsidian Ground (Dark Canvas / Light Ink)</span>
+    </div>
+    <div class="swatch">
+      <div class="chip" style="background:#e3e1dd"></div>
+      <code>#e3e1dd</code>
+      <span>Bone Off-White (Dark Primary Ink)</span>
+    </div>
+    <div class="swatch">
+      <div class="chip" style="background:#c81932"></div>
+      <code>#c81932</code>
+      <span>Deep Crimson (Light Adaptive Accent)</span>
+    </div>
+  </div>
+
+  <h2>05 / Parametric Construction Invariants</h2>
+  <table class="spec-table">
+    <thead>
+      <tr><th>Invariant</th><th>Mathematical Rule</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1:1 Height Lock</td><td><code>H = 3 * R_base - r_tip = 3 * 25.8 - 3.4 = 74.0px</code></td><td>Aligns drop apex &amp; belly baseline flush with <code>BLOODB</code> outer cap &amp; baseline (<code>y=17..91</code>)</td></tr>
+      <tr><td>Constant Normal Gap</td><td><code>delta = gap * (sqrt(2) - 1)</code> (<code>gap = 3.8px</code>)</td><td>Maintains uniform 3.8px negative-space cut thickness across 45° diagonal steps</td></tr>
+      <tr><td>Outlined Miter Offset</td><td><code>s = hw * (sqrt(2) - 1)</code> (<code>hw = 5.0px</code>)</td><td>Converts 10px mitered strokes into closed, zero-dependency outlined glyph polygons</td></tr>
+      <tr><td>Analytical Chord Ends</td><td><code>cx ± sqrt(R^2 - (y - cy_b)^2)</code></td><td>Eliminates SVG <code>&lt;clipPath&gt;</code> so every renderer &amp; 16px favicon draws cleanly</td></tr>
+    </tbody>
+  </table>
+</div>
+</body>
+</html>

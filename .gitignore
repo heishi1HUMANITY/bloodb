@@ -1,0 +1,5 @@
+.blood/
+.blood-generic-db/
+dist/
+bloodb_data/
+*.log

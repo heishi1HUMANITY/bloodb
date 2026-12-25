@@ -1,0 +1,571 @@
+namespace bloodb
+
+/// MongoDB Wire Protocol opcodes.
+pub const OP_REPLY: i32 = 1i32
+pub const OP_QUERY: i32 = 2004i32
+pub const OP_MSG: i32 = 2013i32
+/// Maximum accepted wire message length (32 MiB).
+pub const MAX_WIRE_MSG_BYTES: u64 = 33_554_432u64
+
+priv fn wire_read_cstring(data: [u8], pos: u64, end_off: u64) -> (str, u64) fails { DbError } {
+    let i = pos
+    while i < end_off && data[i] != 0u8 {
+        i = i + 1u64
+    }
+    if i >= end_off {
+        fail DbError.InvalidQuery { msg: "Unterminated C-string in Mongo wire packet" }
+    }
+    let s = try { std.text.from_utf8_slice(data[pos..i])? } catch {
+        _ => fail DbError.InvalidQuery { msg: "Invalid UTF-8 C-string in Mongo wire packet" }
+    }
+    (s, i + 1u64)
+}
+
+priv fn wire_cursor_id_to_i64(cid: str) -> i64 {
+    if cid.starts_with("cur_") && cid.len() > 4u64 {
+        let num_opt: Option<i64> = try std.num.parse_i64(cid[4u64..cid.len()])
+        if num_opt is .Some(n) { return n }
+    }
+    0i64
+}
+
+priv fn wire_err_doc(code_name: str, msg: str) -> DocValue {
+    let o = doc_empty_obj()
+    set_field(mut o, "ok", DocValue.Float(0.0))
+    set_field(mut o, "errmsg", DocValue.Str(msg.clone()))
+    set_field(mut o, "codeName", DocValue.Str(code_name.clone()))
+    o
+}
+
+priv fn wire_error_code(e: DbError) -> i64 {
+    match e {
+        .DuplicateKey { .. } => 11000i64
+        .InvalidJson { .. } => 2i64
+        .InvalidQuery { .. } => 2i64
+        .ValidationFailed { .. } => 121i64
+        .Unauthorized { .. } => 13i64
+        .Forbidden { .. } => 13i64
+        .ReplicaReadOnly { .. } => 10107i64
+        .NotFound { .. } => 26i64
+        .CursorNotFound { .. } => 43i64
+        .TxConflict { .. } => 112i64
+        .TxNotFound { .. } => 251i64
+        .TxExpired { .. } => 251i64
+        .Corrupt { .. } => 1i64
+        .Io { .. } => 1i64
+    }
+}
+
+priv fn wire_ok_doc() -> DocValue {
+    let o = doc_empty_obj()
+    set_field(mut o, "ok", DocValue.Float(1.0))
+    o
+}
+
+priv fn wire_exec_rpc(mut eng: Engine, req: DocValue) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    if (try { pre_sync_for_command(mut eng, req, .None)? }) is .Err(e) {
+        eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+        fail e
+    }
+    let resp = execute_command_result(mut eng, req, .None)?
+    resp.get("result") ?? doc_empty_obj()
+}
+
+/// Dispatch one MongoDB command BSON document against `eng`.
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fields = match cmd {
+        .Obj(fs) => fs
+        _ => return wire_err_doc("InvalidArgument", "Wire command must be a BSON document")
+    }
+    if fields.is_empty() {
+        return wire_err_doc("CommandNotFound", "Empty wire command")
+    }
+    let cname = fields[0].key
+    let cval = fields[0].val
+    if cname == "hello" || cname == "ismaster" || cname == "isMaster" {
+        let o = wire_ok_doc()
+        set_field(mut o, "ismaster", DocValue.Bool(!eng.state.is_replica))
+        set_field(mut o, "isWritablePrimary", DocValue.Bool(!eng.state.is_replica))
+        set_field(mut o, "maxBsonObjectSize", DocValue.Int(16_777_216i64))
+        set_field(mut o, "maxMessageSizeBytes", DocValue.Int(33_554_432i64))
+        set_field(mut o, "maxWriteBatchSize", DocValue.Int(10_000i64))
+        set_field(mut o, "minWireVersion", DocValue.Int(0i64))
+        set_field(mut o, "maxWireVersion", DocValue.Int(21i64))
+        set_field(mut o, "readOnly", DocValue.Bool(eng.state.is_replica))
+        return o
+    }
+    if cname == "ping" || cname == "endSessions" {
+        return wire_ok_doc()
+    }
+    if cname == "saslStart" || cname == "saslContinue" {
+        let has_legacy = match eng.api_key {
+            .Some(k) => !k.is_empty()
+            .None => false
+        }
+        let has_auth_file = match (try { auth_store_exists(eng.data_dir)? }) {
+            .Ok(b) => b
+            .Err(e) => return wire_err_doc("InternalError", e.message())
+        }
+        let has_auth = eng.state.auth.initialized || has_auth_file
+        if has_legacy || has_auth {
+            return wire_err_doc("MechanismUnavailable", "SASL authentication is not supported on the Mongo wire gateway")
+        }
+        return wire_ok_doc()
+    }
+    if cname == "buildInfo" || cname == "buildinfo" {
+        let o = wire_ok_doc()
+        set_field(mut o, "version", DocValue.Str("7.0.0-bloodb-0.1.0"))
+        set_field(mut o, "bloodbVersion", DocValue.Str("0.1.0"))
+        return o
+    }
+    if cname == "whatsmyuri" {
+        let o = wire_ok_doc()
+        set_field(mut o, "you", DocValue.Str("127.0.0.1:0"))
+        return o
+    }
+    let res = try {
+        if cname == "insert" {
+            let col = cval.as_str() ?? ""
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("insertMany"))
+            set_field(mut req, "collection", DocValue.Str(col))
+            set_field(mut req, "documents", cmd.get("documents") ?? DocValue.Arr([]))
+            let r = wire_exec_rpc(mut eng, req)?
+            let o = wire_ok_doc()
+            set_field(mut o, "n", r.get("insertedCount") ?? DocValue.Int(0i64))
+            o
+        } else if cname == "find" {
+            let col = cval.as_str() ?? ""
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("find"))
+            set_field(mut req, "collection", DocValue.Str(col.clone()))
+            set_field(mut req, "filter", cmd.get("filter") ?? doc_empty_obj())
+            if cmd.get("sort") is .Some(s) { set_field(mut req, "sort", s) }
+            if cmd.get("projection") is .Some(p) { set_field(mut req, "projection", p) }
+            if cmd.get("skip") is .Some(sk) { set_field(mut req, "skip", sk) }
+            if cmd.get("limit") is .Some(lm) { set_field(mut req, "limit", lm) }
+            if cmd.get("batchSize") is .Some(bs) { set_field(mut req, "batchSize", bs) }
+            let r = wire_exec_rpc(mut eng, req)?
+            let docs = r.get("documents") ?? DocValue.Arr([])
+            let cid_i64: i64 = match r.get("cursorId") {
+                .Some(.Str(cs)) => wire_cursor_id_to_i64(cs)
+                _ => 0i64
+            }
+            let cur = doc_empty_obj()
+            set_field(mut cur, "id", DocValue.Int(cid_i64))
+            set_field(mut cur, "ns", DocValue.Str("bloodb.${col}"))
+            set_field(mut cur, "firstBatch", move docs)
+            let o = wire_ok_doc()
+            set_field(mut o, "cursor", move cur)
+            o
+        } else if cname == "getMore" {
+            let raw_cid = cval.as_i64() ?? 0i64
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("getMore"))
+            set_field(mut req, "cursorId", DocValue.Str("cur_${raw_cid}"))
+            if cmd.get("batchSize") is .Some(bs) { set_field(mut req, "batchSize", bs) }
+            let r = wire_exec_rpc(mut eng, req)?
+            let docs = r.get("documents") ?? DocValue.Arr([])
+            let has_more = r.get("hasMore") is .Some(.Bool(true))
+            let ns = (r.get("ns") ?? DocValue.Str("bloodb")).as_str() ?? "bloodb"
+            let cur = doc_empty_obj()
+            set_field(mut cur, "id", DocValue.Int(if has_more { raw_cid } else { 0i64 }))
+            set_field(mut cur, "ns", DocValue.Str(ns))
+            set_field(mut cur, "nextBatch", move docs)
+            let o = wire_ok_doc()
+            set_field(mut o, "cursor", move cur)
+            o
+        } else if cname == "killCursors" {
+            let cids: Vec<DocValue> = []
+            if cmd.get("cursors") is .Some(.Arr(cs)) {
+                let i: u64 = 0u64
+                while i < cs.len() {
+                    match cs[i] {
+                        .Int(n) => cids.push(DocValue.Str("cur_${n}"))
+                        .Str(s) => cids.push(DocValue.Str(s.clone()))
+                        _ => {}
+                    }
+                    i = i + 1u64
+                }
+            }
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("killCursors"))
+            set_field(mut req, "cursorIds", DocValue.Arr(cids))
+            let r = wire_exec_rpc(mut eng, req)?
+            let o = wire_ok_doc()
+            set_field(mut o, "cursorsKilled", r.get("cursorsKilled") ?? DocValue.Int(0i64))
+            o
+        } else if cname == "update" {
+            let col = cval.as_str() ?? ""
+            let ordered = !(cmd.get("ordered") is .Some(.Bool(false)))
+            let matched_tot: i64 = 0i64
+            let mod_tot: i64 = 0i64
+            let upserted: Vec<DocValue> = []
+            let write_errors: Vec<DocValue> = []
+            if cmd.get("updates") is .Some(.Arr(us)) {
+                let i: u64 = 0u64
+                while i < us.len() {
+                    let uobj = us[i]
+                    let multi = uobj.get("multi") is .Some(.Bool(true))
+                    let req = doc_empty_obj()
+                    set_field(mut req, "action", DocValue.Str(if multi { "updateMany" } else { "updateOne" }))
+                    set_field(mut req, "collection", DocValue.Str(col.clone()))
+                    set_field(mut req, "filter", uobj.get("q") ?? doc_empty_obj())
+                    set_field(mut req, "update", uobj.get("u") ?? doc_empty_obj())
+                    if uobj.get("upsert") is .Some(up) { set_field(mut req, "upsert", up) }
+                    match (try wire_exec_rpc(mut eng, req)) {
+                        .Ok(r) => {
+                            matched_tot = matched_tot + ((r.get("matchedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
+                            mod_tot = mod_tot + ((r.get("modifiedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
+                            if r.get("upsertedId") is .Some(uid) {
+                                let uentry = doc_empty_obj()
+                                set_field(mut uentry, "index", DocValue.Int(i.to_i64()))
+                                set_field(mut uentry, "_id", uid)
+                                upserted.push(move uentry)
+                            }
+                        }
+                        .Err(e) => {
+                            let werr = doc_empty_obj()
+                            set_field(mut werr, "index", DocValue.Int(i.to_i64()))
+                            set_field(mut werr, "code", DocValue.Int(wire_error_code(e)))
+                            set_field(mut werr, "codeName", DocValue.Str(e.code()))
+                            set_field(mut werr, "errmsg", DocValue.Str(e.message()))
+                            write_errors.push(move werr)
+                            if ordered { break }
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+            let o = wire_ok_doc()
+            set_field(mut o, "n", DocValue.Int(matched_tot + upserted.len().to_i64()))
+            set_field(mut o, "nModified", DocValue.Int(mod_tot))
+            if !upserted.is_empty() {
+                set_field(mut o, "upserted", DocValue.Arr(upserted))
+            }
+            if !write_errors.is_empty() {
+                set_field(mut o, "writeErrors", DocValue.Arr(write_errors))
+            }
+            o
+        } else if cname == "delete" {
+            let col = cval.as_str() ?? ""
+            let del_tot: i64 = 0i64
+            if cmd.get("deletes") is .Some(.Arr(ds)) {
+                let i: u64 = 0u64
+                while i < ds.len() {
+                    let dobj = ds[i]
+                    let lim = (dobj.get("limit") ?? DocValue.Int(1i64)).as_i64() ?? 1i64
+                    let req = doc_empty_obj()
+                    set_field(mut req, "action", DocValue.Str(if lim == 0i64 { "deleteMany" } else { "deleteOne" }))
+                    set_field(mut req, "collection", DocValue.Str(col.clone()))
+                    set_field(mut req, "filter", dobj.get("q") ?? doc_empty_obj())
+                    let r = wire_exec_rpc(mut eng, req)?
+                    del_tot = del_tot + ((r.get("deletedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
+                    i = i + 1u64
+                }
+            }
+            let o = wire_ok_doc()
+            set_field(mut o, "n", DocValue.Int(del_tot))
+            o
+        } else if cname == "aggregate" {
+            let col = cval.as_str() ?? ""
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("aggregate"))
+            set_field(mut req, "collection", DocValue.Str(col.clone()))
+            set_field(mut req, "pipeline", cmd.get("pipeline") ?? DocValue.Arr([]))
+            let r = wire_exec_rpc(mut eng, req)?
+            let cur = doc_empty_obj()
+            set_field(mut cur, "id", DocValue.Int(0i64))
+            set_field(mut cur, "ns", DocValue.Str("bloodb.${col}"))
+            set_field(mut cur, "firstBatch", r.get("documents") ?? DocValue.Arr([]))
+            let o = wire_ok_doc()
+            set_field(mut o, "cursor", move cur)
+            o
+        } else if cname == "count" || cname == "countDocuments" {
+            let col = cval.as_str() ?? ""
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("count"))
+            set_field(mut req, "collection", DocValue.Str(col))
+            set_field(mut req, "filter", cmd.get("query") ?? (cmd.get("filter") ?? doc_empty_obj()))
+            let r = wire_exec_rpc(mut eng, req)?
+            let o = wire_ok_doc()
+            set_field(mut o, "n", r.get("count") ?? DocValue.Int(0i64))
+            o
+        } else if cname == "distinct" {
+            let col = cval.as_str() ?? ""
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("distinct"))
+            set_field(mut req, "collection", DocValue.Str(col))
+            set_field(mut req, "field", cmd.get("key") ?? DocValue.Str(""))
+            set_field(mut req, "filter", cmd.get("query") ?? doc_empty_obj())
+            let r = wire_exec_rpc(mut eng, req)?
+            let o = wire_ok_doc()
+            set_field(mut o, "values", r.get("values") ?? DocValue.Arr([]))
+            o
+        } else if cname == "createIndexes" {
+            let col = cval.as_str() ?? ""
+            let created: i64 = 0i64
+            if cmd.get("indexes") is .Some(.Arr(idxs)) {
+                let i: u64 = 0u64
+                while i < idxs.len() {
+                    let req = idxs[i].clone()
+                    set_field(mut req, "action", DocValue.Str("createIndex"))
+                    set_field(mut req, "collection", DocValue.Str(col.clone()))
+                    let _ = wire_exec_rpc(mut eng, req)?
+                    created = created + 1i64
+                    i = i + 1u64
+                }
+            }
+            let o = wire_ok_doc()
+            set_field(mut o, "numIndexesAfter", DocValue.Int(created + 1i64))
+            o
+        } else if cname == "dropIndexes" {
+            let col = cval.as_str() ?? ""
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("dropIndex"))
+            set_field(mut req, "collection", DocValue.Str(col))
+            set_field(mut req, "name", cmd.get("index") ?? DocValue.Str(""))
+            let _ = wire_exec_rpc(mut eng, req)?
+            wire_ok_doc()
+        } else if cname == "drop" {
+            let col = cval.as_str() ?? ""
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("dropCollection"))
+            set_field(mut req, "collection", DocValue.Str(col))
+            let _ = wire_exec_rpc(mut eng, req)?
+            wire_ok_doc()
+        } else if cname == "listCollections" {
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("listCollections"))
+            let r = wire_exec_rpc(mut eng, req)?
+            let batch: Vec<DocValue> = []
+            if r.get("collections") is .Some(.Arr(names)) {
+                let i: u64 = 0u64
+                while i < names.len() {
+                    let entry = doc_empty_obj()
+                    set_field(mut entry, "name", names[i].clone())
+                    set_field(mut entry, "type", DocValue.Str("collection"))
+                    batch.push(move entry)
+                    i = i + 1u64
+                }
+            }
+            let cur = doc_empty_obj()
+            set_field(mut cur, "id", DocValue.Int(0i64))
+            set_field(mut cur, "ns", DocValue.Str("bloodb.$$cmd.listCollections"))
+            set_field(mut cur, "firstBatch", DocValue.Arr(batch))
+            let o = wire_ok_doc()
+            set_field(mut o, "cursor", move cur)
+            o
+        } else {
+            wire_err_doc("CommandNotFound", "Unsupported Mongo wire command '${cname}'")
+        }
+    } catch {
+        e => wire_err_doc(e.code(), e.message())
+    }
+    res
+}
+
+priv fn encode_op_msg_reply(resp_id: i32, req_id: i32, body_doc: DocValue) -> Vec<u8> fails { DbError } {
+    let bson_body = encode_bson(body_doc)?
+    let total_len: u32 = (16u64 + 4u64 + 1u64 + bson_body.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(resp_id.to_u32())
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(0u32) // flagBits
+    out.push_byte(0u8)   // section kind 0 (body)
+    out.push_bytes(bson_body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_op_reply(resp_id: i32, req_id: i32, docs: Vec<DocValue>) -> Vec<u8> fails { DbError } {
+    let body = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < docs.len() {
+        encode_bson_into(docs[i], mut body)?
+        i = i + 1u64
+    }
+    let total_len: u32 = (36u64 + body.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(resp_id.to_u32())
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(OP_REPLY.to_u32())
+    out.push_u32_le(0u32) // responseFlags
+    out.push_u64_le(0u64) // cursorID
+    out.push_u32_le(0u32) // startingFrom
+    out.push_u32_le(docs.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Handle a single raw MongoDB wire protocol frame (`OP_MSG` 2013 or legacy `OP_QUERY` 2004).
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn handle_mongo_wire_packet(
+    mut eng: Engine,
+    packet: [u8],
+    next_resp_id: i32,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    if packet.len < 16u64 {
+        fail DbError.InvalidQuery { msg: "Truncated Mongo wire header" }
+    }
+    let msg_len = read_i32_le(packet, 0u64)?.to_u64()
+    let req_id = read_i32_le(packet, 4u64)?
+    let op_code = read_i32_le(packet, 12u64)?
+    if msg_len < 16u64 || msg_len > packet.len || msg_len > MAX_WIRE_MSG_BYTES {
+        fail DbError.InvalidQuery { msg: "Invalid Mongo wire messageLength=${msg_len}" }
+    }
+    if op_code == OP_MSG {
+        if msg_len < 21u64 {
+            fail DbError.InvalidQuery { msg: "Truncated OP_MSG payload" }
+        }
+        let flag_bits = read_u32_le(packet, 16u64)?
+        let end_off = if (flag_bits & 1u32) != 0u32 && msg_len >= 24u64 { msg_len - 4u64 } else { msg_len }
+        let pos: u64 = 20u64
+        let body_doc = doc_empty_obj()
+        let seqs: Vec<(str, Vec<DocValue>)> = []
+        while pos < end_off {
+            let kind = packet[pos]
+            pos = pos + 1u64
+            if kind == 0u8 {
+                let (d, used) = decode_bson_prefix(packet, pos)?
+                body_doc = d
+                pos = pos + used
+            } else if kind == 1u8 {
+                let sec_len = read_i32_le(packet, pos)?.to_u64()
+                if sec_len < 5u64 || pos + sec_len > end_off {
+                    fail DbError.InvalidQuery { msg: "Invalid OP_MSG section kind 1 size" }
+                }
+                let sec_end = pos + sec_len
+                let (ident, spos) = wire_read_cstring(packet, pos + 4u64, sec_end)?
+                let items: Vec<DocValue> = []
+                while spos < sec_end {
+                    let (d, used) = decode_bson_prefix(packet, spos)?
+                    items.push(move d)
+                    spos = spos + used
+                }
+                seqs.push((ident, items))
+                pos = sec_end
+            } else {
+                fail DbError.InvalidQuery { msg: "Unsupported OP_MSG section kind ${kind}" }
+            }
+        }
+        let si: u64 = 0u64
+        while si < seqs.len() {
+            let (ident, items) = seqs[si]
+            set_field(mut body_doc, ident, DocValue.Arr(items.clone()))
+            si = si + 1u64
+        }
+        let reply_doc = dispatch_mongo_cmd(mut eng, body_doc)
+        return encode_op_msg_reply(next_resp_id, req_id, reply_doc)?
+    }
+    if op_code == OP_QUERY {
+        if msg_len < 29u64 {
+            fail DbError.InvalidQuery { msg: "Truncated OP_QUERY payload" }
+        }
+        let (ns, pos1) = wire_read_cstring(packet, 20u64, msg_len)?
+        if pos1 + 8u64 > msg_len {
+            fail DbError.InvalidQuery { msg: "Truncated OP_QUERY skip/limit" }
+        }
+        let n_skip = read_i32_le(packet, pos1)?
+        let n_ret = read_i32_le(packet, pos1 + 4u64)?
+        let (qdoc, _) = decode_bson_prefix(packet, pos1 + 8u64)?
+        if ns.ends_with(".$$cmd") {
+            let reply_doc = dispatch_mongo_cmd(mut eng, qdoc)
+            return encode_op_reply(next_resp_id, req_id, [reply_doc])?
+        }
+        // Extract collection after first '.'
+        let dot_pos: u64 = 0u64
+        while dot_pos < ns.len() && ns.byte(dot_pos) != 46u8 {
+            dot_pos = dot_pos + 1u64
+        }
+        let col_name = if dot_pos + 1u64 < ns.len() { ns[dot_pos + 1u64..ns.len()].clone() } else { ns }
+        let find_req = doc_empty_obj()
+        set_field(mut find_req, "action", DocValue.Str("find"))
+        set_field(mut find_req, "collection", DocValue.Str(col_name))
+        set_field(mut find_req, "filter", qdoc)
+        if n_skip > 0i32 { set_field(mut find_req, "skip", DocValue.Int(n_skip.to_i64())) }
+        if n_ret > 0i32 { set_field(mut find_req, "limit", DocValue.Int(n_ret.to_i64())) }
+        let docs: Vec<DocValue> = try {
+            let r = wire_exec_rpc(mut eng, find_req)?
+            match r.get("documents") {
+                .Some(.Arr(ds)) => ds
+                _ => []
+            }
+        } catch {
+            e => [wire_err_doc(e.code(), e.message())]
+        }
+        return encode_op_reply(next_resp_id, req_id, docs)?
+    }
+    fail DbError.InvalidQuery { msg: "Unsupported Mongo wire opcode ${op_code}" }
+}
+
+priv fn wire_recv_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, target: u64) -> bool needs { std.sys.Net } {
+    while buf.len() < target {
+        let need = target - buf.len()
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, need)? } catch { _ => return false }
+        if got == 0u64 { return false }
+    }
+    true
+}
+
+priv fn handle_mongo_client(
+    move client_fd: std.os.Fd,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    srv_handle: http.ServerHandle,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    defer { std.sys.Net.close(move client_fd) ?? () }
+    let next_resp_id: i32 = 1i32
+    let hdr = std.bytes.Bytes.with_capacity(16u64)
+    let pkt = std.bytes.Bytes.new()
+    while !srv_handle.is_stopping() && !srv_handle.is_done() && !std.tasks.scope_cancelled() {
+        hdr.clear()
+        if !wire_recv_exact(client_fd, mut hdr, 16u64) { break }
+        let msg_len_opt = try read_i32_le(hdr.view_of(), 0u64)
+        let msg_len = match msg_len_opt {
+            .Ok(n) => if n < 16i32 { break } else { n.to_u64() }
+            .Err(_) => break
+        }
+        if msg_len > MAX_WIRE_MSG_BYTES { break }
+        pkt.clear()
+        pkt.push_bytes(hdr.view_of())
+        if msg_len > 16u64 {
+            if !wire_recv_exact(client_fd, mut pkt, msg_len) { break }
+        }
+        let resp_id = next_resp_id
+        next_resp_id = next_resp_id + 1i32
+        let reply_res = std.sync.Shared.with_mutex<Engine, std.Result<Vec<u8>, DbError>>(eng_shared, { mut eng =>
+            try handle_mongo_wire_packet(mut eng, pkt.view_of(), resp_id)
+        })
+        match reply_res {
+            .Ok(bytes) => {
+                if (try std.sys.Net.send(client_fd, bytes.view_of())) is .Err(_) {
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Non-blocking TCP accept loop serving MongoDB Wire Protocol (`OP_MSG`/`OP_QUERY`) alongside HTTP.
+pub fn run_mongo_wire_loop(
+    move listener: std.os.Fd,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    move srv_handle: http.ServerHandle,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    defer { std.sys.Net.close(move listener) ?? () }
+    defer srv_handle.release()
+    while !srv_handle.is_stopping() && !srv_handle.is_done() && !std.tasks.scope_cancelled() {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(client_fd) => {
+                handle_mongo_client(move client_fd, eng_shared, srv_handle)
+            }
+            .Err(_) => {
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+        }
+    }
+}

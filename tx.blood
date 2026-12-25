@@ -1,0 +1,242 @@
+namespace bloodb
+
+/// Default TTL for stateful multi-request transactions (60 seconds).
+pub const DEFAULT_TX_TTL_MS: i64 = 60_000i64
+
+/// Isolated Optimistic Snapshot Isolation (OSI) transaction workspace.
+/// Can live purely in memory (single-roundtrip `transaction`) or persist in
+/// `tx_staging/<tx_id>.json` across stateless CGI/CLI calls.
+pub struct TxWorkspace {
+    pub tx_id: str,
+    pub owner: str,
+    pub read_lsn: u64,
+    pub expires_at_ms: i64,
+    pub read_keys: Vec<(str, str)>,
+    pub read_scans: Vec<str>,
+    pub written_keys: Vec<(str, str)>,
+    pub written_cols: Vec<str>,
+    pub staged_ops: Vec<TxOp>,
+}
+
+/// Create a new empty transaction workspace anchored at `read_lsn` owned by `owner` (`""` when auth is disabled).
+pub fn TxWorkspace.new_with_owner(tx_id: str, read_lsn: u64, now_ms: i64, ttl_ms: i64, owner: str) -> TxWorkspace {
+    let effective_ttl = if ttl_ms <= 0i64 { DEFAULT_TX_TTL_MS } else { ttl_ms }
+    let exp = if now_ms > 0i64 && effective_ttl > 9_223_372_036_854_775_807i64 - now_ms {
+        9_223_372_036_854_775_807i64
+    } else {
+        now_ms + effective_ttl
+    }
+    TxWorkspace {
+        tx_id: tx_id.clone(),
+        owner: owner.clone(),
+        read_lsn,
+        expires_at_ms: exp,
+        read_keys: [],
+        read_scans: [],
+        written_keys: [],
+        written_cols: [],
+        staged_ops: [],
+    }
+}
+
+/// Create a new empty transaction workspace anchored at `read_lsn`.
+pub fn TxWorkspace.new(tx_id: str, read_lsn: u64, now_ms: i64, ttl_ms: i64) -> TxWorkspace {
+    TxWorkspace.new_with_owner(tx_id, read_lsn, now_ms, ttl_ms, "")
+}
+
+priv fn vec_contains_pair(list: Vec<(str, str)>, a: str, b: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (x, y) = list[i]
+        if x == a && y == b { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Record that this transaction read document `(col, id_key)`.
+pub fn TxWorkspace.record_read_key(mut ws: TxWorkspace, col: str, id_key: str) {
+    if !vec_contains_pair(ws.read_keys, col, id_key) {
+        ws.read_keys.push((col.clone(), id_key.clone()))
+    }
+}
+
+/// Record that this transaction performed a full scan over `col`.
+pub fn TxWorkspace.record_read_scan(mut ws: TxWorkspace, col: str) {
+    if !ws.read_scans.contains(col) {
+        ws.read_scans.push(col.clone())
+    }
+}
+
+/// Record that this transaction modified document `(col, id_key)`.
+pub fn TxWorkspace.record_write_key(mut ws: TxWorkspace, col: str, id_key: str) {
+    if !vec_contains_pair(ws.written_keys, col, id_key) {
+        ws.written_keys.push((col.clone(), id_key.clone()))
+    }
+}
+
+/// Record that this transaction modified collection-level DDL (`createIndex`, `dropIndex`, `dropCol`).
+pub fn TxWorkspace.record_write_col(mut ws: TxWorkspace, col: str) {
+    if !ws.written_cols.contains(col) {
+        ws.written_cols.push(col.clone())
+    }
+}
+
+/// Validate a transaction ID to prevent path traversal inside `tx_staging/`.
+pub fn validate_tx_id(tx_id: str) fails { DbError } {
+    if tx_id.is_empty() || tx_id.len() > 96u64 {
+        fail DbError.TxNotFound { msg: "Invalid transaction ID" }
+    }
+    let i: u64 = 0u64
+    while i < tx_id.len() {
+        let b = tx_id.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok {
+            fail DbError.TxNotFound { msg: "Invalid characters in transaction ID" }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Build the staging file path for `tx_id`.
+pub fn tx_staging_path(data_dir: str, tx_id: str) -> str {
+    std.path.join(std.path.join(data_dir, "tx_staging"), "${tx_id}.json")
+}
+
+priv fn encode_pairs(list: Vec<(str, str)>) -> DocValue {
+    let arr: Vec<DocValue> = []
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (a, b) = list[i]
+        arr.push(DocValue.Arr([DocValue.Str(a.clone()), DocValue.Str(b.clone())]))
+        i = i + 1u64
+    }
+    DocValue.Arr(arr)
+}
+
+priv fn decode_pairs(v: Option<DocValue>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Some(.Arr(items)) {
+        let i: u64 = 0u64
+        while i < items.len() {
+            if items[i] is .Arr(pair) {
+                if pair.len() == 2u64 {
+                    match (pair[0], pair[1]) {
+                        (.Str(a), .Str(b)) => out.push((a.clone(), b.clone()))
+                        _ => {}
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn encode_strs(list: Vec<str>) -> DocValue {
+    let arr: Vec<DocValue> = []
+    let i: u64 = 0u64
+    while i < list.len() {
+        arr.push(DocValue.Str(list[i].clone()))
+        i = i + 1u64
+    }
+    DocValue.Arr(arr)
+}
+
+priv fn decode_strs(v: Option<DocValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(.Arr(items)) {
+        let i: u64 = 0u64
+        while i < items.len() {
+            if items[i] is .Str(s) {
+                out.push(s.clone())
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+/// Atomically persist a transaction workspace into `data_dir/tx_staging/<tx_id>.json`.
+pub fn save_tx_workspace(data_dir: str, ws: TxWorkspace) needs { std.sys.Fs } fails { DbError } {
+    validate_tx_id(ws.tx_id)?
+    let dir = std.path.join(data_dir, "tx_staging")
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => fail io_err("create tx_staging dir", e)
+    }
+    let obj = doc_empty_obj()
+    set_field(mut obj, "txId", DocValue.Str(ws.tx_id.clone()))
+    set_field(mut obj, "owner", DocValue.Str(ws.owner.clone()))
+    set_field(mut obj, "readLsn", DocValue.Int(ws.read_lsn.to_i64()))
+    set_field(mut obj, "expiresAtMs", DocValue.Int(ws.expires_at_ms))
+    set_field(mut obj, "readKeys", encode_pairs(ws.read_keys))
+    set_field(mut obj, "readScans", encode_strs(ws.read_scans))
+    set_field(mut obj, "writtenKeys", encode_pairs(ws.written_keys))
+    set_field(mut obj, "writtenCols", encode_strs(ws.written_cols))
+    set_field(mut obj, "stagedOps", encode_tx_ops(ws.staged_ops))
+    let raw = std.bytes.of_str(encode_doc(obj))
+    let p = tx_staging_path(data_dir, ws.tx_id)
+    try { std.sys.Fs.write_durable(p, raw.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("persist tx workspace", e)
+    }
+}
+
+/// Load a staged transaction workspace from disk.
+pub fn load_tx_workspace(data_dir: str, tx_id: str) -> TxWorkspace needs { std.sys.Fs } fails { DbError } {
+    validate_tx_id(tx_id)?
+    let p = tx_staging_path(data_dir, tx_id)
+    if !path_exists(p) {
+        fail DbError.TxNotFound { msg: "Transaction '${tx_id}' not found" }
+    }
+    let txt = try { std.sys.Fs.read_text(p)? } catch {
+        _ => fail DbError.TxNotFound { msg: "Transaction '${tx_id}' unreadable" }
+    }
+    let doc = parse_doc(txt)?
+    let owner = (doc.get("owner") ?? DocValue.Str("")).as_str() ?? ""
+    let read_lsn_i = (doc.get("readLsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let read_lsn = if read_lsn_i < 0i64 { 0u64 } else { read_lsn_i.to_u64() }
+    let expires_at_ms = (doc.get("expiresAtMs") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let ops = match doc.get("stagedOps") {
+        .Some(v) => decode_tx_ops(v)?
+        .None => []
+    }
+    TxWorkspace {
+        tx_id: tx_id.clone(),
+        owner,
+        read_lsn,
+        expires_at_ms,
+        read_keys: decode_pairs(doc.get("readKeys")),
+        read_scans: decode_strs(doc.get("readScans")),
+        written_keys: decode_pairs(doc.get("writtenKeys")),
+        written_cols: decode_strs(doc.get("writtenCols")),
+        staged_ops: ops,
+    }
+}
+
+/// Delete a staged transaction file (ignoring if already absent).
+pub fn remove_tx_workspace(data_dir: str, tx_id: str) needs { std.sys.Fs } {
+    let p = tx_staging_path(data_dir, tx_id)
+    if path_exists(p) {
+        let _ = try std.sys.Fs.remove(p)
+    }
+}
+
+/// Garbage-collect expired staged transactions inside `tx_staging/`.
+pub fn gc_expired_txs(data_dir: str, now_ms: i64) needs { std.sys.Fs } {
+    let dir = std.path.join(data_dir, "tx_staging")
+    if !path_exists(dir) { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".json") && name.len() > 5u64 {
+            let tx_id = name[0u64..name.len() - 5u64].clone()
+            if (try load_tx_workspace(data_dir, tx_id)) is .Ok(ws) {
+                if now_ms > ws.expires_at_ms {
+                    remove_tx_workspace(data_dir, tx_id)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}

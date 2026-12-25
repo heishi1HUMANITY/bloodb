@@ -1,0 +1,259 @@
+namespace bloodb
+
+priv fn is_reserved_db_subpath(base: str, candidate: str) -> bool {
+    let names: Vec<str> = ["pages", "wal_archive", "tx_staging", "cursor_staging"]
+    let i: u64 = 0u64
+    while i < names.len() {
+        let r = std.path.join(base, names[i])
+        if candidate == r || candidate.starts_with("${r}/") {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn join_reversed_parts(base: str, parts: Vec<str>) -> str {
+    let out = base.clone()
+    let pi = parts.len()
+    while pi > 0u64 {
+        pi = pi - 1u64
+        out = std.path.join(out, parts[pi])
+    }
+    std.path.normalize(out)
+}
+
+priv fn resolve_nonexistent_dest(norm_dst: str, op_name: str) -> str needs { std.sys.Fs } fails { DbError } {
+    let parts: Vec<str> = []
+    let cur = norm_dst.clone()
+    while true {
+        match (try { std.sys.Fs.stat(cur)? }) {
+            .Ok(anc_st) => {
+                if !(anc_st.kind is std.sys.FileKind.Dir) {
+                    fail DbError.ValidationFailed { msg: "${op_name} destDir ancestor '${cur}' is not a directory" }
+                }
+                let base = match (try { std.sys.Fs.resolve(cur)? }) {
+                    .Ok(r) => std.path.normalize(r)
+                    .Err(_) => std.path.normalize(cur)
+                }
+                return join_reversed_parts(base, parts)
+            }
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    fail io_err("stat ${op_name} destDir ancestor", e)
+                }
+                let leaf = std.path.file_name(cur) ?? cur.clone()
+                match (try std.path.parent(cur)) {
+                    .Ok(p) => {
+                        if p.is_empty() || p == cur {
+                            if norm_dst.starts_with("/") {
+                                return norm_dst.clone()
+                            }
+                            parts.push(leaf)
+                            let cwd_base = match (try { std.sys.Fs.resolve(".")? }) {
+                                .Ok(r) => std.path.normalize(r)
+                                .Err(_) => "."
+                            }
+                            return join_reversed_parts(cwd_base, parts)
+                        }
+                        parts.push(leaf)
+                        cur = p
+                    }
+                    .Err(_) => {
+                        if norm_dst.starts_with("/") {
+                            return norm_dst.clone()
+                        }
+                        parts.push(leaf)
+                        let cwd_base = match (try { std.sys.Fs.resolve(".")? }) {
+                            .Ok(r) => std.path.normalize(r)
+                            .Err(_) => "."
+                        }
+                        return join_reversed_parts(cwd_base, parts)
+                    }
+                }
+            }
+        }
+    }
+    norm_dst.clone()
+}
+
+priv fn check_dest_against_source(
+    norm_src: str,
+    norm_dst: str,
+    resolved_src: str,
+    resolved_dst: str,
+    op_name: str,
+) fails { DbError } {
+    if resolved_dst == resolved_src {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be the same as sourceDir" }
+    }
+    if resolved_dst == "/" || resolved_src.starts_with("${resolved_dst}/") {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be an ancestor of sourceDir" }
+    }
+    if is_reserved_db_subpath(resolved_src, resolved_dst) || is_reserved_db_subpath(norm_src, norm_dst) {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir cannot reside inside sourceDir internal storage" }
+    }
+}
+
+/// Validate that `source_dir` exists and is a directory, and `dest_dir` is a new (nonexistent) path
+/// or an existing empty directory distinct from `source_dir`, not an ancestor of `source_dir`,
+/// and not inside `source_dir`'s reserved internal storage subdirectories.
+pub fn validate_fresh_dest_dir(
+    source_dir: str,
+    dest_dir: str,
+    op_name: str,
+) needs { std.sys.Fs } fails { DbError } {
+    if source_dir.trim().is_empty() {
+        fail DbError.ValidationFailed { msg: "${op_name} sourceDir cannot be empty" }
+    }
+    if dest_dir.trim().is_empty() {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be empty" }
+    }
+    let src_st = match (try { std.sys.Fs.stat(source_dir)? }) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail DbError.NotFound { msg: "${op_name} sourceDir '${source_dir}' does not exist" }
+            }
+            fail io_err("stat ${op_name} sourceDir", e)
+        }
+    }
+    if !(src_st.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is not a directory" }
+    }
+    let norm_src = std.path.normalize(source_dir)
+    let norm_dst = std.path.normalize(dest_dir)
+    if norm_src == norm_dst {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be the same as sourceDir" }
+    }
+    let resolved_src = match (try { std.sys.Fs.resolve(source_dir)? }) {
+        .Ok(r) => std.path.normalize(r)
+        .Err(_) => norm_src.clone()
+    }
+    match (try { std.sys.Fs.lstat(norm_dst)? }) {
+        .Ok(dst_lst) => {
+            if !(dst_lst.kind is std.sys.FileKind.Dir) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
+            }
+            if (src_st.dev != 0u64 || src_st.inode != 0u64 || src_st.inode_hi != 0u64)
+                && src_st.dev == dst_lst.dev
+                && src_st.inode == dst_lst.inode
+                && src_st.inode_hi == dst_lst.inode_hi
+            {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
+            }
+            let resolved_dst = match (try { std.sys.Fs.resolve(norm_dst)? }) {
+                .Ok(r) => std.path.normalize(r)
+                .Err(_) => norm_dst.clone()
+            }
+            check_dest_against_source(norm_src, norm_dst, resolved_src, resolved_dst, op_name)?
+            let entries = try { std.sys.Fs.list(norm_dst)? } catch {
+                e => fail io_err("list ${op_name} destDir", e)
+            }
+            if !entries.is_empty() {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail io_err("stat ${op_name} destDir", e)
+            }
+            let resolved_dst = resolve_nonexistent_dest(norm_dst, op_name)?
+            check_dest_against_source(norm_src, norm_dst, resolved_src, resolved_dst, op_name)?
+        }
+    }
+}
+
+/// Copy one file if it exists (`NotFound` skipped; all other I/O errors fail closed),
+/// recording `(rel_path, size, sha256_hex)` into `manifest_files`.
+priv fn backup_copy_file(
+    src_path: str,
+    dest_path: str,
+    rel_name: str,
+    mut manifest_files: Vec<DocValue>,
+) needs { std.sys.Fs } fails { DbError } {
+    let data = match (try { std.sys.Fs.read(src_path)? }) {
+        .Ok(d) => d
+        .Err(e) => {
+            if e.kind is .NotFound { return }
+            fail io_err("read backup source ${rel_name}", e)
+        }
+    }
+    let digest = std.crypto.sha256(data.view_of())
+    try { std.sys.Fs.write_durable(dest_path, data.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write backup file ${rel_name}", e)
+    }
+    let fe = doc_empty_obj()
+    set_field(mut fe, "path", DocValue.Str(rel_name.clone()))
+    set_field(mut fe, "bytes", DocValue.Int(data.len().to_i64()))
+    set_field(mut fe, "sha256", DocValue.Str(hex_encode(digest)))
+    manifest_files.push(move fe)
+}
+
+/// Copy all files inside a flat subdirectory (e.g. `pages/`, `wal_archive/`).
+/// Skips only on `NotFound`; propagates all other I/O errors before touching `dest_dir`.
+priv fn backup_copy_subdir(
+    src_dir: str,
+    dest_dir: str,
+    subdir_name: str,
+    mut manifest_files: Vec<DocValue>,
+) needs { std.sys.Fs } fails { DbError } {
+    let ssub = std.path.join(src_dir, subdir_name)
+    let entries = match (try { std.sys.Fs.list(ssub)? }) {
+        .Ok(es) => es
+        .Err(e) => {
+            if e.kind is .NotFound { return }
+            fail io_err("list ${subdir_name}", e)
+        }
+    }
+    let dsub = std.path.join(dest_dir, subdir_name)
+    try { std.sys.Fs.make_dir_all(dsub)? } catch {
+        e => fail io_err("create backup subdir ${subdir_name}", e)
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if !(entries[i].kind is .Dir) {
+            backup_copy_file(
+                std.path.join(ssub, name),
+                std.path.join(dsub, name),
+                "${subdir_name}/${name}",
+                mut manifest_files,
+            )?
+        }
+        i = i + 1u64
+    }
+}
+
+/// Execute an online hot backup copying `snapshot.bdb`, `pages/`, `wal_archive/`, `wal.log`, and `auth.bdb`
+/// with a SHA-256 verified `backup_manifest.json` into a validated fresh or empty `dest_dir`.
+pub fn perform_hot_backup(
+    data_dir: str,
+    dest_dir: str,
+    last_lsn: u64,
+    checkpoint_gen: u64,
+    now_ms: i64,
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    validate_fresh_dest_dir(data_dir, dest_dir, "Backup")?
+    try { std.sys.Fs.make_dir_all(dest_dir)? } catch {
+        e => fail io_err("create backup destDir", e)
+    }
+    let files: Vec<DocValue> = []
+    backup_copy_file(std.path.join(data_dir, "snapshot.bdb"), std.path.join(dest_dir, "snapshot.bdb"), "snapshot.bdb", mut files)?
+    backup_copy_file(std.path.join(data_dir, "wal.log"), std.path.join(dest_dir, "wal.log"), "wal.log", mut files)?
+    backup_copy_file(std.path.join(data_dir, "auth.bdb"), std.path.join(dest_dir, "auth.bdb"), "auth.bdb", mut files)?
+    backup_copy_subdir(data_dir, dest_dir, "pages", mut files)?
+    backup_copy_subdir(data_dir, dest_dir, "wal_archive", mut files)?
+    let manifest = doc_empty_obj()
+    set_field(mut manifest, "version", DocValue.Str("BlooDB-Backup-1"))
+    set_field(mut manifest, "destDir", DocValue.Str(dest_dir.clone()))
+    set_field(mut manifest, "lastLsn", DocValue.Int(last_lsn.to_i64()))
+    set_field(mut manifest, "checkpointGen", DocValue.Int(checkpoint_gen.to_i64()))
+    set_field(mut manifest, "timestampMs", DocValue.Int(now_ms))
+    set_field(mut manifest, "files", DocValue.Arr(files))
+    let mbytes = std.bytes.of_str(encode_doc_pretty(manifest))
+    try { std.sys.Fs.write_durable(std.path.join(dest_dir, "backup_manifest.json"), mbytes.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write backup_manifest.json", e)
+    }
+    manifest
+}

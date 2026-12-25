@@ -1,0 +1,3297 @@
+#!/usr/bin/env python3
+"""Opaque-box 4-tier E2E regression & scenario suite for BlooDB (ChatGPT review remediation).
+
+Usage:
+    python3 scripts/e2e_review_suite.py [BINARY] [--tier 1|2|3|4|all]
+        [--list] [--filter SUBSTR] [--fail-fast] [--timeout SEC] [--verbose]
+
+Requirements:
+    - Python 3.9+ standard library only (zero third-party packages).
+    - Hermetic: strips BLOODB_*, GATEWAY_INTERFACE, REQUEST_METHOD, etc. from child env.
+    - Isolated: every test runs inside a fresh tempfile.TemporaryDirectory and never
+      touches existing databases.
+    - Opaque-box: validates observable CLI, REPL shell, HTTP, SSE, CGI, replication,
+      backup/PITR, and documented on-disk contracts from PROJECT.md / ORIGINAL_REQUEST.md.
+
+Exit code:
+    0 iff all executed tests pass (explicitly justified platform-only skips allowed).
+    1 if one or more tests fail (or binary missing when executing tests).
+    2 on invalid CLI arguments.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_BINARY = Path("dist/bloodb")
+DEFAULT_TIMEOUT = 30.0
+
+STRIP_ENV_EXACT = {
+    "GATEWAY_INTERFACE",
+    "REQUEST_METHOD",
+    "SCRIPT_FILENAME",
+    "CONTENT_LENGTH",
+    "CONTENT_TYPE",
+    "HTTP_ACCEPT",
+    "HTTP_X_API_KEY",
+    "HTTP_AUTHORIZATION",
+    "QUERY_STRING",
+}
+
+SHELL_PROMPT_RE = re.compile(r"bloodb(?: \[[^\]]*\])?> ")
+TOKEN_RE = re.compile(r"^\d+:\d+$")
+
+
+class SkipTest(Exception):
+    """Raised only for explicitly justified platform-only skips (e.g. uid=0 chmod bypass)."""
+
+
+class AssertionFailure(AssertionError):
+    """Test assertion failure."""
+
+
+def make_clean_env() -> Dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("BLOODB_") and k not in STRIP_ENV_EXACT
+    }
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def shell_replies(output: str) -> List[Dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    parts = SHELL_PROMPT_RE.split(output)
+    responses: List[Dict[str, Any]] = []
+    for part in parts[1:]:
+        stripped = part.lstrip()
+        if not stripped:
+            continue
+        obj, end = decoder.raw_decode(stripped)
+        if stripped[end:].strip():
+            raise ValueError(f"Unexpected trailing text after shell JSON reply: {stripped!r}")
+        responses.append(obj)
+    return responses
+
+
+def parse_sse_events(body: str) -> List[Dict[str, str]]:
+    events: List[Dict[str, str]] = []
+    norm = body.replace("\r\n", "\n")
+    for block in norm.split("\n\n"):
+        if not block.strip():
+            continue
+        ev: Dict[str, str] = {"event": "message", "id": "", "data": ""}
+        data_lines: List[str] = []
+        for line in block.split("\n"):
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                ev["event"] = line[6:].strip()
+            elif line.startswith("id:"):
+                ev["id"] = line[3:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        ev["data"] = "\n".join(data_lines)
+        events.append(ev)
+    return events
+
+
+def parse_prom_metric(text: str, name: str) -> Optional[float]:
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) >= 2 and parts[0] == name:
+            try:
+                return float(parts[1])
+            except ValueError:
+                return None
+    return None
+
+
+def verify_backup_manifest(bk_dir: Path) -> Dict[str, Any]:
+    manifest_path = bk_dir / "backup_manifest.json"
+    if not manifest_path.is_file():
+        raise AssertionFailure(f"Missing backup_manifest.json in {bk_dir}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("version") != "BlooDB-Backup-1":
+        raise AssertionFailure(f"Unexpected backup manifest version: {manifest}")
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise AssertionFailure(f"Backup manifest 'files' empty: {manifest}")
+    for entry in files:
+        p = bk_dir / entry["path"]
+        if not p.is_file():
+            raise AssertionFailure(f"Backup file missing: {p}")
+        data = p.read_bytes()
+        if len(data) != entry["bytes"]:
+            raise AssertionFailure(f"Backup size mismatch for {p}: {len(data)} != {entry['bytes']}")
+        got = hashlib.sha256(data).hexdigest()
+        if got != entry["sha256"]:
+            raise AssertionFailure(f"Backup SHA-256 mismatch for {p}: {got} != {entry['sha256']}")
+    return manifest
+
+
+def sort_wal_segments(arch_dir: Path) -> List[Path]:
+    segs = list(arch_dir.glob("*.wal"))
+
+    def key_fn(p: Path) -> Tuple[int, int, str]:
+        m = re.match(r"^seg_(\d+)_(\d+)\.wal$", p.name)
+        if m:
+            return (int(m.group(1)), int(m.group(2)), p.name)
+        return (10**18, 10**18, p.name)
+
+    return sorted(segs, key=key_fn)
+
+
+def metric_value(metrics_doc: Dict[str, Any], camel: str, snake: str) -> Optional[int]:
+    if camel in metrics_doc and isinstance(metrics_doc[camel], (int, float)):
+        return int(metrics_doc[camel])
+    if snake in metrics_doc and isinstance(metrics_doc[snake], (int, float)):
+        return int(metrics_doc[snake])
+    return None
+
+
+def make_incompressible_b64(seed: int, raw_bytes: int) -> str:
+    return base64.b64encode(random.Random(seed).randbytes(raw_bytes)).decode("ascii")
+
+
+def compact_json_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def canonical_doc_list(docs: List[Dict[str, Any]]) -> List[str]:
+    return sorted(json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False) for d in docs)
+
+
+def doc_multiset_key(d: Dict[str, Any]) -> str:
+    return json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+class ServerHandle:
+    """Managed BlooDB HTTP server subprocess with clean teardown."""
+
+    def __init__(
+        self,
+        binary: Path,
+        db_dir: Path,
+        env: Dict[str, str],
+        log_path: Path,
+        api_key: Optional[str] = None,
+        replica_of: Optional[str] = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self.binary = binary
+        self.db_dir = db_dir
+        self.env = env
+        self.log_path = log_path
+        self.api_key = api_key
+        self.replica_of = replica_of
+        self.timeout = timeout
+        self.port = free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self._log_file: Optional[Any] = None
+
+    def __enter__(self) -> "ServerHandle":
+        cmd = [
+            str(self.binary),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--data",
+            str(self.db_dir),
+        ]
+        if self.api_key is not None:
+            cmd.extend(["--api-key", self.api_key])
+        if self.replica_of is not None:
+            cmd.extend(["--replica-of", self.replica_of])
+        self._log_file = open(self.log_path, "w", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=self._log_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=self.env,
+            cwd=self.db_dir.parent,
+        )
+        deadline = time.monotonic() + self.timeout
+        last_err: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                self._close_log()
+                tail = self.log_tail()
+                raise AssertionFailure(f"Server exited early (rc={self.proc.returncode}):\n{tail}")
+            try:
+                st, body = self.get("/health", timeout=1.0)
+                if st == 200 and json.loads(body).get("ok"):
+                    return self
+            except Exception as exc:
+                last_err = exc
+            time.sleep(0.1)
+        self.stop()
+        raise AssertionFailure(f"Server failed to become healthy ({last_err}):\n{self.log_tail()}")
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+    def _close_log(self) -> None:
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except Exception:
+                pass
+            self._log_file = None
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.send_signal(signal.SIGTERM)
+                self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        self._close_log()
+
+    def log_tail(self, limit: int = 2000) -> str:
+        try:
+            txt = self.log_path.read_text(encoding="utf-8", errors="replace")
+            return txt[-limit:]
+        except OSError:
+            return "<no server log>"
+
+    def get(
+        self,
+        path: str,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 10.0,
+    ) -> Tuple[int, str]:
+        req = urllib.request.Request(self.base_url + path, headers=headers or {}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(resp.status), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            return int(err.code), err.read().decode("utf-8")
+
+    def post_raw(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 15.0,
+    ) -> Tuple[int, str]:
+        hdrs = {"Content-Type": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self.base_url + path, data=data, headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(resp.status), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            return int(err.code), err.read().decode("utf-8")
+
+    def post(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        key: Optional[str] = None,
+        timeout: float = 15.0,
+    ) -> Tuple[int, Dict[str, Any]]:
+        hdrs = {"X-API-Key": key} if key is not None else {}
+        st, txt = self.post_raw(path, payload, hdrs, timeout=timeout)
+        return st, json.loads(txt)
+
+    def api(
+        self,
+        payload: Dict[str, Any],
+        key: Optional[str] = None,
+        timeout: float = 15.0,
+    ) -> Tuple[int, Dict[str, Any]]:
+        return self.post("/api", payload, key=key, timeout=timeout)
+
+
+class MockPrimaryServer:
+    """Thread-safe configurable HTTP mock primary serving GET /repl/wal."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._handler_fn: Callable[[int, int], Tuple[int, Dict[str, Any]]] = lambda f, l: (
+            200,
+            {"ok": True, "result": {"fromLsn": f, "lastLsn": 0, "batchLastLsn": 0, "frames": []}},
+        )
+        self.requests: List[Tuple[int, int]] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != "/repl/wal":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                qs = urllib.parse.parse_qs(parsed.query)
+                from_lsn = int(qs.get("fromLsn", ["0"])[0])
+                limit = int(qs.get("limit", ["500"])[0])
+                with outer._lock:
+                    outer.requests.append((from_lsn, limit))
+                    fn = outer._handler_fn
+                status, body_obj = fn(from_lsn, limit)
+                data = json.dumps(body_obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self.httpd.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "MockPrimaryServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self._thread.join(timeout=3.0)
+
+    def set_pull_response(self, pull_result: Dict[str, Any], status: int = 200) -> None:
+        with self._lock:
+            self._handler_fn = lambda _f, _l: (status, {"ok": status == 200, "result": pull_result})
+
+    def set_handler(self, fn: Callable[[int, int], Tuple[int, Dict[str, Any]]]) -> None:
+        with self._lock:
+            self._handler_fn = fn
+
+    def request_count(self) -> int:
+        with self._lock:
+            return len(self.requests)
+
+    def wait_for_requests(self, min_count: int, timeout: float = 6.0) -> int:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            cnt = self.request_count()
+            if cnt >= min_count:
+                return cnt
+            time.sleep(0.1)
+        raise AssertionFailure(f"Mock primary only saw {self.request_count()} requests (wanted >= {min_count})")
+
+
+class TestContext:
+    """Isolated temp-dir test harness wrapping CLI, REPL shell, HTTP server, and CGI."""
+
+    def __init__(self, binary: Path, root: Path, timeout: float) -> None:
+        self.binary = binary
+        self.root = root
+        self.db = root / "db"
+        self.timeout = timeout
+        self.env = make_clean_env()
+
+    def assert_eq(self, got: Any, expected: Any, msg: str = "") -> None:
+        if got != expected:
+            prefix = f"{msg}: " if msg else ""
+            raise AssertionFailure(f"{prefix}expected {expected!r}, got {got!r}")
+
+    def assert_true(self, cond: Any, msg: str = "") -> None:
+        if not cond:
+            raise AssertionFailure(msg or f"Expected truthy value, got {cond!r}")
+
+    def assert_in(self, item: Any, container: Any, msg: str = "") -> None:
+        if item not in container:
+            prefix = f"{msg}: " if msg else ""
+            raise AssertionFailure(f"{prefix}{item!r} not found in {container!r}")
+
+    def assert_count_eq(self, actual: List[Any], expected: List[Any], msg: str = "") -> None:
+        sa = sorted(actual, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+        se = sorted(expected, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+        self.assert_eq(sa, se, msg)
+
+    def run_cli(
+        self,
+        *args: Any,
+        stdin: Optional[str] = None,
+        allow_codes: Tuple[int, ...] = (0, 1),
+        env_override: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
+    ) -> subprocess.CompletedProcess[str]:
+        p = subprocess.run(
+            [str(self.binary), *(str(a) for a in args)],
+            input=stdin,
+            text=True,
+            capture_output=True,
+            cwd=self.root,
+            env=self.env if env_override is None else env_override,
+            timeout=self.timeout if timeout is None else timeout,
+        )
+        if p.returncode not in allow_codes:
+            raise AssertionFailure(
+                f"CLI {args} exited {p.returncode} (allowed {allow_codes})\n"
+                f"stdout: {p.stdout[-1000:]}\nstderr: {p.stderr[-1000:]}"
+            )
+        return p
+
+    def raw(self, req: Dict[str, Any], db: Optional[Path] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+        target = self.db if db is None else db
+        p = self.run_cli("query", "--data", target, json.dumps(req), timeout=timeout)
+        if not p.stdout.strip():
+            raise AssertionFailure(f"Empty stdout from query {req!r}; stderr={p.stderr!r}")
+        return json.loads(p.stdout)
+
+    def q(
+        self,
+        action: str,
+        col: Optional[str] = "items",
+        db: Optional[Path] = None,
+        timeout: Optional[float] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        req: Dict[str, Any] = {"action": action, **kwargs}
+        if col is not None and "collection" not in req:
+            req["collection"] = col
+        r = self.raw(req, db=db, timeout=timeout)
+        if not r.get("ok"):
+            raise AssertionFailure(f"Command {action} failed unexpectedly: {r!r}")
+        return r["result"]
+
+    def q_fail(
+        self,
+        action: str,
+        col: Optional[str] = "items",
+        db: Optional[Path] = None,
+        codes: Optional[Tuple[str, ...]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        req: Dict[str, Any] = {"action": action, **kwargs}
+        if col is not None and "collection" not in req:
+            req["collection"] = col
+        r = self.raw(req, db=db)
+        if r.get("ok"):
+            raise AssertionFailure(f"Expected failure for {action} {kwargs}, got OK: {r!r}")
+        if codes is not None and r.get("code") not in codes:
+            raise AssertionFailure(f"Expected error code in {codes} for {action}, got {r!r}")
+        return r
+
+    def shell(self, cmds: List[Dict[str, Any]], db: Optional[Path] = None) -> List[Dict[str, Any]]:
+        target = self.db if db is None else db
+        payload = "".join(json.dumps(c) + "\n" for c in cmds) + "exit\n"
+        p = self.run_cli("shell", "--data", target, stdin=payload)
+        replies = shell_replies(p.stdout)
+        self.assert_eq(len(replies), len(cmds), f"shell reply count mismatch; raw={p.stdout[-1000:]!r}")
+        return replies
+
+    def server(
+        self,
+        db: Optional[Path] = None,
+        api_key: Optional[str] = None,
+        replica_of: Optional[str] = None,
+        name: str = "srv",
+    ) -> ServerHandle:
+        target = self.db if db is None else db
+        return ServerHandle(
+            binary=self.binary,
+            db_dir=target,
+            env=self.env,
+            log_path=self.root / f"{name}.log",
+            api_key=api_key,
+            replica_of=replica_of,
+            timeout=max(10.0, self.timeout / 2.0),
+        )
+
+    def cgi_call(
+        self,
+        method: str = "POST",
+        payload: Optional[Dict[str, Any]] = None,
+        accept: str = "application/json",
+        db: Optional[Path] = None,
+        api_key: Optional[str] = None,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        target = self.db if db is None else db
+        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        env = dict(self.env)
+        env.update(
+            {
+                "BLOODB_DATA_DIR": str(target),
+                "GATEWAY_INTERFACE": "CGI/1.1",
+                "REQUEST_METHOD": method,
+                "HTTP_ACCEPT": accept,
+            }
+        )
+        if payload is not None:
+            env["CONTENT_LENGTH"] = str(len(body))
+            env["CONTENT_TYPE"] = "application/json"
+        if api_key is not None:
+            env["HTTP_X_API_KEY"] = api_key
+        if extra_env:
+            env.update(extra_env)
+        p = subprocess.run(
+            [str(self.binary)],
+            input=body,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=self.root,
+            timeout=self.timeout,
+        )
+        if p.returncode != 0:
+            raise AssertionFailure(f"CGI exited {p.returncode}: stderr={p.stderr!r}")
+        if b"\r\n\r\n" not in p.stdout:
+            raise AssertionFailure(f"Malformed CGI response (missing CRLFCRLF): {p.stdout[:300]!r}")
+        hdr_raw, out_body = p.stdout.split(b"\r\n\r\n", 1)
+        hdrs: Dict[str, str] = {}
+        for line in hdr_raw.decode("utf-8", errors="replace").split("\r\n"):
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        status = int(hdrs["status"].split()[0])
+        return status, hdrs, out_body
+
+    def require_non_root(self, reason: str) -> None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            raise SkipTest(f"uid=0 bypasses chmod permission checks: {reason}")
+
+
+def op(action: str, col: str = "items", **kwargs: Any) -> Dict[str, Any]:
+    return {"action": action, "collection": col, **kwargs}
+
+
+# ---------------------------------------------------------------------------
+# Test Registry
+# ---------------------------------------------------------------------------
+
+class TestSpec:
+    def __init__(
+        self,
+        name: str,
+        tier: int,
+        area: str,
+        features: List[int],
+        desc: str,
+        fn: Callable[[TestContext], None],
+    ) -> None:
+        self.name = name
+        self.tier = tier
+        self.area = area
+        self.features = features
+        self.desc = desc
+        self.fn = fn
+
+
+TESTS: List[TestSpec] = []
+
+
+def register(
+    tier: int,
+    area: str,
+    features: List[int],
+    desc: str,
+) -> Callable[[Callable[[TestContext], None]], Callable[[TestContext], None]]:
+    def deco(fn: Callable[[TestContext], None]) -> Callable[[TestContext], None]:
+        TESTS.append(TestSpec(fn.__name__, tier, area, features, desc, fn))
+        return fn
+
+    return deco
+
+
+# ===========================================================================
+# TIER 1 — FEATURE COVERAGE (12 areas × >=5 isolated tests)
+# ===========================================================================
+
+# --- Area 1: Checkpoint + Page Cache Consistency (Feature #1) ---
+
+@register(1, "checkpoint_cache", [1], "Update v=1->v=2 across repeated in-process checkpoints")
+def t1_cp_cache_update_twice_in_process(ctx: TestContext) -> None:
+    cp = {"action": "checkpoint"}
+    rd = op("findOne", filter={"_id": "a"})
+    cmds = [
+        op("insertOne", document={"_id": "a", "v": 1}),
+        cp,
+        rd,
+        op("updateOne", filter={"_id": "a"}, update={"$set": {"v": 2}}),
+        cp,
+        rd,
+        cp,
+    ]
+    replies = ctx.shell(cmds)
+    for r in replies:
+        ctx.assert_true(r.get("ok"), f"shell cmd failed: {r}")
+    ctx.assert_eq(replies[2]["result"]["document"]["v"], 1)
+    live = replies[5]["result"]["document"]["v"]
+    reopened = ctx.q("findOne", filter={"_id": "a"})["document"]["v"]
+    ctx.assert_eq((live, reopened), (2, 2), "in-process / reopened value rolled back")
+
+
+@register(1, "checkpoint_cache", [1], "Three sequential update generations in one shell session")
+def t1_cp_cache_three_generations_same_shell(ctx: TestContext) -> None:
+    cp = {"action": "checkpoint"}
+    rd = op("findOne", filter={"_id": "acct"})
+    cmds = [
+        op("insertOne", document={"_id": "acct", "bal": 100}),
+        cp,
+        rd,
+        op("updateOne", filter={"_id": "acct"}, update={"$set": {"bal": 200}}),
+        cp,
+        rd,
+        op("updateOne", filter={"_id": "acct"}, update={"$set": {"bal": 300}}),
+        cp,
+        rd,
+        cp,
+    ]
+    replies = ctx.shell(cmds)
+    for r in replies:
+        ctx.assert_true(r.get("ok"), f"shell cmd failed: {r}")
+    ctx.assert_eq(replies[2]["result"]["document"]["bal"], 100)
+    ctx.assert_eq(replies[5]["result"]["document"]["bal"], 200)
+    ctx.assert_eq(replies[8]["result"]["document"]["bal"], 300)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "acct"})["document"]["bal"], 300)
+
+
+@register(1, "checkpoint_cache", [1], "Inserts between checkpoints stay visible in-process and on reopen")
+def t1_cp_cache_insert_after_cp_visible_across_cps(ctx: TestContext) -> None:
+    cp = {"action": "checkpoint"}
+    rd_all = op("find", sort={"_id": 1})
+    cmds = [
+        op("insertOne", document={"_id": "a", "v": 1}),
+        cp,
+        rd_all,
+        op("insertOne", document={"_id": "b", "v": 2}),
+        cp,
+        rd_all,
+        op("insertOne", document={"_id": "c", "v": 3}),
+        cp,
+        rd_all,
+    ]
+    replies = ctx.shell(cmds)
+    for r in replies:
+        ctx.assert_true(r.get("ok"), f"shell cmd failed: {r}")
+    ctx.assert_eq([d["_id"] for d in replies[2]["result"]["documents"]], ["a"])
+    ctx.assert_eq([d["_id"] for d in replies[5]["result"]["documents"]], ["a", "b"])
+    ctx.assert_eq([d["_id"] for d in replies[8]["result"]["documents"]], ["a", "b", "c"])
+    reopened = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(reopened, ["a", "b", "c"])
+
+
+@register(1, "checkpoint_cache", [1], "Deletes between checkpoints never resurrect from page cache")
+def t1_cp_cache_delete_after_cp_not_resurrected(ctx: TestContext) -> None:
+    cp = {"action": "checkpoint"}
+    rd_all = op("find", sort={"_id": 1})
+    cmds = [
+        op("insertMany", documents=[{"_id": "a", "v": 1}, {"_id": "b", "v": 2}]),
+        cp,
+        rd_all,
+        op("deleteOne", filter={"_id": "a"}),
+        cp,
+        rd_all,
+        cp,
+    ]
+    replies = ctx.shell(cmds)
+    for r in replies:
+        ctx.assert_true(r.get("ok"), f"shell cmd failed: {r}")
+    ctx.assert_eq([d["_id"] for d in replies[2]["result"]["documents"]], ["a", "b"])
+    ctx.assert_eq([d["_id"] for d in replies[5]["result"]["documents"]], ["b"])
+    reopened = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(reopened, ["b"])
+
+
+@register(1, "checkpoint_cache", [1], "Multi-page cache invalidation across checkpoints")
+def t1_cp_cache_multipage_eviction_and_reload(ctx: TestContext) -> None:
+    pad = "x" * 700
+    docs = [{"_id": f"d{i:02d}", "n": i, "pad": pad} for i in range(45)]
+    cp = {"action": "checkpoint"}
+    cmds = [
+        op("insertMany", documents=docs),
+        cp,
+        op("find", sort={"_id": 1}),
+        op("updateOne", filter={"_id": "d00"}, update={"$set": {"n": 1000}}),
+        op("updateOne", filter={"_id": "d44"}, update={"$set": {"n": 2000}}),
+        cp,
+        op("findOne", filter={"_id": "d00"}),
+        op("findOne", filter={"_id": "d44"}),
+        cp,
+    ]
+    replies = ctx.shell(cmds)
+    for r in replies:
+        ctx.assert_true(r.get("ok"), f"shell cmd failed: {r}")
+    ctx.assert_eq(len(replies[2]["result"]["documents"]), 45)
+    ctx.assert_eq(replies[6]["result"]["document"]["n"], 1000)
+    ctx.assert_eq(replies[7]["result"]["document"]["n"], 2000)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "d00"})["document"]["n"], 1000)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "d44"})["document"]["n"], 2000)
+
+
+@register(1, "checkpoint_cache", [1], "Secondary index lookup stays consistent across repeated checkpoints")
+def t1_cp_cache_index_lookup_and_scan_agree_across_cps(ctx: TestContext) -> None:
+    cp = {"action": "checkpoint"}
+    cmds = [
+        op("createIndex", key={"tag": 1}),
+        op("insertMany", documents=[{"_id": "1", "tag": "alpha"}, {"_id": "2", "tag": "beta"}]),
+        cp,
+        op("find", filter={"tag": "alpha"}, sort={"_id": 1}),
+        op("updateOne", filter={"_id": "1"}, update={"$set": {"tag": "gamma"}}),
+        cp,
+        op("find", filter={"tag": "alpha"}, sort={"_id": 1}),
+        op("find", filter={"tag": "gamma"}, sort={"_id": 1}),
+        cp,
+    ]
+    replies = ctx.shell(cmds)
+    for r in replies:
+        ctx.assert_true(r.get("ok"), f"shell cmd failed: {r}")
+    ctx.assert_eq([d["_id"] for d in replies[3]["result"]["documents"]], ["1"])
+    ctx.assert_eq(replies[6]["result"]["documents"], [])
+    ctx.assert_eq([d["_id"] for d in replies[7]["result"]["documents"]], ["1"])
+    ctx.assert_eq(ctx.q("find", filter={"tag": "alpha"})["documents"], [])
+    ctx.assert_eq([d["_id"] for d in ctx.q("find", filter={"tag": "gamma"})["documents"]], ["1"])
+
+
+# --- Area 2: Atomic Generational Checkpoint & Crash Simulation (Feature #2) ---
+
+@register(1, "atomic_checkpoint", [2], "Overlay new pages/ + wal_archive/ onto pre-checkpoint copy (WAL intact)")
+def t1_atomic_cp_overlay_with_wal_intact(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": "v1"})
+    ctx.q("checkpoint", col=None)
+    big_val = "".join(f"{x:04x}" for x in range(1000))
+    ctx.q("updateOne", filter={"_id": "a"}, update={"$set": {"v": big_val}})
+    before = ctx.root / "interrupted"
+    shutil.copytree(ctx.db, before)
+    ctx.q("checkpoint", col=None)
+    for name in ("pages", "wal_archive"):
+        src = ctx.db / name
+        if src.exists():
+            shutil.copytree(src, before / name, dirs_exist_ok=True)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"}, db=before)["document"]["v"], big_val)
+
+
+@register(1, "atomic_checkpoint", [2], "Crash right after snapshot.bdb switch before WAL truncation")
+def t1_atomic_cp_overlay_with_newer_wal_frames(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    ctx.q("checkpoint", col=None)
+    ctx.q("updateOne", filter={"_id": "a"}, update={"$set": {"v": 2}})
+    crashed = ctx.root / "crashed_before_truncate"
+    shutil.copytree(ctx.db, crashed)
+    ctx.q("checkpoint", col=None)
+    # Simulate snapshot.bdb + pages/ + wal_archive/ updated while old wal.log was not yet truncated.
+    shutil.copy2(ctx.db / "snapshot.bdb", crashed / "snapshot.bdb")
+    for name in ("pages", "wal_archive"):
+        if (ctx.db / name).exists():
+            shutil.copytree(ctx.db / name, crashed / name, dirs_exist_ok=True)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"}, db=crashed)["document"]["v"], 2)
+    ctx.q("insertOne", document={"_id": "b", "v": 3}, db=crashed)
+    ctx.assert_eq(ctx.q("count", db=crashed)["count"], 2)
+
+
+@register(1, "atomic_checkpoint", [2], "Crash after snapshot switch with both pre-cp and newer post-cp WAL frames")
+def t1_atomic_cp_crash_after_snap_with_post_cp_wal(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "b", "v": 2})
+    wal_fork = ctx.root / "wal_fork"
+    shutil.copytree(ctx.db, wal_fork)
+    ctx.q("checkpoint", col=None)
+    # Add a strictly newer frame on wal_fork so wal.log holds [LSN_b, LSN_c].
+    ctx.q("insertOne", document={"_id": "c", "v": 3}, db=wal_fork)
+    # Overlay gen2 snapshot + pages + archive onto wal_fork while keeping wal_fork's wal.log.
+    shutil.copy2(ctx.db / "snapshot.bdb", wal_fork / "snapshot.bdb")
+    for name in ("pages", "wal_archive"):
+        if (ctx.db / name).exists():
+            shutil.copytree(ctx.db / name, wal_fork / name, dirs_exist_ok=True)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1}, db=wal_fork)["documents"]]
+    ctx.assert_eq(ids, ["a", "b", "c"])
+
+
+@register(1, "atomic_checkpoint", [2], "Old generational and orphan page files are GC'd on checkpoint")
+def t1_atomic_cp_orphan_page_files_gc_on_checkpoint(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    ctx.q("checkpoint", col=None)
+    gen1_files = {p.name for p in (ctx.db / "pages").glob("*.pages")}
+    ctx.assert_true(len(gen1_files) >= 1, "expected at least one .pages file after checkpoint 1")
+    orphan = ctx.db / "pages" / "items.000000000099.pages"
+    orphan.write_bytes(b"ORPHAN_PAGE_DATA")
+    ctx.q("updateOne", filter={"_id": "a"}, update={"$set": {"v": 2}})
+    ctx.q("checkpoint", col=None)
+    remaining = {p.name for p in (ctx.db / "pages").glob("*.pages")}
+    ctx.assert_true("items.000000000099.pages" not in remaining, f"orphan not GC'd on checkpoint: {remaining}")
+    # If generational filenames are used, old gen files should be gone after switching.
+    if any(re.search(r"\.\d{12}\.pages$", n) for n in gen1_files):
+        still_old = gen1_files & remaining
+        ctx.assert_eq(still_old, set(), f"old generation page files leaked: {still_old}")
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"})["document"]["v"], 2)
+
+
+@register(1, "atomic_checkpoint", [2], "Orphan page file from crashed pre-switch checkpoint is GC'd on recovery")
+def t1_atomic_cp_orphan_gc_on_recovery(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    ctx.q("checkpoint", col=None)
+    orphan = ctx.db / "pages" / "items.000000000099.pages"
+    orphan.write_bytes(b"UNREFERENCED_PRE_SWITCH_GEN")
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"})["document"]["v"], 1)
+    # Trigger recovery/write without explicit checkpoint.
+    ctx.q("insertOne", document={"_id": "b", "v": 2})
+    ctx.assert_true(not orphan.exists(), f"orphan {orphan.name} was not GC'd on recovery write")
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(ids, ["a", "b"])
+
+
+@register(1, "atomic_checkpoint", [2, 19], "Differential checkpoint preserves unmodified cold collection pages")
+def t1_atomic_cp_differential_unmodified_col(ctx: TestContext) -> None:
+    ctx.q("insertOne", col="cold", document={"_id": "c1", "val": "frozen"})
+    ctx.q("insertOne", col="hot", document={"_id": "h1", "val": 1})
+    ctx.q("checkpoint", col=None)
+    cold_before = {p.name: p.read_bytes() for p in (ctx.db / "pages").glob("cold*.pages")}
+    ctx.assert_true(bool(cold_before), "expected cold collection .pages file after cp1")
+    ctx.q("updateOne", col="hot", filter={"_id": "h1"}, update={"$set": {"val": 2}})
+    ctx.q("checkpoint", col=None)
+    cold_after = {p.name: p.read_bytes() for p in (ctx.db / "pages").glob("cold*.pages")}
+    ctx.assert_eq(cold_after, cold_before, "unmodified cold collection pages should be carried forward")
+    ctx.assert_eq(ctx.q("findOne", col="cold", filter={"_id": "c1"})["document"]["val"], "frozen")
+    ctx.assert_eq(ctx.q("findOne", col="hot", filter={"_id": "h1"})["document"]["val"], 2)
+
+
+@register(1, "atomic_checkpoint", [2], "P0-1: deleted snapshot.bdb fails closed without GC or WAL truncation and allows PITR recovery")
+def t1_p01_missing_snapshot_preserves_data_and_pitr(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"email": 1}, unique=True)
+    ctx.q("insertMany", documents=[
+        {"_id": "u1", "email": "a@example.com", "bal": 100},
+        {"_id": "u2", "email": "b@example.com", "bal": 200},
+    ])
+    ctx.q("checkpoint", col=None)
+    snap_path = ctx.db / "snapshot.bdb"
+    orig_snap = snap_path.read_bytes()
+    ctx.assert_eq(orig_snap[:8], b"BLOODB03")
+    pages_before = {p.name: p.read_bytes() for p in (ctx.db / "pages").iterdir() if p.is_file()}
+    ctx.assert_true(any(n.endswith(".pages") for n in pages_before), "expected .pages file")
+    ctx.assert_true(any(n.endswith(".idx") for n in pages_before), "expected .idx sidecar")
+    arch_before = {p.name: p.read_bytes() for p in (ctx.db / "wal_archive").iterdir() if p.is_file()}
+    ctx.assert_true(bool(arch_before), "expected archived WAL segment")
+
+    # Add post-checkpoint write + 15B torn tail + orphan page file, then remove snapshot.bdb.
+    ctx.q("insertOne", document={"_id": "u3", "email": "c@example.com", "bal": 300})
+    wal_path = ctx.db / "wal.log"
+    wal_raw = wal_path.read_bytes()
+    wal_torn = wal_raw + wal_raw[:15]
+    wal_path.write_bytes(wal_torn)
+    orphan = ctx.db / "pages" / "items.000000000099.pages"
+    orphan.write_bytes(b"KEEP_ME_ON_CORRUPT")
+    pages_with_orphan = dict(pages_before)
+    pages_with_orphan[orphan.name] = b"KEEP_ME_ON_CORRUPT"
+    snap_path.unlink()
+
+    for action, kwargs in (
+        ("find", {}),
+        ("findOne", {"filter": {"_id": "u1"}}),
+        ("stats", {"col": None}),
+        ("insertOne", {"document": {"_id": "u4", "email": "d@example.com", "bal": 400}}),
+        ("checkpoint", {"col": None}),
+    ):
+        ctx.q_fail(action, codes=("CORRUPT_STORAGE",), **kwargs)
+
+    pages_after = {p.name: p.read_bytes() for p in (ctx.db / "pages").iterdir() if p.is_file()}
+    ctx.assert_eq(pages_after, pages_with_orphan)
+    arch_after = {p.name: p.read_bytes() for p in (ctx.db / "wal_archive").iterdir() if p.is_file()}
+    ctx.assert_eq(arch_after, arch_before)
+    ctx.assert_eq(wal_path.read_bytes(), wal_torn)
+
+    # Restore from wal_archive + wal.log via PITR into a fresh directory.
+    restored = ctx.root / "p01_restored"
+    ctx.run_cli("pitr", "--data", ctx.db, "--dest", restored, allow_codes=(0,))
+    ctx.assert_eq(ctx.q("count", db=restored)["count"], 3)
+
+
+@register(1, "atomic_checkpoint", [2], "P0-2: BLOODB03 header+payload checksum catches gen/last_lsn/plen flips and reads legacy BLOODB02")
+def t1_p02_bloodb03_header_checksum_and_v2_compat(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a1", "bal": 100})
+    ctx.q("insertOne", document={"_id": "a2", "bal": 200})
+    ctx.q("checkpoint", col=None)
+    snap_path = ctx.db / "snapshot.bdb"
+    orig = snap_path.read_bytes()
+    ctx.assert_eq(orig[:8], b"BLOODB03")
+    gen, last_lsn, plen = struct.unpack_from("<QQQ", orig, 8)
+    ctx.assert_eq(gen, 1)
+    ctx.assert_eq(last_lsn, 2)
+    ctx.assert_eq(plen, len(orig) - 64)
+
+    # Commit LSN 3 + 15B torn tail + orphan page file.
+    ctx.q("insertOne", document={"_id": "a3", "bal": 300})
+    wal_path = ctx.db / "wal.log"
+    wal_raw = wal_path.read_bytes()
+    wal_torn = wal_raw + wal_raw[:15]
+    wal_path.write_bytes(wal_torn)
+    orphan = ctx.db / "pages" / "items.000000000077.pages"
+    orphan.write_bytes(b"KEEP_ORPHAN")
+    pages_before = {p.name: p.read_bytes() for p in (ctx.db / "pages").iterdir() if p.is_file()}
+
+    # Mutate header last_lsn 2 -> 3, gen bit 63, plen bit 63, and magic downgrade 3 -> 2.
+    forged_lsn = bytearray(orig)
+    struct.pack_into("<Q", forged_lsn, 16, 3)
+    forged_gen = bytearray(orig)
+    forged_gen[15] ^= 0x80
+    forged_plen = bytearray(orig)
+    forged_plen[31] ^= 0x80
+    downgraded = bytearray(orig)
+    downgraded[7] = ord("2")
+    for label, blob in (
+        ("last_lsn 2->3", forged_lsn),
+        ("gen bit63", forged_gen),
+        ("plen bit63", forged_plen),
+        ("magic downgrade", downgraded),
+    ):
+        snap_path.write_bytes(bytes(blob))
+        ctx.q_fail("find", codes=("CORRUPT_STORAGE",))
+        ctx.q_fail("insertOne", codes=("CORRUPT_STORAGE",), document={"_id": "a4"})
+        ctx.q_fail("checkpoint", codes=("CORRUPT_STORAGE",), col=None)
+        ctx.assert_eq(wal_path.read_bytes(), wal_torn, f"WAL truncated on {label}")
+        pages_after = {p.name: p.read_bytes() for p in (ctx.db / "pages").iterdir() if p.is_file()}
+        ctx.assert_eq(pages_after, pages_before, f"pages GC'd on {label}")
+
+    # Rewrite as genuine legacy BLOODB02 (payload-only SHA-256), verify read + LSN 3 replay + upgrade to BLOODB03 + GC on writer.
+    payload = orig[64:]
+    v2_snap = b"BLOODB02" + orig[8:32] + hashlib.sha256(payload).digest() + payload
+    snap_path.write_bytes(v2_snap)
+    ctx.assert_eq(ctx.q("count")["count"], 3)
+    ctx.q("checkpoint", col=None)
+    ctx.assert_true(not orphan.exists(), "orphan should be GC'd once valid snapshot is restored and checkpoint runs")
+    ctx.assert_eq(snap_path.read_bytes()[:8], b"BLOODB03")
+
+
+@register(1, "atomic_checkpoint", [2, 5], "P0-3: chmod 0200 unreadable wal.log fails closed IO_ERROR without truncating or dropping committed writes")
+def t1_p03_unreadable_wal_never_truncated_on_checkpoint(ctx: TestContext) -> None:
+    ctx.require_non_root("chmod 0200 read denial requires non-root")
+    ctx.q("insertOne", document={"_id": "a1", "bal": 100})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "a2", "bal": 200})
+    wal_path = ctx.db / "wal.log"
+    snap_path = ctx.db / "snapshot.bdb"
+    wal_before = wal_path.read_bytes()
+    snap_before = snap_path.read_bytes()
+    ctx.assert_true(len(wal_before) > 0, "expected uncheckpointed wal.log bytes")
+
+    os.chmod(wal_path, 0o200)
+    try:
+        for action, kwargs in (
+            ("find", {}),
+            ("insertOne", {"document": {"_id": "a3", "bal": 300}}),
+            ("checkpoint", {"col": None}),
+        ):
+            ctx.q_fail(action, codes=("IO_ERROR",), **kwargs)
+        p_pitr = ctx.run_cli("pitr", "--data", ctx.db, "--dest", ctx.root / "p03_pitr_out", allow_codes=(1,))
+        ctx.assert_in("IO_ERROR", p_pitr.stdout)
+        ctx.assert_true(not (ctx.root / "p03_pitr_out").exists(), "failed PITR must not create destDir")
+    finally:
+        os.chmod(wal_path, 0o644)
+
+    ctx.assert_eq(wal_path.read_bytes(), wal_before)
+    ctx.assert_eq(snap_path.read_bytes(), snap_before)
+    docs = ctx.q("find", sort={"_id": 1})["documents"]
+    ctx.assert_eq([d["_id"] for d in docs], ["a1", "a2"])
+
+
+@register(1, "wal_integrity_and_pitr", [4, 20], "P0-4: PITR and backup reject populated/same/symlink/missing-src dests and leave dest uncreated on error")
+def t1_p04_pitr_and_backup_dest_safety_and_atomic_validation(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "s1", "v": 1})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "s2", "v": 2})
+
+    existing = ctx.root / "existing_db"
+    ctx.q("createIndex", col="keep", key={"v": 1}, db=existing)
+    ctx.q("insertOne", col="keep", document={"_id": "k1", "v": 10}, db=existing)
+    ctx.q("checkpoint", col=None, db=existing)
+    ctx.q("insertOne", col="keep", document={"_id": "k2", "v": 20}, db=existing)
+    ex_snap = (existing / "snapshot.bdb").read_bytes()
+    ex_wal = (existing / "wal.log").read_bytes()
+    ex_pages = {p.name: p.read_bytes() for p in (existing / "pages").iterdir() if p.is_file()}
+
+    # Existing populated DB must be rejected by CLI pitr, RPC restorePitr, and backup without modifying any files.
+    p_ex = ctx.run_cli("pitr", "--data", ctx.db, "--dest", existing, allow_codes=(1,))
+    ctx.assert_in("VALIDATION_FAILED", p_ex.stdout)
+    ctx.q_fail("restorePitr", col=None, codes=("VALIDATION_FAILED",), destDir=str(existing))
+    ctx.q_fail("backup", col=None, codes=("VALIDATION_FAILED",), destDir=str(existing))
+    ctx.assert_eq((existing / "snapshot.bdb").read_bytes(), ex_snap)
+    ctx.assert_eq((existing / "wal.log").read_bytes(), ex_wal)
+    ctx.assert_eq({p.name: p.read_bytes() for p in (existing / "pages").iterdir() if p.is_file()}, ex_pages)
+    ctx.assert_eq(ctx.q("count", col="keep", db=existing)["count"], 2)
+
+    # Same directory, dot alias, reserved subdirs, and symlink destination must be rejected.
+    sym_dest = ctx.root / "sym_to_src"
+    sym_dest.symlink_to(ctx.db)
+    for bad in (str(ctx.db), f"{ctx.db}/.", str(ctx.db / "pages"), str(ctx.db / "wal_archive" / "sub"), str(sym_dest)):
+        ctx.q_fail("restorePitr", col=None, codes=("VALIDATION_FAILED",), destDir=bad)
+        ctx.q_fail("backup", col=None, codes=("VALIDATION_FAILED",), destDir=bad)
+
+    # Nonexistent sourceDir (including --lsn 0) and unreachable targetLsn must not create destDir.
+    missing_src = ctx.root / "does_not_exist_src"
+    missing_dst = ctx.root / "must_not_exist_1"
+    p_ns = ctx.run_cli("pitr", "--data", missing_src, "--dest", missing_dst, allow_codes=(1,))
+    ctx.assert_in("NOT_FOUND", p_ns.stdout)
+    p_ns0 = ctx.run_cli("pitr", "--data", missing_src, "--dest", missing_dst, "--lsn", "0", allow_codes=(1,))
+    ctx.assert_in("NOT_FOUND", p_ns0.stdout)
+    ctx.assert_true(not missing_dst.exists(), "missing source PITR must not create destDir")
+
+    unreached_dst = ctx.root / "must_not_exist_2"
+    p_ur = ctx.run_cli("pitr", "--data", ctx.db, "--dest", unreached_dst, "--lsn", "999", allow_codes=(1,))
+    ctx.assert_in("CORRUPT_STORAGE", p_ur.stdout)
+    ctx.assert_true(not unreached_dst.exists(), "unreachable targetLsn PITR must not create destDir")
+
+    # Both an existing empty directory and a brand-new directory must succeed.
+    empty_dst = ctx.root / "empty_ok"
+    empty_dst.mkdir()
+    ctx.run_cli("pitr", "--data", ctx.db, "--dest", empty_dst, allow_codes=(0,))
+    ctx.assert_eq(ctx.q("count", db=empty_dst)["count"], 2)
+
+    fresh_dst = ctx.root / "fresh_ok"
+    ctx.run_cli("pitr", "--data", ctx.db, "--dest", fresh_dst, "--lsn", "1", allow_codes=(0,))
+    ctx.assert_eq(ctx.q("count", db=fresh_dst)["count"], 1)
+
+
+# --- Area 3: Upsert _id Duplicate Check & _id Immutability (Feature #13) ---
+
+@register(1, "upsert_id_safety", [13], "updateOne upsert with non-matching filter on existing _id fails DUPLICATE_KEY")
+def t1_upsert_updateone_conflicting_id_version_mismatch(ctx: TestContext) -> None:
+    original = {"_id": "user1", "version": 2, "balance": 10000}
+    ctx.q("insertOne", document=original)
+    r = ctx.q_fail(
+        "updateOne",
+        codes=("DUPLICATE_KEY",),
+        filter={"_id": "user1", "version": 1},
+        update={"$set": {"name": "Alice"}},
+        upsert=True,
+    )
+    ctx.assert_eq(r.get("code"), "DUPLICATE_KEY")
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "user1"})["document"], original)
+
+
+@register(1, "upsert_id_safety", [13], "updateMany upsert with non-matching filter on existing _id fails DUPLICATE_KEY")
+def t1_upsert_updatemany_conflicting_id(ctx: TestContext) -> None:
+    original = {"_id": "u1", "version": 5, "note": "keep"}
+    ctx.q("insertOne", document=original)
+    ctx.q_fail(
+        "updateMany",
+        codes=("DUPLICATE_KEY",),
+        filter={"_id": "u1", "version": 1},
+        update={"$set": {"note": "corrupted"}},
+        upsert=True,
+    )
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "u1"})["document"], original)
+
+
+@register(1, "upsert_id_safety", [13], "findOneAndUpdate upsert with conflicting _id fails DUPLICATE_KEY")
+def t1_upsert_findoneandupdate_conflicting_id(ctx: TestContext) -> None:
+    original = {"_id": "u1", "version": 3, "bal": 500}
+    ctx.q("insertOne", document=original)
+    ctx.q_fail(
+        "findOneAndUpdate",
+        codes=("DUPLICATE_KEY",),
+        filter={"_id": "u1", "version": 1},
+        update={"$set": {"bal": 999}},
+        upsert=True,
+        returnDocument="after",
+    )
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "u1"})["document"], original)
+
+
+@register(1, "upsert_id_safety", [13], "Upsert with {_id: {$eq: ...}} inserts when absent and rejects conflict")
+def t1_upsert_eq_operator_id_conflict(ctx: TestContext) -> None:
+    # Absent case should insert with explicit _id.
+    res = ctx.q(
+        "updateOne",
+        filter={"_id": {"$eq": "b"}, "version": 1},
+        update={"$set": {"name": "Bob"}},
+        upsert=True,
+    )
+    ctx.assert_eq(res.get("upsertedId"), "b")
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "b"})["document"]["name"], "Bob")
+    # Existing _id with mismatched version must fail DUPLICATE_KEY.
+    original = {"_id": "a", "version": 2, "keep": True}
+    ctx.q("insertOne", document=original)
+    ctx.q_fail(
+        "updateOne",
+        codes=("DUPLICATE_KEY",),
+        filter={"_id": {"$eq": "a"}, "version": 1},
+        update={"$set": {"keep": False}},
+        upsert=True,
+    )
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"})["document"], original)
+
+
+@register(1, "upsert_id_safety", [13], "$setOnInsert._id works when absent and rejects duplicate when present")
+def t1_upsert_setoninsert_id_conflict_and_new(ctx: TestContext) -> None:
+    ctx.q(
+        "updateOne",
+        filter={"email": "new@example.com"},
+        update={"$setOnInsert": {"_id": "z", "role": "guest"}},
+        upsert=True,
+    )
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "z"})["document"]["email"], "new@example.com")
+    original = {"_id": "a", "email": "real@example.com"}
+    ctx.q("insertOne", document=original)
+    ctx.q_fail(
+        "updateOne",
+        codes=("DUPLICATE_KEY",),
+        filter={"email": "other@example.com"},
+        update={"$setOnInsert": {"_id": "a", "role": "attacker"}},
+        upsert=True,
+    )
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"})["document"], original)
+
+
+@register(1, "upsert_id_safety", [13], "$inc on _id is rejected on both existing doc and upsert")
+def t1_upsert_inc_id_rejected(ctx: TestContext) -> None:
+    original = {"_id": 1, "n": 10}
+    ctx.q("insertOne", document=original)
+    ctx.q_fail("updateOne", filter={"_id": 1}, update={"$inc": {"_id": 1}})
+    ctx.q_fail("updateOne", filter={"n": 999}, update={"$inc": {"_id": 1}}, upsert=True)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": 1})["document"], original)
+
+
+@register(1, "upsert_id_safety", [13], "_id immutability enforced across all update operators")
+def t1_upsert_id_immutability_across_operators(ctx: TestContext) -> None:
+    original = {"_id": 10, "val": 1}
+    ctx.q("insertOne", document=original)
+    bad_updates = [
+        {"$set": {"_id": 20}},
+        {"$set": {"_id.sub": 1}},
+        {"$unset": {"_id": ""}},
+        {"$rename": {"_id": "oldId"}},
+        {"$mul": {"_id": 2}},
+        {"$min": {"_id": 0}},
+        {"$max": {"_id": 99}},
+        {"$push": {"_id": 1}},
+        {"$addToSet": {"_id": 1}},
+        {"$pop": {"_id": 1}},
+        {"$pull": {"_id": 1}},
+        {"$pullAll": {"_id": [1]}},
+        {"$currentDate": {"_id": True}},
+    ]
+    for upd in bad_updates:
+        ctx.q_fail("updateOne", filter={"_id": 10}, update=upd)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": 10})["document"], original)
+
+
+# --- Area 4: Partial & Standard TTL Indexes (Features #14, #17) ---
+
+@register(1, "ttl_and_partial_ttl", [14], "Partial TTL deletes only expired docs matching partialFilterExpression")
+def t1_partial_ttl_preserves_permanent_docs(ctx: TestContext) -> None:
+    ctx.q(
+        "createIndex",
+        key={"created": 1},
+        expireAfterSeconds=60,
+        partialFilterExpression={"temporary": True},
+    )
+    old = {"$date": "2020-01-01T00:00:00Z"}
+    future = {"$date": "2099-01-01T00:00:00Z"}
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "perm_old", "temporary": False, "created": old},
+            {"_id": "temp_old", "temporary": True, "created": old},
+            {"_id": "temp_fresh", "temporary": True, "created": future},
+            {"_id": "no_flag_old", "created": old},
+        ],
+    )
+    res = ctx.q("sweepTtl", col=None)
+    ctx.assert_eq(res["deletedCount"], 1)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(ids, ["no_flag_old", "perm_old", "temp_fresh"])
+
+
+@register(1, "ttl_and_partial_ttl", [14], "Standard TTL deletes only expired DateTime docs")
+def t1_standard_ttl_deletes_only_expired(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"created": 1}, expireAfterSeconds=60)
+    old = {"$date": "2020-01-01T00:00:00Z"}
+    future = {"$date": "2099-01-01T00:00:00Z"}
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "exp", "created": old},
+            {"_id": "fresh", "created": future},
+            {"_id": "missing"},
+            {"_id": "str_bad", "created": "not-a-date"},
+            {"_id": "int_val", "created": 12345},
+        ],
+    )
+    ctx.q("sweepTtl", col=None)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(ids, ["fresh", "int_val", "missing", "str_bad"])
+
+
+@register(1, "ttl_and_partial_ttl", [14], "Compound TTL index rejected on createIndex")
+def t1_ttl_compound_index_rejected(ctx: TestContext) -> None:
+    ctx.q_fail(
+        "createIndex",
+        codes=("INVALID_QUERY", "VALIDATION_FAILED"),
+        key={"createdAt": 1, "kind": 1},
+        expireAfterSeconds=60,
+    )
+
+
+@register(1, "ttl_and_partial_ttl", [14], "Huge expireAfterSeconds does not overflow or delete docs")
+def t1_ttl_huge_expire_after_seconds_no_overflow(ctx: TestContext) -> None:
+    r = ctx.raw(
+        op(
+            "createIndex",
+            key={"created": 1},
+            expireAfterSeconds=999999999999999,
+        )
+    )
+    ctx.q("insertOne", document={"_id": "keep", "created": {"$date": "2020-01-01T00:00:00Z"}})
+    if r.get("ok"):
+        sw = ctx.q("sweepTtl", col=None)
+        ctx.assert_eq(sw["deletedCount"], 0, "huge expireAfterSeconds overflowed and deleted doc")
+    ctx.assert_eq([d["_id"] for d in ctx.q("find")["documents"]], ["keep"])
+
+
+@register(1, "ttl_and_partial_ttl", [14], "TTL works on nested dot-path date fields and preserves array/non-expired docs")
+def t1_ttl_nested_and_array_dates(ctx: TestContext) -> None:
+    ctx.q(
+        "createIndex",
+        key={"meta.created": 1},
+        expireAfterSeconds=60,
+        partialFilterExpression={"meta.ephemeral": True},
+    )
+    old = {"$date": "2020-01-01T00:00:00Z"}
+    future = {"$date": "2099-01-01T00:00:00Z"}
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "nested_exp", "meta": {"ephemeral": True, "created": old}},
+            {"_id": "nested_keep", "meta": {"ephemeral": False, "created": old}},
+            {"_id": "nested_fresh", "meta": {"ephemeral": True, "created": future}},
+            {"_id": "arr_dates", "meta": {"ephemeral": True, "created": [future, future]}},
+        ],
+    )
+    ctx.q("sweepTtl", col=None)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(ids, ["arr_dates", "nested_fresh", "nested_keep"])
+
+
+@register(1, "ttl_and_partial_ttl", [14, 17], "Descending TTL index ({created: -1}) expires old docs cleanly")
+def t1_ttl_descending_index_order(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"created": -1}, expireAfterSeconds=60)
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "old", "created": {"$date": "2020-01-01T00:00:00Z"}},
+            {"_id": "fresh", "created": {"$date": "2099-01-01T00:00:00Z"}},
+        ],
+    )
+    ctx.q("sweepTtl", col=None)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(ids, ["fresh"])
+
+
+@register(1, "ttl_and_partial_ttl", [14, 17], "Raw ISO-8601 string TTL and live HTTP background ticker sweep")
+def t1_ttl_iso8601_string_and_background_ticker(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"created": 1}, expireAfterSeconds=60)
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "iso_old", "created": "2020-01-01T00:00:00Z"},
+            {"_id": "iso_fresh", "created": "2099-01-01T00:00:00Z"},
+        ],
+    )
+    with ctx.server(name="ttl_srv") as srv:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st, r = srv.api(op("find", sort={"_id": 1}))
+            ctx.assert_eq(st, 200)
+            ids = [d["_id"] for d in r["result"]["documents"]]
+            if ids == ["iso_fresh"]:
+                return
+            time.sleep(0.2)
+        raise AssertionFailure(f"Background TTL ticker did not sweep iso_old; remaining={ids}")
+
+
+# --- Area 5: Group Commit Serializability & Conflicts (Feature #8) ---
+
+@register(1, "group_commit", [8], "Two $inc batches in groupCommit never lose an update")
+def t1_group_commit_two_inc_batches_serializable(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "n": 0})
+    inc = op("updateOne", filter={"_id": "a"}, update={"$inc": {"n": 1}})
+    r = ctx.raw({"action": "groupCommit", "batches": [{"ops": [inc]}, {"ops": [inc]}]})
+    n = ctx.q("findOne", filter={"_id": "a"})["document"]["n"]
+    if r.get("ok"):
+        ctx.assert_eq((r["result"]["committedBatches"], n), (2, 2))
+    else:
+        ctx.assert_eq((r.get("code"), n), ("TX_CONFLICT", 0), f"unexpected failure: {r}")
+
+
+@register(1, "group_commit", [8], "Five $inc batches in groupCommit produce 10 or atomic conflict")
+def t1_group_commit_five_inc_batches(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "n": 0})
+    inc = op("updateOne", filter={"_id": "a"}, update={"$inc": {"n": 2}})
+    r = ctx.raw({"action": "groupCommit", "batches": [{"ops": [inc]} for _ in range(5)]})
+    n = ctx.q("findOne", filter={"_id": "a"})["document"]["n"]
+    if r.get("ok"):
+        ctx.assert_eq((r["result"]["committedBatches"], n), (5, 10))
+    else:
+        ctx.assert_eq((r.get("code"), n), ("TX_CONFLICT", 0), f"unexpected failure: {r}")
+
+
+@register(1, "group_commit", [8], "Duplicate _id across two groupCommit batches fails cleanly without overwrite")
+def t1_group_commit_duplicate_id_across_batches(ctx: TestContext) -> None:
+    r = ctx.raw(
+        {
+            "action": "groupCommit",
+            "batches": [
+                {"ops": [op("insertOne", document={"_id": "dup", "from": 1})]},
+                {"ops": [op("insertOne", document={"_id": "dup", "from": 2})]},
+            ],
+        }
+    )
+    ctx.assert_true(not r.get("ok"), f"duplicate _id across groupCommit batches must fail: {r}")
+    ctx.assert_in(r.get("code"), ("DUPLICATE_KEY", "TX_CONFLICT"), f"unexpected error: {r}")
+    ctx.assert_eq(ctx.q("count")["count"], 0, "failed groupCommit must not partially commit")
+
+
+@register(1, "group_commit", [8], "Forbidden nested control actions rejected inside groupCommit")
+def t1_group_commit_forbidden_nested_actions(ctx: TestContext) -> None:
+    for bad in (
+        {"action": "checkpoint"},
+        {"action": "groupCommit", "batches": []},
+        {"action": "beginTransaction"},
+        {"action": "commitTransaction", "txId": "tx_none"},
+        {"action": "abortTransaction", "txId": "tx_none"},
+        {"action": "transaction", "ops": []},
+    ):
+        r = ctx.raw({"action": "groupCommit", "batches": [{"ops": [bad]}]})
+        ctx.assert_true(not r.get("ok"), f"nested {bad['action']} should be rejected: {r}")
+        ctx.assert_eq(r.get("code"), "INVALID_QUERY", f"bad code for nested {bad['action']}: {r}")
+
+
+@register(1, "group_commit", [8, 9], "In-process readLsn sees distinct MVCC pre-images across 2 groupCommit batches")
+def t1_group_commit_read_lsn_after_two_batches(ctx: TestContext) -> None:
+    with ctx.server(name="gc_mvcc") as srv:
+        st, r0 = srv.api(op("insertOne", document={"_id": "k", "n": 0}))
+        ctx.assert_eq(st, 200)
+        lsn0 = r0["result"]["lsn"]
+        st, rg = srv.api(
+            {
+                "action": "groupCommit",
+                "batches": [
+                    {"ops": [op("updateOne", filter={"_id": "k"}, update={"$inc": {"n": 10}})]},
+                    {"ops": [op("updateOne", filter={"_id": "k"}, update={"$inc": {"n": 20}})]},
+                ],
+            }
+        )
+        ctx.assert_eq(st, 200, f"groupCommit failed: {rg}")
+        lsns = rg["result"]["lsns"]
+        ctx.assert_eq(len(lsns), 2)
+        ctx.assert_eq(srv.api(op("findOne", filter={"_id": "k"}))[1]["result"]["document"]["n"], 30)
+        ctx.assert_eq(srv.api(op("findOne", filter={"_id": "k"}, readLsn=lsn0))[1]["result"]["document"]["n"], 0)
+        ctx.assert_eq(srv.api(op("findOne", filter={"_id": "k"}, readLsn=lsns[0]))[1]["result"]["document"]["n"], 10)
+        ctx.assert_eq(srv.api(op("findOne", filter={"_id": "k"}, readLsn=lsns[1]))[1]["result"]["document"]["n"], 30)
+
+
+# --- Area 6: Snapshot Isolation & DDL Conflicts (Features #9, #10, #11) ---
+
+@register(1, "snapshot_isolation_and_ddl", [9], "In-process Snapshot Isolation preserves repeatable read")
+def t1_si_in_process_repeatable_read(ctx: TestContext) -> None:
+    with ctx.server(name="si_srv") as srv:
+        st, _ = srv.api(op("insertOne", document={"_id": "a", "bal": 100}))
+        ctx.assert_eq(st, 200)
+        st, bt = srv.api({"action": "beginTransaction"})
+        ctx.assert_eq(st, 200)
+        tid = bt["result"]["txId"]
+        st, r1 = srv.api(op("findOne", txId=tid, filter={"_id": "a"}))
+        ctx.assert_eq((st, r1["result"]["document"]["bal"]), (200, 100))
+        # Concurrent committed update outside txA.
+        st, _ = srv.api(op("updateOne", filter={"_id": "a"}, update={"$set": {"bal": 200}}))
+        ctx.assert_eq(st, 200)
+        # Repeat read inside txA must still see snapshot value 100.
+        st, r2 = srv.api(op("findOne", txId=tid, filter={"_id": "a"}))
+        ctx.assert_eq(st, 200, f"in-process repeatable read failed: {r2}")
+        ctx.assert_eq(r2["result"]["document"]["bal"], 100, "Snapshot Isolation violated: saw uncommitted/newer 200")
+        srv.api({"action": "abortTransaction", "txId": tid})
+
+
+@register(1, "snapshot_isolation_and_ddl", [9], "In-process SI prevents read-write anomaly and aborts conflicting commit")
+def t1_si_in_process_update_sees_own_snapshot_and_conflicts_on_commit(ctx: TestContext) -> None:
+    with ctx.server(name="si_rw") as srv:
+        srv.api(op("insertMany", documents=[{"_id": "a", "v": 100}, {"_id": "b", "v": 100}]))
+        tid = srv.api({"action": "beginTransaction"})[1]["result"]["txId"]
+        ctx.assert_eq(srv.api(op("findOne", txId=tid, filter={"_id": "a"}))[1]["result"]["document"]["v"], 100)
+        # Outside tx modifies a.
+        ctx.assert_eq(srv.api(op("updateOne", filter={"_id": "a"}, update={"$set": {"v": 200}}))[0], 200)
+        # txA still sees a=100, stages update to b.
+        st, ra = srv.api(op("findOne", txId=tid, filter={"_id": "a"}))
+        ctx.assert_eq((st, ra["result"]["document"]["v"]), (200, 100))
+        ctx.assert_eq(srv.api(op("updateOne", txId=tid, filter={"_id": "b"}, update={"$set": {"v": 150}}))[0], 200)
+        st, cr = srv.api({"action": "commitTransaction", "txId": tid})
+        ctx.assert_eq((st, cr.get("code")), (409, "TX_CONFLICT"))
+        ctx.assert_eq(srv.api(op("findOne", filter={"_id": "b"}))[1]["result"]["document"]["v"], 100)
+
+
+@register(1, "snapshot_isolation_and_ddl", [10], "DropCol conflicts with pending tx write and prevents resurrection")
+def t1_ddl_drop_collection_conflict_no_resurrection(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "n": 0})
+    tx = ctx.q("beginTransaction", col=None)["txId"]
+    ctx.q("updateOne", txId=tx, filter={"_id": "a"}, update={"$inc": {"n": 1}})
+    ctx.q("dropCollection")
+    r = ctx.raw({"action": "commitTransaction", "txId": tx})
+    ctx.assert_eq((r.get("code"), ctx.q("listCollections", col=None)["collections"]), ("TX_CONFLICT", []))
+
+
+@register(1, "snapshot_isolation_and_ddl", [10], "DropCol + recreate collection conflicts with pending tx commit")
+def t1_ddl_drop_and_recreate_conflict(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    tx = ctx.q("beginTransaction", col=None)["txId"]
+    ctx.q("updateOne", txId=tx, filter={"_id": "a"}, update={"$set": {"v": 2}})
+    ctx.q("dropCollection")
+    ctx.q("insertOne", document={"_id": "a", "v": 99})
+    r = ctx.raw({"action": "commitTransaction", "txId": tx})
+    ctx.assert_eq(r.get("code"), "TX_CONFLICT", f"drop+recreate must conflict: {r}")
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"})["document"]["v"], 99)
+
+
+@register(1, "snapshot_isolation_and_ddl", [9, 10], "MVCC readLsn before DropCol restores pre-drop documents in-process")
+def t1_mvcc_read_lsn_before_drop_col(ctx: TestContext) -> None:
+    with ctx.server(name="mvcc_drop") as srv:
+        st, ins = srv.api(op("insertOne", document={"_id": "a", "v": 42}))
+        ctx.assert_eq(st, 200)
+        lsn_before = ins["result"]["lsn"]
+        st, _ = srv.api(op("dropCollection"))
+        ctx.assert_eq(st, 200)
+        st, cur = srv.api(op("find"))
+        ctx.assert_eq((st, cur["result"]["documents"]), (200, []))
+        st, old = srv.api(op("find", readLsn=lsn_before))
+        ctx.assert_eq(st, 200, f"readLsn before dropCollection failed: {old}")
+        ctx.assert_eq(old["result"]["documents"], [{"_id": "a", "v": 42}])
+
+
+@register(1, "snapshot_isolation_and_ddl", [9], "Cross-process CLI replays WAL for snapshot and fails TX_CONFLICT after checkpoint")
+def t1_cli_cross_process_tx_conflict_without_undo(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "n": 100})
+    tx = ctx.q("beginTransaction", col=None)["txId"]
+    ctx.q("updateOne", filter={"_id": "a"}, update={"$set": {"n": 200}})
+    # Uncheckpointed cold CLI replays wal.log MVCC pre-images and returns the exact snapshot.
+    r_wal = ctx.raw(op("findOne", txId=tx, filter={"_id": "a"}))
+    ctx.assert_true(r_wal.get("ok"), f"uncheckpointed cold CLI snapshot read failed: {r_wal}")
+    ctx.assert_eq(r_wal["result"]["document"]["n"], 100)
+    # After checkpoint truncates wal.log, undo history is unavailable in a cold CLI process.
+    ctx.q("checkpoint", col=None)
+    staging = ctx.db / "tx_staging" / f"{tx}.json"
+    r_read = ctx.raw(op("findOne", txId=tx, filter={"_id": "a"}))
+    ctx.assert_eq(r_read.get("code"), "TX_CONFLICT", f"stale cross-process tx read must fail TX_CONFLICT: {r_read}")
+    ctx.assert_true(staging.exists(), f"tx_staging file must be preserved on failed snapshot read: {staging}")
+    r_commit = ctx.raw({"action": "commitTransaction", "txId": tx})
+    ctx.assert_eq(r_commit.get("code"), "TX_CONFLICT", f"stale cross-process tx commit must fail TX_CONFLICT: {r_commit}")
+
+
+# --- Area 7: WAL Integrity & PITR Continuity (Features #4, #5, #7) ---
+
+@register(1, "wal_integrity_and_pitr", [5], "Complete final WAL frame with corrupted payload byte fails closed")
+def t1_wal_corrupt_full_final_frame_fails_closed(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "b", "v": 2})
+    wal = ctx.db / "wal.log"
+    data = bytearray(wal.read_bytes())
+    ctx.assert_true(len(data) > 64, "expected complete WAL frame > 64 bytes")
+    data[-1] ^= 0x01
+    wal.write_bytes(bytes(data))
+    r = ctx.raw(op("find"))
+    ctx.assert_true(not r.get("ok"), f"corrupt full final WAL frame must fail closed: {r}")
+    ctx.assert_eq(r.get("code"), "CORRUPT_STORAGE")
+
+
+@register(1, "wal_integrity_and_pitr", [5], "WAL frame header bit-flip (timestamp_ms byte 20) fails closed")
+def t1_wal_header_bitflip_fails_closed(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "b", "v": 2})
+    wal = ctx.db / "wal.log"
+    data = bytearray(wal.read_bytes())
+    ctx.assert_true(len(data) > 64, "expected complete WAL frame > 64 bytes")
+    # Flip bit in timestamp_ms header field [20..28] (BW3L header authentication).
+    data[20] ^= 0x04
+    wal.write_bytes(bytes(data))
+    r = ctx.raw(op("find"))
+    ctx.assert_true(not r.get("ok"), f"WAL header bit-flip must fail closed (BW3L auth): {r}")
+    ctx.assert_eq(r.get("code"), "CORRUPT_STORAGE")
+
+
+@register(1, "wal_integrity_and_pitr", [5], "Synthetic short torn tail at EOF recovers cleanly (BW4L, BW3L, and BW2L)")
+def t1_wal_short_torn_tail_recovers(ctx: TestContext) -> None:
+    for magic in (b"BW4L", b"BW3L", b"BW2L"):
+        sub = ctx.root / f"torn_{magic.decode().lower()}"
+        ctx.q("insertOne", document={"_id": "a", "v": 1}, db=sub)
+        ctx.q("checkpoint", col=None, db=sub)
+        ctx.q("insertOne", document={"_id": "b", "v": 2}, db=sub)
+        wal = sub / "wal.log"
+        orig_len = wal.stat().st_size
+        with open(wal, "ab") as f:
+            f.write(magic + b"\xde\xad\xbe\xef" + b"\x11" * 9)
+        st_ro = ctx.q("stats", col=None, db=sub)
+        ctx.assert_eq(st_ro["recoveredTornBytes"], 0, f"{magic!r} read-only stats must not truncate wal.log")
+        ctx.assert_eq(wal.stat().st_size, orig_len + 17, "read-only stats must leave torn tail intact")
+        # Trigger writer recovery via shell so in-process recoveredTornBytes is observable without modifying docs.
+        replies = ctx.shell(
+            [op("deleteOne", filter={"_id": "__nonexistent__"}), {"action": "stats"}],
+            db=sub,
+        )
+        ctx.assert_true(replies[0].get("ok"), f"writer recovery failed: {replies[0]}")
+        st = replies[1]["result"]
+        ctx.assert_eq(st["recoveredTornBytes"], 17, f"{magic!r} torn tail bytes mismatch")
+        ctx.assert_eq(wal.stat().st_size, orig_len, "torn tail should be truncated")
+        ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1}, db=sub)["documents"]]
+        ctx.assert_eq(ids, ["a", "b"])
+
+
+@register(1, "wal_integrity_and_pitr", [5], "Interior WAL frame corruption before a valid frame fails closed")
+def t1_wal_interior_corruption_fails_closed(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a"})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "b"})
+    frame1_end = (ctx.db / "wal.log").stat().st_size
+    ctx.q("insertOne", document={"_id": "c"})
+    data = bytearray((ctx.db / "wal.log").read_bytes())
+    ctx.assert_true(frame1_end > 64 and len(data) > frame1_end + 64)
+    data[frame1_end - 1] ^= 0xFF
+    (ctx.db / "wal.log").write_bytes(bytes(data))
+    r = ctx.raw(op("find"))
+    ctx.assert_true(not r.get("ok"), f"interior corruption must fail closed: {r}")
+    ctx.assert_eq(r.get("code"), "CORRUPT_STORAGE")
+
+
+@register(1, "wal_integrity_and_pitr", [4], "Missing first or middle wal_archive/*.wal segment fails PITR closed")
+def t1_pitr_missing_first_or_middle_archive_fails_closed(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a"})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "b"})
+    ctx.q("checkpoint", col=None)
+    target = ctx.q("insertOne", document={"_id": "c"})["lsn"]
+    ctx.q("checkpoint", col=None)
+    segs = sort_wal_segments(ctx.db / "wal_archive")
+    ctx.assert_eq(len(segs), 3, f"expected 3 archive segments, got {[s.name for s in segs]}")
+    # Missing FIRST segment:
+    held0 = ctx.root / "held0.wal"
+    segs[0].rename(held0)
+    r0 = ctx.raw({"action": "restorePitr", "destDir": str(ctx.root / "rest0"), "targetLsn": target})
+    ctx.assert_true(not r0.get("ok"), f"missing first segment should fail PITR: {r0}")
+    ctx.assert_in(r0.get("code"), ("CORRUPT_STORAGE", "IO_ERROR"))
+    held0.rename(segs[0])
+    # Missing MIDDLE segment:
+    held1 = ctx.root / "held1.wal"
+    segs[1].rename(held1)
+    r1 = ctx.raw({"action": "restorePitr", "destDir": str(ctx.root / "rest1"), "targetLsn": target})
+    ctx.assert_true(not r1.get("ok"), f"missing middle segment should fail PITR: {r1}")
+    ctx.assert_in(r1.get("code"), ("CORRUPT_STORAGE", "IO_ERROR"))
+    held1.rename(segs[1])
+    # Complete chain succeeds:
+    dest_ok = ctx.root / "rest_ok"
+    ctx.q("restorePitr", col=None, destDir=str(dest_ok), targetLsn=target)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1}, db=dest_ok)["documents"]]
+    ctx.assert_eq(ids, ["a", "b", "c"])
+
+
+@register(1, "wal_integrity_and_pitr", [4], "PITR with unreached targetLsn fails closed instead of partial success")
+def t1_pitr_unreached_target_lsn_and_ts_fails_closed(ctx: TestContext) -> None:
+    l1 = ctx.q("insertOne", document={"_id": "a"})["lsn"]
+    l2 = ctx.q("insertOne", document={"_id": "b"})["lsn"]
+    r = ctx.raw({"action": "restorePitr", "destDir": str(ctx.root / "unreached"), "targetLsn": l2 + 100})
+    ctx.assert_true(not r.get("ok"), f"unreached targetLsn must fail closed: {r}")
+    ctx.assert_in(r.get("code"), ("CORRUPT_STORAGE", "INVALID_QUERY", "NOT_FOUND", "IO_ERROR"))
+    # Valid earlier targetLsn restores exactly [a].
+    dest_l1 = ctx.root / "at_l1"
+    ctx.q("restorePitr", col=None, destDir=str(dest_l1), targetLsn=l1)
+    ctx.assert_eq([d["_id"] for d in ctx.q("find", db=dest_l1)["documents"]], ["a"])
+
+
+# --- Area 8: Replication LSN Gap Rejection & Hardening (Feature #6) ---
+
+def _capture_primary_frames(ctx: TestContext, docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    pdb = ctx.root / "prim_src"
+    for d in docs:
+        ctx.q("insertOne", document=d, db=pdb)
+    pulled = ctx.q("replPull", col=None, db=pdb, fromLsn=0, limit=100)
+    ctx.assert_eq(len(pulled["frames"]), len(docs))
+    return pulled["frames"]
+
+
+@register(1, "replication_hardening", [6], "Live primary->replica streaming sync, 403 read-only guard, and replPromote")
+def t1_repl_normal_sync_and_readonly_and_promote(ctx: TestContext) -> None:
+    pdb = ctx.root / "prim"
+    rdb = ctx.root / "repl"
+    with ctx.server(db=pdb, name="prim") as prim, ctx.server(db=rdb, replica_of=prim.base_url, name="repl") as repl:
+        st, _ = prim.api(op("insertOne", document={"_id": "m1", "v": 10}))
+        ctx.assert_eq(st, 200)
+        st, pst = prim.api({"action": "stats"})
+        target_lsn = pst["result"]["lastLsn"]
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            _, rst = repl.api({"action": "stats"})
+            if rst["result"]["lastLsn"] == target_lsn and rst["result"]["totalDocuments"] == 1:
+                break
+            time.sleep(0.15)
+        else:
+            raise AssertionFailure(f"Replica failed to sync to LSN {target_lsn}: {rst}")
+        st, err = repl.api(op("insertOne", document={"_id": "bad"}))
+        ctx.assert_eq((st, err.get("code")), (403, "REPLICA_READ_ONLY"))
+        st, pr = repl.api({"action": "replPromote"})
+        ctx.assert_eq(st, 200)
+        st, ok_w = repl.api(op("insertOne", document={"_id": "m2", "v": 20}))
+        ctx.assert_eq(st, 200)
+
+
+@register(1, "replication_hardening", [6], "Replica rejects LSN gap without advancing lastLsn and recovers when gap filled")
+def t1_repl_rejects_lsn_gap(ctx: TestContext) -> None:
+    frames = _capture_primary_frames(ctx, [{"_id": "f1"}, {"_id": "f2"}, {"_id": "f3"}])
+    with MockPrimaryServer() as mock:
+        mock.set_pull_response({"fromLsn": 0, "lastLsn": frames[0]["lsn"], "batchLastLsn": frames[0]["lsn"], "frames": [frames[0]]})
+        with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_gap") as repl:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if repl.api({"action": "stats"})[1]["result"]["lastLsn"] == frames[0]["lsn"]:
+                    break
+                time.sleep(0.15)
+            else:
+                raise AssertionFailure("Replica did not apply valid frame 1")
+            before_reqs = mock.request_count()
+            # Serve gapped frame 3 (skipping frame 2).
+            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[2]["lsn"], "batchLastLsn": frames[2]["lsn"], "frames": [frames[2]]})
+            mock.wait_for_requests(before_reqs + 2, timeout=6.0)
+            time.sleep(0.3)
+            st_after = repl.api({"action": "stats"})[1]["result"]
+            ctx.assert_eq(st_after["lastLsn"], frames[0]["lsn"], f"replica advanced across LSN gap: {st_after}")
+            ctx.assert_eq(st_after["totalDocuments"], 1)
+            met = repl.api({"action": "metrics"})[1]["result"]
+            re_cnt = metric_value(met, "replErrorsTotal", "repl_errors_total")
+            if re_cnt is not None:
+                ctx.assert_true(re_cnt >= 1, f"expected replErrorsTotal >= 1 after gap rejection: {met}")
+            # Now fill the gap with [frame2, frame3] and ensure replica converges.
+            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[2]["lsn"], "batchLastLsn": frames[2]["lsn"], "frames": frames[1:]})
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                cur = repl.api({"action": "stats"})[1]["result"]
+                if cur["lastLsn"] == frames[2]["lsn"] and cur["totalDocuments"] == 3:
+                    return
+                time.sleep(0.15)
+            raise AssertionFailure(f"Replica failed to recover after gap was filled: {cur}")
+
+
+@register(1, "replication_hardening", [6], "Replica rejects frame missing sha256 field")
+def t1_repl_rejects_omitted_sha256(ctx: TestContext) -> None:
+    frames = _capture_primary_frames(ctx, [{"_id": "f1"}])
+    no_sha = {k: v for k, v in frames[0].items() if k != "sha256"}
+    with MockPrimaryServer() as mock:
+        mock.set_pull_response({"fromLsn": 0, "lastLsn": no_sha["lsn"], "batchLastLsn": no_sha["lsn"], "frames": [no_sha]})
+        with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_nosha") as repl:
+            mock.wait_for_requests(2, timeout=6.0)
+            time.sleep(0.3)
+            st_doc = repl.api({"action": "stats"})[1]["result"]
+            ctx.assert_eq(st_doc["lastLsn"], 0, f"replica accepted frame without sha256: {st_doc}")
+            ctx.assert_eq(st_doc["totalDocuments"], 0)
+
+
+@register(1, "replication_hardening", [6], "Replica rejects frame with mismatched sha256 digest")
+def t1_repl_rejects_bad_sha256(ctx: TestContext) -> None:
+    frames = _capture_primary_frames(ctx, [{"_id": "f1"}])
+    bad = dict(frames[0])
+    s = bad["sha256"]
+    bad["sha256"] = ("0" if s[0] != "0" else "1") + s[1:]
+    with MockPrimaryServer() as mock:
+        mock.set_pull_response({"fromLsn": 0, "lastLsn": bad["lsn"], "batchLastLsn": bad["lsn"], "frames": [bad]})
+        with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_badsha") as repl:
+            mock.wait_for_requests(2, timeout=6.0)
+            time.sleep(0.3)
+            st_doc = repl.api({"action": "stats"})[1]["result"]
+            ctx.assert_eq(st_doc["lastLsn"], 0, f"replica accepted frame with bad sha256: {st_doc}")
+            ctx.assert_eq(st_doc["totalDocuments"], 0)
+
+
+@register(1, "replication_hardening", [6], "Replica rejects invalid op frame without wedging subsequent valid sync")
+def t1_repl_invalid_op_does_not_wedge(ctx: TestContext) -> None:
+    frames = _capture_primary_frames(ctx, [{"_id": "f1"}, {"_id": "f2"}])
+    bogus_ops = [{"op": "bogusOp", "col": "items"}]
+    bogus_frame = {
+        "lsn": frames[1]["lsn"],
+        "txId": frames[1]["txId"],
+        "timestampMs": frames[1]["timestampMs"],
+        "ops": bogus_ops,
+        "sha256": compact_json_sha256(bogus_ops),
+    }
+    with MockPrimaryServer() as mock:
+        mock.set_pull_response({"fromLsn": 0, "lastLsn": frames[0]["lsn"], "batchLastLsn": frames[0]["lsn"], "frames": [frames[0]]})
+        with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_bogus") as repl:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if repl.api({"action": "stats"})[1]["result"]["lastLsn"] == frames[0]["lsn"]:
+                    break
+                time.sleep(0.15)
+            else:
+                raise AssertionFailure("Replica did not apply frame 1")
+            reqs = mock.request_count()
+            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[1]["lsn"], "batchLastLsn": frames[1]["lsn"], "frames": [bogus_frame]})
+            mock.wait_for_requests(reqs + 2, timeout=6.0)
+            time.sleep(0.3)
+            ctx.assert_eq(repl.api({"action": "stats"})[1]["result"]["lastLsn"], frames[0]["lsn"])
+            # Restore valid frame 2 -> replica must advance cleanly (not wedged).
+            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[1]["lsn"], "batchLastLsn": frames[1]["lsn"], "frames": [frames[1]]})
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                cur = repl.api({"action": "stats"})[1]["result"]
+                if cur["lastLsn"] == frames[1]["lsn"] and cur["totalDocuments"] == 2:
+                    return
+                time.sleep(0.15)
+            raise AssertionFailure(f"Replica stayed wedged after invalid op: {cur}")
+
+
+# --- Area 9: Change Stream resumeToken (Feature #16) ---
+
+@register(1, "change_stream_resume_token", [16], "insertMany 150 docs -> watch limit 100 -> resume via resumeToken")
+def t1_watch_insertmany_150_resume_token(ctx: TestContext) -> None:
+    expected = [f"e{i:03d}" for i in range(150)]
+    ctx.q("insertMany", documents=[{"_id": eid, "i": i} for i, eid in enumerate(expected)])
+    first = ctx.q("watch", col=None, sinceLsn=0, limit=100)
+    ctx.assert_eq(len(first["events"]), 100)
+    tok = first.get("resumeToken")
+    ctx.assert_true(isinstance(tok, str) and TOKEN_RE.match(tok), f"expected resumeToken 'lsn:op', got {tok!r}")
+    ctx.assert_true(isinstance(first.get("resumeLsn"), int), f"resumeLsn must stay int: {first}")
+    second = ctx.q("watch", col=None, resumeToken=tok, limit=100)
+    ctx.assert_eq(len(second["events"]), 50)
+    seen = [ev["fullDocument"]["_id"] for ev in first["events"] + second["events"]]
+    ctx.assert_count_eq(seen, expected)
+
+
+@register(1, "change_stream_resume_token", [16], "insertMany 150 docs -> resume via sinceLsn + sinceOpIndex")
+def t1_watch_insertmany_resume_via_since_op_index(ctx: TestContext) -> None:
+    expected = [f"e{i:03d}" for i in range(150)]
+    ctx.q("insertMany", documents=[{"_id": eid} for eid in expected])
+    first = ctx.q("watch", col=None, sinceLsn=0, limit=100)
+    ctx.assert_eq(len(first["events"]), 100)
+    ctx.assert_true(isinstance(first.get("resumeOpIndex"), int), f"missing int resumeOpIndex: {first}")
+    second = ctx.q(
+        "watch",
+        col=None,
+        sinceLsn=first["resumeLsn"],
+        sinceOpIndex=first["resumeOpIndex"],
+        limit=100,
+    )
+    ctx.assert_eq(len(second["events"]), 50)
+    seen = [ev["fullDocument"]["_id"] for ev in first["events"] + second["events"]]
+    ctx.assert_count_eq(seen, expected)
+
+
+@register(1, "change_stream_resume_token", [16], "String sinceLsn 'lsn:op' resumes mid-frame; integer skips whole frame")
+def t1_watch_string_since_lsn_token_and_legacy_int(ctx: TestContext) -> None:
+    ctx.q("insertMany", documents=[{"_id": f"k{i}"} for i in range(5)])
+    l2 = ctx.q("insertOne", document={"_id": "next"})["lsn"]
+    first = ctx.q("watch", col=None, sinceLsn=0, limit=2)
+    ctx.assert_eq(len(first["events"]), 2)
+    tok = first["resumeToken"]
+    rest = ctx.q("watch", col=None, sinceLsn=tok, limit=10)
+    ctx.assert_count_eq(
+        [ev["fullDocument"]["_id"] for ev in first["events"] + rest["events"]],
+        ["k0", "k1", "k2", "k3", "k4", "next"],
+    )
+    # Legacy integer sinceLsn skips the entire first frame (all 5 docs at LSN 1).
+    after_frame1 = ctx.q("watch", col=None, sinceLsn=first["resumeLsn"], limit=10)
+    ctx.assert_eq([ev["fullDocument"]["_id"] for ev in after_frame1["events"]], ["next"])
+    ctx.assert_eq(after_frame1["events"][0]["lsn"], l2)
+
+
+@register(1, "change_stream_resume_token", [16], "SSE GET /changes paginates 150-doc frame via Last-Event-ID")
+def t1_sse_changes_last_event_id_resume(ctx: TestContext) -> None:
+    expected = [f"s{i:03d}" for i in range(150)]
+    with ctx.server(name="sse_srv") as srv:
+        st, _ = srv.api(op("insertMany", documents=[{"_id": eid} for eid in expected]))
+        ctx.assert_eq(st, 200)
+        st, body1 = srv.get("/changes?since=0&limit=100")
+        ctx.assert_eq(st, 200)
+        evs1 = [e for e in parse_sse_events(body1) if e["event"] == "upsert"]
+        ctx.assert_eq(len(evs1), 100)
+        last_id = evs1[-1]["id"]
+        ctx.assert_true(bool(TOKEN_RE.match(last_id)), f"expected SSE id 'lsn:op', got {last_id!r}")
+        st, body2 = srv.get("/changes?limit=100", headers={"Last-Event-ID": last_id})
+        ctx.assert_eq(st, 200)
+        evs2 = [e for e in parse_sse_events(body2) if e["event"] == "upsert"]
+        ctx.assert_eq(len(evs2), 50)
+        ids = [json.loads(e["data"])["fullDocument"]["_id"] for e in evs1 + evs2]
+        ctx.assert_count_eq(ids, expected)
+
+
+@register(1, "change_stream_resume_token", [12, 16], "Negative sinceLsn and limit clamp safely without u64 wrap")
+def t1_watch_negative_since_lsn_and_limit_clamped(ctx: TestContext) -> None:
+    ctx.q("insertMany", documents=[{"_id": "a"}, {"_id": "b"}, {"_id": "c"}])
+    w1 = ctx.q("watch", col=None, sinceLsn=-5, limit=10)
+    ctx.assert_eq(len(w1["events"]), 3, "negative sinceLsn wrapped to u64::MAX")
+    w2 = ctx.q("watch", col=None, sinceLsn=0, limit=-1)
+    ctx.assert_true(isinstance(w2["events"], list), f"negative limit broke watch: {w2}")
+    with ctx.server(name="sse_neg") as srv:
+        st, body = srv.get("/changes?since=-5&limit=-1")
+        ctx.assert_eq(st, 200)
+        evs = [e for e in parse_sse_events(body) if e["event"] == "upsert"]
+        ctx.assert_eq(len(evs), 3, f"negative query params broke /changes: {body[:300]}")
+
+
+# --- Area 10: Sparse / Partial / Compound / Multikey / Covered vs COLLSCAN (Feature #15) ---
+
+def _assert_diff_queries(
+    ctx: TestContext,
+    docs: List[Dict[str, Any]],
+    index_specs: List[Dict[str, Any]],
+    queries: List[Dict[str, Any]],
+    unordered: bool = False,
+) -> None:
+    ctx.q("insertMany", documents=docs)
+    baselines: List[List[Dict[str, Any]]] = []
+    for qspec in queries:
+        baselines.append(ctx.q("find", **qspec)["documents"])
+    for idx in index_specs:
+        ctx.q("createIndex", **idx)
+    for qspec, expected in zip(queries, baselines):
+        actual = ctx.q("find", **qspec)["documents"]
+        if unordered:
+            ctx.assert_eq(
+                canonical_doc_list(actual),
+                canonical_doc_list(expected),
+                f"index-vs-COLLSCAN mismatch (unordered) for {qspec}",
+            )
+        else:
+            ctx.assert_eq(actual, expected, f"index-vs-COLLSCAN mismatch for {qspec}")
+
+
+@register(1, "index_vs_collscan_differential", [15], "Sparse index sort-only returns all docs including missing and null")
+def t1_sparse_sort_only_matches_collscan(ctx: TestContext) -> None:
+    docs = [{"_id": "a"}, {"_id": "b", "rank": 2}, {"_id": "c", "rank": None}, {"_id": "d", "rank": 1}]
+    ctx.q("insertMany", documents=docs)
+    exp_asc = ctx.q("find", sort={"rank": 1})["documents"]
+    exp_desc = ctx.q("find", sort={"rank": -1})["documents"]
+    ctx.assert_eq(len(exp_asc), 4)
+    ctx.q("createIndex", key={"rank": 1}, sparse=True)
+    got_asc = ctx.q("find", sort={"rank": 1})["documents"]
+    got_desc = ctx.q("find", sort={"rank": -1})["documents"]
+    ctx.assert_eq(canonical_doc_list(got_asc), canonical_doc_list(exp_asc))
+    ctx.assert_eq(canonical_doc_list(got_desc), canonical_doc_list(exp_desc))
+    # Verify non-null relative order strictly matches.
+    ctx.assert_eq([d["_id"] for d in got_asc if isinstance(d.get("rank"), int)], ["d", "b"])
+    ctx.assert_eq([d["_id"] for d in got_desc if isinstance(d.get("rank"), int)], ["b", "d"])
+
+
+@register(1, "index_vs_collscan_differential", [15], "Sparse index matches COLLSCAN on null, $eq:null, and $exists")
+def t1_sparse_eq_null_and_literal_null_matches_collscan(ctx: TestContext) -> None:
+    docs = [
+        {"_id": "missing"},
+        {"_id": "lit_null", "rank": None},
+        {"_id": "num_1", "rank": 1},
+        {"_id": "num_2", "rank": 2},
+    ]
+    _assert_diff_queries(
+        ctx,
+        docs,
+        [{"key": {"rank": 1}, "sparse": True}],
+        [
+            {"filter": {"rank": None}, "sort": {"_id": 1}},
+            {"filter": {"rank": {"$eq": None}}, "sort": {"_id": 1}},
+            {"filter": {"rank": {"$exists": False}}, "sort": {"_id": 1}},
+            {"filter": {"rank": {"$exists": True}}, "sort": {"_id": 1}},
+            {"filter": {"rank": {"$ne": 1}}, "sort": {"_id": 1}},
+            {"filter": {"rank": {"$in": [None, 2]}}, "sort": {"_id": 1}},
+        ],
+    )
+
+
+@register(1, "index_vs_collscan_differential", [15], "Partial index matches COLLSCAN for matching, non-matching, and sort-only queries")
+def t1_partial_index_matches_collscan(ctx: TestContext) -> None:
+    docs = [
+        {"_id": "a1", "active": True, "score": 10},
+        {"_id": "a2", "active": True, "score": 30},
+        {"_id": "i1", "active": False, "score": 5},
+        {"_id": "m1", "score": 20},
+        {"_id": "a3", "active": True},
+    ]
+    _assert_diff_queries(
+        ctx,
+        docs,
+        [{"key": {"score": 1}, "partialFilterExpression": {"active": True}}],
+        [
+            {"filter": {"active": True, "score": {"$gte": 10}}, "sort": {"score": 1, "_id": 1}},
+            {"filter": {"active": False, "score": {"$gte": 0}}, "sort": {"_id": 1}},
+            {"filter": {"score": {"$gte": 0}}, "sort": {"score": 1, "_id": 1}},
+            {"filter": {}, "sort": {"score": 1, "_id": 1}},
+            {"filter": {"active": True}, "sort": {"_id": 1}},
+        ],
+    )
+
+
+@register(1, "index_vs_collscan_differential", [15], "$in, $ne, ranges, $and/$or match COLLSCAN with index")
+def t1_in_and_ne_and_range_matches_collscan(ctx: TestContext) -> None:
+    docs = [
+        {"_id": "1", "k": 1},
+        {"_id": "2", "k": 2},
+        {"_id": "3", "k": 5},
+        {"_id": "4", "k": None},
+        {"_id": "5"},
+        {"_id": "6", "k": "hi"},
+        {"_id": "7", "k": True},
+    ]
+    _assert_diff_queries(
+        ctx,
+        docs,
+        [{"key": {"k": 1}}],
+        [
+            {"filter": {"k": {"$in": [1, 5, 5, None]}}, "sort": {"_id": 1}},
+            {"filter": {"k": {"$in": []}}, "sort": {"_id": 1}},
+            {"filter": {"k": {"$ne": 2}}, "sort": {"_id": 1}},
+            {"filter": {"k": {"$gt": 1, "$lte": 5}}, "sort": {"_id": 1}},
+            {"filter": {"$or": [{"k": 1}, {"k": "hi"}]}, "sort": {"_id": 1}},
+            {"filter": {"$and": [{"k": {"$ne": 1}}, {"k": {"$ne": 5}}]}, "sort": {"_id": 1}},
+        ],
+    )
+
+
+@register(1, "index_vs_collscan_differential", [15], "Exact array match and multikey queries match COLLSCAN with index")
+def t1_exact_array_match_and_multikey_matches_collscan(ctx: TestContext) -> None:
+    docs = [
+        {"_id": "a", "tags": ["x", "y"]},
+        {"_id": "b", "tags": ["x"]},
+        {"_id": "c", "tags": []},
+        {"_id": "d", "tags": "x"},
+        {"_id": "e", "tags": [["x"]]},
+        {"_id": "f", "tags": ["y", "x"]},
+    ]
+    _assert_diff_queries(
+        ctx,
+        docs,
+        [{"key": {"tags": 1}}],
+        [
+            {"filter": {"tags": "x"}, "sort": {"_id": 1}},
+            {"filter": {"tags": ["x", "y"]}, "sort": {"_id": 1}},
+            {"filter": {"tags": {"$eq": ["x", "y"]}}, "sort": {"_id": 1}},
+            {"filter": {"tags": []}, "sort": {"_id": 1}},
+            {"filter": {"tags": {"$in": ["x", "z"]}}, "sort": {"_id": 1}},
+            {"filter": {"tags": {"$in": ["x", "y"]}}, "sort": {"tags": 1, "_id": 1}},
+        ],
+    )
+
+
+@register(1, "index_vs_collscan_differential", [15], "Mixed BSON value types order and filter identically with index")
+def t1_mixed_types_ordering_matches_collscan(ctx: TestContext) -> None:
+    docs = [
+        {"_id": "m_miss"},
+        {"_id": "m_null", "v": None},
+        {"_id": "m_false", "v": False},
+        {"_id": "m_true", "v": True},
+        {"_id": "m_neg", "v": -1},
+        {"_id": "m_zero", "v": 0},
+        {"_id": "m_flt", "v": 1.5},
+        {"_id": "m_empty", "v": ""},
+        {"_id": "m_str", "v": "a"},
+        {"_id": "m_arr", "v": []},
+        {"_id": "m_obj", "v": {}},
+    ]
+    _assert_diff_queries(
+        ctx,
+        docs,
+        [{"key": {"v": 1}}],
+        [
+            {"filter": {"v": {"$gte": 0}}, "sort": {"_id": 1}},
+            {"filter": {"v": {"$lte": "z"}}, "sort": {"_id": 1}},
+            {"filter": {"v": {"$eq": False}}, "sort": {"_id": 1}},
+            {"filter": {"v": {"$eq": 0}}, "sort": {"_id": 1}},
+            {"filter": {"v": {"$in": [0, False, None, ""]}}, "sort": {"_id": 1}},
+            {"filter": {}, "sort": {"v": 1, "_id": 1}},
+        ],
+    )
+
+
+@register(1, "index_vs_collscan_differential", [15], "Covered query handles unprojected sort field and missing->null fidelity")
+def t1_covered_query_unprojected_sort_and_missing_null(ctx: TestContext) -> None:
+    docs = [
+        {"_id": "1", "k": "x", "v": 20},
+        {"_id": "2", "k": "x", "v": 5},
+        {"_id": "3", "k": "x"},
+        {"_id": "4", "k": "y", "v": 1},
+    ]
+    _assert_diff_queries(
+        ctx,
+        docs,
+        [{"key": {"k": 1, "v": 1}}],
+        [
+            {"filter": {"k": "x"}, "sort": {"v": 1}, "projection": {"_id": 0, "k": 1}},
+            {"filter": {"k": "x"}, "sort": {"v": -1}, "projection": {"_id": 0, "k": 1}},
+            {"filter": {"k": "x"}, "sort": {"v": 1, "_id": 1}, "projection": {"_id": 0, "k": 1, "v": 1}},
+            {"filter": {"k": "x", "v": {"$exists": True}}, "sort": {"v": 1}, "projection": {"_id": 0, "k": 1, "v": 1}},
+        ],
+    )
+
+
+@register(1, "index_vs_collscan_differential", [15], "Compound index sort/limit and aggregate pushdown match COLLSCAN")
+def t1_compound_index_sort_limit_and_aggregate_pushdown(ctx: TestContext) -> None:
+    docs = [
+        {"_id": f"p{i}", "cat": "books" if i % 2 == 0 else "music", "price": i * 10}
+        for i in range(1, 21)
+    ]
+    docs.append({"_id": "p_no_price", "cat": "books"})
+    ctx.q("insertMany", documents=docs)
+    pipe = [
+        {"$match": {"cat": "books"}},
+        {"$sort": {"price": -1, "_id": 1}},
+        {"$limit": 5},
+    ]
+    exp_find = ctx.q("find", filter={"cat": "books"}, sort={"price": -1, "_id": 1}, limit=5)["documents"]
+    exp_agg = ctx.q("aggregate", pipeline=pipe)["documents"]
+    ctx.q("createIndex", key={"cat": 1, "price": -1})
+    got_find = ctx.q("find", filter={"cat": "books"}, sort={"price": -1, "_id": 1}, limit=5)["documents"]
+    got_agg = ctx.q("aggregate", pipeline=pipe)["documents"]
+    ctx.assert_eq(got_find, exp_find)
+    ctx.assert_eq(got_agg, exp_agg)
+
+
+# --- Area 11: Auto-Checkpoint Resilience (Feature #3) ---
+
+@register(1, "auto_checkpoint_resilience", [3], "Auto-checkpoint failure on read-only pages/ commits with checkpointWarning")
+def t1_auto_cp_readonly_pages_dir_commits_with_warning(ctx: TestContext) -> None:
+    ctx.require_non_root("cannot force pages/ write failure via chmod 0555")
+    ctx.q("insertOne", document={"_id": "seed", "p": "init"})
+    ctx.q("checkpoint", col=None)
+    pages = ctx.db / "pages"
+    os.chmod(pages, 0o555)
+    try:
+        with ctx.server(name="autocp_ro") as srv:
+            saw_warning = False
+            inserted = 0
+            # Send incompressible ~800KB batches so compressed WAL exceeds 4 MiB threshold.
+            for b in range(8):
+                batch_docs = [
+                    {"_id": f"big_{b}_{i}", "blob": make_incompressible_b64(b * 100 + i, 60_000)}
+                    for i in range(10)
+                ]
+                st, r = srv.api(op("insertMany", documents=batch_docs), timeout=30.0)
+                ctx.assert_eq(st, 200, f"commit must succeed despite auto-checkpoint failure: {r}")
+                ctx.assert_true(r.get("ok"), f"auto-checkpoint failure must not return error: {r}")
+                inserted += len(batch_docs)
+                if r.get("checkpointWarning") or r.get("result", {}).get("checkpointWarning"):
+                    saw_warning = True
+                    break
+            ctx.assert_true(saw_warning, "expected checkpointWarning after exceeding AUTO_CHECKPOINT_BYTES with read-only pages/")
+            met = srv.api({"action": "metrics"})[1]["result"]
+            ce = metric_value(met, "checkpointErrorsTotal", "checkpoint_errors_total")
+            ctx.assert_true(ce is not None and ce >= 1, f"expected checkpointErrorsTotal >= 1: {met}")
+    finally:
+        os.chmod(pages, 0o755)
+    # All committed documents must remain durably readable after reopen.
+    ctx.assert_eq(ctx.q("count")["count"], 1 + inserted)
+
+
+@register(1, "auto_checkpoint_resilience", [3], "Explicit checkpoint on read-only pages/ still fails closed")
+def t1_explicit_checkpoint_readonly_pages_fails_closed(ctx: TestContext) -> None:
+    ctx.require_non_root("cannot force pages/ write failure via chmod 0555")
+    ctx.q("insertOne", document={"_id": "a", "v": 1})
+    ctx.q("checkpoint", col=None)
+    ctx.q("updateOne", filter={"_id": "a"}, update={"$set": {"v": 2}})
+    pages = ctx.db / "pages"
+    os.chmod(pages, 0o555)
+    try:
+        r = ctx.raw({"action": "checkpoint"})
+        ctx.assert_true(not r.get("ok"), f"explicit checkpoint must fail closed on read-only pages/: {r}")
+        ctx.assert_eq(r.get("code"), "IO_ERROR")
+    finally:
+        os.chmod(pages, 0o755)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "a"})["document"]["v"], 2)
+
+
+@register(1, "auto_checkpoint_resilience", [3], "Explicit backup to invalid file destination fails closed")
+def t1_explicit_backup_readonly_dest_fails_closed(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a"})
+    blocker = ctx.root / "not_a_dir"
+    blocker.write_bytes(b"file")
+    r = ctx.raw({"action": "backup", "destDir": str(blocker)})
+    ctx.assert_true(not r.get("ok"), f"backup to file path must fail closed: {r}")
+    ctx.assert_in(r.get("code"), ("IO_ERROR", "VALIDATION_FAILED"))
+
+
+@register(1, "auto_checkpoint_resilience", [3], "tx_staging files cleaned up on commit, abort, and TX_CONFLICT")
+def t1_tx_staging_cleaned_on_commit_and_abort(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a", "n": 0})
+    staging = ctx.db / "tx_staging"
+    # Commit path:
+    t1 = ctx.q("beginTransaction", col=None)["txId"]
+    ctx.q("updateOne", txId=t1, filter={"_id": "a"}, update={"$inc": {"n": 1}})
+    ctx.q("commitTransaction", col=None, txId=t1)
+    ctx.assert_eq(list(staging.glob(f"{t1}*")), [], "tx_staging leaked after commit")
+    # Abort path:
+    t2 = ctx.q("beginTransaction", col=None)["txId"]
+    ctx.q("updateOne", txId=t2, filter={"_id": "a"}, update={"$inc": {"n": 1}})
+    ctx.q("abortTransaction", col=None, txId=t2)
+    ctx.assert_eq(list(staging.glob(f"{t2}*")), [], "tx_staging leaked after abort")
+    # Conflict path:
+    t3 = ctx.q("beginTransaction", col=None)["txId"]
+    ctx.q("updateOne", txId=t3, filter={"_id": "a"}, update={"$inc": {"n": 1}})
+    ctx.q("updateOne", filter={"_id": "a"}, update={"$inc": {"n": 10}})
+    ctx.q_fail("commitTransaction", col=None, codes=("TX_CONFLICT",), txId=t3)
+    ctx.assert_eq(list(staging.glob(f"{t3}*")), [], "tx_staging leaked after TX_CONFLICT")
+
+
+@register(1, "auto_checkpoint_resilience", [3, 6, 19], "metrics RPC and GET /metrics expose operational and error counters")
+def t1_metrics_exposes_error_counters(ctx: TestContext) -> None:
+    with ctx.server(name="met_srv") as srv:
+        srv.api(op("insertOne", document={"_id": "m1"}))
+        st, met = srv.api({"action": "metrics"})
+        ctx.assert_eq(st, 200)
+        res = met["result"]
+        ctx.assert_true(res["commandsTotal"] >= 1)
+        ctx.assert_true(res["writesTotal"] >= 1)
+        st, prom = srv.get("/metrics")
+        ctx.assert_eq(st, 200)
+        ctx.assert_in("bloodb_commands_total", prom)
+        ctx.assert_in("bloodb_last_lsn", prom)
+        for camel, snake in (
+            ("checkpointErrorsTotal", "bloodb_checkpoint_errors_total"),
+            ("replErrorsTotal", "bloodb_repl_errors_total"),
+            ("indexRebuildsTotal", "bloodb_index_rebuilds_total"),
+        ):
+            v = metric_value(res, camel, snake.removeprefix("bloodb_"))
+            ctx.assert_true(v == 0, f"expected initial counter {camel}=0 in metrics: {res}")
+            ctx.assert_true(parse_prom_metric(prom, snake) == 0.0, f"expected {snake} 0 in /metrics")
+
+
+# --- Area 12: Cold-Start Persistence & CLI/CGI Sanity (Features #12, #18, #19, #20) ---
+
+@register(1, "cold_start_and_cli_cgi_sanity", [18], "Cold-start ID_LOOKUP returns exact doc after checkpoint and restart")
+def t1_cold_start_id_lookup_after_restart(ctx: TestContext) -> None:
+    ctx.q("insertMany", documents=[{"_id": f"d{i:02d}", "v": i} for i in range(20)])
+    ctx.q("checkpoint", col=None)
+    res = ctx.q("findOne", filter={"_id": "d10"})
+    ctx.assert_eq(res["plan"], "ID_LOOKUP")
+    ctx.assert_eq(res["document"], {"_id": "d10", "v": 10})
+
+
+@register(1, "cold_start_and_cli_cgi_sanity", [19], "Persistent btree/text/vector indexes survive restart and recover from corrupt .idx")
+def t1_persistent_index_and_corrupt_sidecar_fallback(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"cat": 1})
+    ctx.q("createIndex", key={"title": "text"})
+    ctx.q("createVectorIndex", name="v_emb", path="emb", dimensions=2, metric="cosine")
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "x1", "cat": "a", "title": "alpha rocket", "emb": [1.0, 0.0]},
+            {"_id": "x2", "cat": "b", "title": "beta ocean", "emb": [0.0, 1.0]},
+        ],
+    )
+    ctx.q("checkpoint", col=None)
+    # Normal cold-start queries:
+    ctx.assert_eq([d["_id"] for d in ctx.q("find", filter={"cat": "a"})["documents"]], ["x1"])
+    ctx.assert_eq([d["_id"] for d in ctx.q("find", filter={"$text": {"$search": "rocket"}})["documents"]], ["x1"])
+    ctx.assert_eq(
+        [d["_id"] for d in ctx.q("vectorSearch", index="v_emb", queryVector=[1.0, 0.0], limit=1)["documents"]],
+        ["x1"],
+    )
+    # Corrupt every .idx sidecar if emitted and verify safe fallback rebuild from .pages.
+    idx_files = list((ctx.db / "pages").glob("*.idx"))
+    if idx_files:
+        for ip in idx_files:
+            raw = bytearray(ip.read_bytes())
+            if raw:
+                raw[-1] ^= 0xFF
+            ip.write_bytes(bytes(raw) if raw else b"CORRUPT")
+        replies = ctx.shell(
+            [
+                op("find", filter={"cat": "a"}),
+                op("find", filter={"$text": {"$search": "rocket"}}),
+                op("vectorSearch", index="v_emb", queryVector=[1.0, 0.0], limit=1),
+                {"action": "metrics"},
+            ]
+        )
+        for r in replies:
+            ctx.assert_true(r.get("ok"), f"fallback query failed after corrupt .idx: {r}")
+        ctx.assert_eq([d["_id"] for d in replies[0]["result"]["documents"]], ["x1"])
+        ctx.assert_eq([d["_id"] for d in replies[1]["result"]["documents"]], ["x1"])
+        ctx.assert_eq([d["_id"] for d in replies[2]["result"]["documents"]], ["x1"])
+        ir = metric_value(replies[3]["result"], "indexRebuildsTotal", "index_rebuilds_total")
+        ctx.assert_true(ir is not None and ir >= 1, f"expected indexRebuildsTotal >= 1 after corrupt .idx: {replies[3]['result']}")
+
+
+@register(1, "cold_start_and_cli_cgi_sanity", [12], "Cursor getMore/killCursors lifecycle and non-colliding IDs across restarts")
+def t1_cursor_lifecycle_getmore_and_kill(ctx: TestContext) -> None:
+    ctx.q("insertMany", documents=[{"_id": f"c{i:02d}", "n": i} for i in range(10)])
+    p1 = ctx.q("find", sort={"_id": 1}, batchSize=3)
+    ctx.assert_eq((len(p1["documents"]), p1["hasMore"]), (3, True))
+    cid1 = p1["cursorId"]
+    # Second cursor from separate CLI invocation must get a distinct ID (no cursor_seq reset collision).
+    p_other = ctx.q("find", sort={"_id": 1}, batchSize=2)
+    cid2 = p_other["cursorId"]
+    ctx.assert_true(cid1 != cid2, f"cursor IDs collided across restarts: {cid1}")
+    p2 = ctx.q("getMore", col=None, cursorId=cid1, batchSize=4)
+    ctx.assert_eq((len(p2["documents"]), p2["hasMore"]), (4, True))
+    p3 = ctx.q("getMore", col=None, cursorId=cid1, batchSize=10)
+    ctx.assert_eq((len(p3["documents"]), p3["hasMore"]), (3, False))
+    all_ids = [d["_id"] for d in p1["documents"] + p2["documents"] + p3["documents"]]
+    ctx.assert_eq(all_ids, [f"c{i:02d}" for i in range(10)])
+    killed = ctx.q("killCursors", col=None, cursorIds=[cid2])
+    ctx.assert_eq(killed["cursorsKilled"], 1)
+    ctx.q_fail("getMore", col=None, codes=("CURSOR_NOT_FOUND",), cursorId=cid2, batchSize=2)
+
+
+@register(1, "cold_start_and_cli_cgi_sanity", [12], "RBAC enforced on getMore and killCursors for scoped users")
+def t1_cursor_auth_enforced_on_getmore_and_kill(ctx: TestContext) -> None:
+    with ctx.server(api_key="rootkey", name="cur_auth") as srv:
+        st, sa = srv.api({"action": "setupAuth", "username": "admin", "password": "strongpassword"}, key="rootkey")
+        ctx.assert_eq(st, 200)
+        admin_tok = sa["result"]["token"]
+        st, _ = srv.api(
+            {
+                "action": "createUser",
+                "username": "docs_reader",
+                "password": "readerpassword",
+                "roles": [{"role": "read", "collection": "docs"}],
+            },
+            key=admin_tok,
+        )
+        ctx.assert_eq(st, 200)
+        r_tok = srv.api({"action": "login", "username": "docs_reader", "password": "readerpassword"})[1]["result"]["token"]
+        srv.api(op("insertMany", col="secret", documents=[{"_id": f"s{i}"} for i in range(5)]), key=admin_tok)
+        st, first = srv.api(op("find", col="secret", sort={"_id": 1}, batchSize=2), key=admin_tok)
+        ctx.assert_eq(st, 200)
+        cid = first["result"]["cursorId"]
+        # Unauthenticated must get 401.
+        ctx.assert_eq(srv.api({"action": "getMore", "cursorId": cid, "batchSize": 2})[0], 401)
+        ctx.assert_eq(srv.api({"action": "killCursors", "cursorIds": [cid]})[0], 401)
+        # docs_reader lacks read on 'secret' -> must get 403.
+        ctx.assert_eq(srv.api({"action": "getMore", "cursorId": cid, "batchSize": 2}, key=r_tok)[0], 403)
+        ctx.assert_eq(srv.api({"action": "killCursors", "cursorIds": [cid]}, key=r_tok)[0], 403)
+        # Admin still drains cleanly.
+        st, rest = srv.api({"action": "getMore", "cursorId": cid, "batchSize": 5}, key=admin_tok)
+        ctx.assert_eq((st, len(rest["result"]["documents"])), (200, 3))
+
+
+@register(1, "cold_start_and_cli_cgi_sanity", [20], "CGI GET Studio HTML, POST insert/find, and PUT 405")
+def t1_cgi_get_studio_and_post_roundtrip(ctx: TestContext) -> None:
+    st, hdrs, body = ctx.cgi_call(method="GET", accept="text/html")
+    ctx.assert_eq(st, 200)
+    ctx.assert_in("BlooDB Studio", body.decode("utf-8"))
+    ctx.assert_in("text/html", hdrs.get("content-type", ""))
+    st, _, body = ctx.cgi_call(method="POST", payload=op("insertOne", document={"_id": "g1", "ok": True}))
+    ctx.assert_eq((st, json.loads(body)["ok"]), (200, True))
+    st, _, body = ctx.cgi_call(method="POST", payload=op("findOne", filter={"_id": "g1"}))
+    ctx.assert_eq((st, json.loads(body)["result"]["document"]["ok"]), (200, True))
+    st, _, _ = ctx.cgi_call(method="PUT", payload={})
+    ctx.assert_eq(st, 405)
+
+
+@register(1, "cold_start_and_cli_cgi_sanity", [20], "CLI --version, import (NDJSON+array), export, stats, and SHA-256 backup")
+def t1_cli_import_export_stats_version_and_backup(ctx: TestContext) -> None:
+    vp = ctx.run_cli("--version", allow_codes=(0,))
+    ctx.assert_true(vp.stdout.strip().startswith("bloodb "), f"unexpected --version: {vp.stdout!r}")
+    ndjson = ctx.root / "in.ndjson"
+    ndjson.write_text('{"_id":"u1","n":1}\n{"_id":"u2","n":2}\n', encoding="utf-8")
+    ctx.run_cli("import", "--data", ctx.db, "--collection", "users", ndjson, allow_codes=(0,))
+    arr = ctx.root / "in.json"
+    arr.write_text('[{"_id":"u3","n":3},{"_id":"u4","n":4}]', encoding="utf-8")
+    ctx.run_cli("import", "--data", ctx.db, "--collection", "users", arr, allow_codes=(0,))
+    exp = ctx.run_cli("export", "--data", ctx.db, "--collection", "users", allow_codes=(0,))
+    docs = [json.loads(line) for line in exp.stdout.strip().splitlines() if line.strip()]
+    ctx.assert_count_eq([d["_id"] for d in docs], ["u1", "u2", "u3", "u4"])
+    st = json.loads(ctx.run_cli("stats", "--data", ctx.db, allow_codes=(0,)).stdout)["result"]
+    ctx.assert_eq(st["totalDocuments"], 4)
+    bk = ctx.root / "bk"
+    ctx.run_cli("backup", "--data", ctx.db, "--dest", bk, allow_codes=(0,))
+    verify_backup_manifest(bk)
+
+
+# ===========================================================================
+# TIER 2 — BOUNDARY & CORNER CASES (22 tests)
+# ===========================================================================
+
+@register(2, "boundary", [12, 15], "Operations on empty/non-existent collection succeed cleanly")
+def t2_empty_collection_ops(ctx: TestContext) -> None:
+    ctx.assert_eq(ctx.q("find")["documents"], [])
+    ctx.assert_eq(ctx.q("findOne")["document"], None)
+    ctx.assert_eq(ctx.q("count")["count"], 0)
+    ctx.assert_eq(ctx.q("distinct", field="x")["values"], [])
+    ctx.assert_eq(ctx.q("aggregate", pipeline=[{"$count": "n"}])["documents"], [])
+    ctx.assert_eq(ctx.q("deleteMany")["deletedCount"], 0)
+    ctx.assert_eq(ctx.q("updateMany", update={"$set": {"x": 1}})["modifiedCount"], 0)
+    ctx.assert_eq(ctx.q("sweepTtl", col=None)["deletedCount"], 0)
+    ctx.assert_eq(ctx.q("watch", col=None, sinceLsn=0, limit=10)["events"], [])
+
+
+@register(2, "boundary", [1, 2], "Large >48 KiB multi-page document roundtrips across checkpoints and reopen")
+def t2_large_doc_multipage_roundtrip(ctx: TestContext) -> None:
+    big = make_incompressible_b64(42, 40_000)  # ~53 KiB base64
+    ctx.q("insertOne", document={"_id": "big1", "data": big, "rev": 1})
+    ctx.q("checkpoint", col=None)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "big1"})["document"]["data"], big)
+    big2 = make_incompressible_b64(99, 45_000)  # ~60 KiB base64
+    ctx.q("updateOne", filter={"_id": "big1"}, update={"$set": {"data": big2, "rev": 2}})
+    ctx.q("checkpoint", col=None)
+    doc = ctx.q("findOne", filter={"_id": "big1"})["document"]
+    ctx.assert_eq((doc["rev"], doc["data"]), (2, big2))
+
+
+@register(2, "boundary", [12, 16], "Zero and negative limit/skip/batchSize clamp safely")
+def t2_zero_and_negative_limit_skip_batchsize(ctx: TestContext) -> None:
+    ctx.q("insertMany", documents=[{"_id": f"z{i}"} for i in range(5)])
+    ctx.assert_eq(len(ctx.q("find", limit=0)["documents"]), 0)
+    ctx.assert_true(isinstance(ctx.q("find", limit=-5)["documents"], list))
+    ctx.assert_eq(len(ctx.q("find", skip=0)["documents"]), 5)
+    ctx.assert_eq(len(ctx.q("find", skip=-5)["documents"]), 5)
+    ctx.assert_eq(ctx.q("find", skip=10**12)["documents"], [])
+    ctx.assert_eq(ctx.q("find", batchSize=0)["hasMore"], False)
+    ctx.assert_eq(ctx.q("find", batchSize=-3)["hasMore"], False)
+    ctx.assert_true(isinstance(ctx.q("watch", col=None, sinceLsn=0, limit=0)["events"], list))
+
+
+@register(2, "boundary", [14], "TTL expireAfterSeconds=0 expires past dates; negative/non-int rejected")
+def t2_ttl_zero_and_negative_and_non_int(ctx: TestContext) -> None:
+    ctx.q_fail("createIndex", key={"c": 1}, expireAfterSeconds=-1)
+    ctx.q_fail("createIndex", key={"c": 1}, expireAfterSeconds="60")
+    ctx.q_fail("createIndex", key={"c": 1}, expireAfterSeconds=1.5)
+    ctx.q("createIndex", key={"c": 1}, expireAfterSeconds=0)
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "past", "c": {"$date": "2020-01-01T00:00:00Z"}},
+            {"_id": "future", "c": {"$date": "2099-01-01T00:00:00Z"}},
+        ],
+    )
+    ctx.q("sweepTtl", col=None)
+    ctx.assert_eq([d["_id"] for d in ctx.q("find")["documents"]], ["future"])
+
+
+@register(2, "boundary", [14], "Invalid partialFilterExpression rejected cleanly")
+def t2_invalid_partial_filter_expressions(ctx: TestContext) -> None:
+    for bad in ("bad", [], 123, {"$bogus": 1}, {"a": {"$unknownOp": 1}}):
+        ctx.q_fail(
+            "createIndex",
+            codes=("INVALID_QUERY", "VALIDATION_FAILED"),
+            key={"created": 1},
+            partialFilterExpression=bad,
+        )
+
+
+@register(2, "boundary", [20], "Unicode CJK, emoji, quotes, backslashes, and control chars roundtrip faithfully")
+def t2_unicode_and_cjk_and_control_chars(ctx: TestContext) -> None:
+    doc = {
+        "_id": "キー_1_🚀",
+        "text": "日本語テスト \"quoted\" \\slash\nline2\ttab",
+        "emoji": "🔥✨",
+    }
+    ctx.q("insertOne", document=doc)
+    ctx.q("checkpoint", col=None)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "キー_1_🚀"})["document"], doc)
+    exp = ctx.run_cli("export", "--data", ctx.db, "--collection", "items", allow_codes=(0,))
+    ctx.assert_eq(json.loads(exp.stdout.strip()), doc)
+    ev = ctx.q("watch", col=None, sinceLsn=0, limit=5)["events"][0]
+    ctx.assert_eq(ev["fullDocument"], doc)
+
+
+@register(2, "boundary", [15], "Deeply nested dot-path indexing and updates")
+def t2_nested_dot_path_and_deep_docs(ctx: TestContext) -> None:
+    deep: Dict[str, Any] = {"leaf": 7}
+    for i in range(9):
+        deep = {f"l{i}": deep}
+    ctx.q("insertOne", document={"_id": "deep1", "a": {"b": {"c": 10}}, "nest": deep})
+    ctx.q("createIndex", key={"a.b.c": 1})
+    ctx.assert_eq(ctx.q("findOne", filter={"a.b.c": 10})["document"]["_id"], "deep1")
+    ctx.q("updateOne", filter={"_id": "deep1"}, update={"$set": {"a.b.c": 20}})
+    ctx.assert_eq(ctx.q("findOne", filter={"a.b.c": 20})["document"]["_id"], "deep1")
+    ctx.assert_eq(ctx.q("find", filter={"a.b.c": 10})["documents"], [])
+
+
+@register(2, "boundary", [15], "Empty arrays/objects and vacuous $in/$all/$and/$or filters")
+def t2_empty_arrays_and_empty_objects(ctx: TestContext) -> None:
+    docs = [
+        {"_id": "e1", "arr": [], "obj": {}},
+        {"_id": "e2", "arr": [1], "obj": {"k": 1}},
+    ]
+    _assert_diff_queries(
+        ctx,
+        docs,
+        [{"key": {"arr": 1}}],
+        [
+            {"filter": {"arr": []}, "sort": {"_id": 1}},
+            {"filter": {"arr": {"$in": []}}, "sort": {"_id": 1}},
+            {"filter": {"arr": {"$all": []}}, "sort": {"_id": 1}},
+            {"filter": {"$and": []}, "sort": {"_id": 1}},
+            {"filter": {"$or": []}, "sort": {"_id": 1}},
+            {"filter": {"obj": {}}, "sort": {"_id": 1}},
+        ],
+    )
+
+
+@register(2, "boundary", [13], "Duplicate _id inside single insertMany fails atomically")
+def t2_duplicate_ops_and_duplicate_ids_in_insertmany(ctx: TestContext) -> None:
+    ctx.q_fail(
+        "insertMany",
+        codes=("DUPLICATE_KEY",),
+        documents=[{"_id": "x", "n": 1}, {"_id": "y", "n": 2}, {"_id": "x", "n": 3}],
+    )
+    ctx.assert_eq(ctx.q("count")["count"], 0, "failed insertMany must not partially commit")
+
+
+@register(2, "boundary", [8, 9], "Six concurrent CLI processes running atomic transactions conserve balance")
+def t2_concurrent_cli_writes_conservation(ctx: TestContext) -> None:
+    ctx.q("insertMany", col="accts", documents=[{"_id": f"a{i}", "bal": 1000} for i in range(3)])
+
+    def worker(wid: int) -> None:
+        rng = random.Random(2000 + wid)
+        for step in range(5):
+            src = f"a{rng.randrange(3)}"
+            dst = f"a{(int(src[1]) + rng.randint(1, 2)) % 3}"
+            amt = rng.randint(1, 25)
+            ctx.q(
+                "transaction",
+                col=None,
+                ops=[
+                    op("updateOne", col="accts", filter={"_id": src}, update={"$inc": {"bal": -amt}}),
+                    op("updateOne", col="accts", filter={"_id": dst}, update={"$inc": {"bal": amt}}),
+                    op("insertOne", col="ledger", document={"wid": wid, "step": step, "amt": amt}),
+                ],
+            )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        list(ex.map(worker, range(6)))
+    bals = [d["bal"] for d in ctx.q("find", col="accts")["documents"]]
+    ctx.assert_eq(sum(bals), 3000)
+    ctx.assert_eq(ctx.q("count", col="ledger")["count"], 30)
+
+
+@register(2, "boundary", [15], "Huge skip + limit uses saturating math without overflow")
+def t2_huge_skip_and_limit_saturating_math(ctx: TestContext) -> None:
+    ctx.q("insertMany", documents=[{"_id": "a", "k": 1}, {"_id": "b", "k": 2}])
+    ctx.q("createIndex", key={"k": 1})
+    docs = ctx.q("find", sort={"k": 1}, skip=9223372036854775800, limit=100)["documents"]
+    ctx.assert_eq(docs, [])
+
+
+@register(2, "boundary", [20], "Malformed JSON, non-object bodies, missing/unknown action, invalid collection names")
+def t2_invalid_json_and_missing_action(ctx: TestContext) -> None:
+    p = ctx.run_cli("query", "--data", ctx.db, "{bad json")
+    ctx.assert_eq(json.loads(p.stdout)["code"], "INVALID_JSON")
+    for raw_body in ("[1,2]", "123", '"hello"', "{}"):
+        p = ctx.run_cli("query", "--data", ctx.db, raw_body)
+        ctx.assert_eq(json.loads(p.stdout)["code"], "INVALID_QUERY")
+    ctx.q_fail("noSuchAction", codes=("INVALID_QUERY",))
+    for bad_col in ("", "../evil", "a/b", "a\\b"):
+        ctx.q_fail("find", col=bad_col, codes=("INVALID_QUERY", "VALIDATION_FAILED"))
+
+
+@register(2, "boundary", [14], "Invalid ISO-8601 dates rejected; timezone offsets parsed and ordered correctly")
+def t2_iso8601_invalid_and_timezone_offset(ctx: TestContext) -> None:
+    ctx.q_fail("insertOne", codes=("INVALID_JSON",), document={"_id": "bad1", "d": {"$date": "2020-13-45T00:00:00Z"}})
+    ctx.q_fail("insertOne", codes=("INVALID_JSON",), document={"_id": "bad2", "d": {"$date": "2020-02-30T00:00:00Z"}})
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "jst", "d": {"$date": "2020-01-01T00:00:00+09:00"}},  # 2019-12-31T15:00:00Z
+            {"_id": "utc", "d": {"$date": "2020-01-01T00:00:00Z"}},
+            {"_id": "est", "d": {"$date": "2020-01-01T00:00:00-05:00"}},  # 2020-01-01T05:00:00Z
+        ],
+    )
+    order = [d["_id"] for d in ctx.q("find", sort={"d": 1})["documents"]]
+    ctx.assert_eq(order, ["jst", "utc", "est"], f"ISO-8601 timezone offset ordering wrong: {order}")
+
+
+@register(2, "boundary", [16], "Malformed resumeToken values fail cleanly without panic or u64 wrap")
+def t2_watch_malformed_resume_token(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a"})
+    for bad_tok in ("abc", "-1:0", "1:-1", "1:abc", ":1", "1:"):
+        r = ctx.raw({"action": "watch", "resumeToken": bad_tok})
+        ctx.assert_true(not r.get("ok"), f"malformed resumeToken {bad_tok!r} should be rejected: {r}")
+        ctx.assert_in(r.get("code"), ("INVALID_QUERY", "VALIDATION_FAILED"))
+
+
+@register(2, "boundary", [12], "Cursor path traversal and invalid cursor IDs fail safely")
+def t2_cursor_path_traversal_and_invalid_id(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a"})
+    ctx.q("checkpoint", col=None)
+    ctx.q_fail("getMore", col=None, codes=("CURSOR_NOT_FOUND",), cursorId="../snapshot.bdb")
+    killed = ctx.q("killCursors", col=None, cursorIds=["../wal.log", "", "bad/id"])
+    ctx.assert_eq(killed["cursorsKilled"], 0)
+    ctx.assert_true((ctx.db / "snapshot.bdb").is_file())
+
+
+@register(2, "boundary", [9, 3], "Transaction ID path traversal rejected and expired tx returns TX_EXPIRED")
+def t2_tx_id_path_traversal_and_expiry(ctx: TestContext) -> None:
+    ctx.q_fail("commitTransaction", col=None, codes=("TX_NOT_FOUND", "INVALID_QUERY"), txId="../bad")
+    tx = ctx.q("beginTransaction", col=None, ttlMs=50)["txId"]
+    time.sleep(0.15)
+    ctx.q_fail("commitTransaction", col=None, codes=("TX_EXPIRED",), txId=tx)
+
+
+@register(2, "boundary", [2, 20], "Decimal128, Binary, and DateTime Extended JSON roundtrip across checkpoint")
+def t2_decimal_bytes_datetime_ext_json_roundtrip(ctx: TestContext) -> None:
+    doc = {
+        "_id": "ext1",
+        "price": {"$numberDecimal": "12345.6789"},
+        "raw": {"$binary": {"base64": "AQIDBA==", "subType": "00"}},
+        "ts": {"$date": "2024-06-15T12:34:56Z"},
+    }
+    ctx.q("insertOne", document=doc)
+    ctx.q("checkpoint", col=None)
+    got = ctx.q("findOne", filter={"_id": "ext1"})["document"]
+    ctx.assert_eq(got["price"], doc["price"])
+    # 2024-06-15T12:34:56Z serializes canonically as epoch-ms Extended JSON.
+    ctx.assert_eq(got["ts"], {"$date": 1718454896000})
+    ctx.assert_true(isinstance(got["raw"], dict) and "$binary" in got["raw"], f"binary lost: {got}")
+
+
+@register(2, "boundary", [5], "WAL frame with oversized payload_len=0xFFFFFFFF fails closed without OOM")
+def t2_wal_oversized_plen_header_rejected(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a"})
+    ctx.q("checkpoint", col=None)
+    lsn = ctx.q("insertOne", document={"_id": "b"})["lsn"]
+    wal = ctx.db / "wal.log"
+    magic = wal.read_bytes()[:4]
+    bogus_hdr = magic + struct.pack("<QQqI", lsn + 1, 99, 0, 0xFFFFFFFF) + (b"\x00" * 32)
+    with open(wal, "ab") as f:
+        f.write(bogus_hdr)
+    r = ctx.raw(op("find"))
+    ctx.assert_true(not r.get("ok"), f"oversized WAL payload_len must fail closed: {r}")
+    ctx.assert_eq(r.get("code"), "CORRUPT_STORAGE")
+
+
+@register(2, "boundary", [1, 2], "Repeated checkpoints on empty DB are idempotent")
+def t2_checkpoint_empty_db_idempotent(ctx: TestContext) -> None:
+    gens = [ctx.q("checkpoint", col=None)["checkpointGen"] for _ in range(3)]
+    ctx.assert_eq(gens, [1, 2, 3])
+    st = ctx.q("stats", col=None)
+    ctx.assert_eq((st["totalCollections"], st["totalDocuments"]), (0, 0))
+
+
+@register(2, "boundary", [4], "PITR empty destDir fails VALIDATION_FAILED and CLI missing --dest exits 2")
+def t2_pitr_empty_dest_and_invalid_lsn(ctx: TestContext) -> None:
+    ctx.q_fail("restorePitr", col=None, codes=("VALIDATION_FAILED",), destDir="")
+    p = ctx.run_cli("pitr", "--data", ctx.db, allow_codes=(2,))
+    ctx.assert_eq(p.returncode, 2)
+
+
+@register(2, "boundary", [13], "Upsert supports non-operator object _id and $and [{_id: {$eq: ...}}]")
+def t2_upsert_non_operator_obj_id_and_and_eq(ctx: TestContext) -> None:
+    obj_id = {"k": 1, "m": 2}
+    ctx.q("updateOne", filter={"_id": obj_id}, update={"$set": {"v": 5}}, upsert=True)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": obj_id})["document"]["v"], 5)
+    ctx.q_fail(
+        "updateOne",
+        codes=("DUPLICATE_KEY",),
+        filter={"_id": obj_id, "v": 999},
+        update={"$set": {"v": 6}},
+        upsert=True,
+    )
+    ctx.q("updateOne", filter={"$and": [{"_id": {"$eq": "x1"}}]}, update={"$set": {"v": 9}}, upsert=True)
+    ctx.assert_eq(ctx.q("findOne", filter={"_id": "x1"})["document"]["v"], 9)
+    ctx.q_fail(
+        "updateOne",
+        codes=("DUPLICATE_KEY",),
+        filter={"$and": [{"_id": {"$eq": "x1"}}, {"v": 0}]},
+        update={"$set": {"v": 10}},
+        upsert=True,
+    )
+
+
+@register(2, "boundary", [10, 20], "Schema strict rejects invalid docs, warn increments counter, dropCollection clears schema")
+def t2_schema_strict_moderate_warn_boundaries(ctx: TestContext) -> None:
+    schema = {"required": ["email"], "properties": {"email": {"type": "string"}}}
+    ctx.q("createCollection", validator=schema, validationLevel="strict")
+    ctx.q_fail("insertOne", codes=("VALIDATION_FAILED",), document={"_id": "u1"})
+    ctx.q("insertOne", document={"_id": "u1", "email": "a@b.c"})
+    ctx.q("setSchema", schema=schema, level="warn")
+    with ctx.server(name="schema_warn") as srv:
+        st, _ = srv.api(op("insertOne", document={"_id": "u2"}))
+        ctx.assert_eq(st, 200)
+        met = srv.api({"action": "metrics"})[1]["result"]
+        ctx.assert_true(met["validationWarningsTotal"] >= 1)
+    ctx.q("dropCollection")
+    ctx.assert_eq(ctx.q("getSchema")["level"], "off")
+
+
+# ===========================================================================
+# TIER 3 — CROSS-FEATURE PAIRWISE INTERACTIONS (10 tests)
+# ===========================================================================
+
+@register(3, "pairwise", [1, 2, 14], "Checkpoint + partial TTL + reopen preserves permanent and fresh temp docs")
+def t3_checkpoint_partial_ttl_reopen(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"ts": 1}, expireAfterSeconds=60, partialFilterExpression={"temp": True})
+    old = {"$date": "2020-01-01T00:00:00Z"}
+    future = {"$date": "2099-01-01T00:00:00Z"}
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "p1", "temp": False, "ts": old},
+            {"_id": "t_exp", "temp": True, "ts": old},
+            {"_id": "t_ok", "temp": True, "ts": future},
+        ],
+    )
+    ctx.q("checkpoint", col=None)
+    ctx.q("sweepTtl", col=None)
+    ctx.q("checkpoint", col=None)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(ids, ["p1", "t_ok"])
+
+
+@register(3, "pairwise", [8, 16], "groupCommit multi-batch writes paginate cleanly via watch resumeToken")
+def t3_group_commit_watch_resume_token(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "seed", "n": 0})
+    b1 = [op("insertMany", documents=[{"_id": f"a{i}", "n": i} for i in range(60)])]
+    b2 = [op("insertMany", documents=[{"_id": f"b{i}", "n": i} for i in range(60)])]
+    r = ctx.raw({"action": "groupCommit", "batches": [{"ops": b1}, {"ops": b2}]})
+    ctx.assert_true(r.get("ok"), f"groupCommit failed: {r}")
+    seen: List[str] = []
+    kw: Dict[str, Any] = {"sinceLsn": 0, "limit": 50}
+    for _ in range(10):
+        page = ctx.q("watch", col=None, **kw)
+        evs = page["events"]
+        if not evs:
+            break
+        seen.extend(ev["fullDocument"]["_id"] for ev in evs)
+        kw = {"resumeToken": page["resumeToken"], "limit": 50}
+    expected = ["seed"] + [f"a{i}" for i in range(60)] + [f"b{i}" for i in range(60)]
+    ctx.assert_count_eq(seen, expected)
+
+
+@register(3, "pairwise", [9, 10, 15], "DropCol + createIndex + insert conflicts pending tx and keeps new index active")
+def t3_drop_collection_create_index_tx_conflict(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "old", "k": 1})
+    tx = ctx.q("beginTransaction", col=None)["txId"]
+    ctx.q("findOne", txId=tx, filter={"_id": "old"})
+    ctx.q("updateOne", txId=tx, filter={"_id": "old"}, update={"$set": {"k": 2}})
+    ctx.q("dropCollection")
+    ctx.q("createIndex", key={"k": 1})
+    ctx.q("insertOne", document={"_id": "new", "k": 7})
+    ctx.q_fail("commitTransaction", col=None, codes=("TX_CONFLICT",), txId=tx)
+    ctx.assert_eq([d["_id"] for d in ctx.q("find")["documents"]], ["new"])
+    exp = ctx.q("explain", filter={"k": 7})
+    ctx.assert_in("IXSCAN", exp["plan"])
+
+
+@register(3, "pairwise", [13, 15], "Sparse index + upsert conflict check + aggregate $match/$sort/$limit")
+def t3_sparse_index_aggregate_match_sort_upsert(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"rank": 1}, sparse=True)
+    ctx.q("insertMany", documents=[{"_id": "a"}, {"_id": "b", "rank": 20}, {"_id": "c", "rank": 10}])
+    ctx.q_fail(
+        "updateOne",
+        codes=("DUPLICATE_KEY",),
+        filter={"_id": "b", "rank": 999},
+        update={"$set": {"rank": 1}},
+        upsert=True,
+    )
+    ctx.q("updateOne", filter={"_id": "d"}, update={"$set": {"rank": 5}}, upsert=True)
+    indexed = ctx.q("aggregate", pipeline=[{"$sort": {"rank": 1}}, {"$project": {"_id": 1, "rank": 1}}])["documents"]
+    ctx.assert_eq(len(indexed), 4)
+    ctx.assert_eq([d["_id"] for d in indexed if "rank" in d], ["d", "c", "b"])
+
+
+@register(3, "pairwise", [2, 6, 14], "Replication converges across partial TTL sweep and checkpoints")
+def t3_replication_partial_ttl_checkpoint(ctx: TestContext) -> None:
+    pdb, rdb = ctx.root / "p_ttl", ctx.root / "r_ttl"
+    old = {"$date": "2020-01-01T00:00:00Z"}
+    with ctx.server(db=pdb, name="p_ttl") as prim, ctx.server(db=rdb, replica_of=prim.base_url, name="r_ttl") as repl:
+        prim.api(op("createIndex", key={"ts": 1}, expireAfterSeconds=60, partialFilterExpression={"temp": True}))
+        prim.api(op("insertMany", documents=[{"_id": "keep", "temp": False, "ts": old}, {"_id": "drop", "temp": True, "ts": old}]))
+        prim.api({"action": "checkpoint"})
+        prim.api({"action": "sweepTtl"})
+        prim.api({"action": "checkpoint"})
+        target_lsn = prim.api({"action": "stats"})[1]["result"]["lastLsn"]
+        deadline = time.monotonic() + 7.0
+        while time.monotonic() < deadline:
+            rst = repl.api({"action": "stats"})[1]["result"]
+            if rst["lastLsn"] == target_lsn:
+                break
+            time.sleep(0.15)
+        else:
+            raise AssertionFailure(f"Replica failed to sync to {target_lsn}: {rst}")
+        ids = [d["_id"] for d in repl.api(op("find"))[1]["result"]["documents"]]
+        ctx.assert_eq(ids, ["keep"])
+
+
+@register(3, "pairwise", [4, 5, 20], "Hot backup SHA-256 + PITR targetLsn + torn-tail recovery interaction")
+def t3_backup_pitr_corrupt_tail_recovery(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a"})
+    ctx.q("checkpoint", col=None)
+    bk = ctx.root / "bk"
+    ctx.run_cli("backup", "--data", ctx.db, "--dest", bk, allow_codes=(0,))
+    verify_backup_manifest(bk)
+    lb = ctx.q("insertOne", document={"_id": "b"})["lsn"]
+    ctx.q("insertOne", document={"_id": "c"})
+    # Append torn tail to live WAL; PITR either recovers torn tail cleanly or fails closed.
+    wal = ctx.db / "wal.log"
+    magic = wal.read_bytes()[:4]
+    with open(wal, "ab") as f:
+        f.write(magic + b"\xaa\xbb\xcc\xdd\xee")
+    dest = ctx.root / "pitr_from_torn"
+    r = ctx.raw({"action": "restorePitr", "destDir": str(dest), "targetLsn": lb})
+    if r.get("ok"):
+        ctx.assert_count_eq([d["_id"] for d in ctx.q("find", db=dest)["documents"]], ["a", "b"])
+    else:
+        ctx.assert_in(r.get("code"), ("CORRUPT_STORAGE", "IO_ERROR"))
+    # Backup copy itself is clean and restores exact snapshot state.
+    bk_rest = ctx.root / "pitr_from_bk"
+    ctx.q("restorePitr", col=None, sourceDir=str(bk), destDir=str(bk_rest))
+    ctx.assert_eq([d["_id"] for d in ctx.q("find", db=bk_rest)["documents"]], ["a"])
+
+
+@register(3, "pairwise", [12, 16, 20], "RBAC scopes NDJSON /api/stream, SSE /changes, cursors, and $lookup targets")
+def t3_rbac_cursors_change_stream_sse_ndjson(ctx: TestContext) -> None:
+    with ctx.server(api_key="rootkey", name="rbac_all") as srv:
+        admin = srv.api({"action": "setupAuth", "username": "admin", "password": "strongpassword"}, key="rootkey")[1]["result"]["token"]
+        srv.api(
+            {
+                "action": "createUser",
+                "username": "reader",
+                "password": "readerpassword",
+                "roles": [{"role": "read", "collection": "docs"}],
+            },
+            key=admin,
+        )
+        rtok = srv.api({"action": "login", "username": "reader", "password": "readerpassword"})[1]["result"]["token"]
+        srv.api(op("insertMany", col="docs", documents=[{"_id": "d1"}, {"_id": "d2"}]), key=admin)
+        srv.api(op("insertOne", col="secret", document={"_id": "s1", "ref": "d1"}), key=admin)
+        st, ndj = srv.post_raw("/api/stream", op("find", col="docs", sort={"_id": 1}), {"X-API-Key": rtok})
+        ctx.assert_eq((st, len(ndj.strip().splitlines())), (200, 2))
+        st, _ = srv.post_raw("/api/stream", op("find", col="secret"), {"X-API-Key": rtok})
+        ctx.assert_eq(st, 403)
+        st, sse = srv.get("/changes?since=0&collection=docs", {"X-API-Key": rtok})
+        ctx.assert_eq(st, 200)
+        ctx.assert_in("d1", sse)
+        st, _ = srv.get("/changes?since=0&collection=secret", {"X-API-Key": rtok})
+        ctx.assert_eq(st, 403)
+        st, _ = srv.api(
+            op("aggregate", col="docs", pipeline=[{"$lookup": {"from": "secret", "localField": "_id", "foreignField": "ref", "as": "s"}}]),
+            key=rtok,
+        )
+        ctx.assert_eq(st, 403)
+
+
+@register(3, "pairwise", [9, 11], "MVCC truncation never exposes a half-applied multi-op LSN frame")
+def t3_mvcc_truncation_boundary_safe_read_lsn(ctx: TestContext) -> None:
+    with ctx.server(name="mvcc_trunc") as srv:
+        # Insert 100 multi-doc frames (each frame has 50 docs sharing one LSN = 5,000 undo ops).
+        lsns: List[int] = []
+        for f in range(100):
+            docs = [{"_id": f"f{f:03d}_{j:02d}", "f": f} for j in range(50)]
+            st, r = srv.api(op("insertMany", documents=docs), timeout=30.0)
+            ctx.assert_eq(st, 200)
+            lsns.append(r["result"]["lsn"])
+        # Sample early and mid LSNs: each must either return exact multiple of 50 (all ops of every frame) or TX_CONFLICT.
+        for target_idx in (0, 10, 50, 80, 99):
+            st, r = srv.api(op("find", readLsn=lsns[target_idx]))
+            if st == 200:
+                got_n = len(r["result"]["documents"])
+                ctx.assert_eq(
+                    got_n,
+                    (target_idx + 1) * 50,
+                    f"MVCC truncation split an LSN frame at idx={target_idx}: got {got_n}",
+                )
+            else:
+                ctx.assert_eq((st, r.get("code")), (409, "TX_CONFLICT"))
+
+
+@register(3, "pairwise", [1, 19], "BM25 text + vector indexes remain accurate across updates, deletes, checkpoints, and restart")
+def t3_text_vector_index_checkpoint_restart_search(ctx: TestContext) -> None:
+    ctx.q("createIndex", key={"title": "text"})
+    ctx.q("createVectorIndex", name="v_idx", path="emb", dimensions=3, metric="cosine")
+    ctx.q(
+        "insertMany",
+        documents=[
+            {"_id": "d1", "title": "Blood database", "emb": [1.0, 0.0, 0.0]},
+            {"_id": "d2", "title": "検索エンジン", "emb": [0.0, 1.0, 0.0]},
+            {"_id": "d3", "title": "temporary note", "emb": [0.9, 0.1, 0.0]},
+        ],
+    )
+    ctx.q("checkpoint", col=None)
+    ctx.q("updateOne", filter={"_id": "d1"}, update={"$set": {"title": "updated aurora", "emb": [0.0, 0.0, 1.0]}})
+    ctx.q("deleteOne", filter={"_id": "d3"})
+    ctx.q("checkpoint", col=None)
+    ctx.assert_eq(ctx.q("find", filter={"$text": {"$search": "database"}})["documents"], [])
+    ctx.assert_eq([d["_id"] for d in ctx.q("find", filter={"$text": {"$search": "aurora"}})["documents"]], ["d1"])
+    ctx.assert_eq([d["_id"] for d in ctx.q("find", filter={"$text": {"$search": "検索"}})["documents"]], ["d2"])
+    hits = [d["_id"] for d in ctx.q("vectorSearch", index="v_idx", queryVector=[0.0, 0.0, 1.0], limit=2)["documents"]]
+    ctx.assert_eq(hits[0], "d1")
+    ctx.assert_true("d3" not in hits, f"deleted doc resurrected in vector index: {hits}")
+
+
+@register(3, "pairwise", [4, 6, 7], "Replica catches up across archived wal_archive segments + active wal.log then promotes")
+def t3_checkpoint_replica_lag_and_promote_write(ctx: TestContext) -> None:
+    pdb, rdb = ctx.root / "p_arch", ctx.root / "r_arch"
+    with ctx.server(db=pdb, name="p_arch") as prim:
+        prim.api(op("insertOne", document={"_id": "a"}))
+        prim.api({"action": "checkpoint"})
+        prim.api(op("insertOne", document={"_id": "b"}))
+        prim.api({"action": "checkpoint"})
+        prim.api(op("insertOne", document={"_id": "c"}))  # stays in active wal.log
+        target = prim.api({"action": "stats"})[1]["result"]["lastLsn"]
+        with ctx.server(db=rdb, replica_of=prim.base_url, name="r_arch") as repl:
+            deadline = time.monotonic() + 7.0
+            while time.monotonic() < deadline:
+                rst = repl.api({"action": "stats"})[1]["result"]
+                if rst["lastLsn"] == target and rst["totalDocuments"] == 3 and rst["replicaLagLsn"] == 0:
+                    break
+                time.sleep(0.15)
+            else:
+                raise AssertionFailure(f"Replica failed archive+live catch-up: {rst}")
+            ctx.assert_eq(repl.api(op("insertOne", document={"_id": "denied"}))[0], 403)
+            ctx.assert_eq(repl.api({"action": "replPromote"})[0], 200)
+            ctx.assert_eq(repl.api(op("insertOne", document={"_id": "d"}))[0], 200)
+            ctx.assert_eq(repl.api({"action": "checkpoint"})[0], 200)
+    ids = [d["_id"] for d in ctx.q("find", sort={"_id": 1}, db=rdb)["documents"]]
+    ctx.assert_eq(ids, ["a", "b", "c", "d"])
+
+
+# ===========================================================================
+# TIER 4 — REAL-WORLD APPLICATION SCENARIOS (6 workloads)
+# ===========================================================================
+
+@register(4, "scenario", [1, 2, 8, 13, 18], "Optimistic-locked bank ledger with groupCommit and repeated in-process checkpoints")
+def t4_bank_ledger_group_commit_checkpoints(ctx: TestContext) -> None:
+    cp = {"action": "checkpoint"}
+    init_accts = [{"_id": f"acct{i}", "balance": 1000, "version": 1} for i in range(5)]
+    cmds = [
+        op("insertMany", col="accounts", documents=init_accts),
+        cp,
+        # Group-committed credit/debit batch preserving sum = 5000.
+        {
+            "action": "groupCommit",
+            "batches": [
+                {
+                    "ops": [
+                        op("updateOne", col="accounts", filter={"_id": "acct0"}, update={"$inc": {"balance": -150, "version": 1}}),
+                        op("updateOne", col="accounts", filter={"_id": "acct1"}, update={"$inc": {"balance": 150, "version": 1}}),
+                        op("insertOne", col="ledger", document={"_id": "tx1", "from": "acct0", "to": "acct1", "amt": 150}),
+                    ]
+                },
+                {
+                    "ops": [
+                        op("updateOne", col="accounts", filter={"_id": "acct0"}, update={"$inc": {"balance": -50, "version": 1}}),
+                        op("updateOne", col="accounts", filter={"_id": "acct2"}, update={"$inc": {"balance": 50, "version": 1}}),
+                        op("insertOne", col="ledger", document={"_id": "tx2", "from": "acct0", "to": "acct2", "amt": 50}),
+                    ]
+                },
+            ],
+        },
+        cp,
+        op("findOne", col="accounts", filter={"_id": "acct0"}),
+        # Stale optimistic-lock upsert on acct0 must fail DUPLICATE_KEY without clobbering balance.
+        op("updateOne", col="accounts", filter={"_id": "acct0", "version": 1}, update={"$set": {"balance": 0}}, upsert=True),
+        op("transaction", col="accounts", ops=[
+            op("updateOne", col="accounts", filter={"_id": "acct1"}, update={"$inc": {"balance": -100, "version": 1}}),
+            op("updateOne", col="accounts", filter={"_id": "acct4"}, update={"$inc": {"balance": 100, "version": 1}}),
+            op("insertOne", col="ledger", document={"_id": "tx3", "from": "acct1", "to": "acct4", "amt": 100}),
+        ]),
+        cp,
+        op("find", col="accounts", sort={"_id": 1}),
+    ]
+    replies = ctx.shell(cmds)
+    ctx.assert_true(replies[0]["ok"] and replies[1]["ok"] and replies[2]["ok"] and replies[3]["ok"])
+    ctx.assert_eq(replies[4]["result"]["document"]["balance"], 800)
+    ctx.assert_eq(replies[5].get("code"), "DUPLICATE_KEY")
+    ctx.assert_true(replies[6]["ok"] and replies[7]["ok"] and replies[8]["ok"])
+    live_accts = replies[8]["result"]["documents"]
+    ctx.assert_eq(sum(a["balance"] for a in live_accts), 5000)
+    # Cold restart invariants:
+    reopened = ctx.q("find", col="accounts", sort={"_id": 1})["documents"]
+    ctx.assert_eq(reopened, live_accts)
+    ctx.assert_eq(ctx.q("findOne", col="accounts", filter={"_id": "acct0"})["plan"], "ID_LOOKUP")
+    ctx.assert_eq(ctx.q("count", col="ledger")["count"], 3)
+
+
+@register(4, "scenario", [1, 14, 17, 20], "Session cache with partial TTL, permanent users, unique email, schema, and live ticker")
+def t4_session_cache_partial_ttl_permanent_users(ctx: TestContext) -> None:
+    schema = {"required": ["email", "isSession", "createdAt"], "properties": {"isSession": {"type": "bool"}}}
+    old = {"$date": "2020-01-01T00:00:00Z"}
+    future = {"$date": "2099-01-01T00:00:00Z"}
+    with ctx.server(name="sess_srv") as srv:
+        ctx.assert_eq(srv.api(op("createCollection", col="users", validator=schema, validationLevel="strict"))[0], 200)
+        ctx.assert_eq(srv.api(op("createIndex", col="users", key={"email": 1}, unique=True))[0], 200)
+        ctx.assert_eq(
+            srv.api(
+                op(
+                    "createIndex",
+                    col="users",
+                    key={"createdAt": 1},
+                    expireAfterSeconds=60,
+                    partialFilterExpression={"isSession": True},
+                )
+            )[0],
+            200,
+        )
+        srv.api(
+            op(
+                "insertMany",
+                col="users",
+                documents=[
+                    {"_id": "u1", "email": "ada@example.com", "isSession": False, "createdAt": old},
+                    {"_id": "u2", "email": "ken@example.com", "isSession": False, "createdAt": old},
+                    {"_id": "s_old", "email": "s1@tmp", "isSession": True, "createdAt": old},
+                    {"_id": "s_new", "email": "s2@tmp", "isSession": True, "createdAt": future},
+                ],
+            )
+        )
+        # Schema rejects invalid insert; unique rejects duplicate email.
+        ctx.assert_eq(srv.api(op("insertOne", col="users", document={"_id": "bad"}))[1].get("code"), "VALIDATION_FAILED")
+        ctx.assert_eq(
+            srv.api(op("insertOne", col="users", document={"_id": "dup", "email": "ada@example.com", "isSession": False, "createdAt": future}))[1].get("code"),
+            "DUPLICATE_KEY",
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ids = [d["_id"] for d in srv.api(op("find", col="users", sort={"_id": 1}))[1]["result"]["documents"]]
+            if ids == ["s_new", "u1", "u2"]:
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionFailure(f"Expired session not auto-swept; got {ids}")
+        srv.api({"action": "checkpoint"})
+    # Verify post-restart persistence:
+    ids_after = [d["_id"] for d in ctx.q("find", col="users", sort={"_id": 1})["documents"]]
+    ctx.assert_eq(ids_after, ["s_new", "u1", "u2"])
+
+
+@register(4, "scenario", [1, 15, 19], "E-commerce catalog with sparse/partial/compound/text/vector indexes vs unindexed oracle")
+def t4_ecommerce_catalog_differential_oracle(ctx: TestContext) -> None:
+    docs: List[Dict[str, Any]] = []
+    cats = ["books", "games", "tea", "tools"]
+    for i in range(60):
+        d: Dict[str, Any] = {
+            "_id": f"item{i:03d}",
+            "cat": cats[i % len(cats)],
+            "price": (i * 17) % 200 + 10,
+            "title": "緑茶プレミアム" if i % 5 == 0 else f"Product {i} Widget",
+            "featured": i % 3 == 0,
+            "tags": ["sale", "new"] if i % 4 == 0 else (["eco"] if i % 4 == 1 else []),
+            "emb": [1.0 if i % 2 == 0 else 0.0, 0.0 if i % 2 == 0 else 1.0, float(i % 5) * 0.1],
+            "meta": {"brand": f"b{i % 7}"},
+        }
+        if i % 6 == 0:
+            d["discount"] = None
+        elif i % 3 != 0:
+            d["discount"] = i % 30
+        docs.append(d)
+    ctx.q("insertMany", col="cat_raw", documents=docs)
+    ctx.q("insertMany", col="cat_idx", documents=docs)
+    ctx.q("createIndex", col="cat_idx", key={"discount": 1}, sparse=True)
+    ctx.q("createIndex", col="cat_idx", key={"price": 1}, partialFilterExpression={"featured": True})
+    ctx.q("createIndex", col="cat_idx", key={"cat": 1, "price": -1})
+    ctx.q("createIndex", col="cat_idx", key={"tags": 1})
+    ctx.q("createIndex", col="cat_idx", key={"title": "text"})
+    ctx.q("createVectorIndex", col="cat_idx", name="v_emb", path="emb", dimensions=3, metric="cosine")
+    ctx.q("checkpoint", col=None)
+
+    find_queries = [
+        {"sort": {"discount": 1}},
+        {"filter": {"discount": None}, "sort": {"_id": 1}},
+        {"filter": {"discount": {"$exists": False}}, "sort": {"_id": 1}},
+        {"filter": {"featured": True, "price": {"$gte": 50}}, "sort": {"price": 1, "_id": 1}},
+        {"filter": {"cat": "books"}, "sort": {"price": -1, "_id": 1}, "limit": 5},
+        {"filter": {"tags": "sale"}, "sort": {"_id": 1}},
+        {"filter": {"tags": ["sale", "new"]}, "sort": {"_id": 1}},
+        {"filter": {"cat": "tea"}, "sort": {"price": -1}, "projection": {"_id": 0, "cat": 1}},
+    ]
+    for idx_q, qs in enumerate(find_queries):
+        raw_docs = ctx.q("find", col="cat_raw", **qs)["documents"]
+        idx_docs = ctx.q("find", col="cat_idx", **qs)["documents"]
+        if idx_q in (0, 7):
+            ctx.assert_eq(canonical_doc_list(idx_docs), canonical_doc_list(raw_docs), f"oracle mismatch on {qs}")
+        else:
+            ctx.assert_eq(idx_docs, raw_docs, f"oracle mismatch on {qs}")
+
+    pipe = [
+        {"$match": {"featured": True}},
+        {"$sort": {"price": -1, "_id": 1}},
+        {"$limit": 10},
+        {"$facet": {"top": [{"$limit": 3}], "cnt": [{"$count": "n"}]}},
+    ]
+    ctx.assert_eq(
+        ctx.q("aggregate", col="cat_idx", pipeline=pipe)["documents"],
+        ctx.q("aggregate", col="cat_raw", pipeline=pipe)["documents"],
+    )
+    jp_hits = ctx.q("find", col="cat_idx", filter={"$text": {"$search": "緑茶"}})["documents"]
+    ctx.assert_eq(len(jp_hits), 12)
+    vec_hits = ctx.q("vectorSearch", col="cat_idx", index="v_emb", queryVector=[1.0, 0.0, 0.0], limit=3)["documents"]
+    ctx.assert_eq(len(vec_hits), 3)
+
+
+@register(4, "scenario", [16], "Event-sourced audit stream: 150-doc insertMany + interleaved writes via watch & SSE")
+def t4_event_sourced_audit_stream_watch_sse(ctx: TestContext) -> None:
+    with ctx.server(name="evt_srv") as srv:
+        srv.api(op("insertMany", col="inv", documents=[{"_id": f"sku{i:03d}", "qty": 10} for i in range(150)]))
+        srv.api(op("updateOne", col="inv", filter={"_id": "sku005"}, update={"$inc": {"qty": 5}}))
+        srv.api(op("deleteOne", col="inv", filter={"_id": "sku010"}))
+        # Paginate via RPC watch(resumeToken):
+        rpc_events: List[Tuple[str, str, Optional[int]]] = []
+        kw: Dict[str, Any] = {"sinceLsn": 0, "limit": 40}
+        for _ in range(10):
+            res = srv.api({"action": "watch", **kw})[1]["result"]
+            if not res["events"]:
+                break
+            for ev in res["events"]:
+                qty = ev.get("fullDocument", {}).get("qty") if isinstance(ev.get("fullDocument"), dict) else None
+                rpc_events.append((ev["operationType"], ev["documentKey"], qty))
+            kw = {"resumeToken": res["resumeToken"], "limit": 40}
+        # Paginate via SSE GET /changes(Last-Event-ID):
+        sse_events: List[Tuple[str, str, Optional[int]]] = []
+        hdrs: Dict[str, str] = {}
+        qs = "?since=0&limit=40"
+        for _ in range(10):
+            st, body = srv.get(f"/changes{qs}", headers=hdrs)
+            ctx.assert_eq(st, 200)
+            batch = [e for e in parse_sse_events(body) if e["event"] in ("upsert", "delete", "drop")]
+            if not batch:
+                break
+            for e in batch:
+                ev = json.loads(e["data"])
+                qty = ev.get("fullDocument", {}).get("qty") if isinstance(ev.get("fullDocument"), dict) else None
+                sse_events.append((ev["operationType"], ev["documentKey"], qty))
+            hdrs = {"Last-Event-ID": batch[-1]["id"]}
+            qs = "?limit=40"
+        ctx.assert_eq(len(rpc_events), 152)
+        ctx.assert_eq(sse_events, rpc_events, "SSE stream diverged from RPC watch stream")
+        # Materialized state check:
+        final_cnt = srv.api(op("count", col="inv"))[1]["result"]["count"]
+        ctx.assert_eq(final_cnt, 149)
+        ctx.assert_eq(srv.api(op("findOne", col="inv", filter={"_id": "sku005"}))[1]["result"]["document"]["qty"], 15)
+
+
+@register(4, "scenario", [2, 4, 6], "Primary->Replica failover, promote, hot backup, and PITR disaster recovery drill")
+def t4_primary_replica_failover_promote_and_pitr(ctx: TestContext) -> None:
+    pdb, rdb = ctx.root / "dr_prim", ctx.root / "dr_repl"
+    bk = ctx.root / "dr_backup"
+    restored = ctx.root / "dr_restored"
+    with ctx.server(db=pdb, name="dr_prim") as prim, ctx.server(db=rdb, replica_of=prim.base_url, name="dr_repl") as repl:
+        prim.api(op("insertMany", col="orders", documents=[{"_id": "o1", "amt": 100}, {"_id": "o2", "amt": 200}]))
+        prim.api({"action": "checkpoint"})
+        safe_lsn = prim.api(op("insertOne", col="orders", document={"_id": "o3", "amt": 300}))[1]["result"]["lsn"]
+        prim.api({"action": "checkpoint"})
+        ctx.assert_eq(prim.api({"action": "backup", "destDir": str(bk)})[0], 200)
+        verify_backup_manifest(bk)
+        # Wait for replica to sync pre-drop snapshot.
+        deadline = time.monotonic() + 7.0
+        while time.monotonic() < deadline:
+            if repl.api({"action": "stats"})[1]["result"]["lastLsn"] == safe_lsn:
+                break
+            time.sleep(0.15)
+        else:
+            raise AssertionFailure("Replica failed pre-drop sync")
+        pre_drop_orders = repl.api(op("find", col="orders", sort={"_id": 1}))[1]["result"]["documents"]
+        ctx.assert_eq([d["_id"] for d in pre_drop_orders], ["o1", "o2", "o3"])
+        # Accidental drop on primary:
+        prim.api(op("dropCollection", col="orders"))
+        # Wait for drop propagation, verify read-only guard, promote replica, continue accepting writes.
+        deadline = time.monotonic() + 7.0
+        while time.monotonic() < deadline:
+            if repl.api(op("count", col="orders"))[1]["result"]["count"] == 0:
+                break
+            time.sleep(0.15)
+        ctx.assert_eq(repl.api(op("insertOne", col="orders", document={"_id": "x"}))[0], 403)
+        ctx.assert_eq(repl.api({"action": "replPromote"})[0], 200)
+        ctx.assert_eq(repl.api(op("insertOne", col="orders", document={"_id": "o4", "amt": 400}))[0], 200)
+        ctx.assert_eq(repl.api({"action": "checkpoint"})[0], 200)
+    # Restore pre-drop orders via PITR from primary's full WAL history to safe_lsn.
+    ctx.run_cli("pitr", "--data", pdb, "--dest", restored, "--lsn", str(safe_lsn), allow_codes=(0,))
+    got_orders = ctx.q("find", col="orders", sort={"_id": 1}, db=restored)["documents"]
+    ctx.assert_eq(got_orders, pre_drop_orders)
+
+
+@register(4, "scenario", [9, 12, 20], "CGI multi-process workflow: Studio, RBAC, concurrent tx, cursor, checkpoint, export")
+def t4_cgi_multiprocess_concurrent_workflow(ctx: TestContext) -> None:
+    st, _, html = ctx.cgi_call(method="GET", accept="text/html")
+    ctx.assert_eq(st, 200)
+    ctx.assert_in("BlooDB Studio", html.decode("utf-8"))
+    st, _, raw = ctx.cgi_call(payload={"action": "setupAuth", "username": "admin", "password": "strongpassword"})
+    ctx.assert_eq(st, 200)
+    tok = json.loads(raw)["result"]["token"]
+    st, _, _ = ctx.cgi_call(
+        payload=op("insertMany", col="wallets", documents=[{"_id": f"w{i}", "bal": 500} for i in range(4)]),
+        api_key=tok,
+    )
+    ctx.assert_eq(st, 200)
+    # Verify true Snapshot Isolation on uncheckpointed CGI WAL replay (bal==500, not 501),
+    # then fail-fast 409 TX_CONFLICT after checkpoint truncates WAL undo history.
+    st, _, b = ctx.cgi_call(payload={"action": "beginTransaction", "ttlMs": 10000}, api_key=tok)
+    ctx.assert_eq(st, 200)
+    stale_tx = json.loads(b)["result"]["txId"]
+    ctx.cgi_call(payload=op("updateOne", col="wallets", filter={"_id": "w0"}, update={"$inc": {"bal": 1}}), api_key=tok)
+    st, _, sr = ctx.cgi_call(payload=op("findOne", col="wallets", txId=stale_tx, filter={"_id": "w0"}), api_key=tok)
+    ctx.assert_eq(st, 200)
+    ctx.assert_eq(json.loads(sr)["result"]["document"]["bal"], 500)
+    st_cp, _, _ = ctx.cgi_call(payload={"action": "checkpoint"}, api_key=tok)
+    ctx.assert_eq(st_cp, 200)
+    st2, _, sr2 = ctx.cgi_call(payload=op("findOne", col="wallets", txId=stale_tx, filter={"_id": "w0"}), api_key=tok)
+    ctx.assert_eq((st2, json.loads(sr2).get("code")), (409, "TX_CONFLICT"))
+    ctx.cgi_call(payload={"action": "abortTransaction", "txId": stale_tx}, api_key=tok)
+    # Undo +1 test tweak so sum is 2000 again.
+    ctx.cgi_call(payload=op("updateOne", col="wallets", filter={"_id": "w0"}, update={"$inc": {"bal": -1}}), api_key=tok)
+
+    def worker(wid: int) -> None:
+        rng = random.Random(4000 + wid)
+        for step in range(4):
+            src = f"w{rng.randrange(4)}"
+            dst = f"w{(int(src[1]) + rng.randint(1, 3)) % 4}"
+            amt = rng.randint(1, 20)
+            s, _, out = ctx.cgi_call(
+                payload={
+                    "action": "transaction",
+                    "ops": [
+                        op("updateOne", col="wallets", filter={"_id": src}, update={"$inc": {"bal": -amt}}),
+                        op("updateOne", col="wallets", filter={"_id": dst}, update={"$inc": {"bal": amt}}),
+                        op("insertOne", col="audit", document={"wid": wid, "step": step, "amt": amt}),
+                    ],
+                },
+                api_key=tok,
+            )
+            ctx.assert_eq(s, 200, f"CGI atomic tx failed: {out!r}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        list(ex.map(worker, range(6)))
+
+    st, _, out = ctx.cgi_call(payload=op("find", col="wallets", sort={"_id": 1}, batchSize=2), api_key=tok)
+    ctx.assert_eq(st, 200)
+    p1 = json.loads(out)["result"]
+    ctx.assert_eq(p1["hasMore"], True)
+    st, _, out2 = ctx.cgi_call(payload={"action": "getMore", "cursorId": p1["cursorId"], "batchSize": 5}, api_key=tok)
+    ctx.assert_eq(st, 200)
+    wallets = p1["documents"] + json.loads(out2)["result"]["documents"]
+    ctx.assert_eq(sum(w["bal"] for w in wallets), 2000)
+    st, _, _ = ctx.cgi_call(payload={"action": "checkpoint"}, api_key=tok)
+    ctx.assert_eq(st, 200)
+    st, _, cnt = ctx.cgi_call(payload=op("count", col="audit"), api_key=tok)
+    ctx.assert_eq((st, json.loads(cnt)["result"]["count"]), (200, 24))
+
+
+# ---------------------------------------------------------------------------
+# Runner CLI
+# ---------------------------------------------------------------------------
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="e2e_review_suite.py",
+        description="Opaque-box 4-tier E2E regression & scenario suite for BlooDB.",
+    )
+    p.add_argument("binary", nargs="?", default=str(DEFAULT_BINARY), help="Path to bloodb binary (default: dist/bloodb)")
+    p.add_argument("--tier", choices=("1", "2", "3", "4", "all"), default="all", help="Select test tier (default: all)")
+    p.add_argument("--list", action="store_true", help="List matching tests and exit without running")
+    p.add_argument("--filter", default="", help="Run only tests whose name, area, or description contains SUBSTR")
+    p.add_argument("--fail-fast", action="store_true", help="Stop on first failure")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-CLI subprocess timeout in seconds")
+    p.add_argument("--verbose", action="store_true", help="Print full tracebacks on failure")
+    return p
+
+
+def select_tests(tier: str, substr: str) -> List[TestSpec]:
+    needle = substr.lower()
+    out: List[TestSpec] = []
+    for t in TESTS:
+        if tier != "all" and str(t.tier) != tier:
+            continue
+        if needle and needle not in t.name.lower() and needle not in t.area.lower() and needle not in t.desc.lower():
+            continue
+        out.append(t)
+    return out
+
+
+def main(argv: List[str]) -> int:
+    args = build_arg_parser().parse_args(argv)
+    selected = select_tests(args.tier, args.filter)
+    if args.list:
+        by_tier: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0}
+        for t in selected:
+            by_tier[t.tier] += 1
+            feats = ",".join(f"#{f}" for f in t.features)
+            print(f"[T{t.tier}] [{t.area}] [{feats}] {t.name} — {t.desc}")
+        print(
+            f"\nTotal listed: {len(selected)} "
+            f"(T1={by_tier[1]}, T2={by_tier[2]}, T3={by_tier[3]}, T4={by_tier[4]})"
+        )
+        return 0
+
+    binary = Path(args.binary).resolve()
+    if not binary.is_file():
+        print(f"error: BlooDB binary not found: {binary}", file=sys.stderr)
+        return 1
+    if not os.access(binary, os.X_OK):
+        print(f"error: BlooDB binary is not executable: {binary}", file=sys.stderr)
+        return 1
+
+    tier_stats: Dict[int, Dict[str, int]] = {
+        ti: {"passed": 0, "failed": 0, "skipped": 0} for ti in (1, 2, 3, 4)
+    }
+    failures: List[Tuple[TestSpec, str]] = []
+    t_start = time.monotonic()
+
+    for idx, spec in enumerate(selected, 1):
+        label = f"[{idx}/{len(selected)}] [T{spec.tier}:{spec.area}] {spec.name}"
+        t0 = time.monotonic()
+        try:
+            with tempfile.TemporaryDirectory(prefix="bloodb-e2e-") as td:
+                ctx = TestContext(binary=binary, root=Path(td), timeout=args.timeout)
+                spec.fn(ctx)
+            dt = time.monotonic() - t0
+            tier_stats[spec.tier]["passed"] += 1
+            print(f"PASS {label} ({dt:.2f}s)")
+        except SkipTest as exc:
+            dt = time.monotonic() - t0
+            tier_stats[spec.tier]["skipped"] += 1
+            print(f"SKIP {label} ({dt:.2f}s) — {exc}")
+        except Exception as exc:
+            dt = time.monotonic() - t0
+            tier_stats[spec.tier]["failed"] += 1
+            detail = traceback.format_exc() if args.verbose else f"{type(exc).__name__}: {exc}"
+            failures.append((spec, detail))
+            print(f"FAIL {label} ({dt:.2f}s) — {exc}")
+            if args.fail_fast:
+                break
+
+    total_s = time.monotonic() - t_start
+    print("\n=== Summary by Tier ===")
+    tot_p = tot_f = tot_s = 0
+    for ti in (1, 2, 3, 4):
+        st = tier_stats[ti]
+        tot = st["passed"] + st["failed"] + st["skipped"]
+        if tot == 0 and args.tier != "all" and str(ti) != args.tier:
+            continue
+        print(
+            f"Tier {ti}: total={tot} passed={st['passed']} failed={st['failed']} skipped={st['skipped']}"
+        )
+        tot_p += st["passed"]
+        tot_f += st["failed"]
+        tot_s += st["skipped"]
+    print(f"ALL   : total={tot_p + tot_f + tot_s} passed={tot_p} failed={tot_f} skipped={tot_s} ({total_s:.2f}s)")
+
+    if failures:
+        print("\n=== Failure Details ===")
+        for spec, detail in failures:
+            print(f"--- [T{spec.tier}] {spec.name} ---\n{detail}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

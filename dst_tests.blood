@@ -1,0 +1,890 @@
+namespace bloodb
+
+/// Simple deterministic xorshift64 PRNG for reproducible simulation testing.
+priv fn dst_next_u64(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+priv fn run_dst_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let p_dir = "/dst_primary_${seed}"
+    let r_dir = "/dst_replica_${seed}"
+    let pitr_dir = "/dst_pitr_${seed}"
+    let eng = Engine.new(p_dir, .None)
+    let oracle: std.Map<str, i64> = std.Map.new<str, i64>()
+    let mid_oracle: std.Map<str, i64> = std.Map.new<str, i64>()
+    let mid_lsn: u64 = 0u64
+
+    let rng = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 0x9E37_79B9_7F4A_7C15u64), 12345u64)
+    let lock_fd = acquire_lock(eng, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+
+    // Create secondary index on val
+    let idx_def = index_def_from_doc(parse_doc(r#"{"key":{"val":1}}"#)?)?
+    let _ = commit_ops_locked_ts(mut eng, [TxOp.CreateIndex { col: "kv", def: idx_def }], 1000i64)?
+
+    let step: u64 = 0u64
+    while step < 40u64 {
+        let r = dst_next_u64(mut rng)
+        let key_idx = r % 8u64
+        let id_str = "k${key_idx}"
+        let id_key = "\"${id_str}\""
+        let action = (r >> 8u64) % 4u64
+        let ts_ms = 2000i64 + step.to_i64() * 100i64
+
+        if action <= 1u64 {
+            // Upsert deterministic integer value
+            let val = ((r >> 16u64) % 1000u64).to_i64()
+            let doc = doc_empty_obj()
+            set_field(mut doc, "_id", DocValue.Str(id_str.clone()))
+            set_field(mut doc, "val", DocValue.Int(val))
+            let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "kv", id_key, lsn: 0u64, doc }], ts_ms)?
+            oracle.insert(id_str, val)
+        } else if action == 2u64 {
+            // Delete
+            let _ = commit_ops_locked_ts(mut eng, [TxOp.DelDoc { col: "kv", id_key, lsn: 0u64 }], ts_ms)?
+            let _ = oracle.remove(id_str)
+        } else {
+            // Checkpoint + simulated torn WAL tail injection + recovery
+            let _ = checkpoint_locked(mut eng)?
+            let wp = eng.wal_path()
+            let fd = try { std.sys.Fs.open(wp, std.sys.OpenHow.Append)? } catch { e => fail io_err("open dst wal", e) }
+            defer std.sys.Fs.close_quiet(move fd)
+            let garbage: Vec<u8> = [66u8, 87u8, 50u8, 76u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 1u8, 2u8, 3u8]
+            let _ = try std.sys.Fs.write_all(fd, garbage.view_of())
+            let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+
+            // Reopen fresh Engine against MemFs and verify recovery truncates torn tail cleanly
+            let reopened = Engine.new(p_dir, .None)
+            sync_state_locked(mut reopened, true)?
+            assert reopened.state.recovered_torn_bytes == 11u64
+            eng = reopened
+        }
+
+        if step == 19u64 {
+            mid_lsn = eng.state.last_lsn
+            let okeys = oracle.keys_view()
+            let oi: u64 = 0u64
+            while oi < okeys.len() {
+                if oracle.lookup(okeys[oi]) is .Some(v) {
+                    mid_oracle.insert(okeys[oi].clone(), v)
+                }
+                oi = oi + 1u64
+            }
+        }
+        step = step + 1u64
+    }
+
+    // 1. Verify final primary state matches oracle exactly
+    let p_col = eng.state.cols.lookup("kv") ?? Collection.new("kv")
+    let p_all = col_all_docs_map(mut p_col, p_dir)?
+    assert p_all.len() == oracle.len()
+    let ok_keys = oracle.keys_view()
+    let i: u64 = 0u64
+    while i < ok_keys.len() {
+        let k = ok_keys[i]
+        let want_v = oracle.lookup(k) ?? -1i64
+        let got_doc = p_all.lookup("\"${k}\"") ?? doc_empty_obj()
+        assert (got_doc.get("val") ?? DocValue.Null) == DocValue.Int(want_v)
+        i = i + 1u64
+    }
+
+    // 2. Verify PITR recovery to midpoint LSN matches mid_oracle exactly
+    let _ = restore_pitr(p_dir, pitr_dir, .Some(mid_lsn), .None)?
+    let pitr_eng = Engine.new(pitr_dir, .None)
+    sync_state_locked(mut pitr_eng, false)?
+    let m_col = pitr_eng.state.cols.lookup("kv") ?? Collection.new("kv")
+    let m_all = col_all_docs_map(mut m_col, pitr_dir)?
+    assert m_all.len() == mid_oracle.len()
+    let mk_keys = mid_oracle.keys_view()
+    let mi: u64 = 0u64
+    while mi < mk_keys.len() {
+        let k = mk_keys[mi]
+        let want_v = mid_oracle.lookup(k) ?? -1i64
+        let got_doc = m_all.lookup("\"${k}\"") ?? doc_empty_obj()
+        assert (got_doc.get("val") ?? DocValue.Null) == DocValue.Int(want_v)
+        mi = mi + 1u64
+    }
+
+    // 3. Verify WAL pull replication converges replica bit-for-bit with primary
+    let pull = repl_pull_doc(p_dir, 0u64, 1000u64)?
+    let rep_eng = Engine.new(r_dir, .None)
+    rep_eng.state.is_replica = true
+    let _ = repl_apply_pull_doc(mut rep_eng, pull)?
+    assert rep_eng.state.last_lsn == eng.state.last_lsn
+    assert rep_eng.state.replica_lag_lsn == 0u64
+    let r_col = rep_eng.state.cols.lookup("kv") ?? Collection.new("kv")
+    let r_all = col_all_docs_map(mut r_col, r_dir)?
+    assert r_all.len() == oracle.len()
+    let ri: u64 = 0u64
+    while ri < ok_keys.len() {
+        let k = ok_keys[ri]
+        let want_v = oracle.lookup(k) ?? -1i64
+        let got_doc = r_all.lookup("\"${k}\"") ?? doc_empty_obj()
+        assert (got_doc.get("val") ?? DocValue.Null) == DocValue.Int(want_v)
+        ri = ri + 1u64
+    }
+}
+
+test "deterministic simulation testing across seeds 1..5 over MemFs" {
+    let seed: u64 = 1u64
+    while seed <= 5u64 {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+            run_dst_seed(seed)?
+        }
+        seed = seed + 1u64
+    }
+}
+
+priv fn dst_exec_ok(mut eng: Engine, json: str, key: Option<str>) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+    if reply.status != 200u16 {
+        fail DbError.InvalidQuery { msg: "DST expected 200, got ${reply.status}: ${reply.body_json}" }
+    }
+    parse_doc(reply.body_json)?
+}
+
+priv fn dst_commit_locked(mut eng: Engine, ops: Vec<TxOp>, ts_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let lock_fd = acquire_lock(eng, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    commit_ops_locked_ts(mut eng, ops, ts_ms)?
+}
+
+priv fn dst_checkpoint_locked(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    let lock_fd = acquire_lock(eng, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    checkpoint_locked(mut eng)?
+}
+
+priv fn dst_sweep_ttl_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let lock_fd = acquire_lock(eng, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    sweep_ttl_indexes_locked(mut eng, now_ms)?
+}
+
+priv fn dst_exec_status(mut eng: Engine, json: str) -> (u16, DocValue) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), .None)
+    (reply.status, parse_doc(reply.body_json)?)
+}
+
+priv fn dst_assert_rev_graph_eq(idx: VectorIndex) {
+    let fwd_edges: u64 = 0u64
+    let gks = idx.graph.keys_view()
+    let gi: u64 = 0u64
+    while gi < gks.len() {
+        let src = gks[gi]
+        assert idx.vectors.contains(src)
+        if idx.graph.get_view(src) is .Some(adj) {
+            let seen: std.Set<str> = std.Set.new<str>()
+            let ai: u64 = 0u64
+            while ai < adj.len() {
+                let nb = adj[ai]
+                assert nb != src
+                assert idx.vectors.contains(nb)
+                assert seen.insert(nb.clone())
+                let r_opt = idx.rev_graph.get_view(nb)
+                assert r_opt is .Some(_)
+                if r_opt is .Some(srcs) {
+                    assert srcs.contains(src)
+                }
+                fwd_edges = fwd_edges + 1u64
+                ai = ai + 1u64
+            }
+        }
+        gi = gi + 1u64
+    }
+    let rev_edges: u64 = 0u64
+    let rks = idx.rev_graph.keys_view()
+    let ri: u64 = 0u64
+    while ri < rks.len() {
+        let tgt = rks[ri]
+        assert idx.vectors.contains(tgt)
+        if idx.rev_graph.get_view(tgt) is .Some(srcs) {
+            assert !srcs.is_empty()
+            let seen_s: std.Set<str> = std.Set.new<str>()
+            let si: u64 = 0u64
+            while si < srcs.len() {
+                let src = srcs[si]
+                assert src != tgt
+                assert idx.vectors.contains(src)
+                assert seen_s.insert(src.clone())
+                let g_opt = idx.graph.get_view(src)
+                assert g_opt is .Some(_)
+                if g_opt is .Some(adj) {
+                    assert adj.contains(tgt)
+                }
+                rev_edges = rev_edges + 1u64
+                si = si + 1u64
+            }
+        }
+        ri = ri + 1u64
+    }
+    assert fwd_edges == rev_edges
+}
+
+priv fn dst_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { DbError } {
+    let data = try { std.sys.Fs.read(src)? } catch { e => fail io_err("dst read ${src}", e) }
+    try { std.sys.Fs.write(dst, data)? } catch { e => fail io_err("dst write ${dst}", e) }
+}
+
+priv fn dst_copy_dir_files(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { DbError } {
+    if !path_exists(src_dir) { return }
+    try { std.sys.Fs.make_dir_all(dst_dir)? } catch { e => fail io_err("dst mkdir ${dst_dir}", e) }
+    let entries = try { std.sys.Fs.list(src_dir)? } catch { e => fail io_err("dst list ${src_dir}", e) }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        dst_copy_file(std.path.join(src_dir, nm), std.path.join(dst_dir, nm))?
+        i = i + 1u64
+    }
+}
+
+priv fn dst_assert_doc_map_eq(got_map: std.Map<str, DocValue>, oracle: std.Map<str, i64>, field: str) {
+    assert got_map.len() == oracle.len()
+    let ks = oracle.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i]
+        let want = oracle.lookup(k) ?? -999999i64
+        let doc = got_map.lookup("\"${k}\"") ?? doc_empty_obj()
+        assert (doc.get(field) ?? DocValue.Null) == DocValue.Int(want)
+        i = i + 1u64
+    }
+}
+
+priv fn dst_vec_for_seed(mut rng: u64) -> DocValue {
+    let x = ((dst_next_u64(mut rng) % 200u64).to_f64() - 100.0) / 100.0
+    let y = ((dst_next_u64(mut rng) % 200u64).to_f64() - 100.0) / 100.0
+    let z = ((dst_next_u64(mut rng) % 200u64).to_f64() + 10.0) / 100.0
+    DocValue.Arr([DocValue.Float(x), DocValue.Float(y), DocValue.Float(z)])
+}
+
+priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let p_dir = "/dstx_p_${seed}"
+    let r_dir = "/dstx_r_${seed}"
+    let pitr_dir = "/dstx_pitr_${seed}"
+    let eng = Engine.new(p_dir, .None)
+
+    let oracle_val: std.Map<str, i64> = std.Map.new<str, i64>()
+    let oracle_active: std.Map<str, bool> = std.Map.new<str, bool>()
+    let oracle_opt_present: std.Map<str, bool> = std.Map.new<str, bool>()
+    let oracle_temp_exp: std.Map<str, bool> = std.Map.new<str, bool>()
+    let mid_oracle: std.Map<str, i64> = std.Map.new<str, i64>()
+    let mid_lsn: u64 = 0u64
+    let mid_acct_sum: i64 = 2000i64
+    let expected_acct_sum: i64 = 2000i64
+    let expected_cnt: i64 = 0i64
+    let expected_ledger: u64 = 0u64
+    let cp_count: u64 = 0u64
+
+    // Create compound, sparse, partial, partial-TTL, BM25 text, and cosine vector indexes on items
+    let _ = dst_exec_ok(mut eng, r#"{"action":"createIndex","collection":"items","name":"cat_val","key":{"cat":1,"val":-1}}"#, .None)?
+    let _ = dst_exec_ok(mut eng, r#"{"action":"createIndex","collection":"items","name":"opt_sp","key":{"opt":1},"sparse":true}"#, .None)?
+    let _ = dst_exec_ok(mut eng, r#"{"action":"createIndex","collection":"items","name":"act_part","key":{"val":1},"partialFilterExpression":{"active":true}}"#, .None)?
+    let _ = dst_exec_ok(mut eng, r#"{"action":"createIndex","collection":"items","name":"ttl_temp","key":{"expAt":1},"expireAfterSeconds":10,"partialFilterExpression":{"temp":true}}"#, .None)?
+    let _ = dst_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"items","name":"txt_idx","key":{"title":"text","body":"text"}}"#, .None)?
+    let _ = dst_exec_ok(mut eng, r#"{"action":"createVectorIndex","collection":"items","name":"vec_idx","path":"emb","dimensions":3,"metric":"cosine"}"#, .None)?
+
+    // Seed accounts for groupCommit $inc and atomic transaction balance conservation
+    let _ = dst_exec_ok(mut eng, r#"{"action":"insertMany","collection":"acct","documents":[{"_id":"a0","bal":1000},{"_id":"a1","bal":1000},{"_id":"cnt","n":0}]}"#, .None)?
+    // Seed permanent expired doc (temp: false) and temp expired doc (temp: true)
+    let perm_doc = doc_empty_obj()
+    set_field(mut perm_doc, "_id", DocValue.Str("perm_exp"))
+    set_field(mut perm_doc, "temp", DocValue.Bool(false))
+    set_field(mut perm_doc, "expAt", DocValue.DateTime(100i64))
+    set_field(mut perm_doc, "val", DocValue.Int(777i64))
+    let temp_doc = doc_empty_obj()
+    set_field(mut temp_doc, "_id", DocValue.Str("temp_exp"))
+    set_field(mut temp_doc, "temp", DocValue.Bool(true))
+    set_field(mut temp_doc, "expAt", DocValue.DateTime(100i64))
+    set_field(mut temp_doc, "val", DocValue.Int(888i64))
+    let _ = dst_commit_locked(mut eng, [
+        TxOp.PutDoc { col: "items", id_key: "\"perm_exp\"", lsn: 0u64, doc: perm_doc },
+        TxOp.PutDoc { col: "items", id_key: "\"temp_exp\"", lsn: 0u64, doc: temp_doc },
+    ], 1000i64)?
+    oracle_val.insert("perm_exp", 777i64)
+    oracle_active.insert("perm_exp", false)
+    oracle_opt_present.insert("perm_exp", false)
+    oracle_temp_exp.insert("perm_exp", false)
+    oracle_val.insert("temp_exp", 888i64)
+    oracle_active.insert("temp_exp", false)
+    oracle_opt_present.insert("temp_exp", false)
+    oracle_temp_exp.insert("temp_exp", true)
+
+    let rng = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 0xD1B5_4A32_D192_ED03u64), 77777u64)
+    let step: u64 = 0u64
+    while step < 50u64 {
+        let r = dst_next_u64(mut rng)
+        let key_idx = r % 10u64
+        let id_str = "d${key_idx}"
+        let id_key = "\"${id_str}\""
+        let action = (r >> 8u64) % 10u64
+        let ts_ms = 20_000i64 + step.to_i64() * 500i64
+
+        if action <= 2u64 {
+            // Insert/update via PutDoc with mixed sparse/partial/text/vector attributes
+            let val = ((r >> 16u64) % 500u64).to_i64()
+            let active = ((r >> 26u64) % 2u64) == 0u64
+            let has_opt = ((r >> 27u64) % 2u64) == 0u64
+            let cat = if (r >> 28u64) % 2u64 == 0u64 { "alpha" } else { "beta" }
+            let doc = doc_empty_obj()
+            set_field(mut doc, "_id", DocValue.Str(id_str.clone()))
+            set_field(mut doc, "cat", DocValue.Str(cat))
+            set_field(mut doc, "val", DocValue.Int(val))
+            set_field(mut doc, "active", DocValue.Bool(active))
+            if has_opt {
+                set_field(mut doc, "opt", DocValue.Int(val % 37i64))
+            }
+            set_field(mut doc, "title", DocValue.Str(if active { "blood db fast" } else { "rust storage" }))
+            set_field(mut doc, "body", DocValue.Str(if has_opt { "データベース検索" } else { "snapshot wal" }))
+            set_field(mut doc, "emb", dst_vec_for_seed(mut rng))
+            let _ = dst_commit_locked(mut eng, [TxOp.PutDoc { col: "items", id_key, lsn: 0u64, doc }], ts_ms)?
+            oracle_val.insert(id_str.clone(), val)
+            oracle_active.insert(id_str.clone(), active)
+            oracle_opt_present.insert(id_str.clone(), has_opt)
+            oracle_temp_exp.insert(id_str, false)
+        } else if action == 3u64 {
+            // Delete
+            let _ = dst_commit_locked(mut eng, [TxOp.DelDoc { col: "items", id_key, lsn: 0u64 }], ts_ms)?
+            let _ = oracle_val.remove(id_str)
+            let _ = oracle_active.remove(id_str)
+            let _ = oracle_opt_present.remove(id_str)
+            let _ = oracle_temp_exp.remove(id_str)
+        } else if action == 4u64 {
+            // Optimistic-lock upsert: must fail DUPLICATE_KEY if doc exists, insert if absent
+            let exists = oracle_val.contains(id_str)
+            let new_val = ((r >> 16u64) % 500u64).to_i64()
+            let req = "{\"action\":\"updateOne\",\"collection\":\"items\",\"filter\":{\"_id\":\"${id_str}\",\"val\":-9999},\"update\":{\"$$set\":{\"val\":${new_val},\"cat\":\"up\",\"active\":false}},\"upsert\":true}"
+            let (st, resp) = dst_exec_status(mut eng, req)?
+            if exists {
+                assert st == 409u16
+                assert (resp.get("code") ?? DocValue.Str("")) == DocValue.Str("DUPLICATE_KEY")
+            } else {
+                assert st == 200u16
+                oracle_val.insert(id_str.clone(), new_val)
+                oracle_active.insert(id_str.clone(), false)
+                oracle_opt_present.insert(id_str.clone(), false)
+                oracle_temp_exp.insert(id_str, false)
+            }
+        } else if action == 5u64 {
+            // groupCommit: 2 concurrent $inc batches on acct/cnt must both apply (serializable)
+            let inc_a = (((r >> 16u64) % 5u64) + 1u64).to_i64()
+            let inc_b = (((r >> 20u64) % 5u64) + 1u64).to_i64()
+            let g_req = "{\"action\":\"groupCommit\",\"batches\":[{\"ops\":[{\"action\":\"updateOne\",\"collection\":\"acct\",\"filter\":{\"_id\":\"cnt\"},\"update\":{\"$$inc\":{\"n\":${inc_a}}}}]},{\"ops\":[{\"action\":\"updateOne\",\"collection\":\"acct\",\"filter\":{\"_id\":\"cnt\"},\"update\":{\"$$inc\":{\"n\":${inc_b}}}}]}]}"
+            let _ = dst_exec_ok(mut eng, g_req, .None)?
+            expected_cnt = expected_cnt + inc_a + inc_b
+        } else if action == 6u64 {
+            // Multi-op atomic transaction transferring between a0/a1 + appending ledger
+            let amt = (((r >> 16u64) % 10u64) + 1u64).to_i64()
+            let from_a0 = ((r >> 24u64) % 2u64) == 0u64
+            let src = if from_a0 { "a0" } else { "a1" }
+            let dst = if from_a0 { "a1" } else { "a0" }
+            let t_req = "{\"action\":\"transaction\",\"ops\":[{\"action\":\"updateOne\",\"collection\":\"acct\",\"filter\":{\"_id\":\"${src}\"},\"update\":{\"$$inc\":{\"bal\":-${amt}}}},{\"action\":\"updateOne\",\"collection\":\"acct\",\"filter\":{\"_id\":\"${dst}\"},\"update\":{\"$$inc\":{\"bal\":${amt}}}},{\"action\":\"insertOne\",\"collection\":\"ledger\",\"document\":{\"_id\":\"l_${step}\",\"amt\":${amt}}}]}"
+            let _ = dst_exec_ok(mut eng, t_req, .None)?
+            expected_ledger = expected_ledger + 1u64
+        } else if action == 7u64 {
+            // Partial TTL sweep: temp_exp must vanish, perm_exp must survive
+            let _ = dst_sweep_ttl_locked(mut eng, 50_000i64)?
+            let _ = oracle_val.remove("temp_exp")
+            let _ = oracle_active.remove("temp_exp")
+            let _ = oracle_opt_present.remove("temp_exp")
+            let _ = oracle_temp_exp.remove("temp_exp")
+        } else {
+            // Repeated in-process checkpoint + warm read + rev_graph invariant + zero rebuilds
+            let _ = dst_checkpoint_locked(mut eng)?
+            cp_count = cp_count + 1u64
+            assert eng.state.checkpoint_gen == cp_count
+            assert eng.state.metrics.index_rebuilds_total == 0u64
+            // Warm page cache via ID lookup & verify rev_graph == transpose(graph)
+            if eng.state.cols.get_view("items") is .Some(ic) {
+                assert ic.vector_indexes.len() == 1u64
+                if ic.vector_indexes[0].loaded {
+                    dst_assert_rev_graph_eq(ic.vector_indexes[0])
+                }
+            }
+            // Also inject a short torn tail on alternate checkpoints and reopen fresh Engine
+            if cp_count % 2u64 == 0u64 {
+                let wp = eng.wal_path()
+                let tfd = try { std.sys.Fs.open(wp, std.sys.OpenHow.Append)? } catch { e => fail io_err("open dstx wal", e) }
+                defer std.sys.Fs.close_quiet(move tfd)
+                let torn: Vec<u8> = [66u8, 87u8, 52u8, 76u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                let _ = try std.sys.Fs.write_all(tfd, torn.view_of())
+                let _ = try std.sys.Fs.sync(tfd, std.os.SyncMode.Stable)
+                let re = Engine.new(p_dir, .None)
+                sync_state_locked(mut re, true)?
+                assert re.state.recovered_torn_bytes == 12u64
+                assert re.state.metrics.index_rebuilds_total == 0u64
+                eng = re
+            }
+        }
+
+        if step == 24u64 {
+            // Guarantee a checkpoint before midpoint or record exact midpoint state
+            let _ = dst_checkpoint_locked(mut eng)?
+            cp_count = cp_count + 1u64
+            mid_lsn = eng.state.last_lsn
+            let okeys = oracle_val.keys_view()
+            let oi: u64 = 0u64
+            while oi < okeys.len() {
+                if oracle_val.lookup(okeys[oi]) is .Some(v) {
+                    mid_oracle.insert(okeys[oi].clone(), v)
+                }
+                oi = oi + 1u64
+            }
+            mid_acct_sum = expected_acct_sum
+        }
+        step = step + 1u64
+    }
+
+    // Force final checkpoint and verify clean sidecar reload with zero rebuilds
+    let _ = dst_checkpoint_locked(mut eng)?
+    let p_col = eng.state.cols.lookup("items") ?? Collection.new("items")
+    ensure_indexes_loaded(mut p_col, p_dir)?
+    assert p_col.vector_indexes.len() == 1u64
+    dst_assert_rev_graph_eq(p_col.vector_indexes[0])
+    assert eng.state.metrics.index_rebuilds_total == 0u64
+
+    // 1. Primary oracle parity + permanent expired doc preserved
+    let p_all = col_all_docs_map(mut p_col, p_dir)?
+    dst_assert_doc_map_eq(p_all, oracle_val, "val")
+    assert p_all.contains("\"perm_exp\"")
+
+    // 2. Sparse sort-only & partial filter index counts match oracle
+    let (sp_docs, _) = query_collection_paged(mut p_col, p_dir, doc_empty_obj(), parse_doc(r#"{"opt":1}"#)?, doc_empty_obj(), 0u64, .None)?
+    assert sp_docs.len() == oracle_val.len()
+    let act_want: u64 = 0u64
+    let aks = oracle_active.keys_view()
+    let ai: u64 = 0u64
+    while ai < aks.len() {
+        if (oracle_active.lookup(aks[ai]) ?? false) { act_want = act_want + 1u64 }
+        ai = ai + 1u64
+    }
+    let (part_docs, _) = query_collection_paged(mut p_col, p_dir, parse_doc(r#"{"active":true}"#)?, doc_empty_obj(), doc_empty_obj(), 0u64, .None)?
+    assert part_docs.len() == act_want
+
+    // 3. acct balance conservation, groupCommit counter, ledger count
+    let a_col = eng.state.cols.lookup("acct") ?? Collection.new("acct")
+    let a_all = col_all_docs_map(mut a_col, p_dir)?
+    let b0 = ((a_all.lookup("\"a0\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let b1 = ((a_all.lookup("\"a1\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let cn = ((a_all.lookup("\"cnt\"") ?? doc_empty_obj()).get("n") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64
+    assert b0 + b1 == expected_acct_sum
+    assert cn == expected_cnt
+    let l_col = eng.state.cols.lookup("ledger") ?? Collection.new("ledger")
+    assert col_doc_count(l_col) == expected_ledger
+
+    // 4. Cold reopen verifies persistent BIDX sidecars load cleanly (index_rebuilds_total == 0)
+    let cold = Engine.new(p_dir, .None)
+    let _ = dst_exec_ok(mut cold, r#"{"action":"find","collection":"items","filter":{"opt":{"$exists":true}}}"#, .None)?
+    let _ = dst_exec_ok(mut cold, r#"{"action":"find","collection":"items","filter":{"$text":{"$search":"blood"}}}"#, .None)?
+    let _ = dst_exec_ok(mut cold, r#"{"action":"vectorSearch","collection":"items","index":"vec_idx","queryVector":[1.0,0.0,0.5],"limit":3}"#, .None)?
+    assert cold.state.metrics.index_rebuilds_total == 0u64
+    if cold.state.cols.get_view("items") is .Some(cv) {
+        dst_assert_rev_graph_eq(cv.vector_indexes[0])
+    }
+
+    // 5. PITR to midpoint checkpoint matches mid_oracle exactly
+    let _ = restore_pitr(p_dir, pitr_dir, .Some(mid_lsn), .None)?
+    let pitr_eng = Engine.new(pitr_dir, .None)
+    sync_state_locked(mut pitr_eng, false)?
+    let m_col = pitr_eng.state.cols.lookup("items") ?? Collection.new("items")
+    let m_all = col_all_docs_map(mut m_col, pitr_dir)?
+    dst_assert_doc_map_eq(m_all, mid_oracle, "val")
+    let ma_col = pitr_eng.state.cols.lookup("acct") ?? Collection.new("acct")
+    let ma_all = col_all_docs_map(mut ma_col, pitr_dir)?
+    let mb0 = ((ma_all.lookup("\"a0\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let mb1 = ((ma_all.lookup("\"a1\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    assert mb0 + mb1 == mid_acct_sum
+
+    // 6. Replication from LSN 0 converges replica identically
+    let pull = repl_pull_doc(p_dir, 0u64, 5000u64)?
+    let rep_eng = Engine.new(r_dir, .None)
+    rep_eng.state.is_replica = true
+    let _ = repl_apply_pull_doc(mut rep_eng, pull)?
+    assert rep_eng.state.last_lsn == eng.state.last_lsn
+    assert rep_eng.state.replica_lag_lsn == 0u64
+    let r_col = rep_eng.state.cols.lookup("items") ?? Collection.new("items")
+    let r_all = col_all_docs_map(mut r_col, r_dir)?
+    dst_assert_doc_map_eq(r_all, oracle_val, "val")
+}
+
+test "dst expanded seeds 1..12 x 50 ops with groupCommit tx indexes checkpoints and rev_graph" {
+    let seed: u64 = 1u64
+    while seed <= 12u64 {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            run_dst_expanded_seed(seed)?
+        }
+        seed = seed + 1u64
+    }
+}
+
+priv fn dst_make_item_doc(id: str, val: i64, tag: str, x: f64, y: f64) -> DocValue {
+    let d = doc_empty_obj()
+    set_field(mut d, "_id", DocValue.Str(id.clone()))
+    set_field(mut d, "val", DocValue.Int(val))
+    set_field(mut d, "tag", DocValue.Str(tag.clone()))
+    set_field(mut d, "body", DocValue.Str("item ${tag} ${val}"))
+    set_field(mut d, "emb", DocValue.Arr([DocValue.Float(x), DocValue.Float(y)]))
+    d
+}
+
+test "dst pre-switch and post-switch checkpoint crash recovery orphan GC and trailing frames" {
+    let seed: u64 = 1u64
+    while seed <= 6u64 {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let src_dir = "/dst_crash_src_${seed}"
+            let pre_no_trail = "/dst_crash_pre_nt_${seed}"
+            let pre_trail = "/dst_crash_pre_tr_${seed}"
+            let post_no_trail = "/dst_crash_post_nt_${seed}"
+            let post_trail = "/dst_crash_post_tr_${seed}"
+
+            let eng = Engine.new(src_dir, .None)
+            let _ = dst_exec_ok(mut eng, r#"{"action":"createIndex","collection":"c1","name":"val_1","key":{"val":1}}"#, .None)?
+            let _ = dst_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"c1","name":"t1","key":{"body":"text"}}"#, .None)?
+            let _ = dst_exec_ok(mut eng, r#"{"action":"createVectorIndex","collection":"c1","name":"v1","path":"emb","dimensions":2,"metric":"cosine"}"#, .None)?
+
+            let oracle_cp1: std.Map<str, i64> = std.Map.new<str, i64>()
+            let oracle_cp2: std.Map<str, i64> = std.Map.new<str, i64>()
+            let oracle_fin: std.Map<str, i64> = std.Map.new<str, i64>()
+            let init_ops: Vec<TxOp> = []
+            let k: u64 = 0u64
+            while k < 6u64 {
+                let id = "k${k}"
+                let v = (seed * 100u64 + k).to_i64()
+                init_ops.push(TxOp.PutDoc { col: "c1", id_key: "\"${id}\"", lsn: 0u64, doc: dst_make_item_doc(id.clone(), v, "cp1", 1.0, k.to_f64() * 0.2) })
+                oracle_cp1.insert(id.clone(), v)
+                oracle_cp2.insert(id.clone(), v)
+                oracle_fin.insert(id, v)
+                k = k + 1u64
+            }
+            init_ops.push(TxOp.PutDoc { col: "c2", id_key: "\"keep\"", lsn: 0u64, doc: dst_make_item_doc("keep", 42i64, "stable", 0.0, 1.0) })
+            let _ = dst_commit_locked(mut eng, init_ops, 1000i64)?
+            let _ = dst_checkpoint_locked(mut eng)?
+            assert eng.state.checkpoint_gen == 1u64
+
+            // Snapshot cp1 state and warm cache
+            let snap_cp1 = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail io_err("read snap1", e) }
+            let pages_cp1 = "/dst_crash_pages_cp1_${seed}"
+            dst_copy_dir_files(pages_dir(src_dir), pages_cp1)?
+            let _ = dst_exec_ok(mut eng, r#"{"action":"findOne","collection":"c1","filter":{"_id":"k0"}}"#, .None)?
+
+            // Mutations between cp1 and cp2 (WAL contiguous after cp1)
+            let v_upd = (seed * 1000u64 + 22u64).to_i64()
+            let v_new = (seed * 1000u64 + 99u64).to_i64()
+            let _ = dst_commit_locked(mut eng, [
+                TxOp.PutDoc { col: "c1", id_key: "\"k0\"", lsn: 0u64, doc: dst_make_item_doc("k0", v_upd, "cp2", 0.3, 0.9) },
+                TxOp.DelDoc { col: "c1", id_key: "\"k1\"", lsn: 0u64 },
+                TxOp.PutDoc { col: "c1", id_key: "\"k_cp2\"", lsn: 0u64, doc: dst_make_item_doc("k_cp2", v_new, "cp2", 0.8, 0.2) },
+            ], 2000i64)?
+            oracle_cp2.insert("k0", v_upd)
+            let _ = oracle_cp2.remove("k1")
+            oracle_cp2.insert("k_cp2", v_new)
+            oracle_fin.insert("k0", v_upd)
+            let _ = oracle_fin.remove("k1")
+            oracle_fin.insert("k_cp2", v_new)
+            let wal_pre_cp2 = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail io_err("read wal pre cp2", e) }
+
+            // Complete checkpoint 2
+            let _ = dst_checkpoint_locked(mut eng)?
+            assert eng.state.checkpoint_gen == 2u64
+            let snap_cp2 = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail io_err("read snap2", e) }
+            let pages_cp2 = "/dst_crash_pages_cp2_${seed}"
+            dst_copy_dir_files(pages_dir(src_dir), pages_cp2)?
+            let arch_cp2 = "/dst_crash_arch_cp2_${seed}"
+            dst_copy_dir_files(wal_archive_dir(src_dir), arch_cp2)?
+
+            // Trailing post-cp2 WAL frames (> cp2.last_lsn)
+            let v_tr = (seed * 10000u64 + 77u64).to_i64()
+            let _ = dst_commit_locked(mut eng, [
+                TxOp.PutDoc { col: "c1", id_key: "\"k2\"", lsn: 0u64, doc: dst_make_item_doc("k2", v_tr, "post", 0.5, 0.5) },
+                TxOp.PutDoc { col: "c1", id_key: "\"k_tr\"", lsn: 0u64, doc: dst_make_item_doc("k_tr", 333i64, "post", 0.9, 0.1) },
+            ], 3000i64)?
+            oracle_fin.insert("k2", v_tr)
+            oracle_fin.insert("k_tr", 333i64)
+            let wal_post_cp2 = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail io_err("read wal post cp2", e) }
+
+            // Case A: Crash BEFORE snapshot.bdb switch, NO trailing frames
+            try { std.sys.Fs.make_dir_all(pre_no_trail)? } catch { e => fail io_err("mk pre_nt", e) }
+            try { std.sys.Fs.write(std.path.join(pre_no_trail, "snapshot.bdb"), snap_cp1.clone())? } catch { e => fail io_err("w snap pre_nt", e) }
+            try { std.sys.Fs.write(std.path.join(pre_no_trail, "wal.log"), wal_pre_cp2.clone())? } catch { e => fail io_err("w wal pre_nt", e) }
+            dst_copy_dir_files(pages_cp1, pages_dir(pre_no_trail))?
+            dst_copy_dir_files(pages_cp2, pages_dir(pre_no_trail))?
+            dst_copy_dir_files(arch_cp2, wal_archive_dir(pre_no_trail))?
+            let ea = Engine.new(pre_no_trail, .None)
+            sync_state_locked(mut ea, true)?
+            let ca = ea.state.cols.lookup("c1") ?? Collection.new("c1")
+            dst_assert_doc_map_eq(col_all_docs_map(mut ca, pre_no_trail)?, oracle_cp2, "val")
+            assert !path_exists(col_pages_path_for_gen(pre_no_trail, "c1", 2u64))
+            assert !path_exists(index_sidecar_path(pre_no_trail, index_sidecar_filename("c1", 2u64, "b", 0u64)))
+            assert !path_exists(index_sidecar_path(pre_no_trail, index_sidecar_filename("c1", 2u64, "t", 0u64)))
+            assert !path_exists(index_sidecar_path(pre_no_trail, index_sidecar_filename("c1", 2u64, "v", 0u64)))
+            assert path_exists(col_pages_path_for_gen(pre_no_trail, "c1", 1u64))
+
+            // Case B: Crash BEFORE snapshot.bdb switch, WITH trailing frames > cp2.last_lsn
+            try { std.sys.Fs.make_dir_all(pre_trail)? } catch { e => fail io_err("mk pre_tr", e) }
+            try { std.sys.Fs.write(std.path.join(pre_trail, "snapshot.bdb"), snap_cp1.clone())? } catch { e => fail io_err("w snap pre_tr", e) }
+            let combined_wal: Vec<u8> = wal_pre_cp2.clone()
+            let wi: u64 = 0u64
+            while wi < wal_post_cp2.len() {
+                combined_wal.push(wal_post_cp2[wi])
+                wi = wi + 1u64
+            }
+            try { std.sys.Fs.write(std.path.join(pre_trail, "wal.log"), combined_wal)? } catch { e => fail io_err("w wal pre_tr", e) }
+            dst_copy_dir_files(pages_cp1, pages_dir(pre_trail))?
+            dst_copy_dir_files(pages_cp2, pages_dir(pre_trail))?
+            dst_copy_dir_files(arch_cp2, wal_archive_dir(pre_trail))?
+            let eb = Engine.new(pre_trail, .None)
+            sync_state_locked(mut eb, true)?
+            let cb = eb.state.cols.lookup("c1") ?? Collection.new("c1")
+            dst_assert_doc_map_eq(col_all_docs_map(mut cb, pre_trail)?, oracle_fin, "val")
+            assert !path_exists(col_pages_path_for_gen(pre_trail, "c1", 2u64))
+            assert path_exists(col_pages_path_for_gen(pre_trail, "c1", 1u64))
+
+            // Case C: Crash AFTER snapshot.bdb switch, NO trailing frames, with stale gen 1 files & legacy .pdir
+            try { std.sys.Fs.make_dir_all(post_no_trail)? } catch { e => fail io_err("mk post_nt", e) }
+            try { std.sys.Fs.write(std.path.join(post_no_trail, "snapshot.bdb"), snap_cp2.clone())? } catch { e => fail io_err("w snap post_nt", e) }
+            let empty_or_torn: Vec<u8> = if seed % 2u64 == 0u64 { [66u8, 87u8, 52u8, 76u8, 1u8, 2u8, 3u8, 4u8, 5u8] } else { [] }
+            try { std.sys.Fs.write(std.path.join(post_no_trail, "wal.log"), empty_or_torn)? } catch { e => fail io_err("w wal post_nt", e) }
+            dst_copy_dir_files(pages_cp1, pages_dir(post_no_trail))?
+            dst_copy_dir_files(pages_cp2, pages_dir(post_no_trail))?
+            let pdir_dummy: Vec<u8> = [1u8, 2u8, 3u8]
+            try { std.sys.Fs.write(col_pdir_path(post_no_trail, "c1"), pdir_dummy)? } catch { e => fail io_err("w pdir", e) }
+            let ec = Engine.new(post_no_trail, .None)
+            sync_state_locked(mut ec, true)?
+            if seed % 2u64 == 0u64 {
+                assert ec.state.recovered_torn_bytes == 9u64
+            }
+            let cc = ec.state.cols.lookup("c1") ?? Collection.new("c1")
+            ensure_indexes_loaded(mut cc, post_no_trail)?
+            dst_assert_rev_graph_eq(cc.vector_indexes[0])
+            dst_assert_doc_map_eq(col_all_docs_map(mut cc, post_no_trail)?, oracle_cp2, "val")
+            assert ec.state.metrics.index_rebuilds_total == 0u64
+            // Old gen 1 files & legacy .pdir must be GC'd; untouched c2 stays at gen 1
+            assert !path_exists(col_pages_path_for_gen(post_no_trail, "c1", 1u64))
+            assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "b", 0u64)))
+            assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "t", 0u64)))
+            assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "v", 0u64)))
+            assert !path_exists(col_pdir_path(post_no_trail, "c1"))
+            assert path_exists(col_pages_path_for_gen(post_no_trail, "c1", 2u64))
+            assert path_exists(col_pages_path_for_gen(post_no_trail, "c2", 1u64))
+
+            // Case D: Crash AFTER snapshot.bdb switch, WITH trailing frames > cp2.last_lsn + 12B torn BW4L tail
+            try { std.sys.Fs.make_dir_all(post_trail)? } catch { e => fail io_err("mk post_tr", e) }
+            try { std.sys.Fs.write(std.path.join(post_trail, "snapshot.bdb"), snap_cp2)? } catch { e => fail io_err("w snap post_tr", e) }
+            let post_wal_torn: Vec<u8> = wal_post_cp2.clone()
+            let ti: u64 = 0u64
+            while ti < 12u64 {
+                post_wal_torn.push(wal_post_cp2[ti])
+                ti = ti + 1u64
+            }
+            try { std.sys.Fs.write(std.path.join(post_trail, "wal.log"), post_wal_torn)? } catch { e => fail io_err("w wal post_tr", e) }
+            dst_copy_dir_files(pages_cp1, pages_dir(post_trail))?
+            dst_copy_dir_files(pages_cp2, pages_dir(post_trail))?
+            let ed = Engine.new(post_trail, .None)
+            sync_state_locked(mut ed, true)?
+            assert ed.state.recovered_torn_bytes == 12u64
+            let cd = ed.state.cols.lookup("c1") ?? Collection.new("c1")
+            ensure_indexes_loaded(mut cd, post_trail)?
+            dst_assert_rev_graph_eq(cd.vector_indexes[0])
+            dst_assert_doc_map_eq(col_all_docs_map(mut cd, post_trail)?, oracle_fin, "val")
+            assert !path_exists(col_pages_path_for_gen(post_trail, "c1", 1u64))
+            assert path_exists(col_pages_path_for_gen(post_trail, "c1", 2u64))
+        }
+        seed = seed + 1u64
+    }
+}
+
+test "dst fail-closed corrupt final WAL frame BW4L header bit-flip PITR missing segment and replica LSN gap" {
+    let seed: u64 = 1u64
+    while seed <= 4u64 {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let dir = "/dst_fc_${seed}"
+            let eng = Engine.new(dir, .None)
+            let lock_fd = acquire_lock(eng, true)?
+            defer std.sys.Fs.close_quiet(move lock_fd)
+
+            // Segment 1 (cp1)
+            let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"a\"", lsn: 0u64, doc: dst_make_item_doc("a", seed.to_i64(), "s1", 1.0, 0.0) }], 1000i64)?
+            let _ = checkpoint_locked(mut eng)?
+            // Segment 2 (cp2)
+            let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"b\"", lsn: 0u64, doc: dst_make_item_doc("b", (seed + 10u64).to_i64(), "s2", 0.0, 1.0) }], 2000i64)?
+            let _ = checkpoint_locked(mut eng)?
+            // Live frame in wal.log
+            let lsn3 = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"c\"", lsn: 0u64, doc: dst_make_item_doc("c", (seed + 20u64).to_i64(), "s3", 1.0, 1.0) }], 3000i64)?
+            let base_wal = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail io_err("read base wal", e) }
+
+            // 1. Corrupt full-length final WAL frame (payload last byte flipped) -> fail closed Corrupt
+            let bad_payload = base_wal.clone()
+            let last_i = bad_payload.len() - 1u64
+            bad_payload[last_i] = bad_payload[last_i] ^ 0x5Au8
+            try { std.sys.Fs.write(eng.wal_path(), bad_payload)? } catch { e => fail io_err("write bad payload", e) }
+            let e_corrupt = Engine.new(dir, .None)
+            let r_corrupt = try { sync_state_locked(mut e_corrupt, true)? }
+            assert r_corrupt is .Err(DbError.Corrupt { .. })
+
+            // 2. BW4L header bit-flip across timestamp_ms (offset 20) and hdr_hash (offset 64) -> fail closed Corrupt
+            let bad_hdr_ts = base_wal.clone()
+            bad_hdr_ts[20u64] = bad_hdr_ts[20u64] ^ 0x01u8
+            try { std.sys.Fs.write(eng.wal_path(), bad_hdr_ts)? } catch { e => fail io_err("write bad ts", e) }
+            let e_ts = Engine.new(dir, .None)
+            let r_ts = try { sync_state_locked(mut e_ts, true)? }
+            assert r_ts is .Err(DbError.Corrupt { .. })
+
+            let bad_hdr_tag = base_wal.clone()
+            bad_hdr_tag[64u64] = bad_hdr_tag[64u64] ^ 0x80u8
+            try { std.sys.Fs.write(eng.wal_path(), bad_hdr_tag)? } catch { e => fail io_err("write bad hdr tag", e) }
+            let e_tag = Engine.new(dir, .None)
+            let r_tag = try { sync_state_locked(mut e_tag, true)? }
+            assert r_tag is .Err(DbError.Corrupt { .. })
+
+            // Restore clean wal.log for PITR and replica checks
+            try { std.sys.Fs.write(eng.wal_path(), base_wal)? } catch { e => fail io_err("restore wal", e) }
+
+            // 3. Replica LSN gap rejection: replica at lsn 0 receives frames starting at lsn 2
+            let gap_pull = repl_pull_doc(dir, 1u64, 100u64)?
+            let rep = Engine.new("/dst_fc_rep_${seed}", .None)
+            rep.state.is_replica = true
+            rep.state.replica_lag_lsn = lsn3
+            let r_gap = try { repl_apply_pull_doc(mut rep, gap_pull)? }
+            assert r_gap is .Err(DbError.Corrupt { .. })
+            assert rep.state.last_lsn == 0u64
+            assert rep.state.replica_lag_lsn == lsn3
+
+            // 4. Missing first archive segment -> restore_pitr fails closed Corrupt
+            let arch_dir = wal_archive_dir(dir)
+            let segs = try { std.sys.Fs.list(arch_dir)? } catch { e => fail io_err("list arch", e) }
+            assert segs.len() >= 2u64
+            let first_seg = std.path.join(arch_dir, "seg_${pad_lsn(1u64)}_${pad_lsn(1u64)}.wal")
+            assert path_exists(first_seg)
+            try { std.sys.Fs.remove(first_seg)? } catch { e => fail io_err("rm first seg", e) }
+            let r_pitr = try { restore_pitr(dir, "/dst_fc_pitr_${seed}", .Some(lsn3), .None)? }
+            assert r_pitr is .Err(DbError.Corrupt { .. })
+
+            // 5. P0-2: BLOODB03 header bit-flips (gen, last_lsn, payload_len) fail Corrupt without truncating torn WAL or GC'ing pages
+            let snap_orig = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail io_err("read snap_orig", e) }
+            let wal_with_torn = base_wal.clone()
+            let tbi: u64 = 0u64
+            while tbi < 15u64 {
+                wal_with_torn.push(base_wal[tbi])
+                tbi = tbi + 1u64
+            }
+            try { std.sys.Fs.write(eng.wal_path(), wal_with_torn)? } catch { e => fail io_err("write wal_with_torn", e) }
+            let torn_size = wal_with_torn.len()
+            let orphan_p = col_pages_path_for_gen(dir, "c", 99u64)
+            let orphan_b: Vec<u8> = [7u8, 8u8, 9u8]
+            try { std.sys.Fs.write(orphan_p, orphan_b)? } catch { e => fail io_err("write orphan", e) }
+            let offsets: Vec<u64> = [8u64, 16u64, 31u64]
+            let oi: u64 = 0u64
+            while oi < offsets.len() {
+                let bad_snap = snap_orig.clone()
+                bad_snap[offsets[oi]] = bad_snap[offsets[oi]] ^ 0x80u8
+                try { std.sys.Fs.write(eng.snap_path(), bad_snap)? } catch { e => fail io_err("write bad snap", e) }
+                let e_bs = Engine.new(dir, .None)
+                assert (try { sync_state_locked(mut e_bs, true)? }) is .Err(DbError.Corrupt { .. })
+                assert file_size_or_zero(eng.wal_path()) == torn_size
+                assert path_exists(col_pages_path_for_gen(dir, "c", 2u64))
+                assert path_exists(orphan_p)
+                oi = oi + 1u64
+            }
+
+            // 6. P0-1: deleted snapshot.bdb fails Corrupt without truncating torn WAL or GC'ing pages
+            try { std.sys.Fs.remove(eng.snap_path())? } catch { e => fail io_err("rm snap", e) }
+            let e_ms = Engine.new(dir, .None)
+            assert (try { sync_state_locked(mut e_ms, true)? }) is .Err(DbError.Corrupt { .. })
+            assert file_size_or_zero(eng.wal_path()) == torn_size
+            assert path_exists(col_pages_path_for_gen(dir, "c", 2u64))
+            assert path_exists(orphan_p)
+
+            // 7. P0-3: unreadable wal.log fails Io without truncating WAL or GC'ing pages
+            try { std.sys.Fs.write(eng.snap_path(), snap_orig)? } catch { e => fail io_err("restore snap", e) }
+            let wp_dst = eng.wal_path()
+            provide { DstFailWalReadFs(wp_dst) } {
+                let e_uw = Engine.new(dir, .None)
+                assert (try { sync_state_locked(mut e_uw, true)? }) is .Err(DbError.Io { .. })
+                assert (try { checkpoint_locked(mut e_uw)? }) is .Err(DbError.Io { .. })
+            }
+            assert file_size_or_zero(wp_dst) == torn_size
+            assert path_exists(col_pages_path_for_gen(dir, "c", 2u64))
+
+            // 8. P0-4: restore_pitr rejects populated dest, same dir, nonexistent source, and leaves dest uncreated on failure
+            try { std.sys.Fs.write(wp_dst, base_wal)? } catch { e => fail io_err("restore wal p04", e) }
+            let pop_dst = "/dst_fc_pop_${seed}"
+            let epop = Engine.new(pop_dst, .None)
+            let _ = dst_commit_locked(mut epop, [TxOp.PutDoc { col: "keep", id_key: "\"z\"", lsn: 0u64, doc: dst_make_item_doc("z", 99i64, "k", 1.0, 0.0) }], 4000i64)?
+            let _ = checkpoint_locked(mut epop)?
+            let pop_snap_before = try { std.sys.Fs.read(epop.snap_path())? } catch { e => fail io_err("read pop snap", e) }
+            assert (try { restore_pitr(dir, pop_dst, .Some(lsn3), .None)? }) is .Err(DbError.ValidationFailed { .. })
+            assert (try { restore_pitr(dir, dir, .Some(lsn3), .None)? }) is .Err(DbError.ValidationFailed { .. })
+            let no_src = "/dst_fc_nosrc_${seed}"
+            let no_dst = "/dst_fc_nodst_${seed}"
+            assert (try { restore_pitr(no_src, no_dst, .None, .None)? }) is .Err(DbError.NotFound { .. })
+            assert !path_exists(no_dst)
+            assert !path_exists("/dst_fc_pitr_${seed}")
+            assert bytes_equal((try { std.sys.Fs.read(epop.snap_path())? } catch { e => fail io_err("reread pop snap", e) }).view_of(), pop_snap_before.view_of())
+        }
+        seed = seed + 1u64
+    }
+}
+
+priv layer DstFailWalReadFs(blocked_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        if path == blocked_path { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if path == blocked_path { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == blocked_path { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(r#from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == blocked_path && (how is .Read || how is .ReadNonBlockNoFollow) {
+            fail std.sys.io_of(std.os.EACCES, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(r#from, to)? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}

@@ -1,0 +1,380 @@
+namespace bloodb
+
+test "mql filters comparison logical array regex and expr" {
+    let doc = parse_doc(r#"{"_id":"u1","name":"Ada Lovelace","age":36,"spent":150,"budget":120,"tags":["rust","blood","db"],"items":[{"sku":"A","qty":5},{"sku":"B","qty":1}]}"#)?
+    assert matches_filter(doc, parse_doc(r#"{"age":{"$gte":30,"$lt":40}}"#)?)?
+    assert !matches_filter(doc, parse_doc(r#"{"age":{"$gt":40}}"#)?)?
+    assert matches_filter(doc, parse_doc(r#"{"tags":"blood"}"#)?)?
+    assert matches_filter(doc, parse_doc(r#"{"tags":{"$all":["db","blood"],"$size":3}}"#)?)?
+    assert matches_filter(doc, parse_doc(r#"{"items":{"$elemMatch":{"sku":"A","qty":{"$gte":5}}}}"#)?)?
+    assert matches_filter(doc, parse_doc(r#"{"name":{"$regex":"lovelace","$options":"i"}}"#)?)?
+    assert matches_filter(doc, parse_doc(r#"{"$expr":{"$gt":["$spent","$budget"]}}"#)?)?
+    assert matches_filter(doc, parse_doc(r#"{"$and":[{"age":{"$eq":36}},{"$or":[{"age":99},{"tags":{"$in":["blood"]}}]}]}"#)?)?
+    assert !matches_filter(doc, parse_doc(r#"{"$nor":[{"age":36}]}"#)?)?
+    assert matches_filter(doc, parse_doc(r#"{"missing":{"$exists":false}}"#)?)?
+    // Malformed regex must return graceful InvalidQuery error, not trap
+    let bad_re: Option<bool> = try {
+        Option.Some(matches_filter(doc, parse_doc(r#"{"name":{"$regex":"(unclosed"}}"#)?)?)
+    } catch {
+        _ => .None
+    }
+    assert bad_re is .None
+}
+
+test "mql updates preserve id and support array operators" {
+    let doc = parse_doc(r#"{"_id":"d1","n":10,"score":50,"tags":["a"],"old":"x"}"#)?
+    let upd = parse_doc(r#"{"$inc":{"n":5},"$mul":{"score":2},"$min":{"score":80},"$rename":{"old":"renamed"},"$push":{"tags":{"$each":["c","b"],"$sort":1}},"$addToSet":{"tags":"b"}}"#)?
+    let changed = apply_update(mut doc, upd, false, 12345i64)?
+    assert changed
+    assert (doc.get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+    assert (doc.get("n") ?? DocValue.Null) == DocValue.Int(15i64)
+    assert (doc.get("score") ?? DocValue.Null) == DocValue.Int(80i64)
+    assert (doc.get("renamed") ?? DocValue.Null) == DocValue.Str("x")
+    assert doc.get("old") is .None
+    assert doc_eq(doc.get("tags") ?? DocValue.Null, parse_doc(r#"["a","b","c"]"#)?)
+
+    let pull_upd = parse_doc(r#"{"$pull":{"tags":"b"}}"#)?
+    assert apply_update(mut doc, pull_upd, false, 12346i64)?
+    assert doc_eq(doc.get("tags") ?? DocValue.Null, parse_doc(r#"["a","c"]"#)?)
+
+    // _id immutability enforced
+    let bad_id: Option<bool> = try {
+        Option.Some(apply_update(mut doc, parse_doc(r#"{"$set":{"_id":"other"}}"#)?, false, 0i64)?)
+    } catch {
+        _ => .None
+    }
+    assert bad_id is .None
+}
+
+test "projection and multi-key sort" {
+    let docs: Vec<DocValue> = [
+        parse_doc(r#"{"_id":1,"team":"A","score":20}"#)?,
+        parse_doc(r#"{"_id":2,"team":"B","score":50}"#)?,
+        parse_doc(r#"{"_id":3,"team":"A","score":40}"#)?,
+    ]
+    sort_docs(mut docs, parse_doc(r#"{"team":1,"score":-1}"#)?)?
+    assert (docs[0].get("_id") ?? DocValue.Null) == DocValue.Int(3i64)
+    assert (docs[1].get("_id") ?? DocValue.Null) == DocValue.Int(1i64)
+    assert (docs[2].get("_id") ?? DocValue.Null) == DocValue.Int(2i64)
+
+    let p = apply_projection(docs[0], parse_doc(r#"{"_id":0,"score":1}"#)?)?
+    assert p.get("_id") is .None
+    assert (p.get("score") ?? DocValue.Null) == DocValue.Int(40i64)
+}
+
+test "m3 id immutability across all update operators and setOnInsert" {
+    let bad_updates: Vec<str> = [
+        r#"{"$set":{"_id":"other"}}"#,
+        r#"{"$set":{"_id.sub":1}}"#,
+        r#"{"$setOnInsert":{"_id":"other"}}"#,
+        r#"{"$setOnInsert":{"_id.sub":1}}"#,
+        r#"{"$unset":{"_id":""}}"#,
+        r#"{"$unset":{"_id.sub":""}}"#,
+        r#"{"$inc":{"_id":1}}"#,
+        r#"{"$inc":{"_id.n":1}}"#,
+        r#"{"$mul":{"_id":2}}"#,
+        r#"{"$min":{"_id":"a"}}"#,
+        r#"{"$max":{"_id":"z"}}"#,
+        r#"{"$currentDate":{"_id":true}}"#,
+        r#"{"$push":{"_id":1}}"#,
+        r#"{"$addToSet":{"_id":1}}"#,
+        r#"{"$pop":{"_id":1}}"#,
+        r#"{"$pull":{"_id":1}}"#,
+        r#"{"$pullAll":{"_id":[1]}}"#,
+        r#"{"$rename":{"_id":"old_id"}}"#,
+        r#"{"$rename":{"_id.sub":"x"}}"#,
+        r#"{"$rename":{"x":"_id"}}"#,
+        r#"{"$rename":{"x":"_id.sub"}}"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_updates.len() {
+        let doc = parse_doc(r#"{"_id":"orig","x":1}"#)?
+        let res: Option<bool> = try {
+            Option.Some(apply_update(mut doc, parse_doc(bad_updates[i])?, true, 1000i64)?)
+        } catch {
+            DbError.InvalidQuery { .. } => .None
+            _ => Option.Some(false)
+        }
+        assert res is .None
+        i = i + 1u64
+    }
+    // $setOnInsert._id succeeds when absent
+    let empty = doc_empty_obj()
+    assert apply_update(mut empty, parse_doc(r#"{"$setOnInsert":{"_id":"new1","v":2}}"#)?, true, 1000i64)?
+    assert (empty.get("_id") ?? DocValue.Null) == DocValue.Str("new1")
+    // Conflicting $set._id and $setOnInsert._id in the same upsert rejected
+    let empty2 = doc_empty_obj()
+    let conflict: Option<bool> = try {
+        Option.Some(apply_update(mut empty2, parse_doc(r#"{"$set":{"_id":"a"},"$setOnInsert":{"_id":"b"}}"#)?, true, 1000i64)?)
+    } catch {
+        DbError.InvalidQuery { .. } => .None
+        _ => Option.Some(false)
+    }
+    assert conflict is .None
+}
+
+test "m3 validate_filter_syntax rejects hidden bad operators and parse_iso8601_ms handles tz and bounds" {
+    let bad_filters: Vec<str> = [
+        r#"{"a":{"$exists":true,"$bogus":1}}"#,
+        r#"{"$or":[{"a":1},{"b":{"$bogus":1}}]}"#,
+        r#"{"$and":"not_array"}"#,
+        r#"{"a":{"$in":123}}"#,
+        r#"{"a":{"$not":"bad"}}"#,
+        r#"{"a":{"$regex":"(unclosed"}}"#,
+        r#"{"$bogusTop":1}"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_filters.len() {
+        let res = try { validate_filter_syntax(parse_doc(bad_filters[i])?)? }
+        assert res is .Err(_)
+        i = i + 1u64
+    }
+    validate_filter_syntax(parse_doc(r#"{"temporary":true,"meta.n":{"$gte":1,"$lt":10}}"#)?)?
+
+    // Timezone equivalence
+    let utc = parse_iso8601_ms("2020-01-01T00:00:00Z")?
+    assert parse_iso8601_ms("2020-01-01T00:00:00z")? == utc
+    assert parse_iso8601_ms("2020-01-01T09:00:00+09:00")? == utc
+    assert parse_iso8601_ms("2019-12-31T19:00:00-05:00")? == utc
+    assert parse_iso8601_ms("2020-01-01T05:30:00+0530")? == utc
+    assert parse_iso8601_ms("2020-01-01T00:00:00.250Z")? == utc + 250i64
+    // Leap years
+    let _ = parse_iso8601_ms("2024-02-29T00:00:00Z")?
+    let _ = parse_iso8601_ms("2000-02-29T00:00:00Z")?
+    let bad_dates: Vec<str> = [
+        "2023-02-29T00:00:00Z",
+        "1900-02-29T00:00:00Z",
+        "2023-04-31T00:00:00Z",
+        "2023-01-01T24:00:00Z",
+        "2023-01-01T12:60:00Z",
+        "2023-01-01T12:00:60Z",
+        "2023-01-01T00:00:00.Z",
+        "2023-01-01T00:00:00+24:00",
+        "2023-01-01T00:00:00+09:99",
+        "2023-01-01T00:00:00Zextra",
+        "2023-01-01 00-00-00Z",
+    ]
+    let d: u64 = 0u64
+    while d < bad_dates.len() {
+        let r = try { parse_iso8601_ms(bad_dates[d])? }
+        assert r is .Err(_)
+        d = d + 1u64
+    }
+}
+
+test "m3 iter2 strict id immutability and hardened filter validation" {
+    // Cross-type numeric and reordered-object _id updates must fail InvalidQuery
+    let doc_int = parse_doc(r#"{"_id":1,"x":10}"#)?
+    let bad_num_upd: Vec<str> = [
+        r#"{"$set":{"_id":1.0,"x":20}}"#,
+        r#"{"$set":{"_id":{"$numberDecimal":"1"},"x":20}}"#,
+        r#"{"_id":1.0,"x":20}"#,
+        r#"{"_id":{"$numberDecimal":"1"},"x":20}"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_num_upd.len() {
+        let di = doc_int.clone()
+        let res = try { apply_update(mut di, parse_doc(bad_num_upd[i])?, false, 0i64)? }
+        assert res is .Err(_)
+        i = i + 1u64
+    }
+    let doc_obj = parse_doc(r#"{"_id":{"a":1,"b":2},"x":10}"#)?
+    let do1 = doc_obj.clone()
+    assert (try { apply_update(mut do1, parse_doc(r#"{"$set":{"_id":{"b":2,"a":1},"x":20}}"#)?, false, 0i64)? }) is .Err(_)
+    let do2 = doc_obj.clone()
+    assert (try { apply_update(mut do2, parse_doc(r#"{"_id":{"b":2,"a":1},"x":20}"#)?, false, 0i64)? }) is .Err(_)
+    let empty_obj = doc_empty_obj()
+    assert (try { apply_update(mut empty_obj, parse_doc(r#"{"$set":{"_id":{"a":1,"b":2}},"$setOnInsert":{"_id":{"b":2,"a":1}}}"#)?, true, 0i64)? }) is .Err(_)
+
+    // Hardened validate_filter_syntax rejects bogus $expr, short-circuited divide by zero, and bad operand types
+    let bad_filters: Vec<str> = [
+        r#"{"$expr":{"$bogus":1}}"#,
+        r#"{"$expr":{"$and":[false,{"$divide":[1,0]}]}}"#,
+        r#"{"$expr":{"$or":[true,{"$bogus":1}]}}"#,
+        r#"{"$expr":{"$bogus":1,"b":2}}"#,
+        r#"{"$expr":{"$cond":{"if":true,"then":1,"bad":2}}}"#,
+        r#"{"a":{"$elemMatch":123}}"#,
+        r#"{"a":{"$elemMatch":"abc"}}"#,
+        r#"{"a":{"$elemMatch":[1,2]}}"#,
+        r#"{"a":{"$elemMatch":null}}"#,
+        r#"{"a":{"$regex":"abc","$options":"Z"}}"#,
+        r#"{"a":{"$all":"not-array"}}"#,
+        r#"{"a":{"$size":"2"}}"#,
+        r#"{"a":{"$size":-1}}"#,
+        r#"{"a":{"$exists":"true"}}"#,
+        r#"{"a":{"$type":999}}"#,
+        r#"{"a":{"$type":"bogus"}}"#,
+        r#"{"a":{"$startsWith":123}}"#,
+    ]
+    let j: u64 = 0u64
+    while j < bad_filters.len() {
+        let res = try { validate_filter_syntax(parse_doc(bad_filters[j])?)? }
+        assert res is .Err(_)
+        j = j + 1u64
+    }
+    // Valid $expr referencing field inside $size and valid regex/exists/type/all/size/startsWith pass
+    validate_filter_syntax(parse_doc(r#"{"$expr":{"$gt":[{"$size":"$tags"},0]}}"#)?)?
+    validate_filter_syntax(parse_doc(r#"{"$expr":{"$and":[{"$eq":["$a",1]},{"$cond":{"if":true,"then":1,"else":2}}]}}"#)?)?
+    validate_filter_syntax(parse_doc(r#"{"a":{"$regex":"x","$options":"ims"},"b":{"$exists":true,"$type":["int","string"]},"c":{"$all":[1],"$size":1},"d":{"$startsWith":"pre"}}"#)?)?
+}
+
+test "m3 iter3 filter mixed keys cond completeness and size arg validation" {
+    let bad_filters: Vec<str> = [
+        r#"{"a":{"$bogus":1,"b":2}}"#,
+        r#"{"a":{"$gt":1,"b":2}}"#,
+        r#"{"a":{"b":2,"$gt":1}}"#,
+        r#"{"tags":{"$elemMatch":{"x":{"$bogus":1,"b":2}}}}"#,
+        r#"{"$and":[{"a":{"$gt":1,"b":2}}]}"#,
+        r#"{"$expr":{"$cond":{}}}"#,
+        r#"{"$expr":{"$cond":{"if":true}}}"#,
+        r#"{"$expr":{"$cond":{"if":true,"then":1}}}"#,
+        r#"{"$expr":{"$cond":{"if":true,"else":2}}}"#,
+        r#"{"$expr":{"$cond":{"then":1,"else":2}}}"#,
+        r#"{"$expr":{"$size":{"$literal":5}}}"#,
+        r#"{"$expr":{"$size":{"$literal":"abc"}}}"#,
+        r#"{"$expr":{"$size":{"$add":[1,2]}}}"#,
+        r#"{"$expr":{"$size":123}}"#,
+        r#"{"$expr":{"$size":null}}"#,
+        r#"{"$expr":{"$size":{"a":1}}}"#,
+        r#"{"$expr":{"$size":{"$ifNull":["$tags",5]}}}"#,
+        r#"{"$expr":{"$size":{"$cond":{"if":true,"then":"$tags","else":5}}}}"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_filters.len() {
+        let res = try { validate_filter_syntax(parse_doc(bad_filters[i])?)? }
+        assert res is .Err(_)
+        i = i + 1u64
+    }
+    // Plain literal objects and array-producing $size expressions remain valid
+    validate_filter_syntax(parse_doc(r#"{"a":{"b":2,"c":3}}"#)?)?
+    validate_filter_syntax(parse_doc(r#"{"$expr":{"$gt":[{"$size":"$tags"},0]}}"#)?)?
+    validate_filter_syntax(parse_doc(r#"{"$expr":{"$eq":[{"$size":[1,2]},2]}}"#)?)?
+    validate_filter_syntax(parse_doc(r#"{"$expr":{"$eq":[{"$size":{"$literal":[1,2]}},2]}}"#)?)?
+    validate_filter_syntax(parse_doc(r#"{"$expr":{"$gt":[{"$size":{"$ifNull":["$tags",[]]}},0]}}"#)?)?
+    validate_filter_syntax(parse_doc(r#"{"$expr":{"$gt":[{"$size":{"$cond":{"if":true,"then":"$tags","else":[]}}},0]}}"#)?)?
+}
+
+test "m3 iter4 strict_doc_key and apply_update _id immutability for non-finite floats" {
+    let vals: Vec<DocValue> = [
+        DocValue.Float(1.0 / 0.0),
+        DocValue.Float(-1.0 / 0.0),
+        DocValue.Float(0.0 / 0.0),
+        DocValue.Null,
+    ]
+    // Distinct types, numeric boundaries, key order, and string tag non-collision
+    assert !doc_strict_eq(DocValue.Int(1i64), DocValue.Float(1.0))
+    assert !doc_strict_eq(DocValue.Int(1i64), DocValue.Decimal(parse_decimal("1")?))
+    assert !doc_strict_eq(DocValue.Float(1.0), DocValue.Decimal(parse_decimal("1")?))
+    assert !doc_strict_eq(DocValue.Int(9223372036854775807i64), DocValue.Float(9223372036854775808.0))
+    assert !doc_strict_eq(parse_doc(r#"{"a":1,"b":2}"#)?, parse_doc(r#"{"b":2,"a":1}"#)?)
+    assert !doc_strict_eq(DocValue.Float(1.0 / 0.0), DocValue.Str("f:inf"))
+    assert !doc_strict_eq(DocValue.Null, DocValue.Str("null"))
+    assert doc_strict_eq(DocValue.Float(0.0 / 0.0), DocValue.Float(0.0 / 0.0))
+
+    let i: u64 = 0u64
+    while i < vals.len() {
+        // Same non-finite / null _id stays allowed
+        let d_same = DocValue.Obj([DocField { key: "_id", val: vals[i].clone() }])
+        let u_same = DocValue.Obj([DocField { key: r"$set", val: DocValue.Obj([DocField { key: "_id", val: vals[i].clone() }]) }])
+        let _ = apply_update(mut d_same, u_same, false, 0i64)?
+
+        let j: u64 = 0u64
+        while j < vals.len() {
+            if i != j {
+                assert !doc_strict_eq(vals[i], vals[j])
+                assert strict_doc_key(DocValue.Arr([vals[i].clone()]))
+                    != strict_doc_key(DocValue.Arr([vals[j].clone()]))
+                assert strict_doc_key(DocValue.Obj([DocField { key: "x", val: vals[i].clone() }]))
+                    != strict_doc_key(DocValue.Obj([DocField { key: "x", val: vals[j].clone() }]))
+
+                // Replacement, $set, and $setOnInsert all reject _id mutation
+                let d_rep = DocValue.Obj([DocField { key: "_id", val: vals[i].clone() }])
+                let u_rep = DocValue.Obj([
+                    DocField { key: "_id", val: vals[j].clone() },
+                    DocField { key: "a", val: DocValue.Int(1i64) },
+                ])
+                assert (try { apply_update(mut d_rep, u_rep, false, 0i64)? }) is .Err(_)
+
+                let d_set = DocValue.Obj([DocField { key: "_id", val: vals[i].clone() }])
+                let u_set = DocValue.Obj([
+                    DocField { key: r"$set", val: DocValue.Obj([DocField { key: "_id", val: vals[j].clone() }]) },
+                ])
+                assert (try { apply_update(mut d_set, u_set, false, 0i64)? }) is .Err(_)
+
+                let d_soi = DocValue.Obj([DocField { key: "_id", val: vals[i].clone() }])
+                let u_soi = DocValue.Obj([
+                    DocField { key: r"$setOnInsert", val: DocValue.Obj([DocField { key: "_id", val: vals[j].clone() }]) },
+                ])
+                assert (try { apply_update(mut d_soi, u_soi, true, 0i64)? }) is .Err(_)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    // Nested object _id mutation (+Inf -> Null) also rejected
+    let d_nested = DocValue.Obj([
+        DocField { key: "_id", val: DocValue.Obj([DocField { key: "x", val: DocValue.Float(1.0 / 0.0) }]) },
+    ])
+    let u_nested = DocValue.Obj([
+        DocField { key: r"$set", val: DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Obj([DocField { key: "x", val: DocValue.Null }]) },
+        ]) },
+    ])
+    assert (try { apply_update(mut d_nested, u_nested, false, 0i64)? }) is .Err(_)
+}
+
+test "m3 iter5 replacement dup _id rejection and strict_doc_key dirty-check" {
+    let pinf = DocValue.Float(1.0 / 0.0)
+    let ninf = DocValue.Float(-1.0 / 0.0)
+    let nan = DocValue.Float(0.0 / 0.0)
+
+    // Duplicate _id in replacement doc rejected (differing, matching, and upsert without orig _id)
+    let d1 = DocValue.Obj([DocField { key: "_id", val: pinf.clone() }, DocField { key: "v", val: DocValue.Int(1i64) }])
+    let rep_dup_nf = DocValue.Obj([
+        DocField { key: "_id", val: pinf.clone() },
+        DocField { key: "_id", val: DocValue.Null },
+        DocField { key: "v", val: DocValue.Int(2i64) },
+    ])
+    assert (try { apply_update(mut d1, rep_dup_nf.clone(), false, 0i64)? }) is .Err(_)
+
+    let d_upsert = doc_empty_obj()
+    assert (try { apply_update(mut d_upsert, rep_dup_nf, true, 0i64)? }) is .Err(_)
+
+    let d2 = DocValue.Obj([DocField { key: "_id", val: DocValue.Str("a") }])
+    let rep_dup_same = DocValue.Obj([
+        DocField { key: "_id", val: DocValue.Str("a") },
+        DocField { key: "_id", val: DocValue.Str("a") },
+        DocField { key: "v", val: DocValue.Int(2i64) },
+    ])
+    assert (try { apply_update(mut d2, rep_dup_same, false, 0i64)? }) is .Err(_)
+
+    // Non-_id transitions across {Null, NaN, +Inf, -Inf} report modified=true and persist new value
+    let vals: Vec<DocValue> = [DocValue.Null, nan.clone(), pinf.clone(), ninf.clone()]
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let j: u64 = 0u64
+        while j < vals.len() {
+            let ds = DocValue.Obj([DocField { key: "_id", val: DocValue.Str("d") }, DocField { key: "v", val: vals[i].clone() }])
+            let us = DocValue.Obj([DocField { key: r"$set", val: DocValue.Obj([DocField { key: "v", val: vals[j].clone() }]) }])
+            let changed_s = apply_update(mut ds, us, false, 0i64)?
+            assert changed_s == (i != j)
+            assert doc_strict_eq(ds.get("v") ?? DocValue.Null, vals[j])
+
+            let dr = DocValue.Obj([DocField { key: "_id", val: DocValue.Str("d") }, DocField { key: "v", val: vals[i].clone() }])
+            let ur = DocValue.Obj([DocField { key: "_id", val: DocValue.Str("d") }, DocField { key: "v", val: vals[j].clone() }])
+            let changed_r = apply_update(mut dr, ur, false, 0i64)?
+            assert changed_r == (i != j)
+            assert doc_strict_eq(dr.get("v") ?? DocValue.Null, vals[j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    // Bytes([0xab]) -> {"$binary":"ab"} also reports modified=true
+    let raw: Vec<u8> = [171u8]
+    let db = DocValue.Obj([DocField { key: "_id", val: DocValue.Str("b") }, DocField { key: "v", val: DocValue.Bytes(raw) }])
+    let bin_obj = DocValue.Obj([DocField { key: r"$binary", val: DocValue.Str("ab") }])
+    let ub = DocValue.Obj([DocField { key: r"$set", val: DocValue.Obj([DocField { key: "v", val: bin_obj }]) }])
+    assert apply_update(mut db, ub, false, 0i64)?
+}
+

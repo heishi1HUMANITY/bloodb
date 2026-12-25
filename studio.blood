@@ -1,0 +1,580 @@
+namespace bloodb
+
+/// Embedded zero-dependency dark-theme HTML/CSS/JS management console for BlooDB.
+/// Auto-detects whether it is served via `bloodb serve` (`POST /api`) or CGI (`POST <self.cgi>`).
+pub const STUDIO_HTML: str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BlooDB Studio</title>
+<link rel='icon' type='image/svg+xml' href='data:image/svg+xml,%3Csvg%20xmlns%3D%22http://www.w3.org/2000/svg%22%20viewBox%3D%220%200%20128%20128%22%3E%3Crect%20width%3D%22128%22%20height%3D%22128%22%20fill%3D%22%23090909%22/%3E%3Cpath%20d%3D%22M60.02%2016.1A4.6%204.6%200%200%201%2067.98%2016.1L94.31%2061.7A35%2035%200%200%201%2099%2079.2H69.7L62.91%2072.42H29.66A35%2035%200%200%201%2033.69%2061.7ZM29.04%2077.62H60.76L67.54%2084.4H98.61A35%2035%200%200%201%2093.74%2097.65H56.54L49.76%2090.87H31A35%2035%200%200%201%2029.04%2077.62ZM33.33%2096.07H47.6L54.38%20102.85H89.8A35%2035%200%200%201%2033.33%2096.07Z%22%20fill%3D%22%23dc1f3a%22/%3E%3C/svg%3E'>
+<style>
+:root{--bg:#0d0f14;--panel:#151821;--panel2:#1c202c;--line:#2a3042;--fg:#e6eaf2;--muted:#8d96ad;--accent:#dc1f3a;--accent2:#ff7b72;--ok:#3fb950;--blue:#58a6ff;--warn:#d29922;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+button,input,textarea,select{font:inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+button{cursor:pointer;font-weight:600;transition:.12s}button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.primary:hover{background:#c93d4d}
+button.sm{padding:3px 8px;font-size:12px}
+textarea{font-family:var(--mono);font-size:12.5px;width:100%;resize:vertical;line-height:1.4}
+.app{display:grid;grid-template-columns:250px 1fr;height:100vh}
+.side{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px;gap:12px;overflow:auto}
+.brand{display:flex;align-items:center;gap:8px;font-weight:800;font-size:18px;letter-spacing:.3px}
+.brand svg{display:block;flex-shrink:0;filter:drop-shadow(0 0 8px rgba(220,31,58,.45))}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:700;font-family:var(--mono);background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
+.badge.id{color:var(--ok);border-color:rgba(63,185,80,.4)}.badge.ix{color:var(--blue);border-color:rgba(88,166,255,.4)}.badge.cs{color:var(--warn);border-color:rgba(210,153,34,.4)}.badge.tx{color:var(--accent2);border-color:rgba(255,123,114,.5)}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.stat{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:7px}
+.stat .k{font-size:10px;text-transform:uppercase;color:var(--muted)}.stat .v{font-family:var(--mono);font-size:13px;font-weight:700}
+.col-list{display:flex;flex-direction:column;gap:4px}
+.col-item{display:flex;justify-content:space-between;align-items:center;padding:7px 9px;border-radius:6px;cursor:pointer;border:1px solid transparent}
+.col-item:hover{background:var(--panel2)}.col-item.active{background:var(--panel2);border-color:var(--accent)}
+.main{display:flex;flex-direction:column;overflow:hidden}
+.top{display:flex;align-items:center;justify-content:space-between;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel);gap:10px;flex-wrap:wrap}
+.tabs{display:flex;gap:6px}.tab{background:transparent;border:1px solid transparent;color:var(--muted)}.tab.active{color:var(--fg);background:var(--panel2);border-color:var(--line)}
+.body{flex:1;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+pre{margin:0;padding:10px;background:#0a0c10;border:1px solid var(--line);border-radius:6px;font:12px/1.45 var(--mono);overflow:auto;max-height:360px;white-space:pre-wrap;word-break:break-word}
+.doc-card{background:#0f1219;border:1px solid var(--line);border-radius:6px;padding:10px}
+.doc-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-family:var(--mono);font-size:12px;color:var(--muted)}
+.hidden{display:none!important}
+.toast{position:fixed;bottom:16px;right:16px;padding:10px 14px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-size:13px;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+.toast.err{border-color:var(--accent);color:var(--accent2)}.toast.ok{border-color:var(--ok);color:var(--ok)}
+label.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:700;display:block;margin-bottom:3px}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><svg viewBox='26 12 76 104' width='15' height='20' fill='#dc1f3a' aria-hidden='true'><path d='M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z'/></svg><span>BlooDB</span><span class="badge">v0.1</span></div>
+    <div class="stats">
+      <div class="stat"><div class="k">Last LSN</div><div class="v" id="st-lsn">0</div></div>
+      <div class="stat"><div class="k">Gen</div><div class="v" id="st-gen">0</div></div>
+      <div class="stat"><div class="k">WAL Bytes</div><div class="v" id="st-wal">0</div></div>
+      <div class="stat"><div class="k">Documents</div><div class="v" id="st-docs">0</div></div>
+    </div>
+    <div class="row">
+      <button class="sm primary" onclick="doCheckpoint()">Checkpoint</button>
+      <button class="sm" onclick="refreshStats()">Refresh</button>
+    </div>
+    <div>
+      <label class="lbl">Collections</label>
+      <div class="row" style="margin-bottom:6px">
+        <input id="new-col" placeholder="name..." style="flex:1;min-width:0">
+        <button class="sm" onclick="addCol()">+</button>
+      </div>
+      <div class="col-list" id="col-list"></div>
+    </div>
+    <div style="margin-top:auto">
+      <label class="lbl">API Key / Session Token</label>
+      <input id="api-key" type="password" placeholder="X-API-Key / token" style="width:100%" oninput="sessionStorage.setItem('bloodb_key',this.value)">
+    </div>
+  </aside>
+  <section class="main">
+    <header class="top">
+      <div class="tabs">
+        <button class="tab active" data-tab="explorer" onclick="switchTab('explorer')">Explorer</button>
+        <button class="tab" data-tab="agg" onclick="switchTab('agg')">Aggregation</button>
+        <button class="tab" data-tab="indexes" onclick="switchTab('indexes')">Indexes</button>
+        <button class="tab" data-tab="search" onclick="switchTab('search')">Search</button>
+        <button class="tab" data-tab="schema" onclick="switchTab('schema')">Schema &amp; Auth</button>
+        <button class="tab" data-tab="ops" onclick="switchTab('ops')">Ops</button>
+        <button class="tab" data-tab="tx" onclick="switchTab('tx')">Transactions</button>
+      </div>
+      <div class="row">
+        <span id="active-col-badge" class="badge">collection: —</span>
+        <span id="tx-badge" class="badge tx hidden"></span>
+        <button class="sm" id="btn-tx-begin" onclick="txBegin()">Begin Tx</button>
+        <button class="sm primary hidden" id="btn-tx-commit" onclick="txCommit()">Commit</button>
+        <button class="sm hidden" id="btn-tx-abort" onclick="txAbort()">Abort</button>
+      </div>
+    </header>
+    <div class="body">
+      <div id="tab-explorer">
+        <div class="card">
+          <div class="grid2">
+            <div><label class="lbl">Filter (MQL JSON)</label><textarea id="q-filter" rows="3">{}</textarea></div>
+            <div><label class="lbl">Sort / Projection</label><div class="grid2"><textarea id="q-sort" rows="3" placeholder="{}">{}</textarea><textarea id="q-proj" rows="3" placeholder="{}">{}</textarea></div></div>
+          </div>
+          <div class="row">
+            <label style="font-size:12px;color:var(--muted)">Limit <input id="q-limit" type="number" value="25" style="width:70px"></label>
+            <button class="primary" onclick="runFind()">Run Query</button>
+            <button onclick="runExplain()">Explain</button>
+            <button onclick="toggleInsert()">+ Insert Doc</button>
+            <span id="plan-badge" class="badge">plan: —</span>
+            <span id="stats-text" style="font-family:var(--mono);font-size:12px;color:var(--muted)"></span>
+          </div>
+          <div id="insert-box" class="hidden" style="border-top:1px solid var(--line);padding-top:10px">
+            <label class="lbl">New Document JSON</label>
+            <textarea id="insert-json" rows="4">{"name":"Ada","role":"engineer","score":100}</textarea>
+            <div class="row" style="margin-top:6px"><button class="primary sm" onclick="doInsert()">Insert One</button><button class="sm" onclick="toggleInsert()">Close</button></div>
+          </div>
+        </div>
+        <div id="docs-out" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+
+      <div id="tab-agg" class="hidden">
+        <div class="card">
+          <div class="row">
+            <label class="lbl" style="margin:0">Aggregation Pipeline</label>
+            <button class="sm" onclick="setAggTpl('group')">$group</button>
+            <button class="sm" onclick="setAggTpl('lookup')">$lookup</button>
+            <button class="sm" onclick="setAggTpl('facet')">$facet</button>
+            <button class="primary sm" style="margin-left:auto" onclick="runAgg()">Run Pipeline</button>
+          </div>
+          <textarea id="agg-pipe" rows="8">[
+  {"$match": {}},
+  {"$group": {"_id": "$role", "count": {"$count": {}}, "avgScore": {"$avg": "$score"}}},
+  {"$sort": {"count": -1}}
+]</textarea>
+          <pre id="agg-out">[]</pre>
+        </div>
+      </div>
+
+      <div id="tab-indexes" class="hidden">
+        <div class="card">
+          <div class="grid2">
+            <div><label class="lbl">Index Keys JSON</label><input id="ix-keys" style="width:100%;font-family:var(--mono)" value='{"name":1}'></div>
+            <div><label class="lbl">Optional Name</label><input id="ix-name" style="width:100%;font-family:var(--mono)" placeholder="auto"></div>
+          </div>
+          <div class="row">
+            <label><input type="checkbox" id="ix-unique"> Unique</label>
+            <label><input type="checkbox" id="ix-sparse"> Sparse</label>
+            <button class="primary sm" onclick="doCreateIndex()">Create Index</button>
+          </div>
+        </div>
+        <div class="card">
+          <label class="lbl">Active Indexes</label>
+          <div id="ix-list"></div>
+        </div>
+      </div>
+
+      <div id="tab-search" class="hidden">
+        <div class="card">
+          <label class="lbl">BM25 Full-Text Search ($text)</label>
+          <div class="row">
+            <input id="bm25-q" placeholder="English or 日本語 query..." style="flex:1">
+            <button class="primary sm" onclick="runBm25()">Search BM25</button>
+          </div>
+          <pre id="bm25-out">[]</pre>
+        </div>
+        <div class="card">
+          <label class="lbl">Vector Similarity Search ($vectorSearch)</label>
+          <div class="grid2">
+            <div><label class="lbl">Query Vector JSON</label><input id="vec-q" style="width:100%;font-family:var(--mono)" value="[1.0, 0.0, 0.0]"></div>
+            <div><label class="lbl">Limit</label><input id="vec-lim" type="number" value="5" style="width:100%"></div>
+          </div>
+          <div class="row"><button class="primary sm" onclick="runVector()">Run Vector Search</button></div>
+          <pre id="vec-out">[]</pre>
+        </div>
+      </div>
+
+      <div id="tab-schema" class="hidden">
+        <div class="card">
+          <label class="lbl">Collection JSON Schema Validator</label>
+          <textarea id="sc-json" rows="6">{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}</textarea>
+          <div class="row">
+            <select id="sc-level"><option value="strict">strict</option><option value="moderate">moderate</option><option value="warn">warn</option></select>
+            <button class="primary sm" onclick="saveSchema()">Set Schema</button>
+            <button class="sm" onclick="loadSchema()">Get Schema</button>
+          </div>
+          <pre id="sc-out">{}</pre>
+        </div>
+        <div class="card">
+          <label class="lbl">RBAC Login (Argon2id)</label>
+          <div class="grid2">
+            <input id="auth-user" placeholder="username">
+            <input id="auth-pass" type="password" placeholder="password">
+          </div>
+          <div class="row">
+            <button class="primary sm" onclick="doLogin()">Login</button>
+            <button class="sm" onclick="doWhoami()">WhoAmI</button>
+          </div>
+          <pre id="auth-out">{}</pre>
+        </div>
+      </div>
+
+      <div id="tab-ops" class="hidden">
+        <div class="card">
+          <div class="row">
+            <button class="primary sm" onclick="loadMetrics()">Refresh Metrics</button>
+            <button class="sm" onclick="loadChanges()">Watch Changes</button>
+            <button class="sm" onclick="runBackup()">Hot Backup</button>
+            <input id="bk-dest" placeholder="./backup_dir" style="width:180px">
+          </div>
+          <div class="grid2">
+            <div><label class="lbl">Metrics</label><pre id="ops-metrics">{}</pre></div>
+            <div><label class="lbl">Change Stream</label><pre id="ops-changes">[]</pre></div>
+          </div>
+        </div>
+        <div class="card">
+          <label class="lbl">Point-in-Time Recovery (PITR)</label>
+          <div class="row">
+            <input id="pitr-dest" placeholder="./restored_dir" style="width:180px">
+            <input id="pitr-lsn" type="number" placeholder="targetLsn" style="width:120px">
+            <button class="sm" onclick="runPitr()">Restore PITR</button>
+          </div>
+          <pre id="ops-pitr">{}</pre>
+        </div>
+      </div>
+
+      <div id="tab-tx" class="hidden">
+        <div class="card">
+          <label class="lbl">Atomic Multi-Document Transaction Batch (ops array)</label>
+          <textarea id="tx-ops" rows="10">[
+  {"action":"insertOne","collection":"accounts","document":{"_id":"a1","balance":100}},
+  {"action":"insertOne","collection":"accounts","document":{"_id":"a2","balance":50}},
+  {"action":"updateOne","collection":"accounts","filter":{"_id":"a1"},"update":{"$inc":{"balance":-25}}},
+  {"action":"updateOne","collection":"accounts","filter":{"_id":"a2"},"update":{"$inc":{"balance":25}}}
+]</textarea>
+          <div class="row"><button class="primary" onclick="runTxBatch()">Execute Atomic Batch</button></div>
+          <pre id="tx-out">{}</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script>
+const ENDPOINT = location.pathname.endsWith(".cgi") ? location.pathname : "/api";
+let activeCol = "";
+let activeTxId = "";
+document.getElementById("api-key").value = sessionStorage.getItem("bloodb_key") || "";
+
+function toast(msg, isErr) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast " + (isErr ? "err" : "ok");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.className = "toast hidden", 3400);
+}
+
+async function rpc(payload, skipTx) {
+  const body = Object.assign({}, payload);
+  if (activeTxId && !skipTx && !["ping","health","stats","metrics","checkpoint","beginTransaction","commitTransaction","abortTransaction","transaction","login","setupAuth","whoami","watch","backup","restorePitr"].includes(body.action)) {
+    body.txId = activeTxId;
+  }
+  const headers = {"Content-Type": "application/json"};
+  const key = document.getElementById("api-key").value.trim();
+  if (key) headers["X-API-Key"] = key;
+  const res = await fetch(ENDPOINT, {method: "POST", headers, body: JSON.stringify(body)});
+  const data = await res.json();
+  if (!data.ok) throw new Error((data.code ? data.code + ": " : "") + (data.error || "request failed"));
+  return data.result;
+}
+
+function switchTab(t) {
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
+  ["explorer","agg","indexes","search","schema","ops","tx"].forEach(n => document.getElementById("tab-" + n).classList.toggle("hidden", n !== t));
+  if (t === "indexes" && activeCol) loadIndexes();
+  if (t === "ops") { loadMetrics(); loadChanges(); }
+}
+
+function selectCol(name) {
+  activeCol = name;
+  document.getElementById("active-col-badge").textContent = "collection: " + (name || "—");
+  document.querySelectorAll(".col-item").forEach(el => el.classList.toggle("active", el.dataset.name === name));
+  if (name) { runFind(); loadIndexes(); }
+}
+
+async function refreshStats() {
+  try {
+    const s = await rpc({action: "stats"}, true);
+    document.getElementById("st-lsn").textContent = s.lastLsn;
+    document.getElementById("st-gen").textContent = s.checkpointGen;
+    document.getElementById("st-wal").textContent = s.walBytes;
+    document.getElementById("st-docs").textContent = s.totalDocuments;
+    const list = document.getElementById("col-list");
+    list.innerHTML = "";
+    (s.collections || []).forEach(c => {
+      const div = document.createElement("div");
+      div.className = "col-item" + (c.name === activeCol ? " active" : "");
+      div.dataset.name = c.name;
+      div.innerHTML = `<span>${esc(c.name)}</span><span class="badge">${c.docs}</span>`;
+      div.onclick = () => selectCol(c.name);
+      list.appendChild(div);
+    });
+    if (!activeCol && s.collections && s.collections.length > 0) selectCol(s.collections[0].name);
+  } catch (e) { toast(e.message, true); }
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[ch]));
+}
+
+function addCol() {
+  const n = document.getElementById("new-col").value.trim();
+  if (!n) return;
+  document.getElementById("new-col").value = "";
+  selectCol(n);
+  toggleInsert(true);
+}
+
+function toggleInsert(forceOpen) {
+  const el = document.getElementById("insert-box");
+  el.classList.toggle("hidden", forceOpen ? false : !el.classList.contains("hidden"));
+}
+
+async function doCheckpoint() {
+  try {
+    const r = await rpc({action: "checkpoint"}, true);
+    toast(`Checkpoint gen ${r.checkpointGen} (LSN ${r.lastLsn})`, false);
+    refreshStats();
+  } catch (e) { toast(e.message, true); }
+}
+
+function setPlanBadge(stats) {
+  const b = document.getElementById("plan-badge");
+  const p = stats.plan || "—";
+  b.textContent = p;
+  b.className = "badge " + (p === "ID_LOOKUP" ? "id" : p.startsWith("IXSCAN") ? "ix" : "cs");
+  document.getElementById("stats-text").textContent = `keys:${stats.keysExamined} docs:${stats.docsExamined} ret:${stats.nReturned} ${stats.elapsedUs}us`;
+}
+
+async function runFind() {
+  if (!activeCol) return;
+  try {
+    const filter = JSON.parse(document.getElementById("q-filter").value || "{}");
+    const sort = JSON.parse(document.getElementById("q-sort").value || "{}");
+    const projection = JSON.parse(document.getElementById("q-proj").value || "{}");
+    const limit = parseInt(document.getElementById("q-limit").value || "25", 10);
+    const r = await rpc({action: "find", collection: activeCol, filter, sort, projection, limit});
+    setPlanBadge(r.stats);
+    const box = document.getElementById("docs-out");
+    box.innerHTML = "";
+    if (!r.documents.length) { box.innerHTML = '<div class="card" style="color:var(--muted)">No matching documents.</div>'; return; }
+    r.documents.forEach(doc => {
+      const card = document.createElement("div");
+      card.className = "doc-card";
+      const idStr = JSON.stringify(doc._id);
+      card.innerHTML = `<div class="doc-head"><span>_id: ${esc(idStr)}</span><button class="sm" data-id='${esc(idStr)}'>Delete</button></div><pre>${esc(JSON.stringify(doc, null, 2))}</pre>`;
+      card.querySelector("button").onclick = async () => {
+        try {
+          await rpc({action: "deleteOne", collection: activeCol, filter: {_id: doc._id}});
+          toast("Deleted " + idStr, false);
+          runFind(); refreshStats();
+        } catch (e) { toast(e.message, true); }
+      };
+      box.appendChild(card);
+    });
+  } catch (e) { toast(e.message, true); }
+}
+
+async function runExplain() {
+  if (!activeCol) return;
+  try {
+    const filter = JSON.parse(document.getElementById("q-filter").value || "{}");
+    const r = await rpc({action: "explain", collection: activeCol, filter});
+    setPlanBadge(r);
+    toast("Plan: " + r.plan, false);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function doInsert() {
+  if (!activeCol) { toast("Select or create a collection first", true); return; }
+  try {
+    const doc = JSON.parse(document.getElementById("insert-json").value);
+    const r = await rpc({action: "insertOne", collection: activeCol, document: doc});
+    toast("Inserted _id " + JSON.stringify(r.insertedId), false);
+    runFind(); refreshStats();
+  } catch (e) { toast(e.message, true); }
+}
+
+function setAggTpl(k) {
+  const m = {
+    group: '[\n  {"$group": {"_id": "$role", "count": {"$count": {}}, "avgScore": {"$avg": "$score"}}},\n  {"$sort": {"count": -1}}\n]',
+    lookup: '[\n  {"$lookup": {"from": "orders", "localField": "_id", "foreignField": "userId", "as": "orders"}}\n]',
+    facet: '[\n  {"$facet": {"top": [{"$sort": {"score": -1}}, {"$limit": 3}], "total": [{"$count": "n"}]}}\n]'
+  };
+  document.getElementById("agg-pipe").value = m[k];
+}
+
+async function runAgg() {
+  if (!activeCol) return;
+  try {
+    const pipeline = JSON.parse(document.getElementById("agg-pipe").value);
+    const r = await rpc({action: "aggregate", collection: activeCol, pipeline});
+    document.getElementById("agg-out").textContent = JSON.stringify(r.documents, null, 2);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadIndexes() {
+  if (!activeCol) return;
+  try {
+    const r = await rpc({action: "listIndexes", collection: activeCol});
+    const el = document.getElementById("ix-list");
+    el.innerHTML = "";
+    (r.indexes || []).forEach(ix => {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.cssText = "justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)";
+      row.innerHTML = `<span style="font-family:var(--mono)">${esc(ix.name)} — ${esc(JSON.stringify(ix.key))} ${ix.unique?'<span class="badge ix">unique</span>':''} ${ix.sparse?'<span class="badge">sparse</span>':''}</span>`;
+      if (ix.name !== "_id_") {
+        const btn = document.createElement("button");
+        btn.className = "sm"; btn.textContent = "Drop";
+        btn.onclick = async () => {
+          try { await rpc({action: "dropIndex", collection: activeCol, name: ix.name}); loadIndexes(); toast("Dropped " + ix.name, false); }
+          catch (e) { toast(e.message, true); }
+        };
+        row.appendChild(btn);
+      }
+      el.appendChild(row);
+    });
+  } catch (e) { toast(e.message, true); }
+}
+
+async function doCreateIndex() {
+  if (!activeCol) return;
+  try {
+    const key = JSON.parse(document.getElementById("ix-keys").value);
+    const name = document.getElementById("ix-name").value.trim();
+    const unique = document.getElementById("ix-unique").checked;
+    const sparse = document.getElementById("ix-sparse").checked;
+    const r = await rpc({action: "createIndex", collection: activeCol, key, name, unique, sparse});
+    toast("Created index " + r.created, false);
+    loadIndexes(); refreshStats();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function runTxBatch() {
+  try {
+    const ops = JSON.parse(document.getElementById("tx-ops").value);
+    const r = await rpc({action: "transaction", ops}, true);
+    document.getElementById("tx-out").textContent = JSON.stringify(r, null, 2);
+    toast(`Committed ${r.opCount} ops at LSN ${r.commitLsn}`, false);
+    refreshStats();
+    if (activeCol) runFind();
+  } catch (e) {
+    document.getElementById("tx-out").textContent = e.message;
+    toast(e.message, true);
+  }
+}
+
+function updateTxUi() {
+  const active = !!activeTxId;
+  document.getElementById("tx-badge").classList.toggle("hidden", !active);
+  document.getElementById("tx-badge").textContent = active ? activeTxId : "";
+  document.getElementById("btn-tx-begin").classList.toggle("hidden", active);
+  document.getElementById("btn-tx-commit").classList.toggle("hidden", !active);
+  document.getElementById("btn-tx-abort").classList.toggle("hidden", !active);
+}
+
+async function txBegin() {
+  try {
+    const r = await rpc({action: "beginTransaction"}, true);
+    activeTxId = r.txId; updateTxUi();
+    toast(`Started ${r.txId} (readLsn ${r.readLsn})`, false);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function txCommit() {
+  if (!activeTxId) return;
+  try {
+    const r = await rpc({action: "commitTransaction", txId: activeTxId}, true);
+    toast(`Committed ${r.txId} at LSN ${r.commitLsn}`, false);
+    activeTxId = ""; updateTxUi(); refreshStats(); if (activeCol) runFind();
+  } catch (e) {
+    toast(e.message, true);
+    activeTxId = ""; updateTxUi();
+  }
+}
+
+async function txAbort() {
+  if (!activeTxId) return;
+  try {
+    await rpc({action: "abortTransaction", txId: activeTxId}, true);
+    toast("Aborted " + activeTxId, false);
+  } catch (e) { toast(e.message, true); }
+  activeTxId = ""; updateTxUi(); if (activeCol) runFind();
+}
+
+async function runBm25() {
+  if (!activeCol) return;
+  try {
+    const q = document.getElementById("bm25-q").value;
+    const r = await rpc({action:"find",collection:activeCol,filter:{$text:{$search:q}},projection:{score:{$meta:"textScore"}},sort:{score:{$meta:"textScore"}}});
+    document.getElementById("bm25-out").textContent = JSON.stringify(r.documents, null, 2);
+  } catch (e) { toast(e.message, true); }
+}
+async function runVector() {
+  if (!activeCol) return;
+  try {
+    const qv = JSON.parse(document.getElementById("vec-q").value);
+    const lim = parseInt(document.getElementById("vec-lim").value || "5", 10);
+    const r = await rpc({action:"vectorSearch",collection:activeCol,queryVector:qv,limit:lim});
+    document.getElementById("vec-out").textContent = JSON.stringify(r.documents, null, 2);
+  } catch (e) { toast(e.message, true); }
+}
+async function saveSchema() {
+  if (!activeCol) return;
+  try {
+    const schema = JSON.parse(document.getElementById("sc-json").value);
+    const level = document.getElementById("sc-level").value;
+    const r = await rpc({action:"setSchema",collection:activeCol,schema,level});
+    document.getElementById("sc-out").textContent = JSON.stringify(r, null, 2);
+    toast("Schema saved", false);
+  } catch (e) { toast(e.message, true); }
+}
+async function loadSchema() {
+  if (!activeCol) return;
+  try {
+    const r = await rpc({action:"getSchema",collection:activeCol});
+    document.getElementById("sc-out").textContent = JSON.stringify(r, null, 2);
+  } catch (e) { toast(e.message, true); }
+}
+async function doLogin() {
+  try {
+    const username = document.getElementById("auth-user").value.trim();
+    const password = document.getElementById("auth-pass").value;
+    const r = await rpc({action:"login",username,password}, true);
+    document.getElementById("api-key").value = r.token;
+    sessionStorage.setItem("bloodb_key", r.token);
+    document.getElementById("auth-out").textContent = JSON.stringify(r, null, 2);
+    toast("Logged in as " + r.username, false);
+  } catch (e) { toast(e.message, true); }
+}
+async function doWhoami() {
+  try {
+    const r = await rpc({action:"whoami"}, true);
+    document.getElementById("auth-out").textContent = JSON.stringify(r, null, 2);
+  } catch (e) { toast(e.message, true); }
+}
+async function loadMetrics() {
+  try {
+    const r = await rpc({action:"metrics"}, true);
+    document.getElementById("ops-metrics").textContent = JSON.stringify(r, null, 2);
+  } catch (e) { toast(e.message, true); }
+}
+async function loadChanges() {
+  try {
+    const r = await rpc({action:"watch",sinceLsn:0,limit:25}, true);
+    document.getElementById("ops-changes").textContent = JSON.stringify(r.events, null, 2);
+  } catch (e) { toast(e.message, true); }
+}
+async function runBackup() {
+  try {
+    const destDir = document.getElementById("bk-dest").value.trim();
+    const r = await rpc({action:"backup",destDir}, true);
+    document.getElementById("ops-pitr").textContent = JSON.stringify(r, null, 2);
+    toast("Backup created", false);
+  } catch (e) { toast(e.message, true); }
+}
+async function runPitr() {
+  try {
+    const destDir = document.getElementById("pitr-dest").value.trim();
+    const lv = document.getElementById("pitr-lsn").value.trim();
+    const body = {action:"restorePitr",destDir};
+    if (lv) body.targetLsn = parseInt(lv, 10);
+    const r = await rpc(body, true);
+    document.getElementById("ops-pitr").textContent = JSON.stringify(r, null, 2);
+    toast("PITR restored LSN " + r.restoredLsn, false);
+  } catch (e) { toast(e.message, true); }
+}
+
+refreshStats();
+</script>
+</body>
+</html>
+"#

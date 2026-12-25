@@ -1,0 +1,179 @@
+namespace bloodb
+
+/// Per-collection JSON Schema validator configuration (`strict`, `moderate`, or `warn`).
+pub struct SchemaConfig {
+    pub schema: DocValue,
+    pub level: str,
+}
+
+/// Check whether `val` matches a schema type string (`string`, `int`, `number`, `bool`, `array`, `object`, `null`, `date`, `binData`, `decimal`).
+priv fn schema_matches_type(val: DocValue, t: str) -> bool {
+    if t == "any" { return true }
+    if t == "number" { return val.is_number() }
+    if t == "integer" || t == "int" || t == "long" { return val is .Int(_) }
+    if t == "boolean" || t == "bool" { return val is .Bool(_) }
+    if t == "double" { return val is .Float(_) }
+    if t == "decimal" || t == "decimal128" { return val is .Decimal(_) }
+    if t == "date" { return val is .DateTime(_) }
+    if t == "binData" || t == "binary" { return val is .Bytes(_) }
+    val.type_name() == t
+}
+
+/// Validate `val` recursively against `schema`, returning `Option.Some(error_msg)` on violation.
+pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Option<str> {
+    if !(schema is .Obj(_)) { return .None }
+    // type / bsonType
+    let type_spec: Option<DocValue> = match schema.get("bsonType") {
+        .Some(v) => Option.Some(v)
+        .None => schema.get("type")
+    }
+    if type_spec is .Some(ts) {
+        match ts {
+            .Str(t) => {
+                if !schema_matches_type(val, t) {
+                    return .Some("Field '${path}' expected type '${t}', got '${val.type_name()}'")
+                }
+            }
+            .Arr(types) => {
+                let ok = false
+                let i: u64 = 0u64
+                while i < types.len() {
+                    if types[i] is .Str(t) {
+                        if schema_matches_type(val, t) { ok = true; break }
+                    }
+                    i = i + 1u64
+                }
+                if !ok {
+                    return .Some("Field '${path}' type '${val.type_name()}' not in allowed types")
+                }
+            }
+            _ => {}
+        }
+    }
+    // enum
+    if schema.get("enum") is .Some(.Arr(allowed)) {
+        let hit = false
+        let i: u64 = 0u64
+        while i < allowed.len() {
+            if doc_eq(val, allowed[i]) { hit = true; break }
+            i = i + 1u64
+        }
+        if !hit {
+            return .Some("Field '${path}' value not in enum constraint")
+        }
+    }
+    // Numeric bounds
+    if val.is_number() {
+        if schema.get("minimum") is .Some(mn) {
+            if mn.is_number() && (bson_cmp(val, mn) is .Less) {
+                return .Some("Field '${path}' is below minimum ${encode_doc(mn)}")
+            }
+        }
+        if schema.get("maximum") is .Some(mx) {
+            if mx.is_number() && (bson_cmp(val, mx) is .Greater) {
+                return .Some("Field '${path}' exceeds maximum ${encode_doc(mx)}")
+            }
+        }
+    }
+    // String length & regex pattern
+    if val is .Str(s) {
+        if schema.get("minLength") is .Some(ml) {
+            if ml.as_i64() is .Some(n) {
+                if s.len().to_i64() < n {
+                    return .Some("Field '${path}' shorter than minLength ${n}")
+                }
+            }
+        }
+        if schema.get("maxLength") is .Some(ml) {
+            if ml.as_i64() is .Some(n) {
+                if s.len().to_i64() > n {
+                    return .Some("Field '${path}' longer than maxLength ${n}")
+                }
+            }
+        }
+        if schema.get("pattern") is .Some(.Str(pat)) {
+            let co = regex.CompileOptions {}
+            let m_res = try { regex.Matcher.compile(pat, co)? }
+            match m_res {
+                .Ok(m) => {
+                    if m.find_bytes_at(std.bytes.of_str(s), 0u64) is .None {
+                        return .Some("Field '${path}' does not match pattern '${pat}'")
+                    }
+                }
+                .Err(_) => return .Some("Invalid schema regex pattern '${pat}' at '${path}'")
+            }
+        }
+    }
+    // Array constraints
+    if val is .Arr(items) {
+        if schema.get("minItems") is .Some(mi) {
+            if mi.as_i64() is .Some(n) {
+                if items.len().to_i64() < n {
+                    return .Some("Field '${path}' has fewer than minItems ${n}")
+                }
+            }
+        }
+        if schema.get("maxItems") is .Some(mx) {
+            if mx.as_i64() is .Some(n) {
+                if items.len().to_i64() > n {
+                    return .Some("Field '${path}' exceeds maxItems ${n}")
+                }
+            }
+        }
+        if schema.get("items") is .Some(item_schema) {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let child_path = "${path}[${i}]"
+                if validate_against_schema(items[i], item_schema, child_path) is .Some(err) {
+                    return .Some(err)
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    // Object constraints
+    if val is .Obj(fields) {
+        if schema.get("required") is .Some(.Arr(req)) {
+            let i: u64 = 0u64
+            while i < req.len() {
+                if req[i] is .Str(rname) {
+                    if !val.has_field(rname) {
+                        return .Some("Missing required field '${rname}' at '${path}'")
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        let props = schema.get("properties")
+        if props is .Some(.Obj(pfields)) {
+            let i: u64 = 0u64
+            while i < pfields.len() {
+                let pk = pfields[i].key
+                if val.get(pk) is .Some(fv) {
+                    let cp = if path == "$" { pk.clone() } else { "${path}.${pk}" }
+                    if validate_against_schema(fv, pfields[i].val, cp) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        if schema.get("additionalProperties") is .Some(.Bool(false)) {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let fk = fields[i].key
+                if fk != "_id" {
+                    let allowed = match props {
+                        .Some(pobj) => pobj.has_field(fk)
+                        .None => false
+                    }
+                    if !allowed {
+                        return .Some("Unexpected field '${fk}' (additionalProperties=false) at '${path}'")
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    .None
+}

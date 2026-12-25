@@ -1,0 +1,459 @@
+namespace bloodb
+
+/// Default session token TTL (24 hours).
+pub const DEFAULT_TOKEN_TTL_MS: i64 = 86_400_000i64
+
+/// Role grant attached to a user (`collection: .None` means database-wide `*`).
+pub struct RoleGrant {
+    pub role: str,
+    pub collection: Option<str>,
+}
+
+/// Persisted user account secured with Argon2id password hash and optional static API key.
+pub struct UserRecord {
+    pub username: str,
+    pub salt_hex: str,
+    pub pw_hash_hex: str,
+    pub api_key: Option<str>,
+    pub roles: Vec<RoleGrant>,
+}
+
+/// Persisted RBAC database stored in `<data_dir>/auth.bdb` (BSON + Zstd).
+pub struct AuthStore {
+    pub initialized: bool,
+    pub secret_hex: str,
+    pub users: std.Map<str, UserRecord>,
+}
+
+/// Authenticated caller identity attached to a command invocation.
+pub struct Principal {
+    pub username: str,
+    pub is_open_mode: bool,
+    pub roles: Vec<RoleGrant>,
+}
+
+/// Create an empty uninitialized `AuthStore`.
+pub fn AuthStore.empty() -> AuthStore {
+    AuthStore {
+        initialized: false,
+        secret_hex: "",
+        users: std.Map.new<str, UserRecord>(),
+    }
+}
+
+/// Path to `<data_dir>/auth.bdb`.
+pub fn auth_store_path(data_dir: str) -> str {
+    std.path.join(data_dir, "auth.bdb")
+}
+
+/// Generate `n` cryptographically random bytes via `std.sys.Random`.
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { DbError } {
+    try { std.sys.Random.bytes(n)? } catch {
+        _ => fail DbError.Io { msg: "Failed to generate random bytes" }
+    }
+}
+
+/// Compute Argon2id password hash hex (`4 MiB`, `t=3`, `p=1`, `32B` output).
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn hash_password_argon2id(password: str, salt: [u8]) -> str fails { DbError } {
+    let pw_b = std.bytes.of_str(password)
+    let out = try { std.crypto.argon2id(pw_b.view_of(), salt, 4096u32, 3u32, 1u32, 32u64)? } catch {
+        _ => fail DbError.Io { msg: "Argon2id key derivation failed" }
+    }
+    hex_encode(out.view_of())
+}
+
+/// Encode `RoleGrant` list to `DocValue.Arr`.
+pub fn roles_to_doc(roles: Vec<RoleGrant>) -> DocValue {
+    let arr: Vec<DocValue> = []
+    let i: u64 = 0u64
+    while i < roles.len() {
+        let o = doc_empty_obj()
+        set_field(mut o, "role", DocValue.Str(roles[i].role.clone()))
+        if roles[i].collection is .Some(c) {
+            set_field(mut o, "collection", DocValue.Str(c.clone()))
+        }
+        arr.push(move o)
+        i = i + 1u64
+    }
+    DocValue.Arr(arr)
+}
+
+/// Parse `RoleGrant` list from `DocValue.Arr` (accepting `"read"` strings or `{"role":"read","collection":"orders"}`).
+pub fn roles_from_doc(v: DocValue) -> Vec<RoleGrant> fails { DbError } {
+    let out: Vec<RoleGrant> = []
+    match v {
+        .Arr(items) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Str(r) => {
+                        validate_role_name(r)?
+                        out.push(RoleGrant { role: r.clone(), collection: .None })
+                    }
+                    .Obj(_) => {
+                        let r = match items[i].get("role") {
+                            .Some(.Str(s)) => s
+                            _ => fail DbError.ValidationFailed { msg: "Role grant object missing string 'role'" }
+                        }
+                        validate_role_name(r)?
+                        let col: Option<str> = match items[i].get("collection") {
+                            .Some(.Str(c)) => {
+                                if c.is_empty() || c == "*" { Option.None } else { Option.Some(c) }
+                            }
+                            _ => Option.None
+                        }
+                        out.push(RoleGrant { role: r, collection: col })
+                    }
+                    _ => fail DbError.ValidationFailed { msg: "Invalid role grant entry" }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => fail DbError.ValidationFailed { msg: "'roles' must be an array" }
+    }
+    if out.is_empty() {
+        fail DbError.ValidationFailed { msg: "User must have at least one role" }
+    }
+    out
+}
+
+priv fn validate_role_name(r: str) fails { DbError } {
+    if r == "root" || r == "userAdmin" || r == "dbAdmin" || r == "readWrite" || r == "read" {
+        return
+    }
+    fail DbError.ValidationFailed { msg: "Unknown role '${r}' (use root, userAdmin, dbAdmin, readWrite, read)" }
+}
+
+/// Return `true` if `<data_dir>/auth.bdb` exists; propagate non-`NotFound` I/O errors fail-closed.
+pub fn auth_store_exists(data_dir: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    path_exists_checked(auth_store_path(data_dir), "stat auth.bdb")?
+}
+
+/// Load `<data_dir>/auth.bdb` (returns uninitialized empty store only if absent).
+pub fn load_auth_store(data_dir: str) -> AuthStore needs { std.sys.Fs } fails { DbError } {
+    let p = auth_store_path(data_dir)
+    let packed = match (try { std.sys.Fs.read(p)? }) {
+        .Ok(raw) => raw
+        .Err(e) => {
+            if e.kind is .NotFound { return AuthStore.empty() }
+            fail io_err("read auth.bdb", e)
+        }
+    }
+    let raw = decompress_block(packed.view_of())?
+    let doc = decode_bson(raw.view_of())?
+    let init = doc.get("initialized") is .Some(.Bool(true))
+    let secret_hex = (doc.get("secretHex") ?? DocValue.Str("")).as_str() ?? ""
+    let users: std.Map<str, UserRecord> = std.Map.new<str, UserRecord>()
+    if doc.get("users") is .Some(.Arr(uarr)) {
+        let i: u64 = 0u64
+        while i < uarr.len() {
+            let u = uarr[i]
+            if u.get("username") is .Some(.Str(uname)) {
+                let salt_hex = (u.get("saltHex") ?? DocValue.Str("")).as_str() ?? ""
+                let pw_hash_hex = (u.get("pwHashHex") ?? DocValue.Str("")).as_str() ?? ""
+                let api_key: Option<str> = match u.get("apiKey") {
+                    .Some(.Str(k)) => if k.is_empty() { .None } else { .Some(k) }
+                    _ => .None
+                }
+                let roles = match u.get("roles") {
+                    .Some(rv) => roles_from_doc(rv)?
+                    .None => []
+                }
+                users.insert(uname.clone(), UserRecord {
+                    username: uname,
+                    salt_hex,
+                    pw_hash_hex,
+                    api_key,
+                    roles,
+                })
+            }
+            i = i + 1u64
+        }
+    }
+    AuthStore { initialized: init, secret_hex, users }
+}
+
+/// Atomically persist `<data_dir>/auth.bdb` (BSON + Zstd, `fsync`).
+pub fn save_auth_store(data_dir: str, store: AuthStore) needs { std.sys.Fs } fails { DbError } {
+    try { std.sys.Fs.make_dir_all(data_dir)? } catch {
+        e => fail io_err("create data_dir for auth.bdb", e)
+    }
+    let root = doc_empty_obj()
+    set_field(mut root, "initialized", DocValue.Bool(store.initialized))
+    set_field(mut root, "secretHex", DocValue.Str(store.secret_hex.clone()))
+    let uarr: Vec<DocValue> = []
+    let ukeys = store.users.keys_view()
+    let i: u64 = 0u64
+    while i < ukeys.len() {
+        let uk = ukeys[i].clone()
+        if store.users.get_view(uk) is .Some(u) {
+            let o = doc_empty_obj()
+            set_field(mut o, "username", DocValue.Str(u.username.clone()))
+            set_field(mut o, "saltHex", DocValue.Str(u.salt_hex.clone()))
+            set_field(mut o, "pwHashHex", DocValue.Str(u.pw_hash_hex.clone()))
+            if u.api_key is .Some(ak) {
+                set_field(mut o, "apiKey", DocValue.Str(ak.clone()))
+            }
+            set_field(mut o, "roles", roles_to_doc(u.roles))
+            uarr.push(move o)
+        }
+        i = i + 1u64
+    }
+    set_field(mut root, "users", DocValue.Arr(uarr))
+    let raw = encode_bson(root)?
+    let packed = compress_block(raw.view_of())
+    try { std.sys.Fs.write_durable(auth_store_path(data_dir), packed.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write auth.bdb", e)
+    }
+}
+
+/// Mint an HMAC-SHA256 signed session token `bdb_tok_<payload_hex>.<sig_hex>`.
+pub fn mint_session_token(store: AuthStore, username: str, now_ms: i64, ttl_ms: i64) -> str fails { DbError } {
+    let secret = hex_decode(store.secret_hex)?
+    let effective_ttl = if ttl_ms <= 0i64 { DEFAULT_TOKEN_TTL_MS } else { ttl_ms }
+    let exp = if now_ms > 0i64 && effective_ttl > 9_223_372_036_854_775_807i64 - now_ms {
+        9_223_372_036_854_775_807i64
+    } else {
+        now_ms + effective_ttl
+    }
+    let payload_str = "${username}|${exp}"
+    let payload_bytes = std.bytes.of_str(payload_str)
+    let mac = std.crypto.hmac_sha256(secret.view_of(), payload_bytes.view_of())
+    "bdb_tok_${hex_encode(payload_bytes.view_of())}.${hex_encode(mac)}"
+}
+
+/// Verify an HMAC-SHA256 session token and return the username if valid & unexpired.
+priv fn verify_session_token(store: AuthStore, token: str, now_ms: i64) -> Option<str> {
+    if !token.starts_with("bdb_tok_") { return .None }
+    let body = token[8u64..token.len()]
+    let dot_opt: Option<u64> = try body.find(".")
+    let dot = match dot_opt {
+        .Some(i) => i
+        .None => return .None
+    }
+    let p_hex = body[0u64..dot].clone()
+    let s_hex = body[dot + 1u64..body.len()].clone()
+    let secret = try { hex_decode(store.secret_hex)? } catch { _ => return .None }
+    let p_bytes = try { hex_decode(p_hex)? } catch { _ => return .None }
+    let got_sig = try { hex_decode(s_hex)? } catch { _ => return .None }
+    let want_sig = std.crypto.hmac_sha256(secret.view_of(), p_bytes.view_of())
+    if !std.crypto.ct_eq(got_sig.view_of(), want_sig) { return .None }
+    let p_str = try { std.text.from_utf8_slice(p_bytes.view_of())? } catch { _ => return .None }
+    let bar_opt: Option<u64> = try p_str.find("|")
+    let bar = match bar_opt {
+        .Some(i) => i
+        .None => return .None
+    }
+    let uname = p_str[0u64..bar].clone()
+    let exp_str = p_str[bar + 1u64..p_str.len()].clone()
+    let exp_opt: Option<i64> = try std.num.parse_i64(exp_str)
+    let exp = match exp_opt {
+        .Some(n) => n
+        .None => return .None
+    }
+    if now_ms > exp { return .None }
+    .Some(uname)
+}
+
+/// Bootstrap RBAC with initial `root` admin user (fails if already initialized).
+pub fn auth_setup_root(
+    data_dir: str,
+    username: str,
+    password: str,
+    now_ms: i64,
+) -> (DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { DbError } {
+    let store = load_auth_store(data_dir)?
+    if store.initialized {
+        fail DbError.Forbidden { msg: "Auth is already initialized" }
+    }
+    if username.trim().is_empty() || password.len() < 4u64 {
+        fail DbError.ValidationFailed { msg: "Username required and password must be at least 4 characters" }
+    }
+    let secret = random_bytes(32u64)?
+    let salt = random_bytes(16u64)?
+    let ak_rand = random_bytes(18u64)?
+    let api_key = "bdb_ak_${hex_encode(ak_rand.view_of())}"
+    let pw_hash = hash_password_argon2id(password, salt.view_of())?
+    store.initialized = true
+    store.secret_hex = hex_encode(secret.view_of())
+    store.users.insert(username.clone(), UserRecord {
+        username: username.clone(),
+        salt_hex: hex_encode(salt.view_of()),
+        pw_hash_hex: pw_hash,
+        api_key: .Some(api_key.clone()),
+        roles: [RoleGrant { role: "root", collection: .None }],
+    })
+    save_auth_store(data_dir, store)?
+    let token = mint_session_token(store, username, now_ms, DEFAULT_TOKEN_TTL_MS)?
+    let out = doc_empty_obj()
+    set_field(mut out, "initialized", DocValue.Bool(true))
+    set_field(mut out, "username", DocValue.Str(username.clone()))
+    set_field(mut out, "apiKey", DocValue.Str(api_key))
+    set_field(mut out, "token", DocValue.Str(token))
+    (out, store)
+}
+
+/// Authenticate username + password via Argon2id and return session token + user profile.
+pub fn auth_login(
+    store: AuthStore,
+    username: str,
+    password: str,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> DocValue fails { DbError } {
+    if !store.initialized {
+        fail DbError.ValidationFailed { msg: "Auth is not initialized (call setupAuth first)" }
+    }
+    let user = match store.users.lookup(username) {
+        .Some(u) => u
+        .None => fail DbError.Unauthorized { msg: "Invalid credentials" }
+    }
+    let salt = hex_decode(user.salt_hex)?
+    let got_hash = hash_password_argon2id(password, salt.view_of())?
+    if !std.crypto.ct_eq(std.bytes.of_str(got_hash).view_of(), std.bytes.of_str(user.pw_hash_hex).view_of()) {
+        fail DbError.Unauthorized { msg: "Invalid credentials" }
+    }
+    let token = mint_session_token(store, username, now_ms, ttl_ms)?
+    let out = doc_empty_obj()
+    set_field(mut out, "username", DocValue.Str(username.clone()))
+    set_field(mut out, "token", DocValue.Str(token))
+    set_field(mut out, "roles", roles_to_doc(user.roles))
+    out
+}
+
+/// Create a new user in `auth.bdb` and return its generated API key.
+pub fn auth_create_user(
+    data_dir: str,
+    username: str,
+    password: str,
+    roles: Vec<RoleGrant>,
+) -> (DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { DbError } {
+    let store = load_auth_store(data_dir)?
+    if !store.initialized {
+        fail DbError.ValidationFailed { msg: "Auth is not initialized" }
+    }
+    if username.trim().is_empty() || password.len() < 4u64 {
+        fail DbError.ValidationFailed { msg: "Username required and password must be at least 4 characters" }
+    }
+    if store.users.contains(username) {
+        fail DbError.DuplicateKey { msg: "User '${username}' already exists" }
+    }
+    let salt = random_bytes(16u64)?
+    let ak_rand = random_bytes(18u64)?
+    let api_key = "bdb_ak_${hex_encode(ak_rand.view_of())}"
+    let pw_hash = hash_password_argon2id(password, salt.view_of())?
+    store.users.insert(username.clone(), UserRecord {
+        username: username.clone(),
+        salt_hex: hex_encode(salt.view_of()),
+        pw_hash_hex: pw_hash,
+        api_key: .Some(api_key.clone()),
+        roles: roles.clone(),
+    })
+    save_auth_store(data_dir, store)?
+    let out = doc_empty_obj()
+    set_field(mut out, "username", DocValue.Str(username.clone()))
+    set_field(mut out, "apiKey", DocValue.Str(api_key))
+    set_field(mut out, "roles", roles_to_doc(roles))
+    (out, store)
+}
+
+/// Authenticate a request credential against legacy `--api-key` and/or Argon2id `AuthStore`.
+pub fn authenticate_request(
+    legacy_key: Option<str>,
+    store: AuthStore,
+    credential: str,
+    now_ms: i64,
+) -> Principal fails { DbError } {
+    let has_legacy = match legacy_key {
+        .Some(k) => !k.is_empty()
+        .None => false
+    }
+    // Open dev mode when neither --api-key nor setupAuth is configured
+    if !has_legacy && !store.initialized {
+        return Principal {
+            username: "anonymous",
+            is_open_mode: true,
+            roles: [RoleGrant { role: "root", collection: .None }],
+        }
+    }
+    if credential.is_empty() {
+        fail DbError.Unauthorized { msg: "Missing authentication credential" }
+    }
+    // Check legacy --api-key (constant-time)
+    if legacy_key is .Some(expected) {
+        if !expected.is_empty() {
+            if std.crypto.ct_eq(std.bytes.of_str(credential).view_of(), std.bytes.of_str(expected).view_of()) {
+                return Principal {
+                    username: "api_key_root",
+                    is_open_mode: false,
+                    roles: [RoleGrant { role: "root", collection: .None }],
+                }
+            }
+        }
+    }
+    // Check RBAC session token or per-user API key
+    if store.initialized {
+        if verify_session_token(store, credential, now_ms) is .Some(uname) {
+            if store.users.lookup(uname) is .Some(u) {
+                return Principal { username: u.username, is_open_mode: false, roles: u.roles }
+            }
+        }
+        let ukeys = store.users.keys_view()
+        let i: u64 = 0u64
+        while i < ukeys.len() {
+            if store.users.get_view(ukeys[i]) is .Some(u) {
+                if u.api_key is .Some(ak) {
+                    if std.crypto.ct_eq(std.bytes.of_str(credential).view_of(), std.bytes.of_str(ak).view_of()) {
+                        return Principal { username: u.username.clone(), is_open_mode: false, roles: u.roles.clone() }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    fail DbError.Unauthorized { msg: "Invalid authentication credential" }
+}
+
+/// Permission categories checked by `principal_allows`.
+pub enum PermKind {
+    Read,
+    Write,
+    DbAdmin,
+    UserAdmin,
+}
+
+/// Return true if `p` satisfies `perm` on optional collection `col`.
+pub fn principal_allows(p: Principal, perm: PermKind, col: Option<str>) -> bool {
+    if p.is_open_mode { return true }
+    let i: u64 = 0u64
+    while i < p.roles.len() {
+        let g = p.roles[i]
+        let scope_ok = match g.collection {
+            .None => true
+            .Some(gc) => match col {
+                .Some(target) => gc == target
+                .None => false
+            }
+        }
+        if g.role == "root" {
+            return true
+        }
+        match perm {
+            .UserAdmin => {
+                if g.role == "userAdmin" && g.collection is .None { return true }
+            }
+            .DbAdmin => {
+                if g.role == "dbAdmin" && (scope_ok || g.collection is .None) { return true }
+            }
+            .Write => {
+                if (g.role == "readWrite" || g.role == "dbAdmin") && scope_ok { return true }
+            }
+            .Read => {
+                if (g.role == "read" || g.role == "readWrite" || g.role == "dbAdmin") && scope_ok { return true }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}

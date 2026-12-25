@@ -1,0 +1,1641 @@
+namespace bloodb
+
+/// Maximum allowed nesting depth for parsed JSON/BSON documents to prevent stack exhaustion.
+pub const MAX_DOC_DEPTH: u64 = 64u64
+
+/// Exact base-10 fixed-point decimal (`unscaled * 10^(-scale)`), normalized with `scale >= 0`.
+@derive(Copy)
+pub struct Decimal128 {
+    pub unscaled: i64,
+    pub scale: i32,
+}
+
+/// Normalize trailing fractional zeros on a `Decimal128`.
+pub fn normalize_decimal(unscaled_in: i64, scale_in: i32) -> Decimal128 {
+    let u = unscaled_in
+    let s = scale_in
+    if u == 0i64 {
+        return Decimal128 { unscaled: 0i64, scale: 0i32 }
+    }
+    while s > 0i32 && (u % 10i64) == 0i64 {
+        u = u / 10i64
+        s = s - 1i32
+    }
+    Decimal128 { unscaled: u, scale: s }
+}
+
+/// Compute `10^exp` if it fits in `i64`.
+priv fn pow10_i64(exp: i32) -> Option<i64> {
+    if exp < 0i32 || exp > 18i32 { return .None }
+    let r: i64 = 1i64
+    let i: i32 = 0i32
+    while i < exp {
+        r = r * 10i64
+        i = i + 1i32
+    }
+    .Some(r)
+}
+
+/// Parse a base-10 decimal string (e.g. `"-123.450"`) into a normalized `Decimal128`.
+pub fn parse_decimal(s: str) -> Decimal128 fails { DbError } {
+    let t = s.trim()
+    if t.is_empty() {
+        fail DbError.InvalidJson { msg: "Empty decimal string" }
+    }
+    let pos: u64 = 0u64
+    let neg = false
+    if t.byte(0u64) == 45u8 {
+        neg = true
+        pos = 1u64
+    } else if t.byte(0u64) == 43u8 {
+        pos = 1u64
+    }
+    if pos >= t.len() {
+        fail DbError.InvalidJson { msg: "Invalid decimal literal '${s}'" }
+    }
+    let digits = ""
+    let frac_len: i32 = 0i32
+    let seen_dot = false
+    while pos < t.len() {
+        let b = t.byte(pos)
+        if b == 46u8 {
+            if seen_dot {
+                fail DbError.InvalidJson { msg: "Multiple '.' in decimal '${s}'" }
+            }
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            let ch = std.bytes.Bytes.with_capacity(1u64)
+            ch.push_byte(b)
+            digits.push(ch.to_str() ?? "0")
+            if seen_dot { frac_len = frac_len + 1i32 }
+        } else {
+            fail DbError.InvalidJson { msg: "Invalid decimal character in '${s}'" }
+        }
+        pos = pos + 1u64
+    }
+    if digits.is_empty() {
+        fail DbError.InvalidJson { msg: "No digits in decimal '${s}'" }
+    }
+    // Strip leading zeros
+    let start: u64 = 0u64
+    while start + 1u64 < digits.len() && digits.byte(start) == 48u8 {
+        start = start + 1u64
+    }
+    let trimmed_digits = digits[start..digits.len()].clone()
+    let mag_opt: Option<i64> = try std.num.parse_i64(trimmed_digits)
+    let mag = match mag_opt {
+        .Some(v) => v
+        .None => fail DbError.InvalidJson { msg: "Decimal out of 64-bit mantissa range: '${s}'" }
+    }
+    let signed = if neg { 0i64 - mag } else { mag }
+    normalize_decimal(signed, frac_len)
+}
+
+/// Format `Decimal128` as exact base-10 string.
+pub fn Decimal128.to_str(d: Decimal128) -> str {
+    if d.unscaled == 0i64 { return "0" }
+    let neg = d.unscaled < 0i64
+    let abs_u: u64 = if neg {
+        if d.unscaled == -9223372036854775808i64 {
+            9223372036854775808u64
+        } else {
+            (0i64 - d.unscaled).to_u64()
+        }
+    } else {
+        d.unscaled.to_u64()
+    }
+    let ds = ""
+    std.text.push_u64(mut ds, abs_u)
+    if d.scale <= 0i32 {
+        let out = if neg { "-" } else { "" }
+        out.push(ds)
+        return out
+    }
+    let sc = d.scale.to_u64()
+    let out = if neg { "-" } else { "" }
+    if ds.len() <= sc {
+        out.push("0.")
+        let pad = sc - ds.len()
+        let p: u64 = 0u64
+        while p < pad {
+            out.push("0")
+            p = p + 1u64
+        }
+        out.push(ds)
+    } else {
+        let split = ds.len() - sc
+        out.push(ds[0u64..split])
+        out.push(".")
+        out.push(ds[split..ds.len()])
+    }
+    out
+}
+
+/// Convert `Decimal128` to approximate `f64`.
+pub fn Decimal128.to_f64(d: Decimal128) -> f64 {
+    let f = d.unscaled.to_f64()
+    let i: i32 = 0i32
+    while i < d.scale {
+        f = f / 10.0
+        i = i + 1i32
+    }
+    f
+}
+
+/// Create `Decimal128` from `i64`.
+pub fn decimal_from_i64(n: i64) -> Decimal128 {
+    Decimal128 { unscaled: n, scale: 0i32 }
+}
+
+/// Compare two `Decimal128` values exactly when scales align within `i64`.
+pub fn decimal_cmp(a: Decimal128, b: Decimal128) -> Ordering {
+    let na = normalize_decimal(a.unscaled, a.scale)
+    let nb = normalize_decimal(b.unscaled, b.scale)
+    if na.scale == nb.scale {
+        return na.unscaled.cmp(nb.unscaled)
+    }
+    if na.unscaled == 0i64 && nb.unscaled == 0i64 { return .Equal }
+    let target_scale = if na.scale > nb.scale { na.scale } else { nb.scale }
+    let fa_opt = pow10_i64(target_scale - na.scale)
+    let fb_opt = pow10_i64(target_scale - nb.scale)
+    if fa_opt is .Some(fa) {
+        if fb_opt is .Some(fb) {
+            let ma_opt: Option<i64> = try na.unscaled.checked_mul(fa)
+            let mb_opt: Option<i64> = try nb.unscaled.checked_mul(fb)
+            if ma_opt is .Some(ma) {
+                if mb_opt is .Some(mb) {
+                    return ma.cmp(mb)
+                }
+            }
+        }
+    }
+    cmp_f64_total(na.to_f64(), nb.to_f64())
+}
+
+/// Add two `Decimal128` values exactly.
+pub fn decimal_add(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
+    let target_scale = if a.scale > b.scale { a.scale } else { b.scale }
+    let fa = match pow10_i64(target_scale - a.scale) {
+        .Some(v) => v
+        .None => fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
+    }
+    let fb = match pow10_i64(target_scale - b.scale) {
+        .Some(v) => v
+        .None => fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
+    }
+    let ma = try { a.unscaled.checked_mul(fa)? } catch {
+        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during addition" }
+    }
+    let mb = try { b.unscaled.checked_mul(fb)? } catch {
+        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during addition" }
+    }
+    let sum = try { ma.checked_add(mb)? } catch {
+        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during addition" }
+    }
+    normalize_decimal(sum, target_scale)
+}
+
+/// Multiply two `Decimal128` values exactly.
+pub fn decimal_mul(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
+    let prod = try { a.unscaled.checked_mul(b.unscaled)? } catch {
+        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during multiplication" }
+    }
+    normalize_decimal(prod, a.scale + b.scale)
+}
+
+/// One key/value field inside a `DocValue.Obj`.
+pub struct DocField {
+    pub key: str,
+    pub val: DocValue,
+}
+
+/// Core MongoDB-like dynamic document AST with native `DateTime`, `Bytes`, and `Decimal128`.
+pub enum DocValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Arr(Vec<DocValue>),
+    Obj(Vec<DocField>),
+    DateTime(i64),
+    Bytes(Vec<u8>),
+    Decimal(Decimal128),
+}
+
+impl std.Default for DocValue {
+    fn default() -> DocValue { DocValue.Null }
+}
+
+impl std.Default for DocField {
+    fn default() -> DocField { DocField { key: "", val: DocValue.Null } }
+}
+
+/// Create an empty document object `{}`.
+pub fn doc_empty_obj() -> DocValue {
+    DocValue.Obj([])
+}
+
+/// Create an empty document array `[]`.
+pub fn doc_empty_arr() -> DocValue {
+    DocValue.Arr([])
+}
+
+/// Create a document field pair.
+pub fn doc_field(key: str, move val: DocValue) -> DocField {
+    DocField { key: key.clone(), val }
+}
+
+/// Return MongoDB-style `$type` string name for `v`.
+pub fn DocValue.type_name(v: DocValue) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "bool"
+        .Int(_) => "int"
+        .Float(_) => "double"
+        .Str(_) => "string"
+        .Arr(_) => "array"
+        .Obj(_) => "object"
+        .DateTime(_) => "date"
+        .Bytes(_) => "binData"
+        .Decimal(_) => "decimal"
+    }
+}
+
+/// Return BSON sort type rank so heterogeneous fields have a total order.
+pub fn DocValue.type_rank(v: DocValue) -> u8 {
+    match v {
+        .Null => 1u8
+        .Int(_) => 2u8
+        .Float(_) => 2u8
+        .Decimal(_) => 2u8
+        .Str(_) => 3u8
+        .Obj(_) => 4u8
+        .Arr(_) => 5u8
+        .Bytes(_) => 6u8
+        .Bool(_) => 7u8
+        .DateTime(_) => 8u8
+    }
+}
+
+/// Truthiness used by `$match`, `$expr`, and `$cond`.
+pub fn DocValue.is_truthy(v: DocValue) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Int(n) => n != 0i64
+        .Float(f) => f != 0.0 && f == f
+        .Decimal(d) => d.unscaled != 0i64
+        .Str(s) => !s.is_empty()
+        .Arr(_) => true
+        .Obj(_) => true
+        .DateTime(_) => true
+        .Bytes(_) => true
+    }
+}
+
+/// Borrow string payload if `v` is `DocValue.Str`.
+pub fn DocValue.as_str(v: DocValue) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Read `bool` payload if `v` is `DocValue.Bool`.
+pub fn DocValue.as_bool(v: DocValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// Read `i64` payload if `v` is `DocValue.Int`.
+pub fn DocValue.as_i64(v: DocValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+/// Read numeric value as `f64` from `Int`, `Float`, or `Decimal`.
+pub fn DocValue.as_f64(v: DocValue) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64())
+        .Float(f) => .Some(f)
+        .Decimal(d) => .Some(d.to_f64())
+        _ => .None
+    }
+}
+
+/// Read epoch ms if `v` is `DateTime` or `Int`.
+pub fn DocValue.as_datetime_ms(v: DocValue) -> Option<i64> {
+    match v {
+        .DateTime(ms) => .Some(ms)
+        .Int(ms) => .Some(ms)
+        _ => .None
+    }
+}
+
+/// Check whether `v` is a numeric value (`Int`, `Float`, or `Decimal`).
+pub fn DocValue.is_number(v: DocValue) -> bool {
+    match v {
+        .Int(_) => true
+        .Float(_) => true
+        .Decimal(_) => true
+        _ => false
+    }
+}
+
+/// Check whether `v` is a `DocValue.Obj`.
+pub fn DocValue.is_obj(v: DocValue) -> bool {
+    match v {
+        .Obj(_) => true
+        _ => false
+    }
+}
+
+/// Check whether `v` is a `DocValue.Arr`.
+pub fn DocValue.is_arr(v: DocValue) -> bool {
+    match v {
+        .Arr(_) => true
+        _ => false
+    }
+}
+
+/// Compare an `i64` against an `f64` without precision loss on large integers.
+priv fn cmp_i64_f64(n: i64, f: f64) -> Ordering {
+    if f != f { return .Greater }
+    if f < -9223372036854775808.0 { return .Greater }
+    if f >= 9223372036854775808.0 { return .Less }
+    let nf = n.to_f64()
+    if nf < f {
+        .Less
+    } else if nf > f {
+        .Greater
+    } else {
+        let fi = f.to_i64()
+        let diff = f - fi.to_f64()
+        if diff > 0.0 {
+            .Less
+        } else if diff < 0.0 {
+            .Greater
+        } else {
+            n.cmp(fi)
+        }
+    }
+}
+
+/// Compare two `f64` values with a total order (NaN < -Inf < ... < +Inf; -0.0 == 0.0).
+priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
+    let a_nan = a != a
+    let b_nan = b != b
+    if a_nan && b_nan { return .Equal }
+    if a_nan { return .Less }
+    if b_nan { return .Greater }
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn flip_ord(c: Ordering) -> Ordering {
+    match c {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+/// Compare two `DocValue` numbers (`Int`, `Float`, `Decimal`).
+pub fn cmp_numbers(a: DocValue, b: DocValue) -> Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y)
+        (.Int(x), .Float(y)) => cmp_i64_f64(x, y)
+        (.Float(x), .Int(y)) => flip_ord(cmp_i64_f64(y, x))
+        (.Float(x), .Float(y)) => cmp_f64_total(x, y)
+        (.Decimal(x), .Decimal(y)) => decimal_cmp(x, y)
+        (.Decimal(x), .Int(y)) => decimal_cmp(x, decimal_from_i64(y))
+        (.Int(x), .Decimal(y)) => decimal_cmp(decimal_from_i64(x), y)
+        (.Decimal(x), .Float(y)) => cmp_f64_total(x.to_f64(), y)
+        (.Float(x), .Decimal(y)) => cmp_f64_total(x, y.to_f64())
+        _ => .Equal
+    }
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+        i = i + 1u64
+    }
+    a.len.cmp(b.len)
+}
+
+/// Compare two `DocValue`s using MongoDB-style total BSON ordering.
+pub fn bson_cmp(a: DocValue, b: DocValue) -> Ordering {
+    let ra = a.type_rank()
+    let rb = b.type_rank()
+    if ra != rb { return ra.cmp(rb) }
+    match (a, b) {
+        (.Null, .Null) => .Equal
+        (.Bool(x), .Bool(y)) => {
+            if x == y { .Equal } else if !x && y { .Less } else { .Greater }
+        }
+        (.Int(_), _) => cmp_numbers(a, b)
+        (.Float(_), _) => cmp_numbers(a, b)
+        (.Decimal(_), _) => cmp_numbers(a, b)
+        (.Str(x), .Str(y)) => x.cmp(y)
+        (.DateTime(x), .DateTime(y)) => x.cmp(y)
+        (.Bytes(x), .Bytes(y)) => cmp_bytes(x.view_of(), y.view_of())
+        (.Arr(xs), .Arr(ys)) => {
+            let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            let i: u64 = 0u64
+            while i < n {
+                let c = bson_cmp(xs[i], ys[i])
+                if !(c is .Equal) { return c }
+                i = i + 1u64
+            }
+            xs.len().cmp(ys.len())
+        }
+        (.Obj(xs), .Obj(ys)) => {
+            let sxs = sort_doc_fields(xs)
+            let sys = sort_doc_fields(ys)
+            let n = if sxs.len() < sys.len() { sxs.len() } else { sys.len() }
+            let i: u64 = 0u64
+            while i < n {
+                let kc = sxs[i].key.cmp(sys[i].key)
+                if !(kc is .Equal) { return kc }
+                let vc = bson_cmp(sxs[i].val, sys[i].val)
+                if !(vc is .Equal) { return vc }
+                i = i + 1u64
+            }
+            sxs.len().cmp(sys.len())
+        }
+        _ => .Equal
+    }
+}
+
+priv fn fields_strictly_sorted(fields: Vec<DocField>) -> bool {
+    let i: u64 = 1u64
+    while i < fields.len() {
+        if !(fields[i - 1u64].key.cmp(fields[i].key) is .Less) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Return a copy of `fields` sorted by key name (and value for duplicate keys).
+pub fn sort_doc_fields(fields: Vec<DocField>) -> Vec<DocField> {
+    let out = fields.clone()
+    if fields_strictly_sorted(fields) {
+        return out
+    }
+    out.sort_by({ (a: DocField, b: DocField) -> Ordering =>
+        let kc = a.key.cmp(b.key)
+        if !(kc is .Equal) { kc } else { bson_cmp(a.val, b.val) }
+    })
+    out
+}
+
+/// Deep equality check (field-order-independent for objects; Int/Float/Decimal unified).
+pub fn doc_eq(a: DocValue, b: DocValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool(x), .Bool(y)) => x == y
+        (.Int(_), .Int(_)) => cmp_numbers(a, b) is .Equal
+        (.Int(_), .Float(_)) => cmp_numbers(a, b) is .Equal
+        (.Int(_), .Decimal(_)) => cmp_numbers(a, b) is .Equal
+        (.Float(_), .Int(_)) => cmp_numbers(a, b) is .Equal
+        (.Float(_), .Float(_)) => cmp_numbers(a, b) is .Equal
+        (.Float(_), .Decimal(_)) => cmp_numbers(a, b) is .Equal
+        (.Decimal(_), .Int(_)) => cmp_numbers(a, b) is .Equal
+        (.Decimal(_), .Float(_)) => cmp_numbers(a, b) is .Equal
+        (.Decimal(_), .Decimal(_)) => cmp_numbers(a, b) is .Equal
+        (.Str(x), .Str(y)) => x == y
+        (.DateTime(x), .DateTime(y)) => x == y
+        (.Bytes(x), .Bytes(y)) => bytes_equal(x.view_of(), y.view_of())
+        (.Arr(xs), .Arr(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if !doc_eq(xs[i], ys[i]) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        (.Obj(xs), .Obj(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                match get_field_view(b, xs[i].key) {
+                    .Some(yv) => {
+                        if !doc_eq(xs[i].val, yv) { return false }
+                    }
+                    .None => return false
+                }
+                i = i + 1u64
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+impl std.Eq for DocValue {
+    fn eq(a: DocValue, b: DocValue) -> bool { doc_eq(a, b) }
+}
+
+impl std.Ord for DocValue {
+    fn cmp(a: DocValue, b: DocValue) -> Ordering { bson_cmp(a, b) }
+    fn unordered(a: DocValue) -> bool { false }
+}
+
+/// Borrow a direct field value from `DocValue.Obj`.
+pub fn get_field_view(doc: DocValue, key: str) -> Option<view DocValue> from { doc } {
+    match doc {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == key {
+                    return .Some(fields[i].val)
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Return a cloned direct field value from `DocValue.Obj`.
+pub fn DocValue.get(doc: DocValue, key: str) -> Option<DocValue> {
+    match doc {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == key {
+                    return .Some(fields[i].val.clone())
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Return whether `doc` is an object containing direct key `key`.
+pub fn DocValue.has_field(doc: DocValue, key: str) -> bool {
+    match doc {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == key { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Set (insert or overwrite) a direct field on `DocValue.Obj`.
+pub fn set_field(mut doc: DocValue, key: str, move val: DocValue) {
+    match doc {
+        .Obj(fields) => {
+            let fs = fields.clone()
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if fs[i].key == key {
+                    let updated = DocField { key: key.clone(), val }
+                    let _ = try std.Vec.replace<DocField>(mut fs, i, move updated)
+                    doc = DocValue.Obj(fs)
+                    return
+                }
+                i = i + 1u64
+            }
+            fs.push(DocField { key: key.clone(), val })
+            doc = DocValue.Obj(fs)
+        }
+        _ => {
+            let fields: Vec<DocField> = [DocField { key: key.clone(), val }]
+            doc = DocValue.Obj(fields)
+        }
+    }
+}
+
+/// Remove a direct field from `DocValue.Obj`, returning `true` if removed.
+pub fn remove_field(mut doc: DocValue, key: str) -> bool {
+    match doc {
+        .Obj(fields) => {
+            let fs = fields.clone()
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if fs[i].key == key {
+                    let _ = try fs.remove(i)
+                    doc = DocValue.Obj(fs)
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn parse_idx_segment(seg: str) -> Option<u64> {
+    if seg.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        i = i + 1u64
+    }
+    try {
+        .Some(std.num.parse_u64(seg)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+/// Resolve a dot-separated field path on `doc`, returning a cloned value if present.
+pub fn get_path(doc: DocValue, path: str) -> Option<DocValue> {
+    if path.is_empty() { return .None }
+    if !path.contains(".") {
+        return doc.get(path)
+    }
+    let parts = path.split(".")
+    let cur = doc.clone()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let seg = parts[i]
+        match cur {
+            .Obj(_) => {
+                match cur.get(seg) {
+                    .Some(next) => cur = next
+                    .None => return .None
+                }
+            }
+            .Arr(items) => {
+                match parse_idx_segment(seg) {
+                    .Some(idx) => {
+                        if idx < items.len() {
+                            cur = items[idx].clone()
+                        } else {
+                            return .None
+                        }
+                    }
+                    .None => return .None
+                }
+            }
+            _ => return .None
+        }
+        i = i + 1u64
+    }
+    .Some(cur)
+}
+
+/// Resolve all values matching a dot-path, expanding intermediate arrays (MongoDB multikey style).
+pub fn get_path_values(doc: DocValue, path: str) -> Vec<DocValue> {
+    let out: Vec<DocValue> = []
+    if path.is_empty() { return out }
+    let parts = path.split(".")
+    collect_path_values(doc, parts, 0u64, mut out)
+    out
+}
+
+priv fn collect_path_values(cur: DocValue, parts: Vec<str>, idx: u64, mut out: Vec<DocValue>) {
+    if idx >= parts.len() {
+        out.push(cur.clone())
+        return
+    }
+    let seg = parts[idx]
+    match cur {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == seg {
+                    collect_path_values(fields[i].val, parts, idx + 1u64, mut out)
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+        .Arr(items) => {
+            if parse_idx_segment(seg) is .Some(ai) {
+                if ai < items.len() {
+                    collect_path_values(items[ai], parts, idx + 1u64, mut out)
+                    return
+                }
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i] is .Obj(_) {
+                    collect_path_values(items[i], parts, idx, mut out)
+                }
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn path_traverses_array_rec(cur: DocValue, parts: Vec<str>, idx: u64) -> bool {
+    if idx >= parts.len() {
+        return cur is .Arr(_)
+    }
+    let seg = parts[idx]
+    match cur {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == seg {
+                    return path_traverses_array_rec(fields[i].val, parts, idx + 1u64)
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        .Arr(items) => {
+            if parse_idx_segment(seg) is .Some(ai) {
+                if ai < items.len() {
+                    return path_traverses_array_rec(items[ai], parts, idx + 1u64)
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Return true if traversing `path` in `doc` encounters an array value or expands an intermediate array.
+pub fn doc_path_traverses_array(doc: DocValue, path: str) -> bool {
+    if path.is_empty() { return false }
+    let parts = path.split(".")
+    path_traverses_array_rec(doc, parts, 0u64)
+}
+
+priv fn set_path_rec(mut cur: DocValue, parts: Vec<str>, idx: u64, move val: DocValue) fails { DbError } {
+    if idx >= parts.len() {
+        cur = val
+        return
+    }
+    let seg = parts[idx]
+    if seg.is_empty() {
+        fail DbError.InvalidQuery { msg: "Empty field segment in dot-path" }
+    }
+    if idx + 1u64 == parts.len() {
+        match cur {
+            .Obj(_) => set_field(mut cur, seg, move val)
+            .Arr(items) => {
+                let list = items.clone()
+                match parse_idx_segment(seg) {
+                    .Some(ai) => {
+                        while list.len() <= ai {
+                            list.push(DocValue.Null)
+                        }
+                        let _ = try std.Vec.replace<DocValue>(mut list, ai, move val)
+                        cur = DocValue.Arr(list)
+                    }
+                    .None => fail DbError.InvalidQuery { msg: "Cannot set non-numeric field '${seg}' on array" }
+                }
+            }
+            _ => fail DbError.InvalidQuery { msg: "Cannot traverse non-object field before '${seg}'" }
+        }
+        return
+    }
+    match cur {
+        .Obj(fields) => {
+            let fs = fields.clone()
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if fs[i].key == seg {
+                    let child = try { std.Vec.take<DocField>(mut fs, i)? } catch {
+                        std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal path index error" }
+                    }
+                    let cv = child.val
+                    match cv {
+                        .Null => cv = doc_empty_obj()
+                        _ => {}
+                    }
+                    let res = try { set_path_rec(mut cv, parts, idx + 1u64, move val)? }
+                    let _ = try std.Vec.replace<DocField>(mut fs, i, DocField { key: child.key, val: cv })
+                    cur = DocValue.Obj(fs)
+                    match res {
+                        .Ok(()) => return
+                        .Err(e) => fail e
+                    }
+                }
+                i = i + 1u64
+            }
+            let next = doc_empty_obj()
+            set_path_rec(mut next, parts, idx + 1u64, move val)?
+            fs.push(DocField { key: seg.clone(), val: next })
+            cur = DocValue.Obj(fs)
+        }
+        .Arr(items) => {
+            let list = items.clone()
+            match parse_idx_segment(seg) {
+                .Some(ai) => {
+                    while list.len() <= ai {
+                        list.push(DocValue.Null)
+                    }
+                    let cv = try { std.Vec.take<DocValue>(mut list, ai)? } catch {
+                        std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal array path index error" }
+                    }
+                    match cv {
+                        .Null => cv = doc_empty_obj()
+                        _ => {}
+                    }
+                    let res = try { set_path_rec(mut cv, parts, idx + 1u64, move val)? }
+                    let _ = try std.Vec.replace<DocValue>(mut list, ai, move cv)
+                    cur = DocValue.Arr(list)
+                    match res {
+                        .Ok(()) => return
+                        .Err(e) => fail e
+                    }
+                }
+                .None => fail DbError.InvalidQuery { msg: "Cannot traverse field '${seg}' on array" }
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: "Cannot traverse non-object field before '${seg}'" }
+    }
+}
+
+/// Set a dot-separated field path inside `doc`, creating intermediate objects.
+pub fn set_path(mut doc: DocValue, path: str, move val: DocValue) fails { DbError } {
+    if path.is_empty() {
+        fail DbError.InvalidQuery { msg: "Field path cannot be empty" }
+    }
+    if !path.contains(".") {
+        if !(doc is .Obj(_)) {
+            fail DbError.InvalidQuery { msg: "Document must be an object" }
+        }
+        set_field(mut doc, path, move val)
+        return
+    }
+    let parts = path.split(".")
+    set_path_rec(mut doc, parts, 0u64, move val)?
+}
+
+priv fn unset_path_rec(mut cur: DocValue, parts: Vec<str>, idx: u64) -> bool {
+    if idx >= parts.len() { return false }
+    let seg = parts[idx]
+    if idx + 1u64 == parts.len() {
+        return remove_field(mut cur, seg)
+    }
+    match cur {
+        .Obj(fields) => {
+            let fs = fields.clone()
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if fs[i].key == seg {
+                    if (try std.Vec.take<DocField>(mut fs, i)) is .Ok(entry) {
+                        let ev = entry.val
+                        let changed = unset_path_rec(mut ev, parts, idx + 1u64)
+                        let _ = try std.Vec.replace<DocField>(mut fs, i, DocField { key: entry.key, val: ev })
+                        cur = DocValue.Obj(fs)
+                        return changed
+                    }
+                    return false
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Remove a dot-separated field path from `doc`, returning `true` if removed.
+pub fn unset_path(mut doc: DocValue, path: str) -> bool {
+    if path.is_empty() { return false }
+    if !path.contains(".") {
+        return remove_field(mut doc, path)
+    }
+    let parts = path.split(".")
+    unset_path_rec(mut doc, parts, 0u64)
+}
+
+/// Convert Gregorian date (year, month 1..12, day 1..31) to days since 1970-01-01 (Howard Hinnant algorithm).
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn parse_dec_slice(s: str, lo: u64, hi: u64) -> i64 fails { DbError } {
+    if hi <= lo || hi > s.len() {
+        fail DbError.InvalidJson { msg: "Invalid ISO-8601 timestamp '${s}'" }
+    }
+    let v: i64 = 0i64
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail DbError.InvalidJson { msg: "Invalid digit in ISO-8601 timestamp '${s}'" }
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn days_in_month(y: i64, mo: i64) -> i64 {
+    if mo == 2i64 {
+        if is_leap_year(y) { 29i64 } else { 28i64 }
+    } else if mo == 4i64 || mo == 6i64 || mo == 9i64 || mo == 11i64 {
+        30i64
+    } else {
+        31i64
+    }
+}
+
+/// Parse ISO-8601 timestamp `"YYYY-MM-DD[T| HH:MM:SS[.fff][Z|±HH:MM|±HHMM]]"` into UTC epoch milliseconds.
+pub fn parse_iso8601_ms(s: str) -> i64 fails { DbError } {
+    if s.len() < 10u64 {
+        fail DbError.InvalidJson { msg: "ISO-8601 date too short: '${s}'" }
+    }
+    let y = parse_dec_slice(s, 0u64, 4u64)?
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 {
+        fail DbError.InvalidJson { msg: "Expected YYYY-MM-DD in '${s}'" }
+    }
+    let mo = parse_dec_slice(s, 5u64, 7u64)?
+    let d = parse_dec_slice(s, 8u64, 10u64)?
+    if mo < 1i64 || mo > 12i64 || d < 1i64 || d > days_in_month(y, mo) {
+        fail DbError.InvalidJson { msg: "Calendar date out of range in '${s}'" }
+    }
+    let hh: i64 = 0i64
+    let mm: i64 = 0i64
+    let ss: i64 = 0i64
+    let ms: i64 = 0i64
+    let tz_offset_ms: i64 = 0i64
+    if s.len() > 10u64 {
+        let sep = s.byte(10u64)
+        if s.len() < 19u64 || (sep != 84u8 && sep != 116u8 && sep != 32u8) {
+            fail DbError.InvalidJson { msg: "Invalid time separator in '${s}'" }
+        }
+        if s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 {
+            fail DbError.InvalidJson { msg: "Expected HH:MM:SS in '${s}'" }
+        }
+        hh = parse_dec_slice(s, 11u64, 13u64)?
+        mm = parse_dec_slice(s, 14u64, 16u64)?
+        ss = parse_dec_slice(s, 17u64, 19u64)?
+        if hh > 23i64 || mm > 59i64 || ss > 59i64 {
+            fail DbError.InvalidJson { msg: "Time out of range in '${s}'" }
+        }
+        let p: u64 = 19u64
+        if p < s.len() && s.byte(p) == 46u8 {
+            p = p + 1u64
+            let frac_digits: u64 = 0u64
+            let mult: i64 = 100i64
+            while p < s.len() && s.byte(p) >= 48u8 && s.byte(p) <= 57u8 {
+                if mult >= 1i64 {
+                    ms = ms + (s.byte(p) - 48u8).to_i64() * mult
+                    mult = mult / 10i64
+                }
+                frac_digits = frac_digits + 1u64
+                p = p + 1u64
+            }
+            if frac_digits == 0u64 {
+                fail DbError.InvalidJson { msg: "Empty fractional seconds in '${s}'" }
+            }
+        }
+        if p < s.len() {
+            let tz_b = s.byte(p)
+            if tz_b == 90u8 || tz_b == 122u8 {
+                if p + 1u64 != s.len() {
+                    fail DbError.InvalidJson { msg: "Unexpected trailing characters in '${s}'" }
+                }
+            } else if tz_b == 43u8 || tz_b == 45u8 {
+                let sign: i64 = if tz_b == 43u8 { 1i64 } else { -1i64 }
+                p = p + 1u64
+                let rem = s.len() - p
+                let tz_h: i64 = 0i64
+                let tz_m: i64 = 0i64
+                if rem == 5u64 && s.byte(p + 2u64) == 58u8 {
+                    tz_h = parse_dec_slice(s, p, p + 2u64)?
+                    tz_m = parse_dec_slice(s, p + 3u64, p + 5u64)?
+                } else if rem == 4u64 {
+                    tz_h = parse_dec_slice(s, p, p + 2u64)?
+                    tz_m = parse_dec_slice(s, p + 2u64, p + 4u64)?
+                } else {
+                    fail DbError.InvalidJson { msg: "Invalid timezone offset in '${s}'" }
+                }
+                if tz_h > 23i64 || tz_m > 59i64 {
+                    fail DbError.InvalidJson { msg: "Timezone offset out of range in '${s}'" }
+                }
+                tz_offset_ms = sign * (tz_h * 3_600_000i64 + tz_m * 60_000i64)
+            } else {
+                fail DbError.InvalidJson { msg: "Unexpected trailing characters in '${s}'" }
+            }
+        }
+    }
+    let days = days_from_civil(y, mo, d)
+    days * 86_400_000i64 + hh * 3_600_000i64 + mm * 60_000i64 + ss * 1_000i64 + ms - tz_offset_ms
+}
+
+/// Convert single-key Extended JSON wrapper objects into native `DocValue` variants.
+priv fn maybe_decode_ext_json(fields: Vec<DocField>) -> DocValue fails { DbError } {
+    if fields.len() == 1u64 {
+        let k = fields[0].key
+        let v = fields[0].val
+        if k == r"$date" {
+            match v {
+                .Int(ms) => return DocValue.DateTime(ms)
+                .Str(iso) => return DocValue.DateTime(parse_iso8601_ms(iso)?)
+                .Obj(_) => {
+                    if v.get(r"$numberLong") is .Some(.Str(ls)) {
+                        let parsed: Option<i64> = try std.num.parse_i64(ls)
+                        if parsed is .Some(ms) { return DocValue.DateTime(ms) }
+                    }
+                }
+                _ => {}
+            }
+        } else if k == r"$numberDecimal" {
+            if v is .Str(ds) {
+                return DocValue.Decimal(parse_decimal(ds)?)
+            }
+        } else if k == r"$numberLong" {
+            if v is .Str(ls) {
+                let parsed: Option<i64> = try std.num.parse_i64(ls)
+                if parsed is .Some(n) { return DocValue.Int(n) }
+            }
+        } else if k == r"$binary" {
+            match v {
+                .Str(hx) => return DocValue.Bytes(hex_decode(hx)?)
+                .Obj(_) => {
+                    if v.get("hex") is .Some(.Str(hx)) {
+                        return DocValue.Bytes(hex_decode(hx)?)
+                    }
+                    if v.get("base64") is .Some(.Str(b64)) {
+                        let decoded = try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? } catch {
+                            _ => fail DbError.InvalidJson { msg: "Invalid base64 in $$binary" }
+                        }
+                        return DocValue.Bytes(decoded)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    DocValue.Obj(fields.clone())
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ws(data: [u8], mut pos: u64) {
+    while pos < data.len && is_json_ws(data[pos]) {
+        pos = pos + 1u64
+    }
+}
+
+priv fn parse_hex4(data: [u8], mut pos: u64) -> u32 fails { DbError } {
+    if pos + 4u64 > data.len {
+        fail DbError.InvalidJson { msg: "Truncated \\uXXXX escape" }
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        match hex_val(data[pos + i]) {
+            .Some(d) => val = (val << 4u32) | d
+            .None => fail DbError.InvalidJson { msg: "Invalid hex digit in \\uXXXX escape" }
+        }
+        i = i + 1u64
+    }
+    pos = pos + 4u64
+    val
+}
+
+priv fn parse_json_str(data: [u8], mut pos: u64) -> str fails { DbError } {
+    if pos >= data.len || data[pos] != 34u8 {
+        fail DbError.InvalidJson { msg: "Expected '\"'" }
+    }
+    pos = pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < data.len {
+        let b = data[pos]
+        if b == 34u8 {
+            pos = pos + 1u64
+            let res = try { out.to_str()? } catch {
+                std.Malformed { .. } => fail DbError.InvalidJson { msg: "Invalid UTF-8 in string" }
+            }
+            return res
+        }
+        if b == 92u8 {
+            pos = pos + 1u64
+            if pos >= data.len {
+                fail DbError.InvalidJson { msg: "Unterminated escape sequence" }
+            }
+            let esc = data[pos]
+            pos = pos + 1u64
+            match esc {
+                34u8 => out.push_byte(34u8)
+                92u8 => out.push_byte(92u8)
+                47u8 => out.push_byte(47u8)
+                98u8 => out.push_byte(8u8)
+                102u8 => out.push_byte(12u8)
+                110u8 => out.push_byte(10u8)
+                114u8 => out.push_byte(13u8)
+                116u8 => out.push_byte(9u8)
+                117u8 => {
+                    let hi = parse_hex4(data, mut pos)?
+                    if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                        if pos + 2u64 <= data.len && data[pos] == 92u8 && data[pos + 1u64] == 117u8 {
+                            pos = pos + 2u64
+                            let lo = parse_hex4(data, mut pos)?
+                            if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                                fail DbError.InvalidJson { msg: "Invalid UTF-16 low surrogate" }
+                            }
+                            let cp = 0x10000u32 + (((hi - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                            push_utf8_cp(mut out, cp)
+                        } else {
+                            fail DbError.InvalidJson { msg: "Unpaired UTF-16 high surrogate" }
+                        }
+                    } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                        fail DbError.InvalidJson { msg: "Unexpected UTF-16 low surrogate" }
+                    } else {
+                        push_utf8_cp(mut out, hi)
+                    }
+                }
+                _ => fail DbError.InvalidJson { msg: "Invalid escape sequence" }
+            }
+        } else if b < 0x20u8 {
+            fail DbError.InvalidJson { msg: "Unescaped control character in string" }
+        } else {
+            out.push_byte(b)
+            pos = pos + 1u64
+        }
+    }
+    fail DbError.InvalidJson { msg: "Unterminated JSON string" }
+}
+
+priv fn match_literal(data: [u8], mut pos: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos + n > data.len { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if data[pos + i] != lit.byte(i) { return false }
+        i = i + 1u64
+    }
+    pos = pos + n
+    true
+}
+
+priv fn parse_json_num(data: [u8], mut pos: u64) -> DocValue fails { DbError } {
+    let start = pos
+    if pos < data.len && data[pos] == 45u8 { pos = pos + 1u64 }
+    if pos >= data.len { fail DbError.InvalidJson { msg: "Invalid JSON number" } }
+    if data[pos] == 48u8 {
+        pos = pos + 1u64
+    } else if data[pos] >= 49u8 && data[pos] <= 57u8 {
+        while pos < data.len && data[pos] >= 48u8 && data[pos] <= 57u8 { pos = pos + 1u64 }
+    } else {
+        fail DbError.InvalidJson { msg: "Invalid JSON number" }
+    }
+    let is_float = false
+    if pos < data.len && data[pos] == 46u8 {
+        is_float = true
+        pos = pos + 1u64
+        let frac_start = pos
+        while pos < data.len && data[pos] >= 48u8 && data[pos] <= 57u8 { pos = pos + 1u64 }
+        if pos == frac_start { fail DbError.InvalidJson { msg: "Missing fractional digits in JSON number" } }
+    }
+    if pos < data.len && (data[pos] == 101u8 || data[pos] == 69u8) {
+        is_float = true
+        pos = pos + 1u64
+        if pos < data.len && (data[pos] == 43u8 || data[pos] == 45u8) { pos = pos + 1u64 }
+        let exp_start = pos
+        while pos < data.len && data[pos] >= 48u8 && data[pos] <= 57u8 { pos = pos + 1u64 }
+        if pos == exp_start { fail DbError.InvalidJson { msg: "Missing exponent digits in JSON number" } }
+    }
+    let s = try { std.text.from_utf8_slice(data[start..pos])? } catch {
+        std.Malformed { .. } => fail DbError.InvalidJson { msg: "Invalid UTF-8 in number" }
+    }
+    if !is_float {
+        let maybe_i: Option<i64> = try { Option.Some(std.num.parse_i64(s)?) } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+        if maybe_i is .Some(n) { return DocValue.Int(n) }
+    }
+    let f = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail DbError.InvalidJson { msg: "Invalid float literal '${s}'" }
+    }
+    if f != f { fail DbError.InvalidJson { msg: "NaN is not valid JSON" } }
+    DocValue.Float(f)
+}
+
+priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
+    if depth > MAX_DOC_DEPTH {
+        fail DbError.InvalidJson { msg: "JSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
+    }
+    skip_ws(data, mut pos)
+    if pos >= data.len { fail DbError.InvalidJson { msg: "Unexpected end of JSON input" } }
+    let b = data[pos]
+    match b {
+        110u8 => {
+            if match_literal(data, mut pos, "null") { DocValue.Null }
+            else { fail DbError.InvalidJson { msg: "Invalid literal" } }
+        }
+        116u8 => {
+            if match_literal(data, mut pos, "true") { DocValue.Bool(true) }
+            else { fail DbError.InvalidJson { msg: "Invalid literal" } }
+        }
+        102u8 => {
+            if match_literal(data, mut pos, "false") { DocValue.Bool(false) }
+            else { fail DbError.InvalidJson { msg: "Invalid literal" } }
+        }
+        34u8 => DocValue.Str(parse_json_str(data, mut pos)?)
+        91u8 => {
+            pos = pos + 1u64
+            let arr: Vec<DocValue> = []
+            skip_ws(data, mut pos)
+            if pos < data.len && data[pos] == 93u8 {
+                pos = pos + 1u64
+                return DocValue.Arr(arr)
+            }
+            loop {
+                let item = parse_json_val(data, mut pos, depth + 1u64)?
+                arr.push(move item)
+                skip_ws(data, mut pos)
+                if pos >= data.len { fail DbError.InvalidJson { msg: "Unterminated JSON array" } }
+                if data[pos] == 44u8 { pos = pos + 1u64 }
+                else if data[pos] == 93u8 { pos = pos + 1u64; break }
+                else { fail DbError.InvalidJson { msg: "Expected ',' or ']' in JSON array" } }
+            }
+            DocValue.Arr(arr)
+        }
+        123u8 => {
+            pos = pos + 1u64
+            let fields: Vec<DocField> = []
+            skip_ws(data, mut pos)
+            if pos < data.len && data[pos] == 125u8 {
+                pos = pos + 1u64
+                return DocValue.Obj(fields)
+            }
+            loop {
+                skip_ws(data, mut pos)
+                let key = parse_json_str(data, mut pos)?
+                skip_ws(data, mut pos)
+                if pos >= data.len || data[pos] != 58u8 {
+                    fail DbError.InvalidJson { msg: "Expected ':' after object key" }
+                }
+                pos = pos + 1u64
+                let val = parse_json_val(data, mut pos, depth + 1u64)?
+                let replaced = false
+                let i: u64 = 0u64
+                while i < fields.len() {
+                    if fields[i].key == key {
+                        let _ = try std.Vec.replace<DocField>(mut fields, i, DocField { key: key.clone(), val: val.clone() })
+                        replaced = true
+                        break
+                    }
+                    i = i + 1u64
+                }
+                if !replaced {
+                    fields.push(DocField { key, val })
+                }
+                skip_ws(data, mut pos)
+                if pos >= data.len { fail DbError.InvalidJson { msg: "Unterminated JSON object" } }
+                if data[pos] == 44u8 { pos = pos + 1u64 }
+                else if data[pos] == 125u8 { pos = pos + 1u64; break }
+                else { fail DbError.InvalidJson { msg: "Expected ',' or '}' in JSON object" } }
+            }
+            maybe_decode_ext_json(fields)?
+        }
+        _ => parse_json_num(data, mut pos)?
+    }
+}
+
+/// Parse UTF-8 JSON bytes into a `DocValue`, rejecting trailing garbage.
+pub fn parse_doc_bytes(data: [u8]) -> DocValue fails { DbError } {
+    let pos: u64 = 0u64
+    let v = parse_json_val(data, mut pos, 0u64)?
+    skip_ws(data, mut pos)
+    if pos != data.len {
+        fail DbError.InvalidJson { msg: "Trailing characters after JSON value at byte ${pos}" }
+    }
+    v
+}
+
+/// Parse a JSON string into a `DocValue`.
+pub fn parse_doc(input: str) -> DocValue fails { DbError } {
+    parse_doc_bytes(std.bytes.of_str(input))?
+}
+
+/// Parse NDJSON (one JSON document per non-empty line) or a JSON array into `Vec<DocValue>`.
+pub fn parse_ndjson_or_array(input: str) -> Vec<DocValue> fails { DbError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() { return [] }
+    if trimmed.byte(0u64) == 91u8 {
+        let v = parse_doc(trimmed)?
+        match v {
+            .Arr(items) => return items
+            _ => fail DbError.InvalidJson { msg: "Expected JSON array" }
+        }
+    }
+    let out: Vec<DocValue> = []
+    let lines = input.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let doc = parse_doc(line)?
+            out.push(move doc)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Encode `DocValue` compactly into `out` (emitting Extended JSON for `DateTime`, `Bytes`, `Decimal`).
+pub fn encode_doc_into(v: DocValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .Float(f) => {
+            if f != f || f == (1.0 / 0.0) || f == (-1.0 / 0.0) {
+                out.push_str("null")
+            } else {
+                out.push_str(std.text.show<f64>(f))
+            }
+        }
+        .Str(s) => push_json_str(mut out, s)
+        .DateTime(ms) => {
+            out.push_str(r#"{"$date":"#)
+            out.push_i64(ms)
+            out.push_byte(125u8)
+        }
+        .Bytes(bs) => {
+            out.push_str(r#"{"$binary":""#)
+            out.push_str(hex_encode(bs.view_of()))
+            out.push_str("\"}")
+        }
+        .Decimal(d) => {
+            out.push_str(r#"{"$numberDecimal":""#)
+            out.push_str(d.to_str())
+            out.push_str("\"}")
+        }
+        .Arr(items) => {
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                encode_doc_into(items[i], mut out)
+                i = i + 1u64
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(fields) => {
+            out.push_byte(123u8)
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_str(mut out, fields[i].key)
+                out.push_byte(58u8)
+                encode_doc_into(fields[i].val, mut out)
+                i = i + 1u64
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+/// Encode `DocValue` as compact JSON string.
+pub fn encode_doc(v: DocValue) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    encode_doc_into(v, mut out)
+    out.to_str() ?? "null"
+}
+
+/// Encode `DocValue` as pretty-printed JSON (2-space indent).
+pub fn encode_doc_pretty(v: DocValue) -> str {
+    let raw = encode_doc(v)
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// Encode `DocValue` into a collision-free structural key preserving variant types,
+/// object field order, and distinct non-finite float tags (`f:nan`, `f:inf`, `f:-inf`).
+priv fn strict_doc_key_into(v: DocValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "b:1" } else { "b:0" })
+        .Int(n) => {
+            out.push_str("i:")
+            out.push_i64(n)
+        }
+        .Float(f) => {
+            if f != f {
+                out.push_str("f:nan")
+            } else if f == (1.0 / 0.0) {
+                out.push_str("f:inf")
+            } else if f == (-1.0 / 0.0) {
+                out.push_str("f:-inf")
+            } else {
+                out.push_str("f:")
+                out.push_str(std.text.show<f64>(f))
+            }
+        }
+        .Str(s) => {
+            out.push_str("s:")
+            push_json_str(mut out, s)
+        }
+        .DateTime(ms) => {
+            out.push_str("dt:")
+            out.push_i64(ms)
+        }
+        .Bytes(bs) => {
+            out.push_str("bin:")
+            out.push_str(hex_encode(bs.view_of()))
+        }
+        .Decimal(d) => {
+            out.push_str("dec:")
+            out.push_i64(d.unscaled)
+            out.push_byte(58u8)
+            out.push_i64(d.scale.to_i64())
+        }
+        .Arr(items) => {
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                strict_doc_key_into(items[i], mut out)
+                i = i + 1u64
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(fields) => {
+            out.push_byte(123u8)
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_str(mut out, fields[i].key)
+                out.push_byte(58u8)
+                strict_doc_key_into(fields[i].val, mut out)
+                i = i + 1u64
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+/// Strict collision-free key for equality/conflict checks without altering JSON `encode_doc`.
+pub fn strict_doc_key(v: DocValue) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    strict_doc_key_into(v, mut out)
+    out.to_str() ?? "null"
+}
+
+/// Strict structural equality distinguishing every variant, object key order, and non-finite float (`NaN == NaN`).
+pub fn doc_strict_eq(a: DocValue, b: DocValue) -> bool {
+    strict_doc_key(a) == strict_doc_key(b)
+}
+
+priv const HEX_DIGITS: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+/// Encode raw bytes as lowercase hex string.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        out.push_byte(HEX_DIGITS[((b >> 4u8) & 0x0Fu8).to_u64()])
+        out.push_byte(HEX_DIGITS[(b & 0x0Fu8).to_u64()])
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode a lowercase/uppercase hex string to raw bytes.
+pub fn hex_decode(s: str) -> Vec<u8> fails { DbError } {
+    if (s.len() & 1u64) != 0u64 {
+        fail DbError.Corrupt { msg: "Odd hex string length" }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi = match hex_val(s.byte(i)) {
+            .Some(v) => v
+            .None => fail DbError.Corrupt { msg: "Invalid hex char" }
+        }
+        let lo = match hex_val(s.byte(i + 1u64)) {
+            .Some(v) => v
+            .None => fail DbError.Corrupt { msg: "Invalid hex char" }
+        }
+        out.push(((hi << 4u32) | lo).to_u8())
+        i = i + 2u64
+    }
+    out
+}
+
+/// Read little-endian u64 from `data[off..off+8]`.
+pub fn read_u64_le(data: [u8], off: u64) -> u64 fails { DbError } {
+    if off + 8u64 > data.len { fail DbError.Corrupt { msg: "Truncated u64" } }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = v | (data[off + i].to_u64() << (i * 8u64))
+        i = i + 1u64
+    }
+    v
+}
+
+/// Read little-endian i64 from `data[off..off+8]`.
+pub fn read_i64_le(data: [u8], off: u64) -> i64 fails { DbError } {
+    read_u64_le(data, off)?.to_i64()
+}
+
+/// Read little-endian u32 from `data[off..off+4]`.
+pub fn read_u32_le(data: [u8], off: u64) -> u32 fails { DbError } {
+    if off + 4u64 > data.len { fail DbError.Corrupt { msg: "Truncated u32" } }
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        v = v | (data[off + i].to_u32() << (i * 8u64).to_u32())
+        i = i + 1u64
+    }
+    v
+}
+
+/// Read little-endian i32 from `data[off..off+4]`.
+pub fn read_i32_le(data: [u8], off: u64) -> i32 fails { DbError } {
+    read_u32_le(data, off)?.to_i32()
+}
+
+/// Constant-equality helper on arbitrary byte slices.
+pub fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Generate a sortable 24-hex-char ObjectId from wall clock + seed + monotonic counter.
+pub fn new_object_id(seq: u64, seed: u64) -> str needs { std.sys.Clock } {
+    let wall_ns = std.sys.Clock.wall().ns
+    let secs = (wall_ns / 1_000_000_000i64).to_u64()
+    let raw = std.bytes.Bytes.with_capacity(12u64)
+    raw.push_u32_be((secs & 0xFFFF_FFFFu64).to_u32())
+    raw.push_byte(((seed >> 32u64) & 0xFFu64).to_u8())
+    raw.push_byte(((seed >> 24u64) & 0xFFu64).to_u8())
+    raw.push_byte(((seed >> 16u64) & 0xFFu64).to_u8())
+    raw.push_byte(((seed >> 8u64) & 0xFFu64).to_u8())
+    raw.push_byte((seed & 0xFFu64).to_u8())
+    raw.push_byte(((seq >> 16u64) & 0xFFu64).to_u8())
+    raw.push_byte(((seq >> 8u64) & 0xFFu64).to_u8())
+    raw.push_byte((seq & 0xFFu64).to_u8())
+    hex_encode(raw.view_of())
+}

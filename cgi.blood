@@ -1,0 +1,153 @@
+namespace bloodb
+
+/// Maximum accepted CGI POST request body (16 MiB).
+pub const MAX_CGI_BODY_BYTES: u64 = 16_777_216u64
+
+/// Return true if process was launched under RFC 3875 CGI (`GATEWAY_INTERFACE` or `*.cgi` script/binary name).
+pub fn is_cgi_invocation(argv0: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("GATEWAY_INTERFACE") is .Some(gi) {
+        if !gi.trim().is_empty() { return true }
+    }
+    if std.sys.Env.var("SCRIPT_FILENAME") is .Some(sf) {
+        if sf.trim().ends_with(".cgi") { return true }
+    }
+    argv0.ends_with(".cgi")
+}
+
+/// Resolve the CGI data directory (`BLOODB_DATA_DIR`, or sibling `../bloodb_data` / `./bloodb_data`).
+pub fn resolve_cgi_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODB_DATA_DIR") is .Some(custom) {
+        let t = custom.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    if std.sys.Env.var("SCRIPT_FILENAME") is .Some(sf) {
+        let t = sf.trim()
+        if !t.is_empty() {
+            if (try std.path.parent(t)) is .Ok(parent) {
+                let leaf = std.path.file_name(parent) ?? ""
+                if leaf == "api" || leaf == "bin" || leaf.starts_with("cgi") {
+                    if (try std.path.parent(parent)) is .Ok(root) {
+                        return std.path.join(root, "bloodb_data")
+                    }
+                }
+                return std.path.join(parent, "bloodb_data")
+            }
+        }
+    }
+    "bloodb_data"
+}
+
+/// Extract optional API credential from CGI environment headers.
+priv fn extract_cgi_key() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HTTP_X_API_KEY") is .Some(k) {
+        let t = k.trim()
+        if !t.is_empty() { return .Some(t.clone()) }
+    }
+    if std.sys.Env.var("HTTP_AUTHORIZATION") is .Some(auth) {
+        let t = auth.trim()
+        if t.len() > 7u64 {
+            let p = t[0u64..7u64]
+            if p == "Bearer " || p == "bearer " {
+                return .Some(t[7u64..t.len()].trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Emit an RFC 3875 CGI HTTP response on stdout.
+priv fn write_cgi_response(status: u16, reason: str, content_type: str, body: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 160u64)
+    out.push_str("Status: ${status} ${reason}\r\n")
+    out.push_str("Content-Type: ${content_type}\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("\r\n")
+    out.push_str(body)
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+}
+
+priv fn status_reason(code: u16) -> str {
+    match code {
+        200u16 => "OK"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        409u16 => "Conflict"
+        410u16 => "Gone"
+        413u16 => "Payload Too Large"
+        _ => "Internal Server Error"
+    }
+}
+
+/// Read CGI request body from stdin respecting `CONTENT_LENGTH` and `MAX_CGI_BODY_BYTES`.
+priv fn read_cgi_body() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Stdio } fails { DbError } {
+    let expected: Option<u64> = match std.sys.Env.var("CONTENT_LENGTH") {
+        .Some(cl) => {
+            let t = cl.trim()
+            if t.is_empty() { .None } else {
+                let parsed: Option<u64> = try std.num.parse_u64(t)
+                match parsed {
+                    .Some(n) => .Some(n)
+                    .None => fail DbError.InvalidQuery { msg: "Invalid CONTENT_LENGTH header" }
+                }
+            }
+        }
+        .None => .None
+    }
+    if expected is .Some(n) {
+        if n > MAX_CGI_BODY_BYTES {
+            fail DbError.InvalidQuery { msg: "Request body exceeds ${MAX_CGI_BODY_BYTES} bytes" }
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            e => fail io_err("read CGI stdin", e)
+        }
+        if got == 0u64 { break }
+        if buf.len() > MAX_CGI_BODY_BYTES {
+            fail DbError.InvalidQuery { msg: "Request body exceeds ${MAX_CGI_BODY_BYTES} bytes" }
+        }
+        if expected is .Some(n) {
+            if buf.len() >= n { break }
+        }
+    }
+    buf
+}
+
+/// Execute a single RFC 3875 CGI request.
+pub fn run_cgi() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let method = (std.sys.Env.var("REQUEST_METHOD") ?? "GET").trim().clone()
+    let accept = std.sys.Env.var("HTTP_ACCEPT") ?? ""
+    if method == "GET" || method == "HEAD" {
+        if accept.contains("text/html") {
+            let body = if method == "HEAD" { "" } else { STUDIO_HTML.clone() }
+            write_cgi_response(200u16, "OK", "text/html; charset=utf-8", body)
+        } else {
+            let body = if method == "HEAD" { "" } else { "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.1.0\",\"mode\":\"cgi\"}}" }
+            write_cgi_response(200u16, "OK", "application/json; charset=utf-8", body)
+        }
+        return
+    }
+    if method != "POST" {
+        write_cgi_response(405u16, "Method Not Allowed", "application/json; charset=utf-8", DbError.InvalidQuery { msg: "Use GET or POST" }.to_json())
+        return
+    }
+    let body_buf = try { read_cgi_body()? } catch {
+        e => {
+            let code = if e.message().contains("exceeds") { 413u16 } else { e.http_status() }
+            write_cgi_response(code, status_reason(code), "application/json; charset=utf-8", e.to_json())
+            return
+        }
+    }
+    let data_dir = resolve_cgi_data_dir()
+    let api_key = std.sys.Env.var("BLOODB_API_KEY")
+    let eng = Engine.new(data_dir, api_key)
+    let supplied_key = extract_cgi_key()
+    let reply = execute_json_command(mut eng, body_buf.view_of(), supplied_key)
+    write_cgi_response(reply.status, status_reason(reply.status), "application/json; charset=utf-8", reply.body_json)
+}

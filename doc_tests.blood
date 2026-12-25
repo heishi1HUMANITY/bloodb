@@ -1,0 +1,62 @@
+namespace bloodb
+
+test "json parse and encode roundtrip with unicode surrogate pair" {
+    let raw = r#"{"name":"Ada","age":36,"score":9.5,"ok":true,"empty":null,"arr":[1,2,3],"emoji":"\uD83D\uDE80"}"#
+    let d = parse_doc(raw)?
+    assert (d.get("name") ?? DocValue.Null) == DocValue.Str("Ada")
+    assert (d.get("age") ?? DocValue.Null) == DocValue.Int(36i64)
+    assert (d.get("score") ?? DocValue.Null) == DocValue.Float(9.5)
+    assert (d.get("ok") ?? DocValue.Null) == DocValue.Bool(true)
+    assert (d.get("empty") ?? DocValue.Null) == DocValue.Null
+    assert (d.get("emoji") ?? DocValue.Null) == DocValue.Str("🚀")
+    let reparsed = parse_doc(encode_doc(d))?
+    assert doc_eq(d, reparsed)
+}
+
+test "json rejects trailing garbage and excessive nesting" {
+    let bad: Option<DocValue> = try { Option.Some(parse_doc(r#"{"a":1} extra"#)?) } catch { _ => .None }
+    assert bad is .None
+    let deep = ""
+    let i: u64 = 0u64
+    while i < 70u64 {
+        deep.push("[")
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 70u64 {
+        deep.push("]")
+        i = i + 1u64
+    }
+    let too_deep: Option<DocValue> = try { Option.Some(parse_doc(deep)?) } catch { _ => .None }
+    assert too_deep is .None
+}
+
+test "bson ordering unifies int and float" {
+    assert doc_eq(DocValue.Int(10i64), DocValue.Float(10.0))
+    assert bson_cmp(DocValue.Int(5i64), DocValue.Float(5.5)) is .Less
+    assert bson_cmp(DocValue.Null, DocValue.Int(-999i64)) is .Less
+    assert bson_cmp(DocValue.Int(999i64), DocValue.Str("a")) is .Less
+    assert bson_cmp(DocValue.Str("z"), DocValue.Bool(false)) is .Less
+}
+
+test "deep dot-path get set unset" {
+    let d = parse_doc(r#"{"user":{"profile":{"name":"Ada"},"tags":["db","blood"]}}"#)?
+    assert (get_path(d, "user.profile.name") ?? DocValue.Null) == DocValue.Str("Ada")
+    assert (get_path(d, "user.tags.1") ?? DocValue.Null) == DocValue.Str("blood")
+    set_path(mut d, "user.profile.city", DocValue.Str("Tokyo"))?
+    set_path(mut d, "user.stats.level", DocValue.Int(7i64))?
+    assert (get_path(d, "user.profile.city") ?? DocValue.Null) == DocValue.Str("Tokyo")
+    assert (get_path(d, "user.stats.level") ?? DocValue.Null) == DocValue.Int(7i64)
+    assert unset_path(mut d, "user.profile.name")
+    assert get_path(d, "user.profile.name") is .None
+    assert !unset_path(mut d, "user.missing.field")
+}
+
+test "ndjson and array parser" {
+    let nd = "{\"a\":1}\n\n{\"a\":2}\n"
+    let docs = parse_ndjson_or_array(nd)?
+    assert docs.len() == 2u64
+    let arr_docs = parse_ndjson_or_array(r#"[{"x":10},{"x":20}]"#)?
+    assert arr_docs.len() == 2u64
+    assert (arr_docs[1].get("x") ?? DocValue.Null) == DocValue.Int(20i64)
+}

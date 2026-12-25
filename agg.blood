@@ -1,0 +1,637 @@
+namespace bloodb
+
+/// Return the list of sibling collection names referenced by `$lookup` stages in `pipeline`.
+pub fn pipeline_lookup_targets(pipeline: Vec<DocValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < pipeline.len() {
+        collect_lookup_targets_stage(pipeline[i], mut out)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn collect_lookup_targets_stage(stage: DocValue, mut out: Vec<str>) {
+    match stage {
+        .Obj(fields) => {
+            if fields.len() != 1u64 { return }
+            let op = fields[0].key
+            let spec = fields[0].val
+            if op == r"$lookup" {
+                if spec.get("from") is .Some(.Str(from)) {
+                    if !out.contains(from) {
+                        out.push(from.clone())
+                    }
+                }
+            } else if op == r"$facet" {
+                match spec {
+                    .Obj(facets) => {
+                        let i: u64 = 0u64
+                        while i < facets.len() {
+                            match facets[i].val {
+                                .Arr(sub) => {
+                                    let j: u64 = 0u64
+                                    while j < sub.len() {
+                                        collect_lookup_targets_stage(sub[j], mut out)
+                                        j = j + 1u64
+                                    }
+                                }
+                                _ => {}
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Accumulator state for one group inside `$group`.
+priv enum AccumState {
+    Sum { int_acc: i64, float_acc: f64, is_float: bool },
+    Avg { sum: f64, count: u64 },
+    Min { cur: Option<DocValue> },
+    Max { cur: Option<DocValue> },
+    First { cur: Option<DocValue> },
+    Last { cur: Option<DocValue> },
+    Push { items: Vec<DocValue> },
+    AddToSet { items: Vec<DocValue> },
+    Count { n: i64 },
+}
+
+priv struct GroupBucket {
+    priv key_json: str,
+    priv id_val: DocValue,
+    priv accs: Vec<AccumState>,
+}
+
+impl std.Default for AccumState {
+    fn default() -> AccumState { AccumState.Count { n: 0i64 } }
+}
+
+impl std.Default for GroupBucket {
+    fn default() -> GroupBucket {
+        GroupBucket { key_json: "", id_val: DocValue.Null, accs: [] }
+    }
+}
+
+priv fn init_accum(spec: DocValue) -> AccumState fails { DbError } {
+    match spec {
+        .Obj(fields) => {
+            if fields.len() != 1u64 {
+                fail DbError.InvalidQuery { msg: "Group accumulator must have exactly one operator" }
+            }
+            let op = fields[0].key
+            if op == r"$sum" {
+                AccumState.Sum { int_acc: 0i64, float_acc: 0.0, is_float: false }
+            } else if op == r"$avg" {
+                AccumState.Avg { sum: 0.0, count: 0u64 }
+            } else if op == r"$min" {
+                AccumState.Min { cur: .None }
+            } else if op == r"$max" {
+                AccumState.Max { cur: .None }
+            } else if op == r"$first" {
+                AccumState.First { cur: .None }
+            } else if op == r"$last" {
+                AccumState.Last { cur: .None }
+            } else if op == r"$push" {
+                AccumState.Push { items: [] }
+            } else if op == r"$addToSet" {
+                AccumState.AddToSet { items: [] }
+            } else if op == r"$count" {
+                AccumState.Count { n: 0i64 }
+            } else {
+                fail DbError.InvalidQuery { msg: "Unknown group accumulator '${op}'" }
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: "Group accumulator must be an object" }
+    }
+}
+
+priv fn update_accum(mut state: AccumState, spec: DocValue, doc: DocValue) fails { DbError } {
+    match spec {
+        .Obj(fields) => {
+            let op = fields[0].key
+            let expr = fields[0].val
+            if op == r"$count" {
+                match state {
+                    .Count { n } => state = AccumState.Count { n: n + 1i64 }
+                    _ => {}
+                }
+                return
+            }
+            let v = eval_expr(doc, expr)?
+            match state {
+                .Sum { int_acc, float_acc, is_float } => {
+                    match v {
+                        .Int(n) => {
+                            if is_float {
+                                state = AccumState.Sum { int_acc, float_acc: float_acc + n.to_f64(), is_float: true }
+                            } else {
+                                match try int_acc.checked_add(n) {
+                                    .Ok(r) => state = AccumState.Sum { int_acc: r, float_acc, is_float: false }
+                                    .Err(_) => state = AccumState.Sum { int_acc, float_acc: int_acc.to_f64() + n.to_f64(), is_float: true }
+                                }
+                            }
+                        }
+                        .Float(f) => {
+                            let base = if is_float { float_acc } else { int_acc.to_f64() }
+                            state = AccumState.Sum { int_acc, float_acc: base + f, is_float: true }
+                        }
+                        .Decimal(d) => {
+                            let base = if is_float { float_acc } else { int_acc.to_f64() }
+                            state = AccumState.Sum { int_acc, float_acc: base + d.to_f64(), is_float: true }
+                        }
+                        _ => {}
+                    }
+                }
+                .Avg { sum, count } => {
+                    if v.as_f64() is .Some(f) {
+                        state = AccumState.Avg { sum: sum + f, count: count + 1u64 }
+                    }
+                }
+                .Min { cur } => {
+                    if !(v is .Null) {
+                        match cur {
+                            .None => state = AccumState.Min { cur: .Some(v) }
+                            .Some(existing) => {
+                                if bson_cmp(v, existing) is .Less {
+                                    state = AccumState.Min { cur: .Some(v) }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Max { cur } => {
+                    if !(v is .Null) {
+                        match cur {
+                            .None => state = AccumState.Max { cur: .Some(v) }
+                            .Some(existing) => {
+                                if bson_cmp(v, existing) is .Greater {
+                                    state = AccumState.Max { cur: .Some(v) }
+                                }
+                            }
+                        }
+                    }
+                }
+                .First { cur } => {
+                    if cur is .None {
+                        state = AccumState.First { cur: .Some(v) }
+                    }
+                }
+                .Last { .. } => {
+                    state = AccumState.Last { cur: .Some(v) }
+                }
+                .Push { items } => {
+                    let list = items.clone()
+                    list.push(v)
+                    state = AccumState.Push { items: list }
+                }
+                .AddToSet { items } => {
+                    let list = items.clone()
+                    let exists = false
+                    let i: u64 = 0u64
+                    while i < list.len() {
+                        if doc_eq(list[i], v) { exists = true; break }
+                        i = i + 1u64
+                    }
+                    if !exists {
+                        list.push(v)
+                    }
+                    state = AccumState.AddToSet { items: list }
+                }
+                .Count { .. } => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn finalize_accum(state: AccumState) -> DocValue {
+    match state {
+        .Sum { int_acc, float_acc, is_float } => {
+            if is_float { DocValue.Float(float_acc) } else { DocValue.Int(int_acc) }
+        }
+        .Avg { sum, count } => {
+            if count == 0u64 { DocValue.Null } else { DocValue.Float(sum / count.to_f64()) }
+        }
+        .Min { cur } => cur.clone() ?? DocValue.Null
+        .Max { cur } => cur.clone() ?? DocValue.Null
+        .First { cur } => cur.clone() ?? DocValue.Null
+        .Last { cur } => cur.clone() ?? DocValue.Null
+        .Push { items } => DocValue.Arr(items.clone())
+        .AddToSet { items } => DocValue.Arr(items.clone())
+        .Count { n } => DocValue.Int(n)
+    }
+}
+
+priv fn run_group(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    match spec {
+        .Obj(fields) => {
+            let id_expr: Option<DocValue> = .None
+            let acc_names: Vec<str> = []
+            let acc_specs: Vec<DocValue> = []
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == "_id" {
+                    id_expr = .Some(fields[i].val.clone())
+                } else {
+                    acc_names.push(fields[i].key.clone())
+                    acc_specs.push(fields[i].val.clone())
+                }
+                i = i + 1u64
+            }
+            let id_e = id_expr ?? DocValue.Null
+            let buckets: Vec<GroupBucket> = []
+            let key_to_idx: std.Map<str, u64> = std.Map.new<str, u64>()
+            let d: u64 = 0u64
+            while d < docs.len() {
+                let id_val = eval_expr(docs[d], id_e)?
+                let kjson = canonical_scalar_key(id_val)
+                let b_idx = match key_to_idx.lookup(kjson) {
+                    .Some(idx) => idx
+                    .None => {
+                        let states: Vec<AccumState> = []
+                        let a: u64 = 0u64
+                        while a < acc_specs.len() {
+                            states.push(init_accum(acc_specs[a])?)
+                            a = a + 1u64
+                        }
+                        let idx = buckets.len()
+                        buckets.push(GroupBucket { key_json: kjson.clone(), id_val: id_val.clone(), accs: states })
+                        key_to_idx.insert(kjson, idx)
+                        idx
+                    }
+                }
+                let a: u64 = 0u64
+                while a < acc_specs.len() {
+                    let bkt = try { std.Vec.take<GroupBucket>(mut buckets, b_idx)? } catch {
+                        std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal group bucket index error" }
+                    }
+                    let st = try { std.Vec.take<AccumState>(mut bkt.accs, a)? } catch {
+                        std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal group accumulator index error" }
+                    }
+                    let res = try { update_accum(mut st, acc_specs[a], docs[d])? }
+                    let _ = try std.Vec.replace<AccumState>(mut bkt.accs, a, st)
+                    let _ = try std.Vec.replace<GroupBucket>(mut buckets, b_idx, bkt)
+                    match res {
+                        .Ok(()) => {}
+                        .Err(e) => fail e
+                    }
+                    a = a + 1u64
+                }
+                d = d + 1u64
+            }
+            let out: Vec<DocValue> = []
+            let b: u64 = 0u64
+            while b < buckets.len() {
+                let doc = doc_empty_obj()
+                set_field(mut doc, "_id", buckets[b].id_val.clone())
+                let a: u64 = 0u64
+                while a < acc_names.len() {
+                    set_field(mut doc, acc_names[a], finalize_accum(buckets[b].accs[a]))
+                    a = a + 1u64
+                }
+                out.push(move doc)
+                b = b + 1u64
+            }
+            out
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$group expects an object" }
+    }
+}
+
+priv fn run_unwind(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    let raw_path = ""
+    let preserve = false
+    let idx_field: Option<str> = .None
+    match spec {
+        .Str(p) => raw_path = p.clone()
+        .Obj(_) => {
+            match spec.get("path") {
+                .Some(.Str(p)) => raw_path = p.clone()
+                _ => fail DbError.InvalidQuery { msg: r"$unwind requires a string 'path'" }
+            }
+            preserve = spec.get("preserveNullAndEmptyArrays") is .Some(.Bool(true))
+            if spec.get("includeArrayIndex") is .Some(.Str(ix)) {
+                idx_field = .Some(ix.clone())
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$unwind expects string or object" }
+    }
+    let path = if raw_path.starts_with(r"$") { raw_path[1u64..raw_path.len()].clone() } else { raw_path.clone() }
+    if path.is_empty() {
+        fail DbError.InvalidQuery { msg: r"$unwind path cannot be empty" }
+    }
+    let out: Vec<DocValue> = []
+    let i: u64 = 0u64
+    while i < docs.len() {
+        match get_path(docs[i], path) {
+            .Some(.Arr(items)) => {
+                if items.is_empty() {
+                    if preserve {
+                        let nd = docs[i].clone()
+                        let _ = unset_path(mut nd, path)
+                        if idx_field is .Some(ixf) {
+                            set_path(mut nd, ixf, DocValue.Null)?
+                        }
+                        out.push(move nd)
+                    }
+                } else {
+                    let j: u64 = 0u64
+                    while j < items.len() {
+                        let nd = docs[i].clone()
+                        set_path(mut nd, path, items[j].clone())?
+                        if idx_field is .Some(ixf) {
+                            set_path(mut nd, ixf, DocValue.Int(j.to_i64()))?
+                        }
+                        out.push(move nd)
+                        j = j + 1u64
+                    }
+                }
+            }
+            .Some(single) => {
+                if !(single is .Null) {
+                    let nd = docs[i].clone()
+                    if idx_field is .Some(ixf) {
+                        set_path(mut nd, ixf, DocValue.Int(0i64))?
+                    }
+                    out.push(move nd)
+                } else if preserve {
+                    out.push(docs[i].clone())
+                }
+            }
+            .None => {
+                if preserve {
+                    let nd = docs[i].clone()
+                    if idx_field is .Some(ixf) {
+                        set_path(mut nd, ixf, DocValue.Null)?
+                    }
+                    out.push(move nd)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn run_lookup(
+    docs: Vec<DocValue>,
+    spec: DocValue,
+    lookup_tables: std.Map<str, Vec<DocValue>>,
+) -> Vec<DocValue> fails { DbError } {
+    let from = match spec.get("from") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: r"$lookup requires string 'from'" }
+    }
+    let local_field = match spec.get("localField") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: r"$lookup requires string 'localField'" }
+    }
+    let foreign_field = match spec.get("foreignField") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: r"$lookup requires string 'foreignField'" }
+    }
+    let as_field = match spec.get("as") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: r"$lookup requires string 'as'" }
+    }
+    // Build hash table over foreign_docs keyed by canonical scalar values (O(M))
+    let hash_idx: std.Map<str, Vec<u64>> = std.Map.new<str, Vec<u64>>()
+    let missing_foreign: Vec<u64> = []
+    if lookup_tables.get_view(from) is .Some(fdocs) {
+        let j: u64 = 0u64
+        while j < fdocs.len() {
+            let fvals = get_path_values(fdocs[j], foreign_field)
+            if fvals.is_empty() {
+                missing_foreign.push(j)
+            } else {
+                let fi: u64 = 0u64
+                while fi < fvals.len() {
+                    let fv = fvals[fi]
+                    if fv is .Arr(farr) {
+                        let fa: u64 = 0u64
+                        while fa < farr.len() {
+                            let fk = canonical_scalar_key(farr[fa])
+                            let bucket = hash_idx.lookup(fk) ?? []
+                            if !bucket.contains(j) { bucket.push(j) }
+                            hash_idx.insert(fk, move bucket)
+                            fa = fa + 1u64
+                        }
+                    } else {
+                        let fk = canonical_scalar_key(fv)
+                        let bucket = hash_idx.lookup(fk) ?? []
+                        if !bucket.contains(j) { bucket.push(j) }
+                        hash_idx.insert(fk, move bucket)
+                    }
+                    fi = fi + 1u64
+                }
+            }
+            j = j + 1u64
+        }
+    }
+    let out: Vec<DocValue> = []
+    let foreign_docs = lookup_tables.get_view(from)
+    let i: u64 = 0u64
+    while i < docs.len() {
+        let local_vals = get_path_values(docs[i], local_field)
+        let matches: Vec<DocValue> = []
+        if foreign_docs is .Some(fdocs) {
+            let seen_idx: std.Set<u64> = std.Set.new<u64>()
+            if local_vals.is_empty() {
+                let m: u64 = 0u64
+                while m < missing_foreign.len() {
+                    let fi = missing_foreign[m]
+                    if seen_idx.insert(fi) {
+                        matches.push(fdocs[fi].clone())
+                    }
+                    m = m + 1u64
+                }
+            } else {
+                let li: u64 = 0u64
+                while li < local_vals.len() {
+                    let lv = local_vals[li]
+                    if lv is .Arr(larr) {
+                        let la: u64 = 0u64
+                        while la < larr.len() {
+                            let lk = canonical_scalar_key(larr[la])
+                            if hash_idx.get_view(lk) is .Some(bucket) {
+                                let b: u64 = 0u64
+                                while b < bucket.len() {
+                                    let fi = bucket[b]
+                                    if seen_idx.insert(fi) {
+                                        matches.push(fdocs[fi].clone())
+                                    }
+                                    b = b + 1u64
+                                }
+                            }
+                            la = la + 1u64
+                        }
+                    } else {
+                        let lk = canonical_scalar_key(lv)
+                        if hash_idx.get_view(lk) is .Some(bucket) {
+                            let b: u64 = 0u64
+                            while b < bucket.len() {
+                                let fi = bucket[b]
+                                if seen_idx.insert(fi) {
+                                    matches.push(fdocs[fi].clone())
+                                }
+                                b = b + 1u64
+                            }
+                        }
+                    }
+                    li = li + 1u64
+                }
+            }
+        }
+        let nd = docs[i].clone()
+        set_path(mut nd, as_field, DocValue.Arr(matches))?
+        out.push(move nd)
+        i = i + 1u64
+    }
+    out
+}
+
+/// Execute a MongoDB aggregation pipeline over `input_docs` with preloaded `$lookup` tables.
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn run_pipeline(
+    move input_docs: Vec<DocValue>,
+    pipeline: Vec<DocValue>,
+    lookup_tables: std.Map<str, Vec<DocValue>>,
+) -> Vec<DocValue> fails { DbError } {
+    let docs = input_docs
+    let i: u64 = 0u64
+    while i < pipeline.len() {
+        let stage = pipeline[i]
+        match stage {
+            .Obj(fields) => {
+                if fields.len() != 1u64 {
+                    fail DbError.InvalidQuery { msg: "Each aggregation stage must contain exactly one operator" }
+                }
+                let op = fields[0].key
+                let spec = fields[0].val
+                if op == r"$match" {
+                    let next: Vec<DocValue> = []
+                    let j: u64 = 0u64
+                    while j < docs.len() {
+                        if matches_filter(docs[j], spec)? {
+                            next.push(docs[j].clone())
+                        }
+                        j = j + 1u64
+                    }
+                    docs = next
+                } else if op == r"$project" {
+                    let next: Vec<DocValue> = []
+                    let j: u64 = 0u64
+                    while j < docs.len() {
+                        next.push(apply_projection(docs[j], spec)?)
+                        j = j + 1u64
+                    }
+                    docs = next
+                } else if op == r"$addFields" || op == r"$set" {
+                    match spec {
+                        .Obj(afields) => {
+                            let j: u64 = 0u64
+                            while j < docs.len() {
+                                let nd = docs[j].clone()
+                                let k: u64 = 0u64
+                                while k < afields.len() {
+                                    let val = eval_expr(docs[j], afields[k].val)?
+                                    set_path(mut nd, afields[k].key, move val)?
+                                    k = k + 1u64
+                                }
+                                let _ = try std.Vec.replace<DocValue>(mut docs, j, move nd)
+                                j = j + 1u64
+                            }
+                        }
+                        _ => fail DbError.InvalidQuery { msg: "${op} expects an object" }
+                    }
+                } else if op == r"$unset" {
+                    let j: u64 = 0u64
+                    while j < docs.len() {
+                        let nd = docs[j].clone()
+                        match spec {
+                            .Str(f) => { let _ = unset_path(mut nd, f) }
+                            .Arr(fs) => {
+                                let k: u64 = 0u64
+                                while k < fs.len() {
+                                    if fs[k] is .Str(f) {
+                                        let _ = unset_path(mut nd, f)
+                                    }
+                                    k = k + 1u64
+                                }
+                            }
+                            _ => fail DbError.InvalidQuery { msg: r"$unset expects string or array" }
+                        }
+                        let _ = try std.Vec.replace<DocValue>(mut docs, j, move nd)
+                        j = j + 1u64
+                    }
+                } else if op == r"$sort" {
+                    sort_docs(mut docs, spec)?
+                } else if op == r"$skip" {
+                    let n = spec.as_i64() ?? -1i64
+                    if n < 0i64 { fail DbError.InvalidQuery { msg: r"$skip must be non-negative" } }
+                    let nu = n.to_u64()
+                    if nu >= docs.len() {
+                        docs = []
+                    } else {
+                        docs = docs.slice(nu, docs.len())
+                    }
+                } else if op == r"$limit" {
+                    let n = spec.as_i64() ?? -1i64
+                    if n < 0i64 { fail DbError.InvalidQuery { msg: r"$limit must be non-negative" } }
+                    let nu = n.to_u64()
+                    if nu < docs.len() {
+                        docs = docs.slice(0u64, nu)
+                    }
+                } else if op == r"$count" {
+                    let out_field = match spec {
+                        .Str(s) => s.clone()
+                        _ => fail DbError.InvalidQuery { msg: r"$count expects output field name string" }
+                    }
+                    if docs.is_empty() {
+                        docs = []
+                    } else {
+                        let d = doc_empty_obj()
+                        set_field(mut d, out_field, DocValue.Int(docs.len().to_i64()))
+                        docs = [d]
+                    }
+                } else if op == r"$unwind" {
+                    docs = run_unwind(docs, spec)?
+                } else if op == r"$group" {
+                    docs = run_group(docs, spec)?
+                } else if op == r"$lookup" {
+                    docs = run_lookup(docs, spec, lookup_tables)?
+                } else if op == r"$facet" {
+                    match spec {
+                        .Obj(facets) => {
+                            let res = doc_empty_obj()
+                            let f: u64 = 0u64
+                            while f < facets.len() {
+                                match facets[f].val {
+                                    .Arr(sub_pipe) => {
+                                        let sub_out = run_pipeline(docs.clone(), sub_pipe, lookup_tables)?
+                                        set_field(mut res, facets[f].key, DocValue.Arr(sub_out))
+                                    }
+                                    _ => fail DbError.InvalidQuery { msg: r"$facet branch must be a pipeline array" }
+                                }
+                                f = f + 1u64
+                            }
+                            docs = [res]
+                        }
+                        _ => fail DbError.InvalidQuery { msg: r"$facet expects an object" }
+                    }
+                } else {
+                    fail DbError.InvalidQuery { msg: "Unknown aggregation stage '${op}'" }
+                }
+            }
+            _ => fail DbError.InvalidQuery { msg: "Aggregation stage must be a JSON object" }
+        }
+        i = i + 1u64
+    }
+    docs
+}

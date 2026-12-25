@@ -1,0 +1,101 @@
+namespace bloodb
+
+/// Structured error type across storage, query, index, transaction, auth, schema, replication, and protocol layers.
+pub enum DbError {
+    InvalidJson { msg: str },
+    InvalidQuery { msg: str },
+    ValidationFailed { msg: str },
+    DuplicateKey { msg: str },
+    TxNotFound { msg: str },
+    TxConflict { msg: str },
+    TxExpired { msg: str },
+    Unauthorized { msg: str },
+    Forbidden { msg: str },
+    ReplicaReadOnly { msg: str },
+    CursorNotFound { msg: str },
+    NotFound { msg: str },
+    Corrupt { msg: str },
+    Io { msg: str },
+}
+
+/// Stable machine-readable error code returned in JSON responses.
+pub fn DbError.code(e: DbError) -> str {
+    match e {
+        .InvalidJson { .. } => "INVALID_JSON"
+        .InvalidQuery { .. } => "INVALID_QUERY"
+        .ValidationFailed { .. } => "VALIDATION_FAILED"
+        .DuplicateKey { .. } => "DUPLICATE_KEY"
+        .TxNotFound { .. } => "TX_NOT_FOUND"
+        .TxConflict { .. } => "TX_CONFLICT"
+        .TxExpired { .. } => "TX_EXPIRED"
+        .Unauthorized { .. } => "UNAUTHORIZED"
+        .Forbidden { .. } => "FORBIDDEN"
+        .ReplicaReadOnly { .. } => "REPLICA_READ_ONLY"
+        .CursorNotFound { .. } => "CURSOR_NOT_FOUND"
+        .NotFound { .. } => "NOT_FOUND"
+        .Corrupt { .. } => "CORRUPT_STORAGE"
+        .Io { .. } => "IO_ERROR"
+    }
+}
+
+/// Human-readable error message.
+pub fn DbError.message(e: DbError) -> str {
+    match e {
+        .InvalidJson { msg } => msg.clone()
+        .InvalidQuery { msg } => msg.clone()
+        .ValidationFailed { msg } => msg.clone()
+        .DuplicateKey { msg } => msg.clone()
+        .TxNotFound { msg } => msg.clone()
+        .TxConflict { msg } => msg.clone()
+        .TxExpired { msg } => msg.clone()
+        .Unauthorized { msg } => msg.clone()
+        .Forbidden { msg } => msg.clone()
+        .ReplicaReadOnly { msg } => msg.clone()
+        .CursorNotFound { msg } => msg.clone()
+        .NotFound { msg } => msg.clone()
+        .Corrupt { msg } => msg.clone()
+        .Io { msg } => msg.clone()
+    }
+}
+
+/// HTTP status code matching the error category.
+pub fn DbError.http_status(e: DbError) -> u16 {
+    match e {
+        .InvalidJson { .. } => 400u16
+        .InvalidQuery { .. } => 400u16
+        .ValidationFailed { .. } => 400u16
+        .DuplicateKey { .. } => 409u16
+        .TxNotFound { .. } => 404u16
+        .TxConflict { .. } => 409u16
+        .TxExpired { .. } => 410u16
+        .Unauthorized { .. } => 401u16
+        .Forbidden { .. } => 403u16
+        .ReplicaReadOnly { .. } => 403u16
+        .CursorNotFound { .. } => 404u16
+        .NotFound { .. } => 404u16
+        .Corrupt { .. } => 500u16
+        .Io { .. } => 500u16
+    }
+}
+
+/// Append a JSON-escaped quoted string to `out`.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+/// Build the canonical JSON error payload `{"ok":false,"code":"...","error":"..."}`.
+pub fn DbError.to_json(e: DbError) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("{\"ok\":false,\"code\":")
+    push_json_str(mut out, e.code())
+    out.push_str(",\"error\":")
+    push_json_str(mut out, e.message())
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"code\":\"INTERNAL\",\"error\":\"utf8 encode error\"}"
+}
+
+/// Convert a `std.sys.IoError` into `DbError.Io`.
+pub fn io_err(ctx: str, e: std.sys.IoError) -> DbError {
+    DbError.Io { msg: "${ctx}: ${e.kind.message()}" }
+}

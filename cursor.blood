@@ -1,0 +1,238 @@
+namespace bloodb
+
+/// Default server-side cursor inactivity timeout (10 minutes).
+pub const DEFAULT_CURSOR_TIMEOUT_MS: i64 = 600_000i64
+
+/// Directory holding pinned server-side cursor batch buffers.
+pub fn cursor_staging_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "cursor_staging")
+}
+
+priv fn validate_cursor_id(cid: str) fails { DbError } {
+    if cid.is_empty() || cid.len() > 96u64 {
+        fail DbError.CursorNotFound { msg: "Invalid cursor ID" }
+    }
+    let i: u64 = 0u64
+    while i < cid.len() {
+        let b = cid.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok {
+            fail DbError.CursorNotFound { msg: "Invalid characters in cursor ID" }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn cursor_path(data_dir: str, cid: str) -> str {
+    std.path.join(cursor_staging_dir(data_dir), "${cid}.bdb")
+}
+
+priv fn cursor_col_from_ns(ns: str) -> str {
+    if ns.starts_with("bloodb.") && ns.len() > 7u64 {
+        return ns[7u64..ns.len()].clone()
+    }
+    ns.clone()
+}
+
+/// Check whether a valid cursor file already exists for `cid`.
+pub fn cursor_exists(data_dir: str, cid: str) -> bool needs { std.sys.Fs } {
+    if (try validate_cursor_id(cid)) is .Err(_) {
+        return false
+    }
+    path_exists(cursor_path(data_dir, cid))
+}
+
+/// Result of inspecting cursor metadata without modifying or deleting the cursor file.
+pub enum CursorPeek {
+    Missing,
+    Unreadable,
+    Ok { cols: Vec<str> },
+}
+
+priv fn dedup_nonempty_cols(primary: str, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !primary.is_empty() {
+        out.push(primary.clone())
+    }
+    let i: u64 = 0u64
+    while i < extra.len() {
+        let c = extra[i]
+        if !c.is_empty() && !out.contains(c) {
+            out.push(c.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn extract_cursor_read_cols(o: DocValue) -> Option<Vec<str>> {
+    let primary = match o.get("collection") {
+        .Some(.Str(c)) => if !c.is_empty() { c } else {
+            let ns = (o.get("ns") ?? DocValue.Str("")).as_str() ?? ""
+            cursor_col_from_ns(ns)
+        }
+        _ => {
+            let ns = (o.get("ns") ?? DocValue.Str("")).as_str() ?? ""
+            cursor_col_from_ns(ns)
+        }
+    }
+    let extra: Vec<str> = []
+    match o.get("readCollections") {
+        .None => {}
+        .Some(.Arr(items)) => {
+            if items.is_empty() { return .None }
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Str(s) => {
+                        if s.is_empty() { return .None }
+                        extra.push(s.clone())
+                    }
+                    _ => return .None
+                }
+                i = i + 1u64
+            }
+        }
+        .Some(_) => return .None
+    }
+    let cols = dedup_nonempty_cols(primary, extra)
+    if cols.is_empty() { .None } else { .Some(cols) }
+}
+
+/// Inspect all collections referenced by a cursor without modifying or deleting it (for RBAC checks).
+pub fn cursor_peek_cols(data_dir: str, cid: str) -> CursorPeek needs { std.sys.Fs } {
+    if (try validate_cursor_id(cid)) is .Err(_) {
+        return CursorPeek.Missing
+    }
+    let p = cursor_path(data_dir, cid)
+    if !path_exists(p) {
+        return CursorPeek.Missing
+    }
+    let packed = try { std.sys.Fs.read(p)? } catch { _ => return CursorPeek.Unreadable }
+    let raw = try { decompress_block(packed.view_of())? } catch { _ => return CursorPeek.Unreadable }
+    let o = try { decode_bson(raw.view_of())? } catch { _ => return CursorPeek.Unreadable }
+    match extract_cursor_read_cols(o) {
+        .Some(cols) => CursorPeek.Ok { cols }
+        .None => CursorPeek.Unreadable
+    }
+}
+
+/// Create a server-side cursor holding `remaining` docs pinned at `read_lsn`, recording all `read_cols` for RBAC.
+pub fn cursor_save_cols(
+    data_dir: str,
+    cid: str,
+    ns: str,
+    read_cols: Vec<str>,
+    read_lsn: u64,
+    remaining: Vec<DocValue>,
+    now_ms: i64,
+    timeout_ms: i64,
+) needs { std.sys.Fs } fails { DbError } {
+    validate_cursor_id(cid)?
+    let dir = cursor_staging_dir(data_dir)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => fail io_err("create cursor_staging", e)
+    }
+    let ttl = if timeout_ms <= 0i64 { DEFAULT_CURSOR_TIMEOUT_MS } else { timeout_ms }
+    let exp = if now_ms > 0i64 && ttl > 9_223_372_036_854_775_807i64 - now_ms {
+        9_223_372_036_854_775_807i64
+    } else {
+        now_ms + ttl
+    }
+    let primary_col = cursor_col_from_ns(ns)
+    let all_cols = dedup_nonempty_cols(primary_col.clone(), read_cols)
+    let col_arr: Vec<DocValue> = []
+    let ci: u64 = 0u64
+    while ci < all_cols.len() {
+        col_arr.push(DocValue.Str(all_cols[ci].clone()))
+        ci = ci + 1u64
+    }
+    let o = doc_empty_obj()
+    set_field(mut o, "id", DocValue.Str(cid.clone()))
+    set_field(mut o, "ns", DocValue.Str(ns.clone()))
+    set_field(mut o, "collection", DocValue.Str(primary_col))
+    set_field(mut o, "readCollections", DocValue.Arr(col_arr))
+    set_field(mut o, "readLsn", DocValue.Int(read_lsn.to_i64()))
+    set_field(mut o, "expiresAtMs", DocValue.Int(exp))
+    set_field(mut o, "docs", DocValue.Arr(remaining.clone()))
+    let raw = encode_bson(o)?
+    let packed = compress_block(raw.view_of())
+    try { std.sys.Fs.write_durable(cursor_path(data_dir, cid), packed.view_of(), std.os.SyncMode.Ordered)? } catch {
+        e => fail io_err("persist cursor", e)
+    }
+}
+
+/// Create a server-side cursor holding `remaining` docs pinned at `read_lsn`.
+pub fn cursor_save(
+    data_dir: str,
+    cid: str,
+    ns: str,
+    read_lsn: u64,
+    remaining: Vec<DocValue>,
+    now_ms: i64,
+    timeout_ms: i64,
+) needs { std.sys.Fs } fails { DbError } {
+    cursor_save_cols(data_dir, cid, ns, [], read_lsn, remaining, now_ms, timeout_ms)?
+}
+
+/// Fetch up to `batch_size` next documents from `cid`, deleting the cursor once drained or expired.
+pub fn cursor_get_more(
+    data_dir: str,
+    cid: str,
+    batch_size: u64,
+    now_ms: i64,
+) -> (str, Vec<DocValue>, bool, u64, u64) needs { std.sys.Fs } fails { DbError } {
+    validate_cursor_id(cid)?
+    let p = cursor_path(data_dir, cid)
+    if !path_exists(p) {
+        fail DbError.CursorNotFound { msg: "Cursor '${cid}' not found" }
+    }
+    let packed = try { std.sys.Fs.read(p)? } catch {
+        _ => fail DbError.CursorNotFound { msg: "Cursor '${cid}' unreadable" }
+    }
+    let raw = decompress_block(packed.view_of())?
+    let o = decode_bson(raw.view_of())?
+    let exp = (o.get("expiresAtMs") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    if now_ms > exp {
+        let _ = try std.sys.Fs.remove(p)
+        fail DbError.CursorNotFound { msg: "Cursor '${cid}' expired" }
+    }
+    let ns = (o.get("ns") ?? DocValue.Str("")).as_str() ?? ""
+    let read_cols = match extract_cursor_read_cols(o) {
+        .Some(cols) => cols
+        .None => fail DbError.Corrupt { msg: "Cursor '${cid}' has invalid metadata" }
+    }
+    let read_lsn_i = (o.get("readLsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let read_lsn = if read_lsn_i < 0i64 { 0u64 } else { read_lsn_i.to_u64() }
+    let all = match o.get("docs") {
+        .Some(.Arr(items)) => items
+        _ => []
+    }
+    let take = if batch_size == 0u64 { 100u64 } else { batch_size }
+    if take >= all.len() {
+        let _ = try std.sys.Fs.remove(p)
+        return (ns, all, false, 0u64, read_lsn)
+    }
+    let batch = all.slice(0u64, take)
+    let rest = all.slice(take, all.len())
+    let rem = rest.len()
+    cursor_save_cols(data_dir, cid, ns, read_cols, read_lsn, rest, now_ms, DEFAULT_CURSOR_TIMEOUT_MS)?
+    (ns, batch, true, rem, read_lsn)
+}
+
+/// Kill one or more server-side cursors, returning the count removed.
+pub fn cursor_kill(data_dir: str, ids: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let killed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if (try validate_cursor_id(ids[i])) is .Ok(()) {
+            let p = cursor_path(data_dir, ids[i])
+            if path_exists(p) {
+                let _ = try std.sys.Fs.remove(p)
+                killed = killed + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    killed
+}

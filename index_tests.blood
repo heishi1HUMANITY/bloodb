@@ -1,0 +1,1454 @@
+namespace bloodb
+
+test "secondary compound multikey unique index equivalence" {
+    provide { std.sys.Clock.Fixed } {
+        let col = Collection.new("users")
+        let def = index_def_from_doc(parse_doc(r#"{"key":{"city":1,"age":-1},"unique":false}"#)?)?
+        assert def.name == "city_1_age_-1"
+        col_create_index(mut col, def, 1u64)?
+        col_put_doc(mut col, "\"1\"", 1u64, parse_doc(r#"{"_id":"1","city":"Tokyo","age":30,"tags":["a","b"]}"#)?)?
+        col_put_doc(mut col, "\"2\"", 2u64, parse_doc(r#"{"_id":"2","city":"Tokyo","age":22,"tags":["b","c"]}"#)?)?
+        col_put_doc(mut col, "\"3\"", 3u64, parse_doc(r#"{"_id":"3","city":"Osaka","age":40,"tags":["c"]}"#)?)?
+
+        let filter = parse_doc(r#"{"city":"Tokyo","age":{"$gte":25}}"#)?
+        let (ix_docs, ix_stats) = query_collection(col, filter, parse_doc(r#"{"_id":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert ix_stats.plan == "IXSCAN(city_1_age_-1)"
+        assert ix_docs.len() == 1u64
+        assert (ix_docs[0].get("_id") ?? DocValue.Null) == DocValue.Str("1")
+
+        // Observational equivalence against COLLSCAN
+        let no_idx_col = Collection.new("users")
+        col_put_doc(mut no_idx_col, "\"1\"", 1u64, parse_doc(r#"{"_id":"1","city":"Tokyo","age":30,"tags":["a","b"]}"#)?)?
+        col_put_doc(mut no_idx_col, "\"2\"", 2u64, parse_doc(r#"{"_id":"2","city":"Tokyo","age":22,"tags":["b","c"]}"#)?)?
+        col_put_doc(mut no_idx_col, "\"3\"", 3u64, parse_doc(r#"{"_id":"3","city":"Osaka","age":40,"tags":["c"]}"#)?)?
+        let (cs_docs, cs_stats) = query_collection(no_idx_col, filter, parse_doc(r#"{"_id":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert cs_stats.plan == "COLLSCAN"
+        assert cs_docs.len() == ix_docs.len()
+        assert doc_eq(cs_docs[0], ix_docs[0])
+
+        // ID_LOOKUP fast path
+        let (id_docs, id_stats) = query_collection(col, parse_doc(r#"{"_id":"2"}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert id_stats.plan == "ID_LOOKUP"
+        assert id_docs.len() == 1u64
+    }
+}
+
+test "unique index rejects duplicate and sparse allows missing" {
+    let col = Collection.new("emails")
+    let def = index_def_from_doc(parse_doc(r#"{"key":{"email":1},"unique":true,"sparse":true}"#)?)?
+    col_create_index(mut col, def, 1u64)?
+    col_put_doc(mut col, "\"1\"", 1u64, parse_doc(r#"{"_id":"1"}"#)?)?
+    col_put_doc(mut col, "\"2\"", 2u64, parse_doc(r#"{"_id":"2"}"#)?)?
+    col_put_doc(mut col, "\"3\"", 3u64, parse_doc(r#"{"_id":"3","email":"a@b.c"}"#)?)?
+    let dup_res: Option<bool> = try {
+        col_put_doc(mut col, "\"4\"", 4u64, parse_doc(r#"{"_id":"4","email":"a@b.c"}"#)?)?
+        Option.Some(true)
+    } catch {
+        DbError.DuplicateKey { .. } => .None
+        _ => Option.Some(false)
+    }
+    assert dup_res is .None
+}
+
+test "compound index rejects parallel arrays" {
+    let col = Collection.new("bad")
+    let def = index_def_from_doc(parse_doc(r#"{"key":{"a":1,"b":1}}"#)?)?
+    col_create_index(mut col, def, 1u64)?
+    let res: Option<bool> = try {
+        col_put_doc(mut col, "\"1\"", 1u64, parse_doc(r#"{"_id":"1","a":[1,2],"b":[3,4]}"#)?)?
+        Option.Some(true)
+    } catch {
+        DbError.ValidationFailed { .. } => .None
+        _ => Option.Some(false)
+    }
+    assert res is .None
+}
+
+priv fn assert_docs_equal_ordered(a: Vec<DocValue>, b: Vec<DocValue>) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert doc_eq(a[i], b[i])
+        i = i + 1u64
+    }
+}
+
+priv fn assert_id_sets_equal(a: Vec<DocValue>, b: Vec<DocValue>) {
+    assert a.len() == b.len()
+    let sa: Vec<str> = []
+    let sb: Vec<str> = []
+    let i: u64 = 0u64
+    while i < a.len() {
+        sa.push(encode_doc(a[i]))
+        sb.push(encode_doc(b[i]))
+        i = i + 1u64
+    }
+    sa.sort()
+    sb.sort()
+    let j: u64 = 0u64
+    while j < sa.len() {
+        assert sa[j] == sb[j]
+        j = j + 1u64
+    }
+}
+
+test "m3 sparse partial array type_rank multikey covered and differential scan equivalence" {
+    provide { std.sys.Clock.Fixed } {
+        let docs: Vec<DocValue> = [
+            parse_doc(r#"{"_id":"d1","rank":2,"group":"a","tags":[1,2],"age":25,"active":true}"#)?,
+            parse_doc(r#"{"_id":"d2","group":"a","tags":[],"age":30,"active":false}"#)?,
+            parse_doc(r#"{"_id":"d3","rank":null,"group":"b","tags":[2,3],"age":"abc","active":true}"#)?,
+            parse_doc(r#"{"_id":"d4","rank":1,"group":"b","age":10,"active":true}"#)?,
+            parse_doc(r#"{"_id":"d5","rank":3,"group":"a","tags":[1,2],"age":20.0,"active":true}"#)?,
+        ]
+        let base_col = Collection.new("diff")
+        let idx_col = Collection.new("diff")
+        col_create_index(mut idx_col, index_def_from_doc(parse_doc(r#"{"key":{"rank":1},"sparse":true}"#)?)?, 1u64)?
+        col_create_index(mut idx_col, index_def_from_doc(parse_doc(r#"{"key":{"tags":1}}"#)?)?, 1u64)?
+        col_create_index(mut idx_col, index_def_from_doc(parse_doc(r#"{"key":{"age":1},"partialFilterExpression":{"active":true,"age":{"$gte":18}}}"#)?)?, 1u64)?
+        col_create_index(mut idx_col, index_def_from_doc(parse_doc(r#"{"key":{"group":1,"rank":-1}}"#)?)?, 1u64)?
+
+        let i: u64 = 0u64
+        while i < docs.len() {
+            let idk = id_to_key(docs[i].get("_id") ?? DocValue.Null)
+            col_put_doc(mut base_col, idk.clone(), i + 1u64, docs[i].clone())?
+            col_put_doc(mut idx_col, idk, i + 1u64, docs[i].clone())?
+            i = i + 1u64
+        }
+
+        // Sparse sort-only must NOT drop missing doc d2
+        let (sp_docs, sp_st) = query_collection(idx_col, doc_empty_obj(), parse_doc(r#"{"rank":1}"#)?, DocValue.Null, 0u64, .None)?
+        let (cs_sp, _) = query_collection(base_col, doc_empty_obj(), parse_doc(r#"{"rank":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert sp_st.plan == "COLLSCAN"
+        assert sp_docs.len() == 5u64
+        assert_id_sets_equal(sp_docs, cs_sp)
+
+        // Sparse $eq:null and literal null must include d2 and d3
+        let (eq_null_ix, eq_null_st) = query_collection(idx_col, parse_doc(r#"{"rank":{"$eq":null}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (eq_null_cs, _) = query_collection(base_col, parse_doc(r#"{"rank":{"$eq":null}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert eq_null_st.plan == "COLLSCAN"
+        assert_id_sets_equal(eq_null_ix, eq_null_cs)
+        assert eq_null_ix.len() == 2u64
+
+        // Sparse guaranteed-present filter ($ne: null, $gt: 0, $in: [1,2]) CAN use sparse index
+        let (_, ne_st) = query_collection(idx_col, parse_doc(r#"{"rank":{"$ne":null}}"#)?, parse_doc(r#"{"rank":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert ne_st.plan.starts_with("IXSCAN")
+        let (_, in_st) = query_collection(idx_col, parse_doc(r#"{"rank":{"$in":[1,2]}}"#)?, parse_doc(r#"{"rank":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert in_st.plan.starts_with("IXSCAN")
+        // $in containing null must fall back
+        let (_, in_null_st) = query_collection(idx_col, parse_doc(r#"{"rank":{"$in":[1,null]}}"#)?, parse_doc(r#"{"rank":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert in_null_st.plan == "COLLSCAN"
+
+        // Cross-type op_list_implies guard: string $eq must NOT use numeric partial index
+        let (str_age_ix, str_age_st) = query_collection(idx_col, parse_doc(r#"{"active":true,"age":{"$eq":"abc"}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (str_age_cs, _) = query_collection(base_col, parse_doc(r#"{"active":true,"age":{"$eq":"abc"}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert str_age_st.plan == "COLLSCAN"
+        assert_id_sets_equal(str_age_ix, str_age_cs)
+        assert str_age_ix.len() == 1u64
+
+        // Multikey index must NOT push down sort
+        let (mk_ix, mk_st) = query_collection(idx_col, parse_doc(r#"{"tags":2}"#)?, parse_doc(r#"{"tags":1}"#)?, DocValue.Null, 0u64, .None)?
+        let (mk_cs, _) = query_collection(base_col, parse_doc(r#"{"tags":2}"#)?, parse_doc(r#"{"tags":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert !mk_st.plan.starts_with("IXSCAN_SORT_LIMIT")
+        assert_docs_equal_ordered(mk_ix, mk_cs)
+
+        // Covered projection: missing vs null fidelity (d2 lacks rank, d3 has rank:null)
+        let (cov_ix, cov_st) = query_collection(idx_col, parse_doc(r#"{"group":"a"}"#)?, DocValue.Null, parse_doc(r#"{"_id":0,"group":1,"rank":1}"#)?, 0u64, .None)?
+        let (cov_cs, _) = query_collection(base_col, parse_doc(r#"{"group":"a"}"#)?, DocValue.Null, parse_doc(r#"{"_id":0,"group":1,"rank":1}"#)?, 0u64, .None)?
+        assert !cov_st.plan.starts_with("IXSCAN_COVERED")
+        assert_id_sets_equal(cov_ix, cov_cs)
+
+        // Covered projection: unprojected sort field when !sort_pushdown disables covering
+        let (us_ix, us_st) = query_collection(idx_col, parse_doc(r#"{"group":"a"}"#)?, parse_doc(r#"{"rank":1}"#)?, parse_doc(r#"{"_id":0,"group":1}"#)?, 0u64, .None)?
+        assert !us_st.plan.starts_with("IXSCAN_COVERED")
+        assert us_ix.len() == 3u64
+
+        // Covered projection: $exists and $type disable covering
+        let (_, ex_st) = query_collection(idx_col, parse_doc(r#"{"group":"a","rank":{"$exists":true}}"#)?, DocValue.Null, parse_doc(r#"{"_id":0,"group":1}"#)?, 0u64, .None)?
+        assert !ex_st.plan.starts_with("IXSCAN_COVERED")
+        let (_, ty_st) = query_collection(idx_col, parse_doc(r#"{"group":"a","rank":{"$type":"int"}}"#)?, DocValue.Null, parse_doc(r#"{"_id":0,"group":1}"#)?, 0u64, .None)?
+        assert !ty_st.plan.starts_with("IXSCAN_COVERED")
+
+        // Differential matrix across filters, sorts, and projections
+        let queries: Vec<str> = [
+            r#"{}"#,
+            r#"{"rank":null}"#,
+            r#"{"rank":{"$eq":null}}"#,
+            r#"{"rank":{"$exists":false}}"#,
+            r#"{"rank":{"$exists":true}}"#,
+            r#"{"rank":{"$ne":2}}"#,
+            r#"{"rank":{"$gt":1}}"#,
+            r#"{"tags":[1,2]}"#,
+            r#"{"tags":[]}"#,
+            r#"{"tags":{"$eq":[1,2]}}"#,
+            r#"{"tags":{"$eq":2}}"#,
+            r#"{"active":true,"age":{"$gte":20}}"#,
+            r#"{"$or":[{"rank":1},{"tags":3}]}"#,
+            r#"{"$and":[{"rank":{"$exists":true}},{"rank":{"$lte":2}}]}"#,
+        ]
+        let qi: u64 = 0u64
+        while qi < queries.len() {
+            let f = parse_doc(queries[qi])?
+            let (a, _) = query_collection(idx_col, f.clone(), DocValue.Null, DocValue.Null, 0u64, .None)?
+            let (b, _) = query_collection(base_col, f, DocValue.Null, DocValue.Null, 0u64, .None)?
+            assert_id_sets_equal(a, b)
+            qi = qi + 1u64
+        }
+
+        // Saturating skip + limit must not overflow
+        let (sl_docs, _) = query_collection(idx_col, parse_doc(r#"{"group":"a"}"#)?, parse_doc(r#"{"group":1,"rank":-1}"#)?, DocValue.Null, 1u64, .Some(18446744073709551615u64))?
+        assert sl_docs.len() == 2u64
+    }
+}
+
+test "m3 ttl validation checked cutoff and btree expired_ttl_ids" {
+    // Reject compound TTL index
+    assert (try { index_def_from_doc(parse_doc(r#"{"key":{"a":1,"b":1},"expireAfterSeconds":60}"#)?)? }) is .Err(_)
+    // Reject negative / non-int TTL
+    assert (try { index_def_from_doc(parse_doc(r#"{"key":{"a":1},"expireAfterSeconds":-1}"#)?)? }) is .Err(_)
+    assert (try { index_def_from_doc(parse_doc(r#"{"key":{"a":1},"expireAfterSeconds":1.5}"#)?)? }) is .Err(_)
+    // Reject invalid partialFilterExpression syntax
+    assert (try { index_def_from_doc(parse_doc(r#"{"key":{"a":1},"partialFilterExpression":{"x":{"$exists":true,"$bad":1}}}"#)?)? }) is .Err(_)
+
+    // Checked cutoff math avoids overflow and underflow
+    assert ttl_cutoff_ms(1000i64, 9223372036854775807i64) is .None
+    assert ttl_cutoff_ms(1000i64, 9223372036854775i64) == .Some(-9223372036854774000i64)
+    assert ttl_cutoff_ms(-1000i64, 9223372036854775i64) is .None
+    assert ttl_cutoff_ms(1000i64, -1i64) is .None
+    assert ttl_cutoff_ms(10_000i64, 5i64) == .Some(5_000i64)
+
+    // Ascending and descending TTL range scan + ISO string fallback + partial filter
+    let dirs: Vec<str> = [
+        r#"{"key":{"ts":1},"expireAfterSeconds":60,"partialFilterExpression":{"temp":true}}"#,
+        r#"{"key":{"ts":-1},"expireAfterSeconds":60,"partialFilterExpression":{"temp":true}}"#,
+    ]
+    let di: u64 = 0u64
+    while di < dirs.len() {
+        let idx = MemIndex.new(index_def_from_doc(parse_doc(dirs[di])?)?)
+        idx.insert_doc(parse_doc(r#"{"_id":"dt_exp","temp":true,"ts":{"$date":"2020-01-01T00:00:00Z"}}"#)?, "\"dt_exp\"")?
+        idx.insert_doc(parse_doc(r#"{"_id":"dt_keep_perm","temp":false,"ts":{"$date":"2020-01-01T00:00:00Z"}}"#)?, "\"dt_keep_perm\"")?
+        idx.insert_doc(parse_doc(r#"{"_id":"dt_keep_fresh","temp":true,"ts":{"$date":"2099-01-01T00:00:00Z"}}"#)?, "\"dt_keep_fresh\"")?
+        assert idx.ttl_str_count == 0u64
+        let c1 = ttl_cutoff_ms(parse_iso8601_ms("2026-01-01T00:00:00Z")?, 60i64) ?? 0i64
+        let exp1 = idx.expired_ttl_ids(c1)
+        assert exp1.len() == 1u64 && exp1[0] == "\"dt_exp\""
+
+        // Add ISO string date (TZ offset) + non-ISO string
+        idx.insert_doc(parse_doc(r#"{"_id":"str_exp","temp":true,"ts":"2020-01-01T09:00:00+09:00"}"#)?, "\"str_exp\"")?
+        idx.insert_doc(parse_doc(r#"{"_id":"str_bad","temp":true,"ts":"not-a-date"}"#)?, "\"str_bad\"")?
+        assert idx.ttl_str_count == 1u64
+        let exp2 = idx.expired_ttl_ids(c1)
+        assert exp2.len() == 2u64
+        assert exp2.contains("\"dt_exp\"") && exp2.contains("\"str_exp\"")
+
+        // Removing string doc resets ttl_str_count back to 0
+        idx.remove_doc(parse_doc(r#"{"_id":"str_exp","temp":true,"ts":"2020-01-01T09:00:00+09:00"}"#)?, "\"str_exp\"")
+        assert idx.ttl_str_count == 0u64
+        di = di + 1u64
+    }
+}
+
+test "m3 iter2 obj key order consistency and dotted array multikey" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let o1 = parse_doc(r#"{"x":1,"y":2}"#)?
+        let o2 = parse_doc(r#"{"y":2,"x":1}"#)?
+        assert bson_cmp(o1, o2) is .Equal
+        assert canonical_scalar_key(o1) == canonical_scalar_key(o2)
+        let n1 = parse_doc(r#"{"a":[{"k":1,"m":2.0}],"b":3}"#)?
+        let n2 = parse_doc(r#"{"b":3,"a":[{"m":2,"k":1}]}"#)?
+        assert bson_cmp(n1, n2) is .Equal
+        assert canonical_scalar_key(n1) == canonical_scalar_key(n2)
+
+        // Index lookup & unique index agree regardless of object key order
+        let col = Collection.new("obj_c")
+        let scan_col = Collection.new("obj_s")
+        let d1 = parse_doc(r#"{"_id":"1","a":{"x":1,"y":2},"u":{"x":1,"y":2}}"#)?
+        let d2 = parse_doc(r#"{"_id":"2","a":{"y":2,"x":1},"u":{"p":1}}"#)?
+        col_put_doc(mut col, "\"1\"", 1u64, d1.clone())?
+        col_put_doc(mut col, "\"2\"", 2u64, d2.clone())?
+        col_put_doc(mut scan_col, "\"1\"", 1u64, d1)?
+        col_put_doc(mut scan_col, "\"2\"", 2u64, d2)?
+        let a_def = index_def_from_doc(parse_doc(r#"{"key":{"a":1}}"#)?)?
+        let u_def = index_def_from_doc(parse_doc(r#"{"key":{"u":1},"unique":true}"#)?)?
+        col_create_index(mut col, a_def, 3u64)?
+        col_create_index(mut col, u_def, 4u64)?
+
+        let (ix_res, ix_st) = query_collection(col, parse_doc(r#"{"a":{"y":2,"x":1}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (sc_res, _) = query_collection(scan_col, parse_doc(r#"{"a":{"y":2,"x":1}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert ix_st.plan.starts_with("IXSCAN")
+        assert_id_sets_equal(ix_res, sc_res)
+        assert ix_res.len() == 2u64
+
+        // Unique index rejects reordered-key duplicate object
+        let dup_u = try { col_put_doc(mut col, "\"3\"", 3u64, parse_doc(r#"{"_id":"3","u":{"y":2,"x":1}}"#)?)? }
+        assert dup_u is .Err(_)
+
+        // Intermediate arrays-of-objects set multikey_count and disable IXSCAN_SORT_LIMIT
+        let mk_col = Collection.new("mk_c")
+        let mk_scan = Collection.new("mk_s")
+        let m_def = index_def_from_doc(parse_doc(r#"{"key":{"items.p":1}}"#)?)?
+        col_create_index(mut mk_col, m_def, 1u64)?
+        let md1 = parse_doc(r#"{"_id":"m1","items":[{"p":100},{"p":1}]}"#)?
+        let md2 = parse_doc(r#"{"_id":"m2","items":[{"p":50}]}"#)?
+        col_put_doc(mut mk_col, "\"m1\"", 1u64, md1.clone())?
+        col_put_doc(mut mk_col, "\"m2\"", 2u64, md2.clone())?
+        col_put_doc(mut mk_scan, "\"m1\"", 1u64, md1)?
+        col_put_doc(mut mk_scan, "\"m2\"", 2u64, md2)?
+        assert mk_col.indexes[0].multikey_count == 2u64
+        let (_, mk_st) = query_collection(mk_col, parse_doc(r#"{"items.p":{"$gt":0}}"#)?, parse_doc(r#"{"items.p":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert !mk_st.plan.starts_with("IXSCAN_SORT_LIMIT")
+
+        // Parallel arrays of objects rejected on compound dotted index
+        let par_def = index_def_from_doc(parse_doc(r#"{"key":{"a.x":1,"b.y":1}}"#)?)?
+        assert (try { extract_index_keys(par_def, parse_doc(r#"{"_id":"p1","a":[{"x":1}],"b":[{"y":2}]}"#)?, "\"p1\"")? }) is .Err(_)
+    }
+}
+
+test "m3 iter3 canonical_scalar_key avoids float-to-i64 clamp collision" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let i_max = DocValue.Int(9223372036854775807i64)
+        let f_2p63 = DocValue.Float(9223372036854775808.0)
+        assert canonical_scalar_key(i_max) != canonical_scalar_key(f_2p63)
+        assert canonical_scalar_key(DocValue.Obj([DocField { key: "v", val: i_max.clone() }]))
+            != canonical_scalar_key(DocValue.Obj([DocField { key: "v", val: f_2p63.clone() }]))
+        assert canonical_scalar_key(DocValue.Arr([i_max.clone()]))
+            != canonical_scalar_key(DocValue.Arr([f_2p63.clone()]))
+        // i64::MIN is exactly representable as f64 and still matches
+        assert canonical_scalar_key(DocValue.Int(-9223372036854775808i64))
+            == canonical_scalar_key(DocValue.Float(-9223372036854775808.0))
+
+        // Unique index accepts both Int(i64::MAX) and Float(2^63)
+        let col = Collection.new("bounds")
+        let u_def = index_def_from_doc(parse_doc(r#"{"key":{"v":1},"unique":true}"#)?)?
+        col_create_index(mut col, u_def, 1u64)?
+        col_put_doc(mut col, "\"1\"", 1u64, DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Str("1") },
+            DocField { key: "v", val: i_max },
+        ]))?
+        col_put_doc(mut col, "\"2\"", 2u64, DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Str("2") },
+            DocField { key: "v", val: f_2p63 },
+        ]))?
+    }
+}
+
+test "m3 iter4 canonical_scalar_key non-finite floats unique index and lookup" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let pinf = DocValue.Float(1.0 / 0.0)
+        let ninf = DocValue.Float(-1.0 / 0.0)
+        let nan = DocValue.Float(0.0 / 0.0)
+        let vals: Vec<DocValue> = [pinf.clone(), ninf.clone(), nan.clone(), DocValue.Null]
+        let i: u64 = 0u64
+        while i < vals.len() {
+            let j = i + 1u64
+            while j < vals.len() {
+                assert canonical_scalar_key(vals[i]) != canonical_scalar_key(vals[j])
+                assert canonical_scalar_key(DocValue.Arr([vals[i].clone()]))
+                    != canonical_scalar_key(DocValue.Arr([vals[j].clone()]))
+                assert canonical_scalar_key(DocValue.Obj([DocField { key: "k", val: vals[i].clone() }]))
+                    != canonical_scalar_key(DocValue.Obj([DocField { key: "k", val: vals[j].clone() }]))
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        assert canonical_scalar_key(nan) == canonical_scalar_key(DocValue.Float(0.0 / 0.0))
+        assert canonical_scalar_key(pinf) != canonical_scalar_key(DocValue.Str("f:inf"))
+        assert canonical_scalar_key(ninf) != canonical_scalar_key(DocValue.Str("f:-inf"))
+        assert canonical_scalar_key(nan) != canonical_scalar_key(DocValue.Str("f:nan"))
+
+        // Unique index accepts all 4 distinct values and rejects duplicates of each
+        let col = Collection.new("nf_u")
+        let u_def = index_def_from_doc(parse_doc(r#"{"key":{"v":1},"unique":true}"#)?)?
+        col_create_index(mut col, u_def, 1u64)?
+        let k: u64 = 0u64
+        while k < vals.len() {
+            let id = "id_${k}"
+            col_put_doc(mut col, "\"${id}\"", k + 1u64, DocValue.Obj([
+                DocField { key: "_id", val: DocValue.Str(id) },
+                DocField { key: "v", val: vals[k].clone() },
+            ]))?
+            let dup = try {
+                col_put_doc(mut col, "\"dup_${k}\"", k + 10u64, DocValue.Obj([
+                    DocField { key: "_id", val: DocValue.Str("dup_${k}") },
+                    DocField { key: "v", val: vals[k].clone() },
+                ]))?
+            }
+            assert dup is .Err(_)
+            k = k + 1u64
+        }
+
+        // $lookup matches each value strictly to its own foreign row
+        let labels: Vec<str> = ["pinf", "ninf", "nan", "null"]
+        let left: Vec<DocValue> = []
+        let right: Vec<DocValue> = []
+        let m: u64 = 0u64
+        while m < vals.len() {
+            left.push(DocValue.Obj([
+                DocField { key: "_id", val: DocValue.Str("l_${labels[m]}") },
+                DocField { key: "v", val: vals[m].clone() },
+            ]))
+            right.push(DocValue.Obj([
+                DocField { key: "_id", val: DocValue.Str("r_${labels[m]}") },
+                DocField { key: "v", val: vals[m].clone() },
+            ]))
+            m = m + 1u64
+        }
+        let lookup_tables: std.Map<str, Vec<DocValue>> = std.Map.new<str, Vec<DocValue>>()
+        lookup_tables.insert("rf", move right)
+        let pipeline: Vec<DocValue> = [
+            parse_doc(r#"{"$lookup":{"from":"rf","localField":"v","foreignField":"v","as":"hits"}}"#)?,
+        ]
+        let joined = run_pipeline(move left, pipeline, lookup_tables)?
+        assert joined.len() == 4u64
+        let n: u64 = 0u64
+        while n < joined.len() {
+            let hits = match joined[n].get("hits") { .Some(.Arr(xs)) => xs, _ => [] }
+            assert hits.len() == 1u64
+            let rid = (hits[0].get("_id") ?? DocValue.Null).as_str() ?? ""
+            assert rid == "r_${labels[n]}"
+            n = n + 1u64
+        }
+    }
+}
+
+test "m3 iter5 canonical_scalar_key separates Bytes from $binary object" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let raw: Vec<u8> = [171u8]
+        let b_val = DocValue.Bytes(raw)
+        let obj_val = DocValue.Obj([DocField { key: r"$binary", val: DocValue.Str("ab") }])
+        let str_val = DocValue.Str("bin:ab")
+        assert canonical_scalar_key(b_val) != canonical_scalar_key(obj_val)
+        assert canonical_scalar_key(b_val) != canonical_scalar_key(str_val)
+        assert canonical_scalar_key(obj_val) != canonical_scalar_key(str_val)
+
+        // Unique index accepts both Bytes([0xab]) and {"$binary":"ab"} while rejecting dup Bytes
+        let col = Collection.new("bin_u")
+        let u_def = index_def_from_doc(parse_doc(r#"{"key":{"v":1},"unique":true}"#)?)?
+        col_create_index(mut col, u_def, 1u64)?
+        col_put_doc(mut col, "\"b1\"", 1u64, DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Str("b1") },
+            DocField { key: "v", val: b_val.clone() },
+        ]))?
+        col_put_doc(mut col, "\"o1\"", 2u64, DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Str("o1") },
+            DocField { key: "v", val: obj_val.clone() },
+        ]))?
+        let dup_b = try {
+            col_put_doc(mut col, "\"b2\"", 3u64, DocValue.Obj([
+                DocField { key: "_id", val: DocValue.Str("b2") },
+                DocField { key: "v", val: b_val.clone() },
+            ]))?
+        }
+        assert dup_b is .Err(_)
+
+        // $lookup keeps Bytes([0xab]) and {"$binary":"ab"} separate
+        let left: Vec<DocValue> = [
+            DocValue.Obj([DocField { key: "_id", val: DocValue.Str("lb") }, DocField { key: "v", val: b_val.clone() }]),
+            DocValue.Obj([DocField { key: "_id", val: DocValue.Str("lo") }, DocField { key: "v", val: obj_val.clone() }]),
+        ]
+        let right: Vec<DocValue> = [
+            DocValue.Obj([DocField { key: "_id", val: DocValue.Str("rb") }, DocField { key: "v", val: b_val }]),
+            DocValue.Obj([DocField { key: "_id", val: DocValue.Str("ro") }, DocField { key: "v", val: obj_val }]),
+        ]
+        let tables: std.Map<str, Vec<DocValue>> = std.Map.new<str, Vec<DocValue>>()
+        tables.insert("rf", move right)
+        let pipe: Vec<DocValue> = [
+            parse_doc(r#"{"$lookup":{"from":"rf","localField":"v","foreignField":"v","as":"hits"}}"#)?,
+        ]
+        let out = run_pipeline(move left, pipe, tables)?
+        assert out.len() == 2u64
+        let h0 = match out[0].get("hits") { .Some(.Arr(xs)) => xs, _ => [] }
+        let h1 = match out[1].get("hits") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert h0.len() == 1u64
+        assert h1.len() == 1u64
+        assert ((h0[0].get("_id") ?? DocValue.Null).as_str() ?? "") == "rb"
+        assert ((h1[0].get("_id") ?? DocValue.Null).as_str() ?? "") == "ro"
+    }
+}
+
+
+test "m4 bidx v1 roundtrip btree text vector and tamper rejection" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let dir = "/m4_bidx_unit"
+        std.sys.Fs.make_dir_all(dir)?
+
+        // 1. B-tree MemIndex: partial TTL with DateTime + ISO-8601 Str
+        let ttl_def = index_def_from_doc(parse_doc(r#"{"name":"ts_ttl","key":{"ts":1},"expireAfterSeconds":60,"partialFilterExpression":{"temp":true}}"#)?)?
+        let ttl_idx = MemIndex.new(ttl_def.clone())
+        let old_ms = 1_577_836_800_000i64 // 2020-01-01T00:00:00Z
+        let d_dt = DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Str("dt1") },
+            DocField { key: "temp", val: DocValue.Bool(true) },
+            DocField { key: "ts", val: DocValue.DateTime(old_ms) },
+        ])
+        let d_str = parse_doc(r#"{"_id":"s1","temp":true,"ts":"2020-01-01T00:00:00Z"}"#)?
+        let d_perm = parse_doc(r#"{"_id":"p1","temp":false,"ts":"2020-01-01T00:00:00Z"}"#)?
+        ttl_idx.insert_doc(d_dt, "\"dt1\"")?
+        ttl_idx.insert_doc(d_str, "\"s1\"")?
+        ttl_idx.insert_doc(d_perm, "\"p1\"")?
+        assert ttl_idx.ttl_str_count == 1u64
+        let ttl_file = save_btree_index_sidecar(dir, "events", 0u64, 3u64, 10u64, ttl_idx)?
+        let ttl_loaded = load_btree_index_sidecar(dir, ttl_file, "events", 3u64, 10u64, ttl_def.clone())?
+        assert ttl_loaded.ttl_str_count == 1u64
+        assert !ttl_loaded.sidecar_dirty
+        assert ttl_loaded.loaded
+        let exp = ttl_loaded.expired_ttl_ids(old_ms + 1000i64)
+        assert exp.len() == 2u64
+        assert exp.contains("\"dt1\"") && exp.contains("\"s1\"") && !exp.contains("\"p1\"")
+
+        // 2. B-tree MemIndex: unique compound descending multikey + missing_field_count + rich BSON types
+        let mk_def = index_def_from_doc(parse_doc(r#"{"name":"mk_uniq","key":{"tag":1,"score":-1},"unique":true}"#)?)?
+        let mk_idx = MemIndex.new(mk_def.clone())
+        mk_idx.insert_doc(parse_doc(r#"{"_id":"m1","tag":["a","b"],"score":10}"#)?, "\"m1\"")?
+        mk_idx.insert_doc(parse_doc(r#"{"_id":"m2","tag":"c"}"#)?, "\"m2\"")? // missing score
+        let mk_bin = DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Str("m3") },
+            DocField { key: "tag", val: DocValue.Bytes([1u8, 2u8, 3u8]) },
+            DocField { key: "score", val: DocValue.Decimal(Decimal128 { unscaled: 425i64, scale: 1i32 }) },
+        ])
+        mk_idx.insert_doc(mk_bin, "\"m3\"")?
+        assert mk_idx.multikey_count == 1u64
+        assert mk_idx.missing_field_count == 1u64
+        let mk_file = save_btree_index_sidecar(dir, "events", 1u64, 3u64, 10u64, mk_idx)?
+        let mk_loaded = load_btree_index_sidecar(dir, mk_file, "events", 3u64, 10u64, mk_def.clone())?
+        assert mk_loaded.multikey_count == 1u64
+        assert mk_loaded.missing_field_count == 1u64
+        let dup_chk = try { mk_loaded.check_unique(parse_doc(r#"{"_id":"m9","tag":"a","score":10}"#)?, "\"m9\"")? }
+        assert dup_chk is .Err(DbError.DuplicateKey { .. })
+
+        // 3. TextIndex round-trip (ASCII + CJK + weights)
+        let tidx = text_index_from_def_doc(parse_doc(r#"{"name":"txt","key":{"title":"text","body":"text"},"weights":{"title":3.0,"body":1.0}}"#)?)?
+        tidx.insert_doc(parse_doc(r#"{"_id":"t1","title":"Blood database","body":"検索エンジン"}"#)?, "\"t1\"")
+        tidx.insert_doc(parse_doc(r#"{"_id":"t2","title":"other note","body":"database query"}"#)?, "\"t2\"")
+        let orig_hits = tidx.bm25_search("database")
+        let tfile = save_text_index_sidecar(dir, "events", 0u64, 3u64, 10u64, tidx.clone())?
+        let tloaded = load_text_index_sidecar(dir, tfile, "events", 3u64, 10u64, tidx)?
+        assert tloaded.doc_lens.len() == 2u64
+        assert tloaded.total_len == tidx.total_len
+        let load_hits = tloaded.bm25_search("database")
+        assert load_hits.len() == orig_hits.len()
+        assert load_hits[0].0 == orig_hits[0].0
+        assert load_hits[0].1 == orig_hits[0].1
+        let cjk_hits = tloaded.bm25_search("検索")
+        assert cjk_hits.len() == 1u64 && cjk_hits[0].0 == "\"t1\""
+
+        // 4. VectorIndex round-trip (IEEE-754 bits + NSW graph)
+        let vidx = vector_index_from_def_doc(parse_doc(r#"{"name":"v1","path":"emb","dimensions":3,"metric":"cosine"}"#)?)?
+        vidx.insert_doc(parse_doc(r#"{"_id":"v1","emb":[0.123456789, -0.5, 0.87654321]}"#)?, "\"v1\"")?
+        vidx.insert_doc(parse_doc(r#"{"_id":"v2","emb":[0.0, 1.0, 0.0]}"#)?, "\"v2\"")?
+        let vfile = save_vector_index_sidecar(dir, "events", 0u64, 3u64, 10u64, vidx.clone())?
+        let vloaded = load_vector_index_sidecar(dir, vfile, "events", 3u64, 10u64, vidx)?
+        let v1_orig = vidx.vectors.lookup("\"v1\"") ?? []
+        let v1_load = vloaded.vectors.lookup("\"v1\"") ?? []
+        assert v1_load.len() == 3u64
+        assert std.f64.to_bits(v1_load[0]) == std.f64.to_bits(v1_orig[0])
+        assert std.f64.to_bits(v1_load[1]) == std.f64.to_bits(v1_orig[1])
+        assert std.f64.to_bits(v1_load[2]) == std.f64.to_bits(v1_orig[2])
+        assert (vloaded.graph.lookup("\"v1\"") ?? []).contains("\"v2\"")
+        let vhits = vloaded.search([0.123456789, -0.5, 0.87654321], 1u64, .None)?
+        assert vhits.len() == 1u64 && vhits[0].0 == "\"v1\""
+
+        // 5. Tamper / mismatch / truncation / path traversal rejections
+        let ttl_path = index_sidecar_path(dir, ttl_file)
+        let good_raw = std.sys.Fs.read(ttl_path)?
+        // Flip header byte (magic)
+        let bad_hdr = good_raw.clone()
+        bad_hdr[0] = bad_hdr[0] ^ 0xFFu8
+        std.sys.Fs.write_durable(ttl_path, bad_hdr.view_of(), std.os.SyncMode.Stable)?
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "events", 3u64, 10u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        // Flip digest byte
+        let bad_dig = good_raw.clone()
+        bad_dig[40] = bad_dig[40] ^ 0xFFu8
+        std.sys.Fs.write_durable(ttl_path, bad_dig.view_of(), std.os.SyncMode.Stable)?
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "events", 3u64, 10u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        // Flip payload byte
+        let bad_pay = good_raw.clone()
+        let last_i = bad_pay.len() - 1u64
+        bad_pay[last_i] = bad_pay[last_i] ^ 0xFFu8
+        std.sys.Fs.write_durable(ttl_path, bad_pay.view_of(), std.os.SyncMode.Stable)?
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "events", 3u64, 10u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        // Truncate
+        std.sys.Fs.write_durable(ttl_path, good_raw.view_of()[0u64..20u64], std.os.SyncMode.Stable)?
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "events", 3u64, 10u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        // Restore good bytes, check gen/lsn/col/def mismatch
+        std.sys.Fs.write_durable(ttl_path, good_raw.view_of(), std.os.SyncMode.Stable)?
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "events", 4u64, 10u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "events", 3u64, 11u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "other", 3u64, 10u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        let wrong_def = ttl_def.clone()
+        wrong_def.sparse = true
+        assert (try { load_btree_index_sidecar(dir, ttl_file, "events", 3u64, 10u64, wrong_def)? }) is .Err(DbError.Corrupt { .. })
+        // Path traversal & missing
+        assert (try { load_btree_index_sidecar(dir, "../events.000000000003.b0.idx", "events", 3u64, 10u64, ttl_def.clone())? }) is .Err(DbError.Corrupt { .. })
+        assert (try { load_btree_index_sidecar(dir, "events.000000000099.b0.idx", "events", 99u64, 10u64, ttl_def)? }) is .Err(DbError.NotFound { .. })
+    }
+}
+
+priv layer OversizeBidxFs(): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "MUST_NOT_READ:${path}") }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "MUST_NOT_READ:${path}") }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { fail std.sys.io_of(std.os.EIO, "MUST_NOT_READ:${path}") }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        std.sys.Stat {
+            kind: st.kind,
+            len: BIDX_HDR_LEN + MAX_BIDX_PAYLOAD_BYTES + 1u64,
+            modified: st.modified,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            mode: st.mode,
+            dev: st.dev,
+            changed: st.changed,
+            nlink: st.nlink,
+        }
+    }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(r#from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "MUST_NOT_READ") }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { BIDX_HDR_LEN + MAX_BIDX_PAYLOAD_BYTES + 1u64 }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "MUST_NOT_READ_AT") }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "MUST_NOT_READ_OS") }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(r#from, to)? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv fn write_raw_bidx_for_test(path: str, kind: u16, gen: u64, lsn: u64, payload: [u8]) needs { std.sys.Fs } fails { DbError } {
+    let hdr = std.bytes.Bytes.with_capacity(32u64)
+    hdr.push_bytes(BIDX_MAGIC)
+    hdr.push_u16_le(BIDX_VERSION)
+    hdr.push_u16_le(kind)
+    hdr.push_u64_le(gen)
+    hdr.push_u64_le(lsn)
+    hdr.push_u64_le(payload.len)
+    let h = std.crypto.Sha256.new()
+    h.update(hdr.view_of())
+    h.update(payload)
+    let dig = h.finish()
+    let out = std.bytes.Bytes.with_capacity(BIDX_HDR_LEN + payload.len)
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(dig)
+    out.push_bytes(payload)
+    try { std.sys.Fs.write_durable(path, out.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write raw test bidx", e)
+    }
+}
+
+test "m4 iter2 key order swap oversized bidx text split pcnt zero and dup entryCount" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let dir = "/m4_iter2_bidx"
+        std.sys.Fs.make_dir_all(dir)?
+
+        // 1. Compound B-tree key order swap ({"a":1,"b":-1} -> {"b":-1,"a":1}) with valid SHA-256 is rejected
+        let def_ab = index_def_from_doc(parse_doc(r#"{"name":"ab_idx","key":{"a":1,"b":-1}}"#)?)?
+        let def_ba = index_def_from_doc(parse_doc(r#"{"name":"ab_idx","key":{"b":-1,"a":1}}"#)?)?
+        let idx_ba = MemIndex.new(def_ba.clone())
+        idx_ba.insert_doc(parse_doc(r#"{"_id":"d1","a":1,"b":2}"#)?, "\"d1\"")?
+        let bfile = save_btree_index_sidecar(dir, "t", 0u64, 1u64, 5u64, idx_ba)?
+        assert (try { load_btree_index_sidecar(dir, bfile, "t", 1u64, 5u64, def_ab.clone())? }) is .Err(DbError.Corrupt { .. })
+
+        // Verify ensure_btree_indexes_loaded rejects swapped key order and counts rebuilds == 1
+        let col = Collection.new("t")
+        let lazy_idx = MemIndex.new(def_ab)
+        lazy_idx.loaded = false
+        lazy_idx.sidecar_file = .Some(bfile.clone())
+        lazy_idx.sidecar_gen = 1u64
+        lazy_idx.sidecar_lsn = 5u64
+        lazy_idx.sidecar_dirty = false
+        col.indexes.push(move lazy_idx)
+        col.snap_gen = 1u64
+        col.snap_last_lsn = 5u64
+        col.max_doc_lsn = 5u64
+        let rb = ensure_btree_indexes_loaded(mut col, dir)?
+        assert rb == 1u64
+
+        // 2. TextIndex field order swap rejected
+        let t_tb = text_index_from_def_doc(parse_doc(r#"{"name":"tx","key":{"title":"text","body":"text"},"weights":{"title":2.0,"body":1.0}}"#)?)?
+        let t_bt = text_index_from_def_doc(parse_doc(r#"{"name":"tx","key":{"body":"text","title":"text"},"weights":{"body":1.0,"title":2.0}}"#)?)?
+        let tfile_bt = save_text_index_sidecar(dir, "t", 0u64, 1u64, 5u64, t_bt)?
+        assert (try { load_text_index_sidecar(dir, tfile_bt, "t", 1u64, 5u64, t_tb)? }) is .Err(DbError.Corrupt { .. })
+
+        // 3. Oversized .idx file is rejected via Fs.size BEFORE any read/read_at call
+        let ov_res = provide { OversizeBidxFs() } {
+            try { load_btree_index_sidecar(dir, bfile, "t", 1u64, 5u64, def_ba)? }
+        }
+        assert ov_res is .Err(DbError.Corrupt { .. })
+
+        // 4. save_text_index_sidecar splits oversized single-term posting list into multiple chunks (< 256 KiB each)
+        let big_tidx = text_index_from_def_doc(parse_doc(r#"{"name":"bigtxt","key":{"body":"text"}}"#)?)?
+        let id_buf = std.bytes.Bytes.with_capacity(20_000u64)
+        let pad_i: u64 = 0u64
+        while pad_i < 20_000u64 {
+            id_buf.push_byte(120u8)
+            pad_i = pad_i + 1u64
+        }
+        let pad_s = id_buf.to_str()?
+        let n_big: u64 = 0u64
+        while n_big < 20u64 {
+            let dk = "${n_big}_${pad_s}"
+            let d = DocValue.Obj([
+                DocField { key: "_id", val: DocValue.Str(dk.clone()) },
+                DocField { key: "body", val: DocValue.Str("commonword") },
+            ])
+            big_tidx.insert_doc(d, dk)
+            n_big = n_big + 1u64
+        }
+        let big_tfile = save_text_index_sidecar(dir, "big", 0u64, 1u64, 1u64, big_tidx.clone())?
+        let big_raw = std.sys.Fs.read(index_sidecar_path(dir, big_tfile))?
+        let bv = big_raw.view_of()
+        let pos: u64 = BIDX_HDR_LEN
+        let mlen = read_u32_le(bv, pos)?.to_u64()
+        pos = pos + 4u64 + mlen
+        let posting_chunks: u64 = 0u64
+        while pos < bv.len {
+            let tag = bv[pos]
+            pos = pos + 1u64
+            let clen = read_u32_le(bv, pos)?.to_u64()
+            pos = pos + 4u64
+            assert clen <= 262_144u64 + 4096u64
+            if tag == 2u8 { posting_chunks = posting_chunks + 1u64 }
+            pos = pos + clen
+        }
+        assert posting_chunks >= 2u64
+        let big_loaded = load_text_index_sidecar(dir, big_tfile, "big", 1u64, 1u64, big_tidx)?
+        assert big_loaded.bm25_search("commonword").len() == 20u64
+
+        // 5. pcnt == 0 in text BIDX sidecar rejected with Corrupt
+        let zt_def = text_index_from_def_doc(parse_doc(r#"{"name":"zt","key":{"body":"text"}}"#)?)?
+        let zmeta = doc_empty_obj()
+        set_field(mut zmeta, "col", DocValue.Str("ztcol"))
+        set_field(mut zmeta, "slot", DocValue.Int(0i64))
+        set_field(mut zmeta, "def", zt_def.to_def_doc())
+        set_field(mut zmeta, "totalLen", DocValue.Float(0.0))
+        set_field(mut zmeta, "docCount", DocValue.Int(0i64))
+        set_field(mut zmeta, "termCount", DocValue.Int(1i64))
+        let zmb = encode_bson(zmeta)?
+        let zchunk = std.bytes.Bytes.new()
+        zchunk.push_u32_le(3u32)
+        zchunk.push_str("abc")
+        zchunk.push_u32_le(0u32) // pcnt == 0!
+        let zpay = std.bytes.Bytes.new()
+        zpay.push_u32_le(zmb.len().to_u32())
+        zpay.push_bytes(zmb.view_of())
+        zpay.push_byte(2u8) // BIDX_TEXT_TAG_POSTINGS
+        zpay.push_u32_le(1u32 + zchunk.len().to_u32())
+        zpay.push_byte(0u8) // uncompressed block
+        zpay.push_bytes(zchunk.view_of())
+        let zname = index_sidecar_filename("ztcol", 1u64, "t", 0u64)
+        write_raw_bidx_for_test(index_sidecar_path(dir, zname), BIDX_KIND_TEXT, 1u64, 1u64, zpay.view_of())?
+        assert (try { load_text_index_sidecar(dir, zname, "ztcol", 1u64, 1u64, zt_def)? }) is .Err(DbError.Corrupt { .. })
+
+        // 6. Duplicate entry in btree BIDX sidecar (decoded_count=2, idx.tree.len()=1) rejected
+        let ddef = index_def_from_doc(parse_doc(r#"{"name":"d_idx","key":{"a":1}}"#)?)?
+        let dmeta = doc_empty_obj()
+        set_field(mut dmeta, "col", DocValue.Str("dcol"))
+        set_field(mut dmeta, "slot", DocValue.Int(0i64))
+        set_field(mut dmeta, "def", ddef.to_doc())
+        set_field(mut dmeta, "multikeyCount", DocValue.Int(0i64))
+        set_field(mut dmeta, "ttlStrCount", DocValue.Int(0i64))
+        set_field(mut dmeta, "missingFieldCount", DocValue.Int(0i64))
+        set_field(mut dmeta, "entryCount", DocValue.Int(2i64))
+        let dmb = encode_bson(dmeta)?
+        let pdoc = doc_empty_obj()
+        set_field(mut pdoc, "p", DocValue.Arr([DocValue.Int(1i64)]))
+        let pb = encode_bson(pdoc)?
+        let dchunk = std.bytes.Bytes.new()
+        let rep: u64 = 0u64
+        while rep < 2u64 {
+            dchunk.push_u32_le(4u32)
+            dchunk.push_str("\"d1\"")
+            dchunk.push_u32_le(pb.len().to_u32())
+            dchunk.push_bytes(pb.view_of())
+            rep = rep + 1u64
+        }
+        let dpay = std.bytes.Bytes.new()
+        dpay.push_u32_le(dmb.len().to_u32())
+        dpay.push_bytes(dmb.view_of())
+        dpay.push_u32_le(1u32 + dchunk.len().to_u32())
+        dpay.push_byte(0u8)
+        dpay.push_bytes(dchunk.view_of())
+        let dname = index_sidecar_filename("dcol", 1u64, "b", 0u64)
+        write_raw_bidx_for_test(index_sidecar_path(dir, dname), BIDX_KIND_BTREE, 1u64, 1u64, dpay.view_of())?
+        assert (try { load_btree_index_sidecar(dir, dname, "dcol", 1u64, 1u64, ddef)? }) is .Err(DbError.Corrupt { .. })
+
+        // 7. VectorIndex NaN / +Inf / -Inf / -0.0 round-trip succeeds cleanly
+        let nv = vector_index_from_def_doc(parse_doc(r#"{"name":"nv","path":"emb","dimensions":4,"metric":"cosine"}"#)?)?
+        let nan_v = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+        let pinf_v = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+        let ninf_v = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+        let negz_v = std.f64.from_bits(0x8000_0000_0000_0000u64)
+        nv.vectors.insert("\"s1\"", [nan_v, pinf_v, ninf_v, negz_v])
+        nv.graph.insert("\"s1\"", [])
+        let nvfile = save_vector_index_sidecar(dir, "nvcol", 0u64, 1u64, 1u64, nv.clone())?
+        let nvload = load_vector_index_sidecar(dir, nvfile, "nvcol", 1u64, 1u64, nv)?
+        let got_v = nvload.vectors.lookup("\"s1\"") ?? []
+        assert got_v.len() == 4u64
+        assert std.f64.is_nan(got_v[0])
+        assert std.f64.to_bits(got_v[1]) == 0x7ff0_0000_0000_0000u64
+        assert std.f64.to_bits(got_v[2]) == 0xfff0_0000_0000_0000u64
+        assert std.f64.to_bits(got_v[3]) == 0x8000_0000_0000_0000u64
+    }
+}
+
+priv fn test_pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn test_lcg_f64(mut seed: u64) -> f64 {
+    let s = seed & 0x7FFF_FFFFu64
+    seed = (s * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+    let frac = seed.to_f64() / 2147483648.0
+    frac * 2.0 - 1.0
+}
+
+test "m4 iter3 vector nsw k17 zero-padded and forged unique bidx dup key" {
+    // 1. Sequential zero-padded v_000..v_299 across cosine, l2, and dot must avoid K_17 closed-clique trap
+    let metrics: Vec<str> = ["cosine", "l2", "dot"]
+    let mi: u64 = 0u64
+    while mi < metrics.len() {
+        let metric = metrics[mi]
+        let idx = VectorIndex.new("v_${metric}", "emb", 4u64, metric)
+        let seed: u64 = 123456789u64 + mi * 997u64
+        let i: u64 = 0u64
+        while i < 300u64 {
+            let v0 = test_lcg_f64(mut seed)
+            let v1 = test_lcg_f64(mut seed)
+            let v2 = test_lcg_f64(mut seed)
+            let v3 = test_lcg_f64(mut seed)
+            let doc = DocValue.Obj([
+                DocField { key: "_id", val: DocValue.Str("v_${test_pad3(i)}") },
+                DocField {
+                    key: "emb",
+                    val: DocValue.Arr([
+                        DocValue.Float(v0),
+                        DocValue.Float(v1),
+                        DocValue.Float(v2),
+                        DocValue.Float(v3),
+                    ]),
+                },
+            ])
+            idx.insert_doc(doc, "\"v_${test_pad3(i)}\"")?
+            i = i + 1u64
+        }
+        // Degree cap, no self-loops, no duplicate neighbors
+        let gkeys = idx.graph.keys_view()
+        let gi: u64 = 0u64
+        while gi < gkeys.len() {
+            let gk = gkeys[gi]
+            if idx.graph.get_view(gk) is .Some(adj) {
+                assert adj.len() <= 16u64
+                let seen_nb: std.Set<str> = std.Set.new<str>()
+                let ai: u64 = 0u64
+                while ai < adj.len() {
+                    assert adj[ai] != gk
+                    assert seen_nb.insert(adj[ai].clone())
+                    ai = ai + 1u64
+                }
+            }
+            gi = gi + 1u64
+        }
+        let q: Vec<f64> = [-0.5, 0.5, -0.5, 0.5]
+        let all_hits = idx.search(q.clone(), 300u64, .None)?
+        assert all_hits.len() >= 250u64
+        let top10 = idx.search(q.clone(), 10u64, .None)?
+        let top10_b = idx.search(q.clone(), 10u64, .None)?
+        assert top10.len() == 10u64
+        assert top10_b.len() == 10u64
+        let ti: u64 = 0u64
+        while ti < 10u64 {
+            let (id_a, _) = top10[ti]
+            let (id_b, _) = top10_b[ti]
+            assert id_a == id_b
+            ti = ti + 1u64
+        }
+        // Exact brute-force top-10 oracle
+        let exact: Vec<(str, f64)> = []
+        let vk = idx.vectors.keys_view()
+        let vi: u64 = 0u64
+        while vi < vk.len() {
+            let dk = vk[vi].clone()
+            if idx.vectors.get_view(dk) is .Some(dv) {
+                exact.push((dk, vec_similarity(q.view_of(), dv.view_of(), metric)))
+            }
+            vi = vi + 1u64
+        }
+        exact.sort_by({ (a: (str, f64), b: (str, f64)) -> Ordering =>
+            let (_, sa) = a
+            let (_, sb) = b
+            if sb < sa { .Less } else if sb > sa { .Greater } else { .Equal }
+        })
+        let gold: std.Set<str> = std.Set.new<str>()
+        let ei: u64 = 0u64
+        while ei < 10u64 {
+            let (gid, _) = exact[ei]
+            let _ = gold.insert(gid.clone())
+            ei = ei + 1u64
+        }
+        let overlap: u64 = 0u64
+        let oi: u64 = 0u64
+        while oi < 10u64 {
+            let (hid, _) = top10[oi]
+            if gold.contains(hid) { overlap = overlap + 1u64 }
+            oi = oi + 1u64
+        }
+        assert overlap >= 7u64
+        mi = mi + 1u64
+    }
+
+    // 2. Forged valid-SHA unique B-tree sidecar with duplicate parts + distinct doc_id_k is rejected
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let dir = "/m4_iter3_uniq_bidx"
+        std.sys.Fs.make_dir_all(pages_dir(dir))?
+        let udef = index_def_from_doc(parse_doc(r#"{"name":"u_email","key":{"email":1},"unique":true}"#)?)?
+        let umeta = doc_empty_obj()
+        set_field(mut umeta, "col", DocValue.Str("ucol"))
+        set_field(mut umeta, "slot", DocValue.Int(0i64))
+        set_field(mut umeta, "def", udef.to_doc())
+        set_field(mut umeta, "multikeyCount", DocValue.Int(0i64))
+        set_field(mut umeta, "ttlStrCount", DocValue.Int(0i64))
+        set_field(mut umeta, "missingFieldCount", DocValue.Int(0i64))
+        set_field(mut umeta, "entryCount", DocValue.Int(2i64))
+        let umb = encode_bson(umeta)?
+        let pdoc = doc_empty_obj()
+        set_field(mut pdoc, "p", DocValue.Arr([DocValue.Str("a@x.com")]))
+        let pb = encode_bson(pdoc)?
+        let uchunk = std.bytes.Bytes.new()
+        uchunk.push_u32_le(4u32)
+        uchunk.push_str("\"u1\"")
+        uchunk.push_u32_le(pb.len().to_u32())
+        uchunk.push_bytes(pb.view_of())
+        uchunk.push_u32_le(4u32)
+        uchunk.push_str("\"u2\"")
+        uchunk.push_u32_le(pb.len().to_u32())
+        uchunk.push_bytes(pb.view_of())
+        let upay = std.bytes.Bytes.new()
+        upay.push_u32_le(umb.len().to_u32())
+        upay.push_bytes(umb.view_of())
+        upay.push_u32_le(1u32 + uchunk.len().to_u32())
+        upay.push_byte(0u8)
+        upay.push_bytes(uchunk.view_of())
+        let uname = index_sidecar_filename("ucol", 1u64, "b", 0u64)
+        write_raw_bidx_for_test(index_sidecar_path(dir, uname), BIDX_KIND_BTREE, 1u64, 1u64, upay.view_of())?
+        assert (try { load_btree_index_sidecar(dir, uname, "ucol", 1u64, 1u64, udef)? }) is .Err(DbError.Corrupt { .. })
+    }
+}
+
+priv fn test_vec_doc(id: str, x0: f64, x1: f64, x2: f64, x3: f64) -> DocValue {
+    DocValue.Obj([
+        DocField { key: "_id", val: DocValue.Str(id.clone()) },
+        DocField {
+            key: "emb",
+            val: DocValue.Arr([
+                DocValue.Float(x0),
+                DocValue.Float(x1),
+                DocValue.Float(x2),
+                DocValue.Float(x3),
+            ]),
+        },
+    ])
+}
+
+priv fn test_graph_check(idx: VectorIndex) -> (u64, u64) {
+    let dangling: u64 = 0u64
+    let und: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+    let vkeys = idx.vectors.keys_view()
+    let vi: u64 = 0u64
+    while vi < vkeys.len() {
+        und.insert(vkeys[vi].clone(), [])
+        vi = vi + 1u64
+    }
+    let gkeys = idx.graph.keys_view()
+    let gi: u64 = 0u64
+    while gi < gkeys.len() {
+        let gk = gkeys[gi]
+        if idx.graph.get_view(gk) is .Some(adj) {
+            assert adj.len() <= 16u64
+            let seen_nb: std.Set<str> = std.Set.new<str>()
+            let ai: u64 = 0u64
+            while ai < adj.len() {
+                let nb = adj[ai]
+                assert nb != gk
+                assert seen_nb.insert(nb.clone())
+                if !idx.vectors.contains(nb) {
+                    dangling = dangling + 1u64
+                } else {
+                    let s1 = und.ensure_str(gk, [])
+                    std.Map.with_value_mut<str, Vec<str>>(mut und, s1, { mut xs => xs.push(nb.clone()) })
+                    let s2 = und.ensure_str(nb, [])
+                    std.Map.with_value_mut<str, Vec<str>>(mut und, s2, { mut xs => xs.push(gk.clone()) })
+                }
+                ai = ai + 1u64
+            }
+        }
+        gi = gi + 1u64
+    }
+    let visited: std.Set<str> = std.Set.new<str>()
+    let max_comp: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < vkeys.len() {
+        let start = vkeys[ci]
+        if visited.insert(start.clone()) {
+            let stack: Vec<str> = [start.clone()]
+            let sz: u64 = 0u64
+            while !stack.is_empty() {
+                let cur_opt: Option<str> = try stack.pop()
+                if cur_opt is .Some(cur) {
+                    sz = sz + 1u64
+                    if und.get_view(cur) is .Some(nbs) {
+                        let ni: u64 = 0u64
+                        while ni < nbs.len() {
+                            if visited.insert(nbs[ni].clone()) {
+                                stack.push(nbs[ni].clone())
+                            }
+                            ni = ni + 1u64
+                        }
+                    }
+                }
+            }
+            if sz > max_comp { max_comp = sz }
+        }
+        ci = ci + 1u64
+    }
+    (dangling, max_comp)
+}
+
+priv fn test_exact_top10_gold(idx: VectorIndex, q: Vec<f64>) -> std.Set<str> {
+    let exact: Vec<(str, f64)> = []
+    let vk = idx.vectors.keys_view()
+    let vi: u64 = 0u64
+    while vi < vk.len() {
+        let dk = vk[vi].clone()
+        if idx.vectors.get_view(dk) is .Some(dv) {
+            exact.push((dk, vec_similarity(q.view_of(), dv.view_of(), idx.metric)))
+        }
+        vi = vi + 1u64
+    }
+    exact.sort_by({ (a: (str, f64), b: (str, f64)) -> Ordering =>
+        let (ka, sa) = a
+        let (kb, sb) = b
+        sim_desc_cmp(sa, ka, sb, kb)
+    })
+    let gold: std.Set<str> = std.Set.new<str>()
+    let ei: u64 = 0u64
+    while ei < 10u64 && ei < exact.len() {
+        let (gid, _) = exact[ei]
+        let _ = gold.insert(gid.clone())
+        ei = ei + 1u64
+    }
+    gold
+}
+
+priv fn test_pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn test_write_vec_forged(path: str, dk: str, nb: str) needs { std.sys.Fs } fails { DbError } {
+    let meta = doc_empty_obj()
+    set_field(mut meta, "col", DocValue.Str("fvcol"))
+    set_field(mut meta, "slot", DocValue.Int(0i64))
+    let vdef = vector_index_from_def_doc(parse_doc(r#"{"name":"fv","path":"emb","dimensions":2,"metric":"cosine"}"#)?)?
+    set_field(mut meta, "def", vdef.to_def_doc())
+    set_field(mut meta, "nodeCount", DocValue.Int(1i64))
+    let mb = encode_bson(meta)?
+    let pay = std.bytes.Bytes.new()
+    pay.push_u32_le(mb.len().to_u32())
+    pay.push_bytes(mb.view_of())
+    pay.push_u32_le(dk.len().to_u32())
+    pay.push_str(dk)
+    pay.push_u64_le(std.f64.to_bits(1.0))
+    pay.push_u64_le(std.f64.to_bits(0.0))
+    pay.push_u32_le(1u32)
+    pay.push_u32_le(nb.len().to_u32())
+    pay.push_str(nb)
+    write_raw_bidx_for_test(path, BIDX_KIND_VECTOR, 1u64, 1u64, pay.view_of())?
+}
+
+test "m4 iter4 vector nan ranking limit overflow clusters zeronorm dangling" {
+    let nan_v = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let pinf_v = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let ninf_v = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    let metrics: Vec<str> = ["cosine", "l2", "dot"]
+
+    // 1. NaN / +Inf / -Inf ranking in exact scan (n=12) and NSW (n=300, NaN at all 8 seeds) + limit=i64::MAX
+    let mi: u64 = 0u64
+    while mi < metrics.len() {
+        let metric = metrics[mi]
+        let small = VectorIndex.new("s_${metric}", "emb", 4u64, metric)
+        let ni: u64 = 0u64
+        while ni < 5u64 {
+            small.insert_doc(test_vec_doc("nan_${ni}", nan_v, 0.0, 0.0, 0.0), "\"nan_${ni}\"")?
+            ni = ni + 1u64
+        }
+        small.insert_doc(test_vec_doc("exact_match", 1.0, 0.0, 0.0, 0.0), "\"exact_match\"")?
+        if metric == "dot" {
+            small.insert_doc(test_vec_doc("pinf_doc", pinf_v, 0.0, 0.0, 0.0), "\"pinf_doc\"")?
+            small.insert_doc(test_vec_doc("ninf_doc", ninf_v, 0.0, 0.0, 0.0), "\"ninf_doc\"")?
+            small.insert_doc(test_vec_doc("fin_1", 0.9, 0.1, 0.0, 0.0), "\"fin_1\"")?
+            small.insert_doc(test_vec_doc("fin_2", 0.5, 0.5, 0.0, 0.0), "\"fin_2\"")?
+            small.insert_doc(test_vec_doc("fin_3", 0.1, 0.9, 0.0, 0.0), "\"fin_3\"")?
+            small.insert_doc(test_vec_doc("fin_4", 0.0, 1.0, 0.0, 0.0), "\"fin_4\"")?
+        } else {
+            let fi: u64 = 0u64
+            while fi < 6u64 {
+                let x0 = 0.95 - fi.to_f64() * 0.12
+                let x1 = 0.1 + fi.to_f64() * 0.12
+                small.insert_doc(test_vec_doc("fin_${fi}", x0, x1, 0.0, 0.0), "\"fin_${fi}\"")?
+                fi = fi + 1u64
+            }
+        }
+        let sres = small.search([1.0, 0.0, 0.0, 0.0], 12u64, .None)?
+        assert sres.len() == 12u64
+        if metric == "dot" {
+            assert sres[0].0 == "\"pinf_doc\""
+            assert sres[1].0 == "\"exact_match\""
+            assert sres[6].0 == "\"ninf_doc\""
+        } else {
+            assert sres[0].0 == "\"exact_match\""
+        }
+        let si: u64 = 0u64
+        while si < 7u64 {
+            assert !std.f64.is_nan(sres[si].1)
+            si = si + 1u64
+        }
+        while si < 12u64 {
+            assert std.f64.is_nan(sres[si].1)
+            si = si + 1u64
+        }
+
+        // NSW n=300 with NaN at all 8 strided hash-order seeds + v_001, v_002
+        let ordered_ids: Vec<str> = []
+        let oi: u64 = 0u64
+        while oi < 300u64 {
+            ordered_ids.push("\"v_${test_pad3(oi)}\"")
+            oi = oi + 1u64
+        }
+        ordered_ids.sort_by({ (a: str, b: str) -> Ordering => vec_id_hash_cmp(a, b) })
+        let nan_ids: std.Set<str> = std.Set.new<str>()
+        let sk_i: u64 = 0u64
+        while sk_i < 8u64 {
+            let pos = (sk_i * 299u64) / 7u64
+            let _ = nan_ids.insert(ordered_ids[pos].clone())
+            sk_i = sk_i + 1u64
+        }
+        let _ = nan_ids.insert("\"v_001\"")
+        let _ = nan_ids.insert("\"v_002\"")
+        let nsw = VectorIndex.new("nsw_${metric}", "emb", 4u64, metric)
+        let seed: u64 = 4242u64 + mi * 17u64
+        let i: u64 = 0u64
+        while i < 300u64 {
+            let raw_id = "v_${test_pad3(i)}"
+            let idk = "\"${raw_id}\""
+            if idk == "\"v_200\"" {
+                nsw.insert_doc(test_vec_doc(raw_id, 1.0, 0.0, 0.0, 0.0), idk)?
+            } else if nan_ids.contains(idk) {
+                nsw.insert_doc(test_vec_doc(raw_id, nan_v, 0.0, 0.0, 0.0), idk)?
+            } else {
+                let v0 = test_lcg_f64(mut seed) * 0.5
+                let v1 = test_lcg_f64(mut seed) * 0.5
+                let v2 = test_lcg_f64(mut seed) * 0.5
+                let v3 = test_lcg_f64(mut seed) * 0.5
+                nsw.insert_doc(test_vec_doc(raw_id, v0, v1, v2, v3), idk)?
+            }
+            i = i + 1u64
+        }
+        let top10 = nsw.search([1.0, 0.0, 0.0, 0.0], 10u64, .None)?
+        assert top10.len() == 10u64
+        let ti: u64 = 0u64
+        while ti < 10u64 {
+            assert !std.f64.is_nan(top10[ti].1)
+            ti = ti + 1u64
+        }
+        assert top10[0].0 == "\"v_200\""
+        // Must not trap/overflow on limit = i64::MAX
+        let huge = nsw.search([1.0, 0.0, 0.0, 0.0], 9223372036854775807u64, .None)?
+        assert huge.len() >= 250u64
+        assert huge[0].0 == "\"v_200\""
+        // All NaN results must be strictly after all non-NaN results
+        let seen_nan = false
+        let hi: u64 = 0u64
+        while hi < huge.len() {
+            if std.f64.is_nan(huge[hi].1) {
+                seen_nan = true
+            } else {
+                assert !seen_nan
+            }
+            hi = hi + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    // 2. Tight distant 10x30 4D clusters across cosine, l2, dot: single component + >=7/10 recall on all 10 clusters
+    let centers: Vec<Vec<f64>> = [
+        [1000.0, 0.0, 0.0, 0.0],
+        [-1000.0, 0.0, 0.0, 0.0],
+        [0.0, 1000.0, 0.0, 0.0],
+        [0.0, -1000.0, 0.0, 0.0],
+        [0.0, 0.0, 1000.0, 0.0],
+        [0.0, 0.0, -1000.0, 0.0],
+        [0.0, 0.0, 0.0, 1000.0],
+        [0.0, 0.0, 0.0, -1000.0],
+        [707.1, 707.1, 0.0, 0.0],
+        [-707.1, -707.1, 0.0, 0.0],
+    ]
+    let cm: u64 = 0u64
+    while cm < metrics.len() {
+        let metric = metrics[cm]
+        let cidx = VectorIndex.new("cl_${metric}", "emb", 4u64, metric)
+        let seed: u64 = 999111u64 + cm * 31u64
+        let c: u64 = 0u64
+        while c < 10u64 {
+            let ctr = centers[c]
+            let j: u64 = 0u64
+            while j < 30u64 {
+                let d0 = ctr[0] + test_lcg_f64(mut seed) * 0.1
+                let d1 = ctr[1] + test_lcg_f64(mut seed) * 0.1
+                let d2 = ctr[2] + test_lcg_f64(mut seed) * 0.1
+                let d3 = ctr[3] + test_lcg_f64(mut seed) * 0.1
+                let raw_id = "c${c}_${test_pad2(j)}"
+                cidx.insert_doc(test_vec_doc(raw_id, d0, d1, d2, d3), "\"${raw_id}\"")?
+                j = j + 1u64
+            }
+            c = c + 1u64
+        }
+        let (dang, wcomp) = test_graph_check(cidx)
+        assert dang == 0u64
+        assert wcomp == 300u64
+        let qc: u64 = 0u64
+        while qc < 10u64 {
+            let qv = centers[qc].clone()
+            let gold = test_exact_top10_gold(cidx, qv.clone())
+            let got = cidx.search(qv, 10u64, .None)?
+            assert got.len() == 10u64
+            let hits: u64 = 0u64
+            let gi: u64 = 0u64
+            while gi < got.len() {
+                if gold.contains(got[gi].0) { hits = hits + 1u64 }
+                gi = gi + 1u64
+            }
+            assert hits >= 7u64
+            qc = qc + 1u64
+        }
+        cm = cm + 1u64
+    }
+
+    // 3. zeronorm_mix_300: 290 zero vectors + 10 unit vectors (unique v_292=[1,0,0,0]) finds v_292 at rank 0
+    let zm: u64 = 0u64
+    while zm < metrics.len() {
+        let metric = metrics[zm]
+        let zidx = VectorIndex.new("zm_${metric}", "emb", 4u64, metric)
+        let zi: u64 = 0u64
+        while zi < 290u64 {
+            let raw_id = "v_${test_pad3(zi)}"
+            zidx.insert_doc(test_vec_doc(raw_id, 0.0, 0.0, 0.0, 0.0), "\"${raw_id}\"")?
+            zi = zi + 1u64
+        }
+        let units: Vec<Vec<f64>> = [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        let ui: u64 = 0u64
+        while ui < 10u64 {
+            let uv = units[ui]
+            let raw_id = "v_${290u64 + ui}"
+            zidx.insert_doc(test_vec_doc(raw_id, uv[0], uv[1], uv[2], uv[3]), "\"${raw_id}\"")?
+            ui = ui + 1u64
+        }
+        let (zdang, zwcomp) = test_graph_check(zidx)
+        assert zdang == 0u64
+        assert zwcomp == 300u64
+        let zres = zidx.search([1.0, 0.0, 0.0, 0.0], 10u64, .None)?
+        assert zres.len() == 10u64
+        assert zres[0].0 == "\"v_292\""
+        assert zres[0].1 == 1.0
+        zm = zm + 1u64
+    }
+
+    // 4. Partial delete (del150/300) leaves 0 dangling edges and round-trips sidecar; forged self-loop/dangling rejected
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let dir = "/m4_iter4_vec_del"
+        std.sys.Fs.make_dir_all(pages_dir(dir))?
+        let didx = VectorIndex.new("d_cos", "emb", 4u64, "cosine")
+        let seed: u64 = 77777u64
+        let i: u64 = 0u64
+        while i < 300u64 {
+            let x0 = test_lcg_f64(mut seed)
+            let x1 = test_lcg_f64(mut seed)
+            let x2 = test_lcg_f64(mut seed)
+            let x3 = test_lcg_f64(mut seed)
+            let raw_id = "v_${test_pad3(i)}"
+            didx.insert_doc(test_vec_doc(raw_id, x0, x1, x2, x3), "\"${raw_id}\"")?
+            i = i + 1u64
+        }
+        let di: u64 = 0u64
+        while di < 150u64 {
+            didx.remove_doc("\"v_${test_pad3(di)}\"")
+            di = di + 1u64
+        }
+        let (ddang, dwcomp) = test_graph_check(didx)
+        assert ddang == 0u64
+        assert dwcomp == 150u64
+        let dfile = save_vector_index_sidecar(dir, "dcol", 0u64, 1u64, 1u64, didx.clone())?
+        let dload = load_vector_index_sidecar(dir, dfile, "dcol", 1u64, 1u64, didx)?
+        let (ldang, lwcomp) = test_graph_check(dload)
+        assert ldang == 0u64
+        assert lwcomp == 150u64
+
+        // Forged valid-SHA self-loop and dangling vector sidecars must be rejected
+        let fdef = vector_index_from_def_doc(parse_doc(r#"{"name":"fv","path":"emb","dimensions":2,"metric":"cosine"}"#)?)?
+        let fname = index_sidecar_filename("fvcol", 1u64, "v", 0u64)
+        let fpath = index_sidecar_path(dir, fname)
+        test_write_vec_forged(fpath, "\"s1\"", "\"s1\"")?
+        assert (try { load_vector_index_sidecar(dir, fname, "fvcol", 1u64, 1u64, fdef.clone())? }) is .Err(DbError.Corrupt { .. })
+        test_write_vec_forged(fpath, "\"s1\"", "\"missing\"")?
+        assert (try { load_vector_index_sidecar(dir, fname, "fvcol", 1u64, 1u64, fdef)? }) is .Err(DbError.Corrupt { .. })
+    }
+}
+
+priv fn test_write_vec_forged_edges(path: str, nodes: Vec<str>, s0_adj: Vec<str>) needs { std.sys.Fs } fails { DbError } {
+    let meta = doc_empty_obj()
+    set_field(mut meta, "col", DocValue.Str("fvcol"))
+    set_field(mut meta, "slot", DocValue.Int(0i64))
+    let vdef = vector_index_from_def_doc(parse_doc(r#"{"name":"fv","path":"emb","dimensions":2,"metric":"cosine"}"#)?)?
+    set_field(mut meta, "def", vdef.to_def_doc())
+    set_field(mut meta, "nodeCount", DocValue.Int(nodes.len().to_i64()))
+    let mb = encode_bson(meta)?
+    let pay = std.bytes.Bytes.new()
+    pay.push_u32_le(mb.len().to_u32())
+    pay.push_bytes(mb.view_of())
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let dk = nodes[i]
+        pay.push_u32_le(dk.len().to_u32())
+        pay.push_str(dk)
+        pay.push_u64_le(std.f64.to_bits(1.0))
+        pay.push_u64_le(std.f64.to_bits(0.0))
+        if i == 0u64 {
+            pay.push_u32_le(s0_adj.len().to_u32())
+            let a: u64 = 0u64
+            while a < s0_adj.len() {
+                pay.push_u32_le(s0_adj[a].len().to_u32())
+                pay.push_str(s0_adj[a])
+                a = a + 1u64
+            }
+        } else {
+            pay.push_u32_le(0u32)
+        }
+        i = i + 1u64
+    }
+    write_raw_bidx_for_test(path, BIDX_KIND_VECTOR, 1u64, 1u64, pay.view_of())?
+}
+
+test "m4 iter5 vector sidecar dup adj17 validate before remove and even delete parity" {
+    // 1. Forged valid-SHA duplicate edge and adj_count == 17 > NSW_MAX_NEIGHBORS are rejected
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let dir = "/m4_iter5_vec_forge"
+        std.sys.Fs.make_dir_all(pages_dir(dir))?
+        let fdef = vector_index_from_def_doc(parse_doc(r#"{"name":"fv","path":"emb","dimensions":2,"metric":"cosine"}"#)?)?
+        let fname = index_sidecar_filename("fvcol", 1u64, "v", 0u64)
+        let fpath = index_sidecar_path(dir, fname)
+
+        // Duplicate neighbor edge ["\"s2\"", "\"s2\""]
+        test_write_vec_forged_edges(fpath, ["\"s1\"", "\"s2\""], ["\"s2\"", "\"s2\""])?
+        assert (try { load_vector_index_sidecar(dir, fname, "fvcol", 1u64, 1u64, fdef.clone())? }) is .Err(DbError.Corrupt { .. })
+
+        // 17 distinct valid neighbors (> NSW_MAX_NEIGHBORS = 16)
+        let nodes18: Vec<str> = []
+        let adj17: Vec<str> = []
+        let k: u64 = 0u64
+        while k < 18u64 {
+            let nm = "\"n${test_pad2(k)}\""
+            nodes18.push(nm.clone())
+            if k > 0u64 { adj17.push(nm) }
+            k = k + 1u64
+        }
+        test_write_vec_forged_edges(fpath, nodes18, adj17)?
+        assert (try { load_vector_index_sidecar(dir, fname, "fvcol", 1u64, 1u64, fdef)? }) is .Err(DbError.Corrupt { .. })
+    }
+
+    // 2. insert_doc validates before remove_doc (invalid update keeps old vector and id_hashes; missing field removes it)
+    let vidx = VectorIndex.new("vv", "emb", 2u64, "cosine")
+    vidx.insert_doc(parse_doc(r#"{"_id":"s1","emb":[1.0,0.0]}"#)?, "\"s1\"")?
+    assert vidx.vectors.contains("\"s1\"") && vidx.id_hashes.contains("\"s1\"")
+    assert (try { vidx.insert_doc(parse_doc(r#"{"_id":"s1","emb":[1.0,2.0,3.0]}"#)?, "\"s1\"")? }) is .Err(DbError.ValidationFailed { .. })
+    assert vidx.vectors.contains("\"s1\"") && vidx.id_hashes.contains("\"s1\"")
+    let kept1 = vidx.vectors.lookup("\"s1\"") ?? []
+    assert kept1.len() == 2u64 && std.f64.to_bits(kept1[0]) == std.f64.to_bits(1.0) && std.f64.to_bits(kept1[1]) == std.f64.to_bits(0.0)
+    assert (try { vidx.insert_doc(parse_doc(r#"{"_id":"s1","emb":"oops"}"#)?, "\"s1\"")? }) is .Err(DbError.ValidationFailed { .. })
+    assert vidx.vectors.contains("\"s1\"") && vidx.id_hashes.contains("\"s1\"")
+    let kept2 = vidx.vectors.lookup("\"s1\"") ?? []
+    assert kept2.len() == 2u64 && std.f64.to_bits(kept2[0]) == std.f64.to_bits(1.0) && std.f64.to_bits(kept2[1]) == std.f64.to_bits(0.0)
+    vidx.insert_doc(parse_doc(r#"{"_id":"s1"}"#)?, "\"s1\"")?
+    assert !vidx.vectors.contains("\"s1\"") && !vidx.graph.contains("\"s1\"") && !vidx.id_hashes.contains("\"s1\"")
+
+    // 3. Even-stride delete parity bias fixed (del150/300 even docs leaves near-zero isolated nodes)
+    let pidx = VectorIndex.new("p_cos", "emb", 4u64, "cosine")
+    let seed: u64 = 1234567u64
+    let i: u64 = 0u64
+    while i < 300u64 {
+        let x0 = test_lcg_f64(mut seed)
+        let x1 = test_lcg_f64(mut seed)
+        let x2 = test_lcg_f64(mut seed)
+        let x3 = test_lcg_f64(mut seed)
+        let raw_id = "v_${test_pad3(i)}"
+        pidx.insert_doc(test_vec_doc(raw_id, x0, x1, x2, x3), "\"${raw_id}\"")?
+        i = i + 1u64
+    }
+    assert pidx.id_hashes.len() == 300u64
+    let di: u64 = 0u64
+    while di < 300u64 {
+        pidx.remove_doc("\"v_${test_pad3(di)}\"")
+        di = di + 2u64
+    }
+    assert pidx.id_hashes.len() == 150u64
+    let (pdang, pwcomp) = test_graph_check(pidx)
+    assert pdang == 0u64
+    let zero_deg: u64 = 0u64
+    let gks = pidx.graph.keys_view()
+    let gi: u64 = 0u64
+    while gi < gks.len() {
+        if pidx.graph.get_view(gks[gi]) is .Some(adj) {
+            if adj.is_empty() { zero_deg = zero_deg + 1u64 }
+        }
+        gi = gi + 1u64
+    }
+    assert zero_deg <= 2u64
+    assert pwcomp >= 145u64
+}
+

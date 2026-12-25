@@ -1,0 +1,278 @@
+namespace bloodb
+
+/// Maximum Change Stream events retained in the hot in-memory ring buffer.
+pub const MAX_CHANGE_EVENTS: u64 = 4096u64
+
+/// One committed change event emitted on `PutDoc`, `DelDoc`, or `DropCol`.
+pub struct ChangeEvent {
+    pub lsn: u64,
+    pub op_index: u64,
+    pub timestamp_ms: i64,
+    pub op_type: str,
+    pub collection: str,
+    pub document_key: str,
+    pub full_document: Option<DocValue>,
+}
+
+/// Format a change stream resume token as `"<lsn>:<opIndex>"` when mid-frame, or `"<lsn>"` at end-of-frame.
+pub fn format_resume_token(lsn: u64, op_index: Option<u64>) -> str {
+    match op_index {
+        .Some(oi) => "${lsn}:${oi}"
+        .None => "${lsn}"
+    }
+}
+
+priv fn parse_strict_ascii_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        i = i + 1u64
+    }
+    try std.num.parse_u64(raw)
+}
+
+/// Parse a change stream resume token (`"<lsn>:<opIndex>"` or legacy `"<lsn>"`).
+pub fn parse_resume_token(raw: str) -> Option<(u64, Option<u64>)> {
+    let s = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let max_i64_u: u64 = 9223372036854775807u64
+    let colon_opt: Option<u64> = try s.find(":")
+    match colon_opt {
+        .Some(pos) => {
+            let left = s[0u64..pos].clone()
+            let right = s[pos + 1u64..s.len()].clone()
+            match (parse_strict_ascii_u64(left), parse_strict_ascii_u64(right)) {
+                (.Some(l), .Some(o)) => {
+                    if l > max_i64_u || o > max_i64_u { .None } else { .Some((l, .Some(o))) }
+                }
+                _ => .None
+            }
+        }
+        .None => match parse_strict_ascii_u64(s) {
+            .Some(l) => {
+                if l > max_i64_u { .None } else { .Some((l, .None)) }
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Return true if `(ev_lsn, ev_op)` is strictly after `(since_lsn, since_op)`.
+pub fn event_is_after(ev_lsn: u64, ev_op: u64, since_lsn: u64, since_op: Option<u64>) -> bool {
+    if ev_lsn > since_lsn { return true }
+    if ev_lsn < since_lsn { return false }
+    match since_op {
+        .Some(so) => ev_op > so
+        .None => false
+    }
+}
+
+/// Convert `ChangeEvent` to canonical JSON `DocValue`.
+pub fn ChangeEvent.to_doc(ev: ChangeEvent) -> DocValue {
+    let o = doc_empty_obj()
+    set_field(mut o, "lsn", DocValue.Int(ev.lsn.to_i64()))
+    set_field(mut o, "opIndex", DocValue.Int(ev.op_index.to_i64()))
+    set_field(mut o, "resumeToken", DocValue.Str(format_resume_token(ev.lsn, .Some(ev.op_index))))
+    set_field(mut o, "timestampMs", DocValue.Int(ev.timestamp_ms))
+    set_field(mut o, "operationType", DocValue.Str(ev.op_type.clone()))
+    set_field(mut o, "collection", DocValue.Str(ev.collection.clone()))
+    set_field(mut o, "documentKey", DocValue.Str(ev.document_key.clone()))
+    if ev.full_document is .Some(d) {
+        set_field(mut o, "fullDocument", d.clone())
+    }
+    o
+}
+
+/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries on whole-LSN boundaries.
+pub fn record_change_event_with_floor(mut ring: Vec<ChangeEvent>, mut floor_lsn: u64, move ev: ChangeEvent) {
+    let ev_lsn = ev.lsn
+    if ev_lsn <= floor_lsn && floor_lsn > 0u64 {
+        return
+    }
+    ring.push(ev)
+    if ring.len() > MAX_CHANGE_EVENTS + 256u64 {
+        let target_drop = ring.len() - MAX_CHANGE_EVENTS
+        let drop_lsn = ring[target_drop - 1u64].lsn
+        let drop_n = target_drop
+        while drop_n < ring.len() && ring[drop_n].lsn == drop_lsn {
+            drop_n = drop_n + 1u64
+        }
+        if drop_n >= ring.len() {
+            ring.clear()
+        } else {
+            ring = ring.slice(drop_n, ring.len())
+        }
+        if drop_lsn > floor_lsn {
+            floor_lsn = drop_lsn
+        }
+    }
+}
+
+/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries past `MAX_CHANGE_EVENTS`.
+pub fn record_change_event(mut ring: Vec<ChangeEvent>, move ev: ChangeEvent) {
+    let ignored_floor: u64 = 0u64
+    record_change_event_with_floor(mut ring, mut ignored_floor, move ev)
+}
+
+/// Read change events from the in-memory ring buffer strictly after `(since_lsn, since_op)`.
+pub fn read_change_events_from_ring(
+    ring: Vec<ChangeEvent>,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+) -> Vec<ChangeEvent> {
+    let out: Vec<ChangeEvent> = []
+    let i: u64 = 0u64
+    while i < ring.len() {
+        let ev = ring[i]
+        if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op) {
+            let keep = match col_filter {
+                .Some(cf) => cf.is_empty() || ev.collection == cf
+                .None => true
+            }
+            if keep {
+                out.push(ev.clone())
+                if limit > 0u64 && out.len() >= limit {
+                    return out
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Compute `(resume_lsn, resume_op)` after returning `events` for `(since_lsn, since_op)`.
+pub fn compute_change_resume(
+    events: Vec<ChangeEvent>,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    last_lsn: u64,
+    limit: u64,
+) -> (u64, Option<u64>) {
+    if !events.is_empty() {
+        let last = events[events.len() - 1u64]
+        return (last.lsn, .Some(last.op_index))
+    }
+    if last_lsn > since_lsn {
+        return (last_lsn, .None)
+    }
+    if limit > 0u64 && last_lsn == since_lsn {
+        return (since_lsn, .None)
+    }
+    (since_lsn, since_op)
+}
+
+/// Reconstruct change events directly from WAL frames (`wal_archive` + active `wal.log`) strictly after `(since_lsn, since_op)`.
+/// `op_index` is the 0-based change-event index (`PutDoc`/`DelDoc`/`DropCol`) within each WAL frame, matching `change_ring`.
+pub fn load_change_events_from_wal_at(
+    data_dir: str,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { DbError } {
+    let fetch_from = if since_op.is_some() && since_lsn > 0u64 { since_lsn - 1u64 } else { since_lsn }
+    let frames = read_all_wal_frames_since(data_dir, fetch_from)?
+    let out: Vec<ChangeEvent> = []
+    let i: u64 = 0u64
+    while i < frames.len() {
+        let f = frames[i]
+        let ev_idx: u64 = 0u64
+        let j: u64 = 0u64
+        while j < f.ops.len() {
+            let maybe_ev: Option<ChangeEvent> = match f.ops[j] {
+                .PutDoc { col, id_key, doc, .. } => .Some(ChangeEvent {
+                    lsn: f.lsn,
+                    op_index: ev_idx,
+                    timestamp_ms: f.timestamp_ms,
+                    op_type: "upsert",
+                    collection: col.clone(),
+                    document_key: id_key.clone(),
+                    full_document: .Some(doc.clone()),
+                })
+                .DelDoc { col, id_key, .. } => .Some(ChangeEvent {
+                    lsn: f.lsn,
+                    op_index: ev_idx,
+                    timestamp_ms: f.timestamp_ms,
+                    op_type: "delete",
+                    collection: col.clone(),
+                    document_key: id_key.clone(),
+                    full_document: .None,
+                })
+                .DropCol { col } => .Some(ChangeEvent {
+                    lsn: f.lsn,
+                    op_index: ev_idx,
+                    timestamp_ms: f.timestamp_ms,
+                    op_type: "drop",
+                    collection: col.clone(),
+                    document_key: "",
+                    full_document: .None,
+                })
+                _ => .None
+            }
+            if maybe_ev is .Some(ev) {
+                ev_idx = ev_idx + 1u64
+                if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op) {
+                    let keep = match col_filter {
+                        .Some(cf) => cf.is_empty() || ev.collection == cf
+                        .None => true
+                    }
+                    if keep {
+                        out.push(move ev)
+                        if limit > 0u64 && out.len() >= limit {
+                            return out
+                        }
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Reconstruct change events directly from WAL frames strictly after `since_lsn` (end-of-frame cursor).
+pub fn load_change_events_from_wal(
+    data_dir: str,
+    since_lsn: u64,
+    col_filter: Option<str>,
+    limit: u64,
+) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { DbError } {
+    load_change_events_from_wal_at(data_dir, since_lsn, .None, col_filter, limit)?
+}
+
+/// Format change events as standard WHATWG `text/event-stream` (SSE) payload with `lsn:opIndex` event IDs.
+pub fn format_change_stream_sse_token(
+    events: Vec<ChangeEvent>,
+    resume_lsn: u64,
+    resume_op: Option<u64>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev = events[i]
+        let id_str = format_resume_token(ev.lsn, .Some(ev.op_index))
+        let data_json = encode_doc(ev.to_doc())
+        http.sse_event(mut out, ev.op_type, id_str, data_json)
+        i = i + 1u64
+    }
+    if events.is_empty() {
+        let tok = format_resume_token(resume_lsn, resume_op)
+        let data = match resume_op {
+            .Some(op) => "{\"resumeLsn\":${resume_lsn},\"resumeOpIndex\":${op},\"resumeToken\":\"${tok}\"}"
+            .None => "{\"resumeLsn\":${resume_lsn},\"resumeToken\":\"${tok}\"}"
+        }
+        http.sse_event(mut out, "heartbeat", tok, data)
+    }
+    out.to_str() ?? ""
+}
+
+/// Backward-compatible SSE formatter using an end-of-frame LSN cursor for empty heartbeats.
+pub fn format_change_stream_sse(events: Vec<ChangeEvent>, resume_lsn: u64) -> str {
+    format_change_stream_sse_token(events, resume_lsn, .None)
+}

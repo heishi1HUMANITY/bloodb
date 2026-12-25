@@ -1,0 +1,3163 @@
+namespace bloodb
+
+/// HTTP-ready reply produced by executing a single BlooDB command.
+pub struct CommandReply {
+    pub status: u16,
+    pub body_json: str,
+}
+
+/// Acquire an advisory lock descriptor and return it (closing it releases the lock).
+priv fn acquire_lock(eng: Engine, exclusive: bool) -> std.os.Fd needs { std.sys.Fs } fails { DbError } {
+    ensure_data_dir(eng)?
+    let lp = eng.lock_path()
+    let fd = try { std.sys.Fs.open(lp, std.sys.OpenHow.ReadWriteCreate)? } catch {
+        e => fail io_err("open lock file", e)
+    }
+    let mode = if exclusive { std.os.FlockMode.Exclusive } else { std.os.FlockMode.Shared }
+    let res = try { std.sys.Fs.lock(fd, mode)? }
+    match res {
+        .Ok(()) => fd
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_err("acquire flock", e)
+        }
+    }
+}
+
+/// Extract caller credential from transport header (`supplied`) or JSON body (`apiKey` / `token`).
+priv fn extract_credential(req: DocValue, supplied: Option<str>) -> str {
+    if supplied is .Some(s) {
+        if !s.is_empty() { return s.clone() }
+    }
+    if req.get("apiKey") is .Some(.Str(k)) {
+        if !k.is_empty() { return k }
+    }
+    if req.get("token") is .Some(.Str(t)) {
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+/// Extract required collection name from request.
+priv fn req_col(req: DocValue) -> str fails { DbError } {
+    match req.get("collection") {
+        .Some(.Str(s)) => {
+            validate_col_name(s)?
+            s
+        }
+        _ => fail DbError.InvalidQuery { msg: "Missing or invalid 'collection' string" }
+    }
+}
+
+/// Build an OK response envelope `{"ok":true,"result":...}`.
+priv fn ok_envelope(move result: DocValue) -> DocValue {
+    let out = doc_empty_obj()
+    set_field(mut out, "ok", DocValue.Bool(true))
+    set_field(mut out, "result", result)
+    out
+}
+
+priv fn is_write_or_ddl_action(action: str) -> bool {
+    action == "insertOne" || action == "insertMany"
+        || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
+        || action == "deleteOne" || action == "deleteMany"
+        || action == "createCollection" || action == "dropCollection"
+        || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
+        || action == "setSchema"
+        || action == "transaction" || action == "beginTransaction" || action == "commitTransaction"
+        || action == "groupCommit"
+}
+
+priv fn is_read_only_action(action: str) -> bool {
+    action == "ping" || action == "health" || action == "stats" || action == "metrics"
+        || action == "listCollections" || action == "listIndexes" || action == "getSchema"
+        || action == "find" || action == "findOne" || action == "explain"
+        || action == "count" || action == "countDocuments"
+        || action == "distinct" || action == "aggregate" || action == "vectorSearch"
+        || action == "whoami" || action == "listUsers" || action == "watch" || action == "replPull"
+}
+
+priv fn check_perm_for_action(principal: Principal, action: str, req: DocValue) fails { DbError } {
+    if action == "ping" || action == "health" || action == "whoami" || action == "login" {
+        return
+    }
+    if action == "setupAuth" || action == "createUser" || action == "updateUser" || action == "dropUser" || action == "listUsers" {
+        if !principal_allows(principal, PermKind.UserAdmin, .None) {
+            fail DbError.Forbidden { msg: "Action '${action}' requires userAdmin or root role" }
+        }
+        return
+    }
+    if action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "replPull" || action == "replPromote" || action == "sweepTtl" || action == "metrics" || action == "stats" {
+        if !principal_allows(principal, PermKind.DbAdmin, .None) && !principal_allows(principal, PermKind.Read, .None) {
+            fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
+        }
+        if (action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "replPull" || action == "replPromote" || action == "sweepTtl")
+            && !principal_allows(principal, PermKind.DbAdmin, .None)
+        {
+            fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
+        }
+        return
+    }
+    if action == "watch" {
+        let col_opt: Option<str> = match req.get("collection") {
+            .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+            _ => .None
+        }
+        if !principal_allows(principal, PermKind.Read, col_opt) {
+            fail DbError.Forbidden { msg: "Permission denied for 'watch'" }
+        }
+        return
+    }
+    if action == "listCollections" {
+        if !principal_allows(principal, PermKind.Read, .None) {
+            // Allow if principal has any collection-scoped grant
+            if principal.roles.is_empty() {
+                fail DbError.Forbidden { msg: "Permission denied for 'listCollections'" }
+            }
+        }
+        return
+    }
+    if action == "getMore" || action == "killCursors" || action == "beginTransaction" || action == "commitTransaction" || action == "abortTransaction" || action == "groupCommit" || action == "transaction" {
+        return
+    }
+    let cname_opt: Option<str> = match req.get("collection") {
+        .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+        _ => .None
+    }
+    if action == "createCollection" || action == "dropCollection" || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex" || action == "setSchema" {
+        if !principal_allows(principal, PermKind.DbAdmin, cname_opt) {
+            fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root on collection" }
+        }
+        return
+    }
+    if action == "insertOne" || action == "insertMany" || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" || action == "deleteOne" || action == "deleteMany" {
+        if !principal_allows(principal, PermKind.Write, cname_opt) {
+            fail DbError.Forbidden { msg: "Write permission denied on collection" }
+        }
+        return
+    }
+    if !principal_allows(principal, PermKind.Read, cname_opt) {
+        fail DbError.Forbidden { msg: "Read permission denied on collection" }
+    }
+    // Check $lookup / $graphLookup / $unionWith foreign collections on aggregate
+    if action == "aggregate" {
+        if req.get("pipeline") is .Some(.Arr(pipe)) {
+            let targets = collect_pipeline_read_cols(pipe)
+            let ti: u64 = 0u64
+            while ti < targets.len() {
+                if !principal_allows(principal, PermKind.Read, .Some(targets[ti].clone())) {
+                    fail DbError.Forbidden { msg: "Read permission denied on aggregation target '${targets[ti]}'" }
+                }
+                ti = ti + 1u64
+            }
+        }
+    }
+}
+
+priv fn push_unique_col(mut out: Vec<str>, cname: str) {
+    if !cname.is_empty() && !out.contains(cname) {
+        out.push(cname.clone())
+    }
+}
+
+priv fn collect_pipeline_stage_cols(stage: DocValue, mut out: Vec<str>) {
+    if stage is .Obj(fields) {
+        if fields.len() != 1u64 { return }
+        let op = fields[0].key
+        let spec = fields[0].val
+        if op == r"$lookup" || op == r"$graphLookup" {
+            if spec.get("from") is .Some(.Str(from)) {
+                push_unique_col(mut out, from)
+            }
+        } else if op == r"$unionWith" {
+            match spec {
+                .Str(coll) => push_unique_col(mut out, coll)
+                .Obj(_) => {
+                    if spec.get("coll") is .Some(.Str(coll)) {
+                        push_unique_col(mut out, coll)
+                    }
+                    if spec.get("pipeline") is .Some(.Arr(sub)) {
+                        let j: u64 = 0u64
+                        while j < sub.len() {
+                            collect_pipeline_stage_cols(sub[j], mut out)
+                            j = j + 1u64
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if op == r"$facet" {
+            if spec is .Obj(facets) {
+                let i: u64 = 0u64
+                while i < facets.len() {
+                    if facets[i].val is .Arr(sub) {
+                        let j: u64 = 0u64
+                        while j < sub.len() {
+                            collect_pipeline_stage_cols(sub[j], mut out)
+                            j = j + 1u64
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_pipeline_read_cols(pipe: Vec<DocValue>) -> Vec<str> {
+    let out = pipeline_lookup_targets(pipe)
+    let i: u64 = 0u64
+    while i < pipe.len() {
+        collect_pipeline_stage_cols(pipe[i], mut out)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn parse_read_lsn_opt(req: DocValue) -> Option<u64> {
+    match req.get("readLsn") {
+        .Some(rv) => match rv.as_i64() {
+            .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn check_cursor_peek_auth(principal: Principal, peek: CursorPeek) fails { DbError } {
+    match peek {
+        .Missing => {}
+        .Unreadable => {
+            if !principal_allows(principal, PermKind.DbAdmin, .None) {
+                fail DbError.Forbidden { msg: "Cursor metadata unreadable; requires dbAdmin or root role" }
+            }
+        }
+        .Ok { cols } => {
+            let i: u64 = 0u64
+            while i < cols.len() {
+                if !principal_allows(principal, PermKind.Read, .Some(cols[i].clone())) {
+                    fail DbError.Forbidden { msg: "Read permission denied on cursor collection '${cols[i]}'" }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+priv fn check_tx_owner_or_admin(principal: Principal, ws: TxWorkspace) fails { DbError } {
+    if principal.is_open_mode { return }
+    if principal_allows(principal, PermKind.DbAdmin, .None) { return }
+    if !ws.owner.is_empty() && ws.owner == principal.username { return }
+    fail DbError.Forbidden { msg: "Transaction '${ws.tx_id}' belongs to another principal" }
+}
+
+priv struct PendingCursor {
+    pub cid: str,
+    pub ns: str,
+    pub read_cols: Vec<str>,
+    pub read_lsn: u64,
+    pub docs: Vec<DocValue>,
+}
+
+priv fn pending_cursor_exists(pending: Vec<PendingCursor>, cid: str) -> bool {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        if pending[i].cid == cid { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn flush_pending_cursors(
+    data_dir: str,
+    pending: Vec<PendingCursor>,
+    tnow: i64,
+) -> Option<(u64, str)> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        let pc = pending[i]
+        let res = try {
+            cursor_save_cols(data_dir, pc.cid, pc.ns, pc.read_cols, pc.read_lsn, pc.docs, tnow, DEFAULT_CURSOR_TIMEOUT_MS)?
+        }
+        if res is .Err(e) {
+            return .Some((i, e.message()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn clear_cursor_fields_in_doc(mut d: DocValue, failed_cids: std.Set<str>) {
+    match d {
+        .Obj(fields) => {
+            let cid_match = false
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == "cursorId" {
+                    if fields[i].val is .Str(s) {
+                        if failed_cids.contains(s) { cid_match = true }
+                    }
+                }
+                i = i + 1u64
+            }
+            if cid_match {
+                let kept: Vec<DocField> = []
+                let j: u64 = 0u64
+                while j < fields.len() {
+                    let fk = fields[j].key
+                    if fk == "cursorId" {
+                        // Drop dangling cursorId that failed to persist
+                    } else if fk == "hasMore" {
+                        kept.push(DocField { key: "hasMore", val: DocValue.Bool(false) })
+                    } else {
+                        kept.push(fields[j].clone())
+                    }
+                    j = j + 1u64
+                }
+                d = DocValue.Obj(kept)
+            }
+        }
+        .Arr(items) => {
+            let next_items = items.clone()
+            let i: u64 = 0u64
+            while i < next_items.len() {
+                let item = next_items[i].clone()
+                clear_cursor_fields_in_doc(mut item, failed_cids)
+                let _ = try std.Vec.replace<DocValue>(mut next_items, i, move item)
+                i = i + 1u64
+            }
+            d = DocValue.Arr(next_items)
+        }
+        _ => {}
+    }
+}
+
+priv fn clear_pending_cursor_flags_from(mut results: Vec<DocValue>, pending: Vec<PendingCursor>, start_idx: u64) {
+    if start_idx >= pending.len() { return }
+    let failed: std.Set<str> = std.Set.new<str>()
+    let i: u64 = start_idx
+    while i < pending.len() {
+        let _ = failed.insert(pending[i].cid.clone())
+        i = i + 1u64
+    }
+    let r: u64 = 0u64
+    while r < results.len() {
+        let item = results[r].clone()
+        clear_cursor_fields_in_doc(mut item, failed)
+        let _ = try std.Vec.replace<DocValue>(mut results, r, move item)
+        r = r + 1u64
+    }
+}
+
+priv fn clear_pending_cursor_flags(mut results: Vec<DocValue>, pending: Vec<PendingCursor>) {
+    clear_pending_cursor_flags_from(mut results, pending, 0u64)
+}
+
+priv fn key_doc_is_text(key_doc: DocValue) -> bool {
+    if key_doc is .Obj(fields) {
+        let i: u64 = 0u64
+        while i < fields.len() {
+            if fields[i].val is .Str(s) {
+                if s == "text" { return true }
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn alloc_cursor_id_decimal(
+    mut eng: Engine,
+    pending: Vec<PendingCursor>,
+    tnow: i64,
+) -> str needs { std.sys.Fs } fails { DbError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("cur")
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let seq = eng.state.cursor_seq
+        eng.state.cursor_seq = seq + 1u64
+        let seed_bytes = std.bytes.of_str("${pid}:${nonce}:${seq}:${tnow}:${attempt}")
+        let digest = std.crypto.sha256(seed_bytes.view_of())
+        let raw_u64 = read_u64_le(digest[0u64..8u64], 0u64)?
+        let masked = raw_u64 & 0x7fff_ffff_ffff_ffffu64
+        let id_u63 = if masked == 0u64 { 1u64 } else { masked }
+        let cand = "cur_${id_u63}"
+        if !cursor_exists(eng.data_dir, cand) && !pending_cursor_exists(pending, cand) {
+            return cand
+        }
+        attempt = attempt + 1u64
+    }
+    fail DbError.Io { msg: "Failed to allocate unique cursor ID" }
+}
+
+priv fn save_cursor_if_needed_cols(
+    mut eng: Engine,
+    ns: str,
+    read_cols: Vec<str>,
+    read_lsn: u64,
+    batch_size_opt: Option<u64>,
+    docs: Vec<DocValue>,
+    mut pending_cursors: Vec<PendingCursor>,
+    defer_cursors: bool,
+    in_stateful_tx: bool,
+    tnow: i64,
+) -> (Vec<DocValue>, Option<str>, bool) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if batch_size_opt is .Some(bs) {
+        if bs > 0u64 && bs < docs.len() {
+            if in_stateful_tx {
+                fail DbError.InvalidQuery { msg: "Cursor pagination with batchSize is not supported inside an active txId session; omit batchSize or increase it" }
+            }
+            let cid = alloc_cursor_id_decimal(mut eng, pending_cursors, tnow)?
+            let first = docs.slice(0u64, bs)
+            let rest = docs.slice(bs, docs.len())
+            if defer_cursors {
+                pending_cursors.push(PendingCursor {
+                    cid: cid.clone(),
+                    ns: ns.clone(),
+                    read_cols: read_cols.clone(),
+                    read_lsn,
+                    docs: rest,
+                })
+            } else {
+                cursor_save_cols(eng.data_dir, cid, ns, read_cols, read_lsn, rest, tnow, DEFAULT_CURSOR_TIMEOUT_MS)?
+            }
+            return (first, .Some(cid), true)
+        }
+    }
+    (docs.clone(), .None, false)
+}
+
+priv fn is_forbidden_nested_action(action: str) -> bool {
+    action == "transaction"
+        || action == "beginTransaction"
+        || action == "commitTransaction"
+        || action == "abortTransaction"
+        || action == "checkpoint"
+        || action == "groupCommit"
+}
+
+priv fn principal_has_any_write(p: Principal) -> bool {
+    if p.is_open_mode { return true }
+    let i: u64 = 0u64
+    while i < p.roles.len() {
+        let r = p.roles[i].role
+        if r == "root" || r == "readWrite" || r == "dbAdmin" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_wal_writer_op_action(action: str) -> bool {
+    action == "insertOne" || action == "insertMany"
+        || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
+        || action == "deleteOne" || action == "deleteMany"
+        || action == "createCollection" || action == "dropCollection"
+        || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
+        || action == "setSchema"
+        || action == "checkpoint" || action == "sweepTtl" || action == "replPromote"
+        || action == "backup" || action == "restorePitr"
+}
+
+priv fn is_mutating_op_action(action: str) -> bool {
+    is_wal_writer_op_action(action)
+        || action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth"
+}
+
+priv fn check_nested_op_list(
+    principal: Principal,
+    ops: Vec<DocValue>,
+    parent_action: str,
+    op_label: str,
+) -> (bool, bool) fails { DbError } {
+    let has_mut = false
+    let has_wal_writer = false
+    let oi: u64 = 0u64
+    while oi < ops.len() {
+        let sa = match ops[oi].get("action") {
+            .Some(.Str(s)) => {
+                if s.is_empty() {
+                    fail DbError.InvalidQuery { msg: "Each ${op_label} must have non-empty string 'action'" }
+                }
+                s
+            }
+            _ => fail DbError.InvalidQuery { msg: "Each ${op_label} must have string 'action'" }
+        }
+        if is_forbidden_nested_action(sa) {
+            fail DbError.InvalidQuery { msg: "Action '${sa}' is not permitted inside ${parent_action} batch" }
+        }
+        check_perm_for_action(principal, sa, ops[oi])?
+        if is_mutating_op_action(sa) {
+            has_mut = true
+        }
+        if is_wal_writer_op_action(sa) {
+            has_wal_writer = true
+        }
+        oi = oi + 1u64
+    }
+    (has_mut, has_wal_writer)
+}
+
+priv fn check_nested_batch_perms(
+    principal: Principal,
+    action: str,
+    req: DocValue,
+) -> (bool, bool) fails { DbError } {
+    if action == "groupCommit" {
+        let batches = match req.get("batches") {
+            .Some(.Arr(arr)) => arr
+            _ => fail DbError.InvalidQuery { msg: "groupCommit requires 'batches' array" }
+        }
+        let has_mut = false
+        let has_wal_writer = false
+        let bi: u64 = 0u64
+        while bi < batches.len() {
+            let ops = match batches[bi].get("ops") {
+                .Some(.Arr(arr)) => arr
+                _ => fail DbError.InvalidQuery { msg: "Each groupCommit batch requires 'ops' array" }
+            }
+            let (bm, bw) = check_nested_op_list(principal, ops, "groupCommit", "batch op")?
+            if bm { has_mut = true }
+            if bw { has_wal_writer = true }
+            bi = bi + 1u64
+        }
+        return (has_mut, has_wal_writer)
+    }
+    if action == "transaction" {
+        let ops = match req.get("ops") {
+            .Some(.Arr(arr)) => arr
+            _ => fail DbError.InvalidQuery { msg: "transaction requires 'ops' array" }
+        }
+        return check_nested_op_list(principal, ops, "transaction", "transaction op")?
+    }
+    (false, false)
+}
+
+priv fn principal_can_commit_ws(principal: Principal, ws: TxWorkspace) -> bool {
+    if (try { check_tx_owner_or_admin(principal, ws)? }) is .Err(_) {
+        return false
+    }
+    let pi: u64 = 0u64
+    while pi < ws.staged_ops.len() {
+        if (try { check_perm_for_tx_op(principal, ws.staged_ops[pi])? }) is .Err(_) {
+            return false
+        }
+        pi = pi + 1u64
+    }
+    true
+}
+
+priv fn command_lock_mode(
+    action: str,
+    req: DocValue,
+    pre_principal: Principal,
+    eng: Engine,
+    has_tx_id: bool,
+) -> (bool, bool) needs { std.sys.Fs } {
+    if is_read_only_action(action) {
+        return (has_tx_id, false)
+    }
+    if action == "beginTransaction" || action == "abortTransaction" {
+        return (false, false)
+    }
+    if action == "getMore" || action == "killCursors" {
+        return (true, false)
+    }
+    if action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth" {
+        return (true, false)
+    }
+    if action == "groupCommit" {
+        let has_mut = false
+        let has_wal_writer = false
+        if req.get("batches") is .Some(.Arr(batches)) {
+            let bi: u64 = 0u64
+            while bi < batches.len() {
+                if batches[bi].get("ops") is .Some(.Arr(ops)) {
+                    let oi: u64 = 0u64
+                    while oi < ops.len() {
+                        if ops[oi].get("action") is .Some(.Str(sa)) {
+                            if is_mutating_op_action(sa) { has_mut = true }
+                            if is_wal_writer_op_action(sa) { has_wal_writer = true }
+                        }
+                        oi = oi + 1u64
+                    }
+                }
+                bi = bi + 1u64
+            }
+        }
+        return (has_mut, has_wal_writer)
+    }
+    if action == "transaction" {
+        let has_mut = false
+        let has_wal_writer = false
+        if req.get("ops") is .Some(.Arr(ops)) {
+            let oi: u64 = 0u64
+            while oi < ops.len() {
+                if ops[oi].get("action") is .Some(.Str(sa)) {
+                    if is_mutating_op_action(sa) { has_mut = true }
+                    if is_wal_writer_op_action(sa) { has_wal_writer = true }
+                }
+                oi = oi + 1u64
+            }
+        }
+        return (has_mut, has_wal_writer)
+    }
+    if action == "commitTransaction" {
+        if !principal_has_any_write(pre_principal) {
+            return (false, false)
+        }
+        let has_staged = false
+        if req.get("txId") is .Some(.Str(tx_id)) {
+            if !tx_id.is_empty() {
+                if (try load_tx_workspace(eng.data_dir, tx_id)) is .Ok(ws) {
+                    if !principal_can_commit_ws(pre_principal, ws) {
+                        return (false, false)
+                    }
+                    has_staged = !ws.staged_ops.is_empty()
+                }
+            }
+        }
+        return (true, has_staged)
+    }
+    if is_wal_writer_op_action(action) {
+        return (true, true)
+    }
+    (has_tx_id, false)
+}
+
+priv fn gc_load_col_if_needed(
+    mut eng: Engine,
+    mut gc_eng: Engine,
+    mut loaded: std.Set<str>,
+    mut warmed: std.Set<str>,
+    gc_dirty_cols: std.Set<str>,
+    cname: str,
+    warm: bool,
+) needs { std.sys.Fs } fails { DbError } {
+    let need_copy = !loaded.contains(cname)
+    let need_warm = warm && !warmed.contains(cname) && !gc_dirty_cols.contains(cname)
+    if !need_copy && !need_warm {
+        return
+    }
+    if need_copy {
+        let _ = loaded.insert(cname.clone())
+        if eng.state.col_ddl_lsns.lookup(cname) is .Some(dl) {
+            record_col_ddl_lsn(mut gc_eng.state.col_ddl_lsns, cname, dl)
+        }
+    }
+    if need_warm {
+        let can_warm = if need_copy {
+            match eng.state.cols.get_view(cname) {
+                .Some(c) => !c.indexes_ready
+                .None => false
+            }
+        } else {
+            match gc_eng.state.cols.get_view(cname) {
+                .Some(gc_c) => !gc_c.indexes_ready
+                .None => false
+            }
+        }
+        if can_warm {
+            if eng.state.cols.remove(cname) is .Some(col) {
+                let rb_r = try {
+                    ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                }
+                eng.state.cols.insert(cname.clone(), move col)
+                let warm_rb = rb_r?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+            }
+            let _ = warmed.insert(cname.clone())
+            if eng.state.cols.get_view(cname) is .Some(wc) {
+                gc_eng.state.cols.insert(cname.clone(), wc.to_owned())
+            }
+            return
+        } else {
+            let _ = warmed.insert(cname.clone())
+        }
+    }
+    if need_copy {
+        if eng.state.cols.get_view(cname) is .Some(c) {
+            gc_eng.state.cols.insert(cname.clone(), c.to_owned())
+        }
+    }
+}
+
+priv fn check_perm_for_tx_op(principal: Principal, op: TxOp) fails { DbError } {
+    match op {
+        .PutDoc { col, .. } => {
+            if !principal_allows(principal, PermKind.Write, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "Write permission denied on collection '${col}'" }
+            }
+        }
+        .DelDoc { col, .. } => {
+            if !principal_allows(principal, PermKind.Write, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "Write permission denied on collection '${col}'" }
+            }
+        }
+        .CreateIndex { col, .. } => {
+            if !principal_allows(principal, PermKind.DbAdmin, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "dbAdmin permission denied on collection '${col}'" }
+            }
+        }
+        .DropIndex { col, .. } => {
+            if !principal_allows(principal, PermKind.DbAdmin, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "dbAdmin permission denied on collection '${col}'" }
+            }
+        }
+        .CreateTextIndex { col, .. } => {
+            if !principal_allows(principal, PermKind.DbAdmin, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "dbAdmin permission denied on collection '${col}'" }
+            }
+        }
+        .CreateVectorIndex { col, .. } => {
+            if !principal_allows(principal, PermKind.DbAdmin, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "dbAdmin permission denied on collection '${col}'" }
+            }
+        }
+        .SetSchema { col, .. } => {
+            if !principal_allows(principal, PermKind.DbAdmin, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "dbAdmin permission denied on collection '${col}'" }
+            }
+        }
+        .DropCol { col } => {
+            if !principal_allows(principal, PermKind.DbAdmin, .Some(col.clone())) {
+                fail DbError.Forbidden { msg: "dbAdmin permission denied on collection '${col}'" }
+            }
+        }
+    }
+}
+
+priv fn run_vector_search_on_col(
+    mut col: Collection,
+    data_dir: str,
+    spec: DocValue,
+) -> (Vec<DocValue>, u64) needs { std.sys.Fs } fails { DbError } {
+    let rebuilds = ensure_vector_indexes_loaded(mut col, data_dir)?
+    if col.vector_indexes.is_empty() {
+        fail DbError.InvalidQuery { msg: "No vector index defined on collection '${col.name}'" }
+    }
+    let idx_pos: u64 = 0u64
+    if spec.get("index") is .Some(.Str(want_name)) {
+        let found = false
+        let i: u64 = 0u64
+        while i < col.vector_indexes.len() {
+            if col.vector_indexes[i].name == want_name {
+                idx_pos = i
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !found {
+            fail DbError.NotFound { msg: "Vector index '${want_name}' not found on '${col.name}'" }
+        }
+    }
+    let qvec = match spec.get("queryVector") {
+        .Some(v) => match parse_vec_f64(v) {
+            .Some(fv) => fv
+            .None => fail DbError.InvalidQuery { msg: "vectorSearch requires numeric array 'queryVector'" }
+        }
+        .None => fail DbError.InvalidQuery { msg: "vectorSearch requires 'queryVector'" }
+    }
+    let limit = match (spec.get("limit") ?? DocValue.Int(10i64)).as_i64() {
+        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() }
+        .None => 10u64
+    }
+    let score_field = (spec.get("scoreField") ?? DocValue.Str("score")).as_str() ?? "score"
+    let allowed: Option<std.Set<str>> = if spec.get("filter") is .Some(pf) {
+        let set: std.Set<str> = std.Set.new<str>()
+        let all = col_all_docs_entries(mut col, data_dir)?
+        let ai: u64 = 0u64
+        while ai < all.len() {
+            let (idk, _, d) = all[ai]
+            if matches_filter(d, pf)? {
+                let _ = set.insert(idk.clone())
+            }
+            ai = ai + 1u64
+        }
+        .Some(set)
+    } else {
+        .None
+    }
+    let hits = col.vector_indexes[idx_pos].search(qvec, limit, allowed)?
+    let out: Vec<DocValue> = []
+    let hi: u64 = 0u64
+    while hi < hits.len() {
+        let (idk, sc) = hits[hi]
+        if col_get_doc(mut col, data_dir, idk)? is .Some(doc) {
+            set_field(mut doc, score_field, DocValue.Float(sc))
+            out.push(move doc)
+        }
+        hi = hi + 1u64
+    }
+    (out, rebuilds)
+}
+
+priv fn single_stage_op(stage: DocValue) -> Option<(str, DocValue)> {
+    if stage is .Obj(fields) {
+        if fields.len() == 1u64 {
+            return .Some((fields[0].key.clone(), fields[0].val.clone()))
+        }
+    }
+    .None
+}
+
+priv fn seed_upsert_base_rec(
+    filter: DocValue,
+    mut base: DocValue,
+    mut has_whole_id: bool,
+    mut has_sub_id: bool,
+    mut seen_id_paths: Vec<str>,
+    mut seen_id_encs: Vec<str>,
+) fails { DbError } {
+    if filter is .Obj(ff) {
+        let i: u64 = 0u64
+        while i < ff.len() {
+            let fk = ff[i].key
+            let fv = ff[i].val
+            if fk == r"$and" {
+                if fv is .Arr(clauses) {
+                    let c: u64 = 0u64
+                    while c < clauses.len() {
+                        seed_upsert_base_rec(clauses[c], mut base, mut has_whole_id, mut has_sub_id, mut seen_id_paths, mut seen_id_encs)?
+                        c = c + 1u64
+                    }
+                }
+            } else if !fk.starts_with(r"$") {
+                let eq_opt: Option<DocValue> = match fv {
+                    .Obj(sub) => {
+                        if !is_operator_obj(sub) {
+                            .Some(fv.clone())
+                        } else {
+                            let found: Option<DocValue> = .None
+                            let found_enc = ""
+                            let si: u64 = 0u64
+                            while si < sub.len() {
+                                if sub[si].key == r"$eq" {
+                                    let cur_eq_enc = strict_doc_key(sub[si].val)
+                                    if found is .Some(_) {
+                                        if found_enc != cur_eq_enc {
+                                            fail DbError.InvalidQuery { msg: r"Conflicting $eq predicates in upsert filter" }
+                                        }
+                                    } else {
+                                        found = .Some(sub[si].val.clone())
+                                        found_enc = cur_eq_enc
+                                    }
+                                }
+                                si = si + 1u64
+                            }
+                            found
+                        }
+                    }
+                    _ => .Some(fv.clone())
+                }
+                if eq_opt is .Some(ev) {
+                    let skip_set = false
+                    if path_touches_id(fk) {
+                        if fk == "_id" {
+                            if has_sub_id {
+                                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                            }
+                            if base.get("_id") is .Some(existing_id) {
+                                if strict_doc_key(existing_id) != strict_doc_key(ev) {
+                                    fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                                }
+                                skip_set = true
+                            }
+                            has_whole_id = true
+                        } else {
+                            if has_whole_id {
+                                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                            }
+                            let cur_enc = strict_doc_key(ev)
+                            let pi: u64 = 0u64
+                            while pi < seen_id_paths.len() {
+                                let prev = seen_id_paths[pi]
+                                if prev == fk {
+                                    if seen_id_encs[pi] != cur_enc {
+                                        fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                                    }
+                                    skip_set = true
+                                } else if prev.starts_with("${fk}.") || fk.starts_with("${prev}.") {
+                                    fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                                }
+                                pi = pi + 1u64
+                            }
+                            if !skip_set {
+                                seen_id_paths.push(fk.clone())
+                                seen_id_encs.push(cur_enc)
+                            }
+                            has_sub_id = true
+                        }
+                    }
+                    if !skip_set {
+                        set_path(mut base, fk, ev)?
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn seed_upsert_base(filter: DocValue, mut base: DocValue) fails { DbError } {
+    let has_whole_id = false
+    let has_sub_id = false
+    let seen_id_paths: Vec<str> = []
+    let seen_id_encs: Vec<str> = []
+    seed_upsert_base_rec(filter, mut base, mut has_whole_id, mut has_sub_id, mut seen_id_paths, mut seen_id_encs)?
+}
+
+priv fn ws_has_col_ops(w: TxWorkspace, cname: str) -> bool {
+    let i: u64 = 0u64
+    while i < w.staged_ops.len() {
+        if tx_op_matches_col(w.staged_ops[i], cname) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ws_has_col_doc_or_drop_ops(w: TxWorkspace, cname: str) -> bool {
+    let i: u64 = 0u64
+    while i < w.staged_ops.len() {
+        match w.staged_ops[i] {
+            .PutDoc { col, .. } => if col == cname { return true }
+            .DelDoc { col, .. } => if col == cname { return true }
+            .DropCol { col } => if col == cname { return true }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tx_op_created_idx_key(op: TxOp) -> Option<(str, str)> {
+    match op {
+        .CreateIndex { col, def } => .Some((col.clone(), "b:${def.name}"))
+        .CreateTextIndex { col, def } => {
+            if def.get("name") is .Some(.Str(nm)) {
+                .Some((col.clone(), "t:${nm}"))
+            } else {
+                .None
+            }
+        }
+        .CreateVectorIndex { col, def } => {
+            if def.get("name") is .Some(.Str(nm)) {
+                .Some((col.clone(), "v:${nm}"))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn ws_created_idx_keys(w: TxWorkspace, cname: str) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new<str>()
+    let i: u64 = 0u64
+    while i < w.staged_ops.len() {
+        if tx_op_created_idx_key(w.staged_ops[i]) is .Some((col, key)) {
+            if col == cname {
+                let _ = out.insert(key)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Propagate genuinely loaded/rebuilt surviving indexes from a clean HEAD tx overlay back to `eng.state.cols`
+/// before any uncommitted doc mutation runs on `col`, preventing double rebuilds after `dropIndex`/`setSchema`.
+priv fn sync_tx_loaded_indexes_if_safe(
+    mut eng: Engine,
+    w: TxWorkspace,
+    cname: str,
+    col: Collection,
+) {
+    if w.read_lsn != eng.state.last_lsn || ws_has_col_doc_or_drop_ops(w, cname) {
+        return
+    }
+    let excl = ws_created_idx_keys(w, cname)
+    if eng.state.cols.remove(cname) is .Some(base_col) {
+        sync_loaded_indexes_into(mut base_col, col, excl)
+        eng.state.cols.insert(cname.clone(), move base_col)
+    }
+}
+
+/// Safely warm a committed base collection's indexes during a tx mutation when `ws` is at HEAD
+/// and has no prior staged ops on `cname`, preventing double/O(k) rebuilds without leaking writes.
+priv fn warm_tx_base_col_if_safe(
+    mut eng: Engine,
+    w: TxWorkspace,
+    cname: str,
+    mut col: Collection,
+) needs { std.sys.Fs } fails { DbError } {
+    if w.read_lsn != eng.state.last_lsn || ws_has_col_ops(w, cname) {
+        return
+    }
+    let needs_warm = match eng.state.cols.get_view(cname) {
+        .Some(vc) => !vc.indexes_ready
+        .None => false
+    }
+    if needs_warm {
+        let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+        eng.state.cols.insert(cname.clone(), col.clone())
+    }
+}
+
+priv fn overlay_col_for_tx(
+    mut eng: Engine,
+    w: TxWorkspace,
+    cname: str,
+) -> Collection needs { std.sys.Fs } fails { DbError } {
+    let (ov_col, ov_rb) = overlay_collection_paged_counted(eng.state, eng.data_dir, w, cname)?
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + ov_rb
+    ov_col
+}
+
+priv fn tx_op_invalidates_vec(op: TxOp) -> bool {
+    match op {
+        .PutDoc { .. } => true
+        .DelDoc { .. } => true
+        .DropIndex { .. } => true
+        .CreateVectorIndex { .. } => true
+        .DropCol { .. } => true
+        _ => false
+    }
+}
+
+/// Execute a single logical command against `eng` + optional `TxWorkspace`.
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+priv fn run_action_on_view(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    mut pending_cursors: Vec<PendingCursor>,
+    defer_cursors: bool,
+    tnow: i64,
+    capture_tx_vecs: bool,
+    mut tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
+) -> (DocValue, Vec<TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let ops_out: Vec<TxOp> = []
+    if action == "listCollections" {
+        let names = eng.state.cols.keys_view()
+        let arr: Vec<DocValue> = []
+        let i: u64 = 0u64
+        while i < names.len() {
+            arr.push(DocValue.Str(names[i].clone()))
+            i = i + 1u64
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "collections", DocValue.Arr(arr))
+        return (r, ops_out)
+    }
+    if action == "createCollection" {
+        let cname = req_col(req)?
+        let schema_opt: Option<DocValue> = match req.get("validator") {
+            .Some(v) => Option.Some(v)
+            .None => req.get("schema")
+        }
+        let level = (req.get("validationLevel") ?? (req.get("level") ?? DocValue.Str("strict"))).as_str() ?? "strict"
+        if level != "strict" && level != "moderate" && level != "warn" {
+            fail DbError.ValidationFailed { msg: "validationLevel must be strict, moderate, or warn" }
+        }
+        let schema_val = schema_opt ?? DocValue.Null
+        let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(cname)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        let r = doc_empty_obj()
+        set_field(mut r, "created", DocValue.Str(cname))
+        return (r, ops_out)
+    }
+    if action == "setSchema" {
+        let cname = req_col(req)?
+        let schema_val = req.get("schema") ?? (req.get("validator") ?? DocValue.Null)
+        let level = (req.get("level") ?? (req.get("validationLevel") ?? DocValue.Str("strict"))).as_str() ?? "strict"
+        if level != "strict" && level != "moderate" && level != "warn" {
+            fail DbError.ValidationFailed { msg: "Schema level must be strict, moderate, or warn" }
+        }
+        let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level: level.clone() }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(cname)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        let r = doc_empty_obj()
+        set_field(mut r, "collection", DocValue.Str(cname))
+        set_field(mut r, "level", DocValue.Str(level))
+        return (r, ops_out)
+    }
+    if action == "getSchema" {
+        let cname = req_col(req)?
+        let r = doc_empty_obj()
+        set_field(mut r, "collection", DocValue.Str(cname.clone()))
+        let sc_opt: Option<SchemaConfig> = match ws_opt {
+            .Some(w) => {
+                let col = overlay_col_for_tx(mut eng, w, cname)?
+                col.schema
+            }
+            .None => match eng.state.cols.get_view(cname) {
+                .Some(col) => col.schema.clone()
+                .None => .None
+            }
+        }
+        match sc_opt {
+            .Some(sc) => {
+                set_field(mut r, "schema", sc.schema)
+                set_field(mut r, "level", DocValue.Str(sc.level))
+            }
+            .None => {
+                set_field(mut r, "schema", DocValue.Null)
+                set_field(mut r, "level", DocValue.Str("off"))
+            }
+        }
+        return (r, ops_out)
+    }
+    if action == "dropCollection" {
+        let cname = req_col(req)?
+        let existed = eng.state.cols.contains(cname)
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(cname)
+            nw.staged_ops.push(TxOp.DropCol { col: cname.clone() })
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(TxOp.DropCol { col: cname })
+        let r = doc_empty_obj()
+        set_field(mut r, "dropped", DocValue.Bool(existed))
+        return (r, ops_out)
+    }
+    if action == "createTextIndex" || (action == "createIndex" && key_doc_is_text(req.get("key") ?? DocValue.Null)) {
+        let cname = req_col(req)?
+        let tidx = text_index_from_def_doc(req)?
+        let tname = tidx.name.clone()
+        let def_doc = tidx.to_def_doc()
+        let col = match ws_opt {
+            .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
+            .None => eng.state.cols.lookup(cname) ?? Collection.new(cname)
+        }
+        col_create_text_index_paged(mut col, eng.data_dir, move tidx, eng.state.last_lsn)?
+        let op = TxOp.CreateTextIndex { col: cname.clone(), def: def_doc }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(cname)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        let r = doc_empty_obj()
+        set_field(mut r, "created", DocValue.Str(tname))
+        set_field(mut r, "type", DocValue.Str("text"))
+        return (r, ops_out)
+    }
+    if action == "createVectorIndex" {
+        let cname = req_col(req)?
+        let vidx = vector_index_from_def_doc(req)?
+        let vname = vidx.name.clone()
+        let def_doc = vidx.to_def_doc()
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let val_res = try {
+            col_validate_vector_index_paged(mut col, eng.data_dir, vidx)?
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        }
+        if val_res is .Err(e) { fail e }
+        let op = TxOp.CreateVectorIndex { col: cname.clone(), def: def_doc }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(cname)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        let r = doc_empty_obj()
+        set_field(mut r, "created", DocValue.Str(vname))
+        set_field(mut r, "type", DocValue.Str("vector"))
+        return (r, ops_out)
+    }
+    if action == "createIndex" {
+        let cname = req_col(req)?
+        let def = index_def_from_doc(req)?
+        let col = match ws_opt {
+            .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
+            .None => eng.state.cols.lookup(cname) ?? Collection.new(cname)
+        }
+        col_create_index_paged(mut col, eng.data_dir, def.clone(), eng.state.last_lsn)?
+        let op = TxOp.CreateIndex { col: cname.clone(), def: def.clone() }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(cname)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        let r = doc_empty_obj()
+        set_field(mut r, "created", DocValue.Str(def.name))
+        return (r, ops_out)
+    }
+    if action == "listIndexes" {
+        let cname = req_col(req)?
+        let arr: Vec<DocValue> = []
+        let id_idx = doc_empty_obj()
+        set_field(mut id_idx, "name", DocValue.Str("_id_"))
+        let idk = doc_empty_obj()
+        set_field(mut idk, "_id", DocValue.Int(1i64))
+        set_field(mut id_idx, "key", move idk)
+        set_field(mut id_idx, "unique", DocValue.Bool(true))
+        set_field(mut id_idx, "sparse", DocValue.Bool(false))
+        set_field(mut id_idx, "type", DocValue.Str("btree"))
+        arr.push(move id_idx)
+        match ws_opt {
+            .Some(w) => {
+                let col = overlay_col_for_tx(mut eng, w, cname)?
+                let i: u64 = 0u64
+                while i < col.indexes.len() {
+                    let d = col.indexes[i].def.to_doc()
+                    set_field(mut d, "type", DocValue.Str("btree"))
+                    arr.push(move d)
+                    i = i + 1u64
+                }
+                let ti: u64 = 0u64
+                while ti < col.text_indexes.len() {
+                    let d = col.text_indexes[ti].to_def_doc()
+                    set_field(mut d, "type", DocValue.Str("text"))
+                    arr.push(move d)
+                    ti = ti + 1u64
+                }
+                let vi: u64 = 0u64
+                while vi < col.vector_indexes.len() {
+                    let d = col.vector_indexes[vi].to_def_doc()
+                    set_field(mut d, "type", DocValue.Str("vector"))
+                    arr.push(move d)
+                    vi = vi + 1u64
+                }
+            }
+            .None => {
+                if eng.state.cols.get_view(cname) is .Some(col) {
+                    let i: u64 = 0u64
+                    while i < col.indexes.len() {
+                        let d = col.indexes[i].def.to_doc()
+                        set_field(mut d, "type", DocValue.Str("btree"))
+                        arr.push(move d)
+                        i = i + 1u64
+                    }
+                    let ti: u64 = 0u64
+                    while ti < col.text_indexes.len() {
+                        let d = col.text_indexes[ti].to_def_doc()
+                        set_field(mut d, "type", DocValue.Str("text"))
+                        arr.push(move d)
+                        ti = ti + 1u64
+                    }
+                    let vi: u64 = 0u64
+                    while vi < col.vector_indexes.len() {
+                        let d = col.vector_indexes[vi].to_def_doc()
+                        set_field(mut d, "type", DocValue.Str("vector"))
+                        arr.push(move d)
+                        vi = vi + 1u64
+                    }
+                }
+            }
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "indexes", DocValue.Arr(arr))
+        return (r, ops_out)
+    }
+    if action == "dropIndex" {
+        let cname = req_col(req)?
+        let iname = match req.get("name") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.InvalidQuery { msg: "dropIndex requires string 'name'" }
+        }
+        if iname == "_id_" {
+            fail DbError.ValidationFailed { msg: "Cannot drop built-in _id_ index" }
+        }
+        let op = TxOp.DropIndex { col: cname.clone(), name: iname.clone() }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(cname)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        let r = doc_empty_obj()
+        set_field(mut r, "dropped", DocValue.Str(iname))
+        return (r, ops_out)
+    }
+    if action == "insertOne" {
+        let cname = req_col(req)?
+        let doc = match req.get("document") {
+            .Some(d) => d
+            .None => fail DbError.InvalidQuery { msg: "insertOne requires 'document' object" }
+        }
+        let (idk, id_val) = ensure_doc_id(mut eng, mut doc)?
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let val_res = try {
+            if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+                fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
+            }
+            let _ = col_check_schema(col, .None, doc)?
+            if ws_opt is .Some(w) {
+                warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+            }
+            let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            }
+            col_validate_put_doc_in_mem(col, doc, idk)?
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        }
+        if val_res is .Err(e) { fail e }
+        let op = TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_key(cname, idk)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        let r = doc_empty_obj()
+        set_field(mut r, "insertedId", move id_val)
+        return (r, ops_out)
+    }
+    if action == "insertMany" {
+        let cname = req_col(req)?
+        let docs_val = match req.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => fail DbError.InvalidQuery { msg: "insertMany requires 'documents' array" }
+        }
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let inserted_ids: Vec<DocValue> = []
+        let batch_ids: std.Set<str> = std.Set.new<str>()
+        let batch_unique: Vec<std.Map<str, str>> = []
+        let ins_res = try {
+            if !docs_val.is_empty() {
+                if ws_opt is .Some(w) {
+                    warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+                }
+                let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+                if ws_opt is .Some(w) {
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                }
+            }
+            let ui: u64 = 0u64
+            while ui < col.indexes.len() {
+                batch_unique.push(std.Map.new<str, str>())
+                ui = ui + 1u64
+            }
+            let i: u64 = 0u64
+            while i < docs_val.len() {
+                let doc = docs_val[i].clone()
+                let (idk, id_val) = ensure_doc_id(mut eng, mut doc)?
+                if batch_ids.contains(idk) || col.docs.contains(idk) || col.doc_locs.contains(idk) {
+                    fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
+                }
+                let _ = col_check_schema(col, .None, doc)?
+                col_validate_put_doc_batch(col, doc, idk, mut batch_unique, true)?
+                let _ = batch_ids.insert(idk.clone())
+                ops_out.push(TxOp.PutDoc { col: cname.clone(), id_key: idk, lsn: 0u64, doc })
+                inserted_ids.push(move id_val)
+                i = i + 1u64
+            }
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        }
+        if ins_res is .Err(e) { fail e }
+        if ws_opt is .Some(w) && !ops_out.is_empty() {
+            let nw = w.clone()
+            let si: u64 = 0u64
+            while si < ops_out.len() {
+                if ops_out[si] is .PutDoc { id_key, .. } {
+                    nw.record_write_key(cname, id_key)
+                }
+                nw.staged_ops.push(ops_out[si].clone())
+                si = si + 1u64
+            }
+            ws_opt = .Some(nw)
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "insertedCount", DocValue.Int(inserted_ids.len().to_i64()))
+        set_field(mut r, "insertedIds", DocValue.Arr(inserted_ids))
+        return (r, ops_out)
+    }
+    if action == "find" || action == "findOne" || action == "explain" {
+        let cname = req_col(req)?
+        let filter = req.get("filter") ?? doc_empty_obj()
+        let sort_spec = req.get("sort") ?? DocValue.Null
+        let proj = req.get("projection") ?? DocValue.Null
+        let skip = match (req.get("skip") ?? DocValue.Int(0i64)).as_i64() {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() }
+            .None => 0u64
+        }
+        let limit: Option<u64> = if action == "findOne" {
+            .Some(1u64)
+        } else {
+            match req.get("limit") {
+                .Some(lv) => match lv.as_i64() {
+                    .Some(n) => if n < 0i64 { .None } else { .Some(n.to_u64()) }
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        let batch_size_opt: Option<u64> = match req.get("batchSize") {
+            .Some(bv) => match bv.as_i64() {
+                .Some(n) => if n > 0i64 { .Some(n.to_u64()) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let read_lsn_opt = parse_read_lsn_opt(req)
+        let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
+            query_collection_at_lsn(mut eng, cname, rl, filter, sort_spec, proj, skip, limit)?
+        } else {
+            let (existed, col) = match ws_opt {
+                .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+                .None => match eng.state.cols.remove(cname) {
+                    .Some(c) => (true, c)
+                    .None => (false, Collection.new(cname))
+                }
+            }
+            let res_r = try {
+                if ws_opt is .Some(w) {
+                    check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+                }
+                query_collection_paged(mut col, eng.data_dir, filter, sort_spec, proj, skip, limit)?
+            }
+            if existed {
+                eng.state.cols.insert(cname.clone(), move col)
+            } else if res_r is .Ok(_) {
+                if ws_opt is .Some(w) {
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                }
+            }
+            res_r?
+        }
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+        eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+        eng.state.metrics.observe_query_us(qstats.elapsed_us)
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            if qstats.did_full_scan {
+                nw.record_read_scan(cname)
+            } else {
+                let k: u64 = 0u64
+                while k < qstats.touched_keys.len() {
+                    nw.record_read_key(cname, qstats.touched_keys[k])
+                    k = k + 1u64
+                }
+            }
+            ws_opt = .Some(nw)
+        }
+        if action == "explain" {
+            return (qstats.to_doc(), ops_out)
+        }
+        let r = doc_empty_obj()
+        if action == "findOne" {
+            let one = if docs.is_empty() { DocValue.Null } else { docs[0].clone() }
+            set_field(mut r, "document", move one)
+        } else {
+            let pin_lsn = read_lsn_opt ?? eng.state.last_lsn
+            let in_stateful_tx = ws_opt is .Some(_) && !defer_cursors
+            let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, "bloodb.${cname}", [cname.clone()], pin_lsn, batch_size_opt, docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
+            set_field(mut r, "documents", DocValue.Arr(batch))
+            set_field(mut r, "hasMore", DocValue.Bool(has_more))
+            if cid_opt is .Some(cid) && !in_stateful_tx {
+                set_field(mut r, "cursorId", DocValue.Str(cid))
+            }
+        }
+        set_field(mut r, "plan", DocValue.Str(qstats.plan.clone()))
+        set_field(mut r, "stats", qstats.to_doc())
+        return (r, ops_out)
+    }
+    if action == "vectorSearch" {
+        let cname = req_col(req)?
+        let read_lsn_opt = parse_read_lsn_opt(req)
+        let use_mvcc_snap = match read_lsn_opt {
+            .Some(rl) => ws_opt is .None && rl < eng.state.last_lsn
+            .None => false
+        }
+        let (hits, v_rebuilds) = if use_mvcc_snap && read_lsn_opt is .Some(rl) {
+            let snap_col = snapshot_collection_at_lsn(mut eng, cname, rl, true)?
+            if snap_col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, rl) {
+                fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${rl}; retry transaction" }
+            }
+            run_vector_search_on_col(mut snap_col, eng.data_dir, req)?
+        } else {
+            let (existed, col) = match ws_opt {
+                .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+                .None => match eng.state.cols.remove(cname) {
+                    .Some(c) => (true, c)
+                    .None => (false, Collection.new(cname))
+                }
+            }
+            let res_r = try {
+                if ws_opt is .Some(w) {
+                    if col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, w.read_lsn) {
+                        fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${w.read_lsn}; retry transaction" }
+                    }
+                }
+                run_vector_search_on_col(mut col, eng.data_dir, req)?
+            }
+            if existed {
+                eng.state.cols.insert(cname.clone(), move col)
+            } else if res_r is .Ok(_) {
+                if ws_opt is .Some(w) {
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                    if capture_tx_vecs && w.read_lsn == eng.state.last_lsn && !col.vector_indexes.is_empty() {
+                        tx_prebuilt_vecs.insert(cname.clone(), move col.vector_indexes)
+                    }
+                }
+            }
+            res_r?
+        }
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + v_rebuilds
+        eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_read_scan(cname)
+            ws_opt = .Some(nw)
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "documents", DocValue.Arr(hits))
+        set_field(mut r, "plan", DocValue.Str("VECTOR_SEARCH"))
+        return (r, ops_out)
+    }
+    if action == "count" || action == "countDocuments" {
+        let cname = req_col(req)?
+        let filter = req.get("filter") ?? doc_empty_obj()
+        let read_lsn_opt = parse_read_lsn_opt(req)
+        let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
+            query_collection_at_lsn(mut eng, cname, rl, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+        } else {
+            let (existed, col) = match ws_opt {
+                .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+                .None => match eng.state.cols.remove(cname) {
+                    .Some(c) => (true, c)
+                    .None => (false, Collection.new(cname))
+                }
+            }
+            let res_r = try {
+                if ws_opt is .Some(w) {
+                    check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+                }
+                query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+            }
+            if existed {
+                eng.state.cols.insert(cname.clone(), move col)
+            } else if res_r is .Ok(_) {
+                if ws_opt is .Some(w) {
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                }
+            }
+            res_r?
+        }
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+        eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            if qstats.did_full_scan {
+                nw.record_read_scan(cname)
+            } else {
+                let k: u64 = 0u64
+                while k < qstats.touched_keys.len() {
+                    nw.record_read_key(cname, qstats.touched_keys[k])
+                    k = k + 1u64
+                }
+            }
+            ws_opt = .Some(nw)
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "count", DocValue.Int(docs.len().to_i64()))
+        set_field(mut r, "plan", DocValue.Str(qstats.plan))
+        return (r, ops_out)
+    }
+    if action == "distinct" {
+        let cname = req_col(req)?
+        let field = match req.get("field") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.InvalidQuery { msg: "distinct requires string 'field'" }
+        }
+        let filter = req.get("filter") ?? doc_empty_obj()
+        let read_lsn_opt = parse_read_lsn_opt(req)
+        let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
+            query_collection_at_lsn(mut eng, cname, rl, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+        } else {
+            let (existed, col) = match ws_opt {
+                .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+                .None => match eng.state.cols.remove(cname) {
+                    .Some(c) => (true, c)
+                    .None => (false, Collection.new(cname))
+                }
+            }
+            let res_r = try {
+                if ws_opt is .Some(w) {
+                    check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+                }
+                query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+            }
+            if existed {
+                eng.state.cols.insert(cname.clone(), move col)
+            } else if res_r is .Ok(_) {
+                if ws_opt is .Some(w) {
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                }
+            }
+            res_r?
+        }
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+        eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            if qstats.did_full_scan { nw.record_read_scan(cname) }
+            else {
+                let k: u64 = 0u64
+                while k < qstats.touched_keys.len() {
+                    nw.record_read_key(cname, qstats.touched_keys[k])
+                    k = k + 1u64
+                }
+            }
+            ws_opt = .Some(nw)
+        }
+        let vals: Vec<DocValue> = []
+        let i: u64 = 0u64
+        while i < docs.len() {
+            let extracted = get_path_values(docs[i], field)
+            let j: u64 = 0u64
+            while j < extracted.len() {
+                let ev = extracted[j]
+                if ev is .Arr(sub) {
+                    let m: u64 = 0u64
+                    while m < sub.len() {
+                        let dup = false
+                        let p: u64 = 0u64
+                        while p < vals.len() {
+                            if doc_eq(vals[p], sub[m]) { dup = true; break }
+                            p = p + 1u64
+                        }
+                        if !dup { vals.push(sub[m].clone()) }
+                        m = m + 1u64
+                    }
+                } else {
+                    let dup = false
+                    let p: u64 = 0u64
+                    while p < vals.len() {
+                        if doc_eq(vals[p], ev) { dup = true; break }
+                        p = p + 1u64
+                    }
+                    if !dup { vals.push(ev.clone()) }
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "values", DocValue.Arr(vals))
+        return (r, ops_out)
+    }
+    if action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" {
+        let cname = req_col(req)?
+        let filter = req.get("filter") ?? doc_empty_obj()
+        let update = match req.get("update") {
+            .Some(u) => u
+            .None => fail DbError.InvalidQuery { msg: "${action} requires 'update' object" }
+        }
+        let upsert = req.get("upsert") is .Some(.Bool(true))
+        let return_after = match req.get("returnDocument") {
+            .Some(.Str(s)) => s == "after"
+            _ => req.get("returnNew") is .Some(.Bool(true))
+        }
+        let is_many = action == "updateMany"
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let saved_back = !existed
+        let modified_count: i64 = 0i64
+        let matched_count: i64 = 0i64
+        let upserted_id: Option<DocValue> = .None
+        let found_ret: DocValue = DocValue.Null
+        let upd_res = try {
+            if ws_opt is .Some(w) {
+                check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+            }
+            let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
+            let (matched, qstats) = query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, lim)?
+            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            }
+            matched_count = matched.len().to_i64()
+            if ws_opt is .Some(w) {
+                let nw = w.clone()
+                if qstats.did_full_scan && matched.is_empty() {
+                    nw.record_read_scan(cname)
+                } else {
+                    let k: u64 = 0u64
+                    while k < qstats.touched_keys.len() {
+                        nw.record_read_key(cname, qstats.touched_keys[k])
+                        k = k + 1u64
+                    }
+                }
+                ws_opt = .Some(nw)
+            }
+            if matched.is_empty() && upsert {
+                let base = doc_empty_obj()
+                seed_upsert_base(filter, mut base)?
+                let _ = apply_update(mut base, update, true, tnow)?
+                let (idk, id_val) = ensure_doc_id(mut eng, mut base)?
+                if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+                    fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
+                }
+                let _ = col_check_schema(col, .None, base)?
+                if !saved_back {
+                    let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+                    eng.state.cols.insert(cname.clone(), col.clone())
+                    saved_back = true
+                } else if ws_opt is .Some(w) {
+                    warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+                    let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                }
+                let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, base.clone(), .Some(.None), false)?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+                let op = TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc: base.clone() }
+                ops_out.push(move op)
+                upserted_id = .Some(id_val)
+                if return_after { found_ret = base }
+            } else {
+                let synced_tx_base = false
+                let i: u64 = 0u64
+                while i < matched.len() {
+                    let before_doc = matched[i].clone()
+                    let orig_key = id_to_key(before_doc.get("_id") ?? DocValue.Null)
+                    let updated = before_doc.clone()
+                    let changed = apply_update(mut updated, update, false, tnow)?
+                    if action == "findOneAndUpdate" {
+                        found_ret = if return_after { updated.clone() } else { before_doc.clone() }
+                    }
+                    if changed {
+                        let old_opt: Option<DocValue> = .Some(move before_doc)
+                        let _ = col_check_schema(col, old_opt, updated)?
+                        let id_v = updated.get("_id") ?? DocValue.Null
+                        let idk = id_to_key(id_v)
+                        if idk != orig_key {
+                            fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
+                        }
+                        if !saved_back {
+                            let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+                            eng.state.cols.insert(cname.clone(), col.clone())
+                            saved_back = true
+                        } else if !synced_tx_base {
+                            if ws_opt is .Some(w) {
+                                warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+                                let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+                                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                            }
+                            synced_tx_base = true
+                        }
+                        let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, updated.clone(), .Some(move old_opt), false)?
+                        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+                        ops_out.push(TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc: updated })
+                        modified_count = modified_count + 1i64
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        // Zero-clone writeback on no-match, no-op, or pre-mutation errors; clean copy already restored before mutation.
+        if !saved_back {
+            eng.state.cols.insert(cname.clone(), move col)
+        }
+        if upd_res is .Err(e) { fail e }
+        if ws_opt is .Some(w) && !ops_out.is_empty() {
+            let nw = w.clone()
+            let si: u64 = 0u64
+            while si < ops_out.len() {
+                if ops_out[si] is .PutDoc { id_key, .. } {
+                    nw.record_write_key(cname, id_key)
+                }
+                nw.staged_ops.push(ops_out[si].clone())
+                si = si + 1u64
+            }
+            ws_opt = .Some(nw)
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "matchedCount", DocValue.Int(matched_count))
+        set_field(mut r, "modifiedCount", DocValue.Int(modified_count))
+        if upserted_id is .Some(uid) {
+            set_field(mut r, "upsertedId", move uid)
+        }
+        if action == "findOneAndUpdate" {
+            set_field(mut r, "document", move found_ret)
+        }
+        return (r, ops_out)
+    }
+    if action == "deleteOne" || action == "deleteMany" {
+        let cname = req_col(req)?
+        let filter = req.get("filter") ?? doc_empty_obj()
+        let is_many = action == "deleteMany"
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let res_r = try {
+            if ws_opt is .Some(w) {
+                check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+            }
+            let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
+            query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, lim)?
+        }
+        if !existed {
+            if res_r is .Ok(_) {
+                if ws_opt is .Some(w) {
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                }
+            }
+        } else {
+            eng.state.cols.insert(cname.clone(), move col)
+        }
+        let (matched, qstats) = res_r?
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            if qstats.did_full_scan && matched.is_empty() {
+                nw.record_read_scan(cname)
+            } else {
+                let k: u64 = 0u64
+                while k < qstats.touched_keys.len() {
+                    nw.record_read_key(cname, qstats.touched_keys[k])
+                    k = k + 1u64
+                }
+            }
+            ws_opt = .Some(nw)
+        }
+        let i: u64 = 0u64
+        while i < matched.len() {
+            let id_v = matched[i].get("_id") ?? DocValue.Null
+            let idk = id_to_key(id_v)
+            ops_out.push(TxOp.DelDoc { col: cname.clone(), id_key: idk, lsn: 0u64 })
+            i = i + 1u64
+        }
+        if ws_opt is .Some(w) && !ops_out.is_empty() {
+            let nw = w.clone()
+            let si: u64 = 0u64
+            while si < ops_out.len() {
+                if ops_out[si] is .DelDoc { id_key, .. } {
+                    nw.record_write_key(cname, id_key)
+                }
+                nw.staged_ops.push(ops_out[si].clone())
+                si = si + 1u64
+            }
+            ws_opt = .Some(nw)
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "deletedCount", DocValue.Int(matched.len().to_i64()))
+        return (r, ops_out)
+    }
+    if action == "aggregate" {
+        let cname = req_col(req)?
+        let pipeline = match req.get("pipeline") {
+            .Some(.Arr(p)) => p
+            _ => fail DbError.InvalidQuery { msg: "aggregate requires 'pipeline' array" }
+        }
+        let batch_size_opt: Option<u64> = match req.get("batchSize") {
+            .Some(bv) => match bv.as_i64() {
+                .Some(n) => if n > 0i64 { .Some(n.to_u64()) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let read_lsn_opt = parse_read_lsn_opt(req)
+        let input_docs: Vec<DocValue> = []
+        let rem_pipe: Vec<DocValue> = pipeline.clone()
+        let plan_label = "COLLSCAN"
+        let loaded_input = false
+        let agg_ran_vec = false
+        let use_hist_read = match read_lsn_opt {
+            .Some(rl) => ws_opt is .None && rl < eng.state.last_lsn
+            .None => false
+        }
+        let (existed, col) = if use_hist_read {
+            (false, Collection.new(cname))
+        } else {
+            match ws_opt {
+                .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+                .None => match eng.state.cols.remove(cname) {
+                    .Some(c) => (true, c)
+                    .None => (false, Collection.new(cname))
+                }
+            }
+        }
+        let agg_load_res = try {
+            // Pushdown leading $vectorSearch OR leading $match (+ optional $sort + $limit)
+            if !pipeline.is_empty() {
+                if single_stage_op(pipeline[0]) is .Some((op0, spec0)) {
+                    if op0 == r"$vectorSearch" {
+                        let (vhits, v_rb) = if use_hist_read && read_lsn_opt is .Some(rl) {
+                            let snap_col = snapshot_collection_at_lsn(mut eng, cname, rl, true)?
+                            if snap_col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, rl) {
+                                fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${rl}; retry transaction" }
+                            }
+                            run_vector_search_on_col(mut snap_col, eng.data_dir, spec0)?
+                        } else {
+                            if ws_opt is .Some(w) {
+                                if col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, w.read_lsn) {
+                                    fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${w.read_lsn}; retry transaction" }
+                                }
+                            }
+                            run_vector_search_on_col(mut col, eng.data_dir, spec0)?
+                        }
+                        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + v_rb
+                        input_docs = vhits
+                        rem_pipe = pipeline.slice(1u64, pipeline.len())
+                        plan_label = "VECTOR_SEARCH"
+                        loaded_input = true
+                        agg_ran_vec = true
+                    } else if op0 == r"$match" && ws_opt is .None {
+                        let consume: u64 = 1u64
+                        let push_sort = DocValue.Null
+                        let push_lim: Option<u64> = .None
+                        if pipeline.len() > 1u64 {
+                            if single_stage_op(pipeline[1]) is .Some((op1, spec1)) {
+                                if op1 == r"$sort" {
+                                    push_sort = spec1
+                                    consume = 2u64
+                                    if pipeline.len() > 2u64 {
+                                        if single_stage_op(pipeline[2]) is .Some((op2, spec2)) {
+                                            if op2 == r"$limit" {
+                                                if spec2.as_i64() is .Some(n) {
+                                                    if n >= 0i64 {
+                                                        push_lim = .Some(n.to_u64())
+                                                        consume = 3u64
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if op1 == r"$limit" {
+                                    if spec1.as_i64() is .Some(n) {
+                                        if n >= 0i64 {
+                                            push_lim = .Some(n.to_u64())
+                                            consume = 2u64
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let (pdocs, qstats) = if use_hist_read && read_lsn_opt is .Some(rl) {
+                            query_collection_at_lsn(mut eng, cname, rl, spec0, push_sort, DocValue.Null, 0u64, push_lim)?
+                        } else {
+                            query_collection_paged(mut col, eng.data_dir, spec0, push_sort, DocValue.Null, 0u64, push_lim)?
+                        }
+                        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+                        input_docs = pdocs
+                        plan_label = qstats.plan
+                        rem_pipe = pipeline.slice(consume, pipeline.len())
+                        loaded_input = true
+                    }
+                }
+            }
+            if !loaded_input {
+                if use_hist_read && read_lsn_opt is .Some(rl) {
+                    let (pdocs, qstats) = query_collection_at_lsn(mut eng, cname, rl, doc_empty_obj(), DocValue.Null, DocValue.Null, 0u64, .None)?
+                    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+                    input_docs = pdocs
+                } else {
+                    let all = col_all_docs_entries(mut col, eng.data_dir)?
+                    let ai: u64 = 0u64
+                    while ai < all.len() {
+                        let (_, _, d) = all[ai]
+                        input_docs.push(d.clone())
+                        ai = ai + 1u64
+                    }
+                }
+            }
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        } else if !use_hist_read && agg_load_res is .Ok(_) {
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                if capture_tx_vecs && agg_ran_vec && w.read_lsn == eng.state.last_lsn && !col.vector_indexes.is_empty() {
+                    tx_prebuilt_vecs.insert(cname.clone(), move col.vector_indexes)
+                }
+            }
+        }
+        if agg_load_res is .Err(e) { fail e }
+        let targets = collect_pipeline_read_cols(rem_pipe)
+        let lookup_tables = if use_hist_read && read_lsn_opt is .Some(rl) {
+            load_lookup_tables_at_lsn(mut eng, rl, targets)?
+        } else {
+            load_lookup_tables_paged(mut eng, ws_opt, targets)?
+        }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_read_scan(cname)
+            let t: u64 = 0u64
+            while t < targets.len() {
+                nw.record_read_scan(targets[t])
+                t = t + 1u64
+            }
+            ws_opt = .Some(nw)
+        }
+        let out_docs = run_pipeline(move input_docs, rem_pipe, lookup_tables)?
+        eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+        let pin_lsn = read_lsn_opt ?? eng.state.last_lsn
+        let read_cols: Vec<str> = [cname.clone()]
+        let all_targets = collect_pipeline_read_cols(pipeline)
+        let rti: u64 = 0u64
+        while rti < all_targets.len() {
+            push_unique_col(mut read_cols, all_targets[rti])
+            rti = rti + 1u64
+        }
+        let in_stateful_tx = ws_opt is .Some(_) && !defer_cursors
+        let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, "bloodb.${cname}", read_cols, pin_lsn, batch_size_opt, out_docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
+        let r = doc_empty_obj()
+        set_field(mut r, "documents", DocValue.Arr(batch))
+        set_field(mut r, "plan", DocValue.Str(plan_label))
+        set_field(mut r, "hasMore", DocValue.Bool(has_more))
+        if cid_opt is .Some(cid) && !in_stateful_tx {
+            set_field(mut r, "cursorId", DocValue.Str(cid))
+        }
+        return (r, ops_out)
+    }
+    fail DbError.InvalidQuery { msg: "Unknown action '${action}'" }
+}
+
+/// Core command execution returning `DocValue` or `DbError`.
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn execute_command_result(
+    mut eng: Engine,
+    req: DocValue,
+    supplied_key: Option<str>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    if !(req is .Obj(_)) {
+        fail DbError.InvalidQuery { msg: "Request body must be a JSON object" }
+    }
+    let action = match req.get("action") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: "Request missing string 'action'" }
+    }
+    eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+    if action == "ping" || action == "health" {
+        let r = doc_empty_obj()
+        set_field(mut r, "status", DocValue.Str("ok"))
+        set_field(mut r, "engine", DocValue.Str("BlooDB 0.1.0"))
+        set_field(mut r, "role", DocValue.Str(if eng.state.is_replica { "replica" } else { "primary" }))
+        return ok_envelope(move r)
+    }
+    let tnow = wall_now_ms()
+    let cred = extract_credential(req, supplied_key)
+
+    // login bypasses session requirement (validates Argon2id password directly)
+    if action == "login" {
+        let lock_fd = acquire_lock(eng, false)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        sync_state_locked(mut eng, false)?
+        let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
+        let pw = (req.get("password") ?? DocValue.Str("")).as_str() ?? ""
+        let ttl = (req.get("ttlMs") ?? DocValue.Int(DEFAULT_TOKEN_TTL_MS)).as_i64() ?? DEFAULT_TOKEN_TTL_MS
+        let res = try {
+            auth_login(eng.state.auth, uname, pw, tnow, ttl)?
+        } catch {
+            e => {
+                if e is DbError.Unauthorized { .. } {
+                    eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
+                }
+                fail e
+            }
+        }
+        return ok_envelope(move res)
+    }
+
+    // setupAuth: allowed without token ONLY when auth is not yet initialized (and legacy key absent or matched)
+    if action == "setupAuth" {
+        let _ = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
+        let lock_fd = acquire_lock(eng, true)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        let uname = (req.get("username") ?? DocValue.Str("root")).as_str() ?? "root"
+        let pw = (req.get("password") ?? DocValue.Str("")).as_str() ?? ""
+        let (res, new_store) = auth_setup_root(eng.data_dir, uname, pw, tnow)?
+        eng.state.auth = new_store
+        return ok_envelope(move res)
+    }
+
+    // Check replica read-only guard early for mutating actions
+    if eng.state.is_replica && is_write_or_ddl_action(action) {
+        fail DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
+    }
+
+    // Verify auth and basic permissions read-only BEFORE acquiring any exclusive write lock or mutating wal.log.
+    let pre_principal = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
+
+    // Acquire lock for state sync and command execution.
+    // Stateful txId reads mutate/delete tx_staging/<tx>.json, so lock exclusively when txId is present
+    // (except abortTransaction which only unlinks), while only passing is_writer=true when WAL mutation is possible.
+    let has_tx_id = match req.get("txId") {
+        .Some(.Str(tx_s)) => !tx_s.is_empty()
+        _ => false
+    }
+    let read_only = is_read_only_action(action)
+    let (needs_excl, needs_writer) = command_lock_mode(action, req, pre_principal, eng, has_tx_id)
+    let lock_fd = acquire_lock(eng, needs_excl)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    sync_state_locked(mut eng, needs_writer)?
+
+    // Re-verify against freshly synced auth.bdb to close any concurrent revocation race.
+    let principal = try {
+        authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
+    } catch {
+        e => {
+            eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
+            fail e
+        }
+    }
+    check_perm_for_action(principal, action, req)?
+    if action == "groupCommit" || action == "transaction" {
+        let _ = check_nested_batch_perms(principal, action, req)?
+    }
+
+    if action == "whoami" {
+        let r = doc_empty_obj()
+        set_field(mut r, "username", DocValue.Str(principal.username))
+        set_field(mut r, "openMode", DocValue.Bool(principal.is_open_mode))
+        set_field(mut r, "roles", roles_to_doc(principal.roles))
+        return ok_envelope(move r)
+    }
+    if action == "createUser" {
+        let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
+        let pw = (req.get("password") ?? DocValue.Str("")).as_str() ?? ""
+        let roles = roles_from_doc(req.get("roles") ?? DocValue.Arr([]))?
+        let (res, new_store) = auth_create_user(eng.data_dir, uname, pw, roles)?
+        eng.state.auth = new_store
+        return ok_envelope(move res)
+    }
+    if action == "updateUser" {
+        let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
+        let store = load_auth_store(eng.data_dir)?
+        let user = match store.users.lookup(uname) {
+            .Some(u) => u
+            .None => fail DbError.NotFound { msg: "User '${uname}' not found" }
+        }
+        if req.get("password") is .Some(.Str(npw)) {
+            if npw.len() < 4u64 {
+                fail DbError.ValidationFailed { msg: "Password must be at least 4 characters" }
+            }
+            let salt = try { std.sys.Random.bytes(16u64)? } catch { _ => fail DbError.Io { msg: "Failed to generate random salt" } }
+            user.salt_hex = hex_encode(salt.view_of())
+            user.pw_hash_hex = hash_password_argon2id(npw, salt.view_of())?
+        }
+        if req.get("roles") is .Some(rv) {
+            user.roles = roles_from_doc(rv)?
+        }
+        store.users.insert(uname.clone(), move user)
+        save_auth_store(eng.data_dir, store)?
+        eng.state.auth = store
+        let r = doc_empty_obj()
+        set_field(mut r, "updated", DocValue.Str(uname))
+        return ok_envelope(move r)
+    }
+    if action == "dropUser" {
+        let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
+        let store = load_auth_store(eng.data_dir)?
+        let existed = store.users.remove(uname) is .Some(_)
+        save_auth_store(eng.data_dir, store)?
+        eng.state.auth = store
+        let r = doc_empty_obj()
+        set_field(mut r, "dropped", DocValue.Bool(existed))
+        set_field(mut r, "username", DocValue.Str(uname))
+        return ok_envelope(move r)
+    }
+    if action == "listUsers" {
+        let store = load_auth_store(eng.data_dir)?
+        let arr: Vec<DocValue> = []
+        let ukeys = store.users.keys_view()
+        let i: u64 = 0u64
+        while i < ukeys.len() {
+            if store.users.get_view(ukeys[i]) is .Some(u) {
+                let uo = doc_empty_obj()
+                set_field(mut uo, "username", DocValue.Str(u.username.clone()))
+                set_field(mut uo, "roles", roles_to_doc(u.roles.clone()))
+                arr.push(move uo)
+            }
+            i = i + 1u64
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "users", DocValue.Arr(arr))
+        return ok_envelope(move r)
+    }
+
+    if action == "checkpoint" {
+        eng.state.has_cp_fail = false
+        eng.state.last_cp_fail_wal_frames = 0u64
+        eng.state.last_cp_fail_wal_bytes = 0u64
+        let res = checkpoint_locked(mut eng)?
+        return ok_envelope(move res)
+    }
+    if action == "stats" {
+        return ok_envelope(build_stats_doc(eng))
+    }
+    if action == "metrics" {
+        let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
+        let mdoc = eng.state.metrics.to_doc(eng.state.last_lsn, file_size_or_zero(eng.wal_path()), ph, pm, pe, eng.state.replica_lag_lsn)
+        return ok_envelope(move mdoc)
+    }
+    if action == "sweepTtl" {
+        let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+        let deleted = sweep_ttl_indexes_locked(mut eng, tnow)?
+        let r = doc_empty_obj()
+        set_field(mut r, "deletedCount", DocValue.Int(deleted.to_i64()))
+        if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+            set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        }
+        return ok_envelope(move r)
+    }
+    if action == "backup" {
+        let dest = (req.get("destDir") ?? DocValue.Str("")).as_str() ?? ""
+        validate_fresh_dest_dir(eng.data_dir, dest, "Backup")?
+        let _ = checkpoint_locked(mut eng)?
+        let manifest = perform_hot_backup(eng.data_dir, dest, eng.state.last_lsn, eng.state.checkpoint_gen, tnow)?
+        return ok_envelope(move manifest)
+    }
+    if action == "restorePitr" {
+        let src = (req.get("sourceDir") ?? DocValue.Str(eng.data_dir.clone())).as_str() ?? eng.data_dir
+        let dest = (req.get("destDir") ?? DocValue.Str("")).as_str() ?? ""
+        let target_lsn: Option<u64> = match req.get("targetLsn") {
+            .None => .None
+            .Some(.Null) => .None
+            .Some(.Int(n)) => {
+                if n < 0i64 {
+                    fail DbError.ValidationFailed { msg: "targetLsn must be non-negative" }
+                }
+                .Some(n.to_u64())
+            }
+            .Some(_) => fail DbError.ValidationFailed { msg: "targetLsn must be a non-negative integer" }
+        }
+        let target_ts: Option<i64> = match req.get("targetTimestampMs") {
+            .Some(v) => v.as_i64()
+            .None => .None
+        }
+        let res = restore_pitr(src, dest, target_lsn, target_ts)?
+        return ok_envelope(move res)
+    }
+    if action == "watch" {
+        let has_cursor = false
+        let since_lsn: u64 = 0u64
+        let since_op: Option<u64> = .None
+        let tok_keys: Vec<str> = ["resumeToken", "sinceToken"]
+        let ti: u64 = 0u64
+        while ti < tok_keys.len() {
+            let tk = tok_keys[ti]
+            if req.get(tk) is .Some(tv) {
+                match tv {
+                    .Null => {}
+                    .Str(ts) => match parse_resume_token(ts) {
+                        .Some((l, o)) => {
+                            if !has_cursor {
+                                has_cursor = true
+                                since_lsn = l
+                                since_op = o
+                            } else {
+                                let op_diff = match (since_op, o) {
+                                    (.None, .None) => false
+                                    (.Some(a), .Some(b)) => a != b
+                                    _ => true
+                                }
+                                if since_lsn != l || op_diff {
+                                    fail DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${tk}'" }
+                                }
+                            }
+                        }
+                        .None => fail DbError.ValidationFailed { msg: "Invalid ${tk} '${ts}'; expected '<lsn>' or '<lsn>:<opIndex>'" }
+                    }
+                    _ => fail DbError.ValidationFailed { msg: "${tk} must be a string" }
+                }
+            }
+            ti = ti + 1u64
+        }
+        if req.get("sinceLsn") is .Some(sv) {
+            let sl_opt: Option<(u64, Option<u64>)> = match sv {
+                .Null => .None
+                .Int(n) => .Some((if n < 0i64 { 0u64 } else { n.to_u64() }, .None))
+                .Str(ts) => match parse_resume_token(ts) {
+                    .Some(p) => .Some(p)
+                    .None => fail DbError.ValidationFailed { msg: "Invalid sinceLsn '${ts}'" }
+                }
+                _ => fail DbError.ValidationFailed { msg: "sinceLsn must be an integer or '<lsn>:<opIndex>' string" }
+            }
+            if sl_opt is .Some((l, o)) {
+                if !has_cursor {
+                    has_cursor = true
+                    since_lsn = l
+                    since_op = o
+                } else {
+                    let op_diff = match (since_op, o) {
+                        (.None, .None) => false
+                        (.Some(a), .Some(b)) => a != b
+                        _ => true
+                    }
+                    if since_lsn != l || op_diff {
+                        fail DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter 'sinceLsn'" }
+                    }
+                }
+            }
+        }
+        if req.get("sinceOpIndex") is .Some(ov) {
+            match ov {
+                .Null => {}
+                .Int(n) => {
+                    if n < 0i64 {
+                        fail DbError.ValidationFailed { msg: "sinceOpIndex must be a non-negative integer" }
+                    }
+                    let op_u = n.to_u64()
+                    if since_op is .Some(tok_op) && tok_op != op_u {
+                        fail DbError.ValidationFailed { msg: "Conflicting sinceOpIndex and resumeToken opIndex" }
+                    }
+                    since_op = .Some(op_u)
+                }
+                _ => fail DbError.ValidationFailed { msg: "sinceOpIndex must be a non-negative integer" }
+            }
+        }
+        let col_filter: Option<str> = match req.get("collection") {
+            .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+            _ => .None
+        }
+        let limit_i = (req.get("limit") ?? DocValue.Int(100i64)).as_i64() ?? 100i64
+        let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
+        let events = load_change_events_hot(eng.state, eng.data_dir, since_lsn, since_op, col_filter, limit)?
+        let arr: Vec<DocValue> = []
+        let i: u64 = 0u64
+        while i < events.len() {
+            arr.push(events[i].to_doc())
+            i = i + 1u64
+        }
+        let (resume_lsn, resume_op) = compute_change_resume(events, since_lsn, since_op, eng.state.last_lsn, limit)
+        let max_i64_u: u64 = 9223372036854775807u64
+        let r_lsn_i = if resume_lsn > max_i64_u { 9223372036854775807i64 } else { resume_lsn.to_i64() }
+        let r = doc_empty_obj()
+        set_field(mut r, "events", DocValue.Arr(arr))
+        set_field(mut r, "resumeLsn", DocValue.Int(r_lsn_i))
+        if resume_op is .Some(rop) {
+            let r_op_i = if rop > max_i64_u { 9223372036854775807i64 } else { rop.to_i64() }
+            set_field(mut r, "resumeOpIndex", DocValue.Int(r_op_i))
+        }
+        set_field(mut r, "resumeToken", DocValue.Str(format_resume_token(resume_lsn, resume_op)))
+        return ok_envelope(move r)
+    }
+    if action == "replPull" {
+        let from_lsn_i = (req.get("fromLsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+        let from_lsn = if from_lsn_i < 0i64 { 0u64 } else { from_lsn_i.to_u64() }
+        let limit_i = (req.get("limit") ?? DocValue.Int(500i64)).as_i64() ?? 500i64
+        let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
+        return ok_envelope(repl_pull_doc(eng.data_dir, from_lsn, limit)?)
+    }
+    if action == "replPromote" {
+        return ok_envelope(repl_promote_locked(mut eng))
+    }
+    if action == "getMore" {
+        let cid = (req.get("cursorId") ?? DocValue.Str("")).as_str() ?? ""
+        let bs_i = (req.get("batchSize") ?? DocValue.Int(100i64)).as_i64() ?? 100i64
+        let bs = if bs_i < 0i64 { 0u64 } else { bs_i.to_u64() }
+        check_cursor_peek_auth(principal, cursor_peek_cols(eng.data_dir, cid))?
+        let (ns, batch, has_more, rem, read_lsn) = cursor_get_more(eng.data_dir, cid, bs, tnow)?
+        let r = doc_empty_obj()
+        set_field(mut r, "ns", DocValue.Str(ns))
+        set_field(mut r, "documents", DocValue.Arr(batch))
+        set_field(mut r, "hasMore", DocValue.Bool(has_more))
+        set_field(mut r, "remaining", DocValue.Int(rem.to_i64()))
+        set_field(mut r, "readLsn", DocValue.Int(read_lsn.to_i64()))
+        if has_more { set_field(mut r, "cursorId", DocValue.Str(cid)) }
+        return ok_envelope(move r)
+    }
+    if action == "killCursors" {
+        let ids: Vec<str> = []
+        if req.get("cursorIds") is .Some(.Arr(arr)) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if arr[i] is .Str(s) { ids.push(s.clone()) }
+                i = i + 1u64
+            }
+        }
+        // Check authorization for ALL target cursors (including unreadable files) before killing any.
+        let ki: u64 = 0u64
+        while ki < ids.len() {
+            check_cursor_peek_auth(principal, cursor_peek_cols(eng.data_dir, ids[ki]))?
+            ki = ki + 1u64
+        }
+        let killed = cursor_kill(eng.data_dir, ids)
+        let r = doc_empty_obj()
+        set_field(mut r, "cursorsKilled", DocValue.Int(killed.to_i64()))
+        return ok_envelope(move r)
+    }
+
+    // Group Commit: serialize batches against a lazy shadow state and coalesce into ONE WAL fsync
+    if action == "groupCommit" {
+        let batch_list = match req.get("batches") {
+            .Some(.Arr(arr)) => arr
+            _ => fail DbError.InvalidQuery { msg: "groupCommit requires 'batches' array" }
+        }
+        let saved_metrics = eng.state.metrics.clone()
+        let gc_eng = Engine.new(eng.data_dir, eng.api_key)
+        gc_eng.state.last_lsn = eng.state.last_lsn
+        gc_eng.state.next_tx_num = eng.state.next_tx_num
+        gc_eng.state.oid_seq = eng.state.oid_seq
+        gc_eng.state.cursor_seq = eng.state.cursor_seq
+        gc_eng.state.mvcc_dropped_lsn = eng.state.mvcc_dropped_lsn
+        let gc_loaded: std.Set<str> = std.Set.new<str>()
+        let gc_warmed: std.Set<str> = std.Set.new<str>()
+        let gc_dirty_cols: std.Set<str> = std.Set.new<str>()
+        let gc_dropped_cols: std.Set<str> = std.Set.new<str>()
+        let gc_doc_mutated_cols: std.Set<str> = std.Set.new<str>()
+        let gc_created_idx_map: std.Map<str, std.Set<str>> = std.Map.new<str, std.Set<str>>()
+        let gc_dirty_vec: std.Map<str, u64> = std.Map.new<str, u64>()
+        let gc_clean_vec_cols: Vec<str> = []
+        let gc_shadow_lsn = eng.state.last_lsn
+        let tx_batches: Vec<Vec<TxOp>> = []
+        let all_results: Vec<DocValue> = []
+        let pending_cursors: Vec<PendingCursor> = []
+        let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+        let gc_run = try {
+            let bi: u64 = 0u64
+            while bi < batch_list.len() {
+                let bobj = batch_list[bi]
+                let op_list = match bobj.get("ops") {
+                    .Some(.Arr(ops)) => ops
+                    _ => fail DbError.InvalidQuery { msg: "Each groupCommit batch requires 'ops' array" }
+                }
+                let no_ws: Option<TxWorkspace> = .None
+                let b_ops: Vec<TxOp> = []
+                let b_res: Vec<DocValue> = []
+                let batch_lsn = gc_shadow_lsn + 1u64
+                let oi: u64 = 0u64
+                while oi < op_list.len() {
+                    let sub = op_list[oi]
+                    let sa = match sub.get("action") {
+                        .Some(.Str(s)) => s
+                        _ => fail DbError.InvalidQuery { msg: "Each batch op must have string 'action'" }
+                    }
+                    if is_forbidden_nested_action(sa) {
+                        fail DbError.InvalidQuery { msg: "Action '${sa}' is not permitted inside groupCommit batch" }
+                    }
+                    check_perm_for_action(principal, sa, sub)?
+                    let is_hist_cap = sa == "find" || sa == "findOne" || sa == "explain"
+                        || sa == "count" || sa == "countDocuments" || sa == "distinct"
+                        || sa == "vectorSearch" || sa == "aggregate"
+                    let has_valid_read_lsn = match sub.get("readLsn") {
+                        .None => false
+                        .Some(.Null) => false
+                        .Some(.Int(n)) => n >= 0i64
+                        .Some(_) => {
+                            if is_hist_cap {
+                                fail DbError.ValidationFailed { msg: "readLsn must be a non-negative integer" }
+                            }
+                            false
+                        }
+                    }
+                    let is_pure_read = sa == "find" || sa == "findOne" || sa == "explain"
+                        || sa == "count" || sa == "countDocuments" || sa == "distinct"
+                        || sa == "vectorSearch"
+                    let read_col_clean = match sub.get("collection") {
+                        .Some(.Str(rcn)) => !gc_dirty_cols.contains(rcn)
+                        _ => false
+                    }
+                    let use_base_read = (is_hist_cap && has_valid_read_lsn) || (is_pure_read && read_col_clean)
+                    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+                    let (res, emitted) = if use_base_read {
+                        if gc_eng.state.cursor_seq > eng.state.cursor_seq {
+                            eng.state.cursor_seq = gc_eng.state.cursor_seq
+                        }
+                        let r_pair = run_action_on_view(mut eng, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
+                        if eng.state.cursor_seq > gc_eng.state.cursor_seq {
+                            gc_eng.state.cursor_seq = eng.state.cursor_seq
+                        }
+                        r_pair
+                    } else {
+                        if sa == "listCollections" {
+                            let all_names_v = eng.state.cols.keys_view()
+                            let all_names: Vec<str> = Vec.with_capacity<str>(all_names_v.len())
+                            let ki: u64 = 0u64
+                            while ki < all_names_v.len() {
+                                all_names.push(all_names_v[ki].clone())
+                                ki = ki + 1u64
+                            }
+                            let li: u64 = 0u64
+                            while li < all_names.len() {
+                                gc_load_col_if_needed(mut eng, mut gc_eng, mut gc_loaded, mut gc_warmed, gc_dirty_cols, all_names[li], false)?
+                                li = li + 1u64
+                            }
+                        } else {
+                            let should_warm = sa != "dropCollection"
+                                && sa != "dropIndex"
+                                && sa != "listIndexes"
+                                && sa != "getSchema"
+                                && sa != "createCollection"
+                            if sub.get("collection") is .Some(.Str(scn)) {
+                                gc_load_col_if_needed(mut eng, mut gc_eng, mut gc_loaded, mut gc_warmed, gc_dirty_cols, scn, should_warm)?
+                            }
+                            if sa == "aggregate" {
+                                if sub.get("pipeline") is .Some(.Arr(pipe)) {
+                                    let targets = collect_pipeline_read_cols(pipe)
+                                    let ti: u64 = 0u64
+                                    while ti < targets.len() {
+                                        gc_load_col_if_needed(mut eng, mut gc_eng, mut gc_loaded, mut gc_warmed, gc_dirty_cols, targets[ti], false)?
+                                        ti = ti + 1u64
+                                    }
+                                }
+                            }
+                        }
+                        let needs_vec_flush = sa == "vectorSearch" || (sa == "aggregate" && match sub.get("pipeline") {
+                            .Some(.Arr(pipe)) => if !pipe.is_empty() {
+                                match single_stage_op(pipe[0]) {
+                                    .Some((op0, _)) => op0 == r"$vectorSearch"
+                                    .None => false
+                                }
+                            } else { false }
+                            _ => false
+                        })
+                        let sync_col_opt: Option<str> = match sub.get("collection") {
+                            .Some(.Str(scn)) => {
+                                if needs_vec_flush {
+                                    if gc_dirty_vec.remove(scn) is .Some(mask) {
+                                        let one_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
+                                        one_dirty.insert(scn.clone(), mask)
+                                        flush_deferred_vec_graphs(mut gc_eng.state.cols, mut one_dirty)
+                                        if !gc_clean_vec_cols.contains(scn) {
+                                            gc_clean_vec_cols.push(scn.clone())
+                                        }
+                                    }
+                                }
+                                if gc_dirty_cols.contains(scn) && !gc_dropped_cols.contains(scn) && !gc_doc_mutated_cols.contains(scn) {
+                                    let empty_excl: std.Set<str> = std.Set.new<str>()
+                                    if eng.state.cols.get_view(scn) is .Some(base_c) {
+                                        if gc_eng.state.cols.remove(scn) is .Some(gc_c) {
+                                            sync_loaded_indexes_into(mut gc_c, base_c, empty_excl)
+                                            gc_eng.state.cols.insert(scn.clone(), move gc_c)
+                                        }
+                                    }
+                                    .Some(scn.clone())
+                                } else {
+                                    .None
+                                }
+                            }
+                            _ => .None
+                        }
+                        let view_res = try {
+                            run_action_on_view(mut gc_eng, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
+                        }
+                        if sync_col_opt is .Some(scn) {
+                            let excl = gc_created_idx_map.lookup(scn) ?? std.Set.new<str>()
+                            if gc_eng.state.cols.get_view(scn) is .Some(gc_c) {
+                                if eng.state.cols.remove(scn) is .Some(base_c) {
+                                    sync_loaded_indexes_into(mut base_c, gc_c, excl)
+                                    eng.state.cols.insert(scn.clone(), move base_c)
+                                }
+                            }
+                        }
+                        view_res?
+                    }
+                    b_res.push(move res)
+                    let is_last_op = (bi + 1u64 == batch_list.len()) && (oi + 1u64 == op_list.len())
+                    let ei: u64 = 0u64
+                    while ei < emitted.len() {
+                        let eop = emitted[ei]
+                        let op_col = extract_tx_op_col(eop)
+                        if !is_last_op {
+                            let is_doc_op = match eop {
+                                .PutDoc { .. } => true
+                                .DelDoc { .. } => true
+                                _ => false
+                            }
+                            if is_doc_op && gc_dirty_cols.contains(op_col) && !gc_dropped_cols.contains(op_col) && !gc_doc_mutated_cols.contains(op_col) {
+                                if gc_eng.state.cols.remove(op_col) is .Some(gc_c) {
+                                    let wres = try { ensure_indexes_loaded_counted(mut gc_c, gc_eng.data_dir)? }
+                                    let excl = gc_created_idx_map.lookup(op_col) ?? std.Set.new<str>()
+                                    if eng.state.cols.remove(op_col) is .Some(base_c) {
+                                        sync_loaded_indexes_into(mut base_c, gc_c, excl)
+                                        eng.state.cols.insert(op_col.clone(), move base_c)
+                                    }
+                                    gc_eng.state.cols.insert(op_col.clone(), move gc_c)
+                                    gc_eng.state.metrics.index_rebuilds_total = gc_eng.state.metrics.index_rebuilds_total + wres?
+                                }
+                            }
+                            let op_defer = emitted.len() >= 16u64 || gc_dirty_vec.contains(op_col)
+                            let (_, rb) = apply_op_to_cols_paged_ddl_counted_defer(mut gc_eng.state.cols, mut gc_eng.state.col_ddl_lsns, gc_eng.data_dir, eop, Option.Some(batch_lsn), op_defer, mut gc_dirty_vec)?
+                            gc_eng.state.metrics.index_rebuilds_total = gc_eng.state.metrics.index_rebuilds_total + rb
+                            let _ = gc_dirty_cols.insert(op_col.clone())
+                            if tx_op_created_idx_key(eop) is .Some((ccol, ckey)) {
+                                let cset = gc_created_idx_map.lookup(ccol) ?? std.Set.new<str>()
+                                let _ = cset.insert(ckey)
+                                gc_created_idx_map.insert(ccol, cset)
+                            }
+                            match eop {
+                                .PutDoc { .. } => { let _ = gc_doc_mutated_cols.insert(op_col.clone()) }
+                                .DelDoc { .. } => { let _ = gc_doc_mutated_cols.insert(op_col.clone()) }
+                                .DropCol { .. } => { let _ = gc_dropped_cols.insert(op_col.clone()) }
+                                _ => {}
+                            }
+                        }
+                        if tx_op_invalidates_vec(eop) {
+                            let rvi: u64 = 0u64
+                            while rvi < gc_clean_vec_cols.len() {
+                                if gc_clean_vec_cols[rvi] == op_col {
+                                    let last_v = gc_clean_vec_cols.len() - 1u64
+                                    if rvi != last_v {
+                                        let tail = gc_clean_vec_cols[last_v].clone()
+                                        let _ = try std.Vec.replace<str>(mut gc_clean_vec_cols, rvi, move tail)
+                                    }
+                                    let _ = try gc_clean_vec_cols.pop()
+                                    break
+                                }
+                                rvi = rvi + 1u64
+                            }
+                        }
+                        b_ops.push(eop.clone())
+                        ei = ei + 1u64
+                    }
+                    oi = oi + 1u64
+                }
+                if !b_ops.is_empty() {
+                    gc_shadow_lsn = batch_lsn
+                    gc_eng.state.last_lsn = batch_lsn
+                }
+                tx_batches.push(move b_ops)
+                all_results.push(DocValue.Arr(b_res))
+                bi = bi + 1u64
+            }
+            let prebuilt_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+            let cvi: u64 = 0u64
+            while cvi < gc_clean_vec_cols.len() {
+                let cvn = gc_clean_vec_cols[cvi].clone()
+                if !gc_dirty_vec.contains(cvn) {
+                    if gc_eng.state.cols.remove(cvn) is .Some(gc_col) {
+                        prebuilt_vecs.insert(cvn, move gc_col.vector_indexes)
+                    }
+                }
+                cvi = cvi + 1u64
+            }
+            commit_ops_group_locked_with_vecs(mut eng, tx_batches, tnow, mut prebuilt_vecs)?
+        }
+        let lsns = match gc_run {
+            .Ok(ls) => ls
+            .Err(e) => {
+                let eng_rb = eng.state.metrics.index_rebuilds_total
+                let gc_rb_delta = gc_eng.state.metrics.index_rebuilds_total
+                eng.state.metrics = saved_metrics
+                eng.state.metrics.index_rebuilds_total = eng_rb + gc_rb_delta
+                fail e
+            }
+        }
+        eng.state.oid_seq = gc_eng.state.oid_seq
+        if gc_eng.state.cursor_seq > eng.state.cursor_seq {
+            eng.state.cursor_seq = gc_eng.state.cursor_seq
+        }
+        eng.state.metrics.reads_total = eng.state.metrics.reads_total + gc_eng.state.metrics.reads_total
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + gc_eng.state.metrics.index_rebuilds_total
+        // Persist cursor files strictly AFTER commit succeeds so failed batches never leak uncommitted docs.
+        // Return 200 OK with cursorWarning if post-commit cursor persistence fails so committed writes are not retried.
+        let cursor_warn_opt: Option<str> = match flush_pending_cursors(eng.data_dir, pending_cursors, tnow) {
+            .None => .None
+            .Some((fail_idx, msg)) => {
+                clear_pending_cursor_flags_from(mut all_results, pending_cursors, fail_idx)
+                .Some(msg)
+            }
+        }
+        let lsn_arr: Vec<DocValue> = []
+        let li: u64 = 0u64
+        while li < lsns.len() {
+            lsn_arr.push(DocValue.Int(lsns[li].to_i64()))
+            li = li + 1u64
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "committedBatches", DocValue.Int(lsns.len().to_i64()))
+        set_field(mut r, "lsns", DocValue.Arr(lsn_arr))
+        set_field(mut r, "results", DocValue.Arr(all_results))
+        if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+            set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        }
+        if cursor_warn_opt is .Some(cw) {
+            set_field(mut r, "cursorWarning", DocValue.Str(cw))
+        }
+        return ok_envelope(move r)
+    }
+
+    // Single-roundtrip atomic multi-op transaction batch
+    if action == "transaction" {
+        let op_list = match req.get("ops") {
+            .Some(.Arr(arr)) => arr
+            _ => fail DbError.InvalidQuery { msg: "transaction requires 'ops' array" }
+        }
+        let saved_metrics = eng.state.metrics.clone()
+        let ws = TxWorkspace.new_with_owner("batch", eng.state.last_lsn, tnow, DEFAULT_TX_TTL_MS, if principal.is_open_mode { "" } else { principal.username.clone() })
+        let ws_opt: Option<TxWorkspace> = .Some(ws)
+        let results: Vec<DocValue> = []
+        let all_ops: Vec<TxOp> = []
+        let pending_cursors: Vec<PendingCursor> = []
+        let tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+        let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+        let tx_run = try {
+            let i: u64 = 0u64
+            while i < op_list.len() {
+                let sub = op_list[i]
+                let sub_action = match sub.get("action") {
+                    .Some(.Str(s)) => s
+                    _ => fail DbError.InvalidQuery { msg: "Each transaction op must have string 'action'" }
+                }
+                if is_forbidden_nested_action(sub_action) {
+                    fail DbError.InvalidQuery { msg: "Action '${sub_action}' is not permitted inside transaction batch" }
+                }
+                check_perm_for_action(principal, sub_action, sub)?
+                let (res, emitted) = run_action_on_view(mut eng, sub_action, sub, mut ws_opt, mut pending_cursors, true, tnow, true, mut tx_prebuilt_vecs)?
+                results.push(move res)
+                let j: u64 = 0u64
+                while j < emitted.len() {
+                    let eop = emitted[j]
+                    if tx_op_invalidates_vec(eop) {
+                        let _ = tx_prebuilt_vecs.remove(extract_tx_op_col(eop))
+                    }
+                    all_ops.push(eop.clone())
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+            commit_ops_locked_ts_with_vecs(mut eng, all_ops, tnow, mut tx_prebuilt_vecs)?
+        }
+        let commit_lsn = match tx_run {
+            .Ok(lsn) => lsn
+            .Err(e) => {
+                let rb_now = eng.state.metrics.index_rebuilds_total
+                eng.state.metrics = saved_metrics
+                if rb_now > eng.state.metrics.index_rebuilds_total {
+                    eng.state.metrics.index_rebuilds_total = rb_now
+                }
+                fail e
+            }
+        }
+        eng.state.metrics.tx_commits_total = eng.state.metrics.tx_commits_total + 1u64
+        let cursor_warn_opt: Option<str> = match flush_pending_cursors(eng.data_dir, pending_cursors, tnow) {
+            .None => .None
+            .Some((fail_idx, msg)) => {
+                clear_pending_cursor_flags_from(mut results, pending_cursors, fail_idx)
+                .Some(msg)
+            }
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "committed", DocValue.Bool(true))
+        set_field(mut r, "commitLsn", DocValue.Int(commit_lsn.to_i64()))
+        set_field(mut r, "opCount", DocValue.Int(results.len().to_i64()))
+        set_field(mut r, "results", DocValue.Arr(results))
+        if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+            set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        }
+        if cursor_warn_opt is .Some(cw) {
+            set_field(mut r, "cursorWarning", DocValue.Str(cw))
+        }
+        return ok_envelope(move r)
+    }
+
+    if action == "beginTransaction" {
+        let ttl_ms = (req.get("ttlMs") ?? DocValue.Int(DEFAULT_TX_TTL_MS)).as_i64() ?? DEFAULT_TX_TTL_MS
+        gc_expired_txs(eng.data_dir, tnow)
+        let (pid, nonce) = std.sys.Fs.temp_seed("tx")
+        let seq = eng.state.oid_seq
+        eng.state.oid_seq = seq + 1u64
+        let tx_id = "tx_${new_object_id(seq, pid.to_u64() ^ nonce)}"
+        let owner = if principal.is_open_mode { "" } else { principal.username.clone() }
+        let ws = TxWorkspace.new_with_owner(tx_id, eng.state.last_lsn, tnow, ttl_ms, owner)
+        save_tx_workspace(eng.data_dir, ws)?
+        let r = doc_empty_obj()
+        set_field(mut r, "txId", DocValue.Str(tx_id))
+        set_field(mut r, "readLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
+        set_field(mut r, "expiresAtMs", DocValue.Int(ws.expires_at_ms))
+        return ok_envelope(move r)
+    }
+
+    if action == "commitTransaction" {
+        let tx_id = match req.get("txId") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.InvalidQuery { msg: "commitTransaction requires string 'txId'" }
+        }
+        let ws = load_tx_workspace(eng.data_dir, tx_id)?
+        // Check owner and per-op RBAC BEFORE expiry deletion or conflict probing.
+        check_tx_owner_or_admin(principal, ws)?
+        let pi: u64 = 0u64
+        while pi < ws.staged_ops.len() {
+            check_perm_for_tx_op(principal, ws.staged_ops[pi])?
+            pi = pi + 1u64
+        }
+        if tnow > ws.expires_at_ms {
+            remove_tx_workspace(eng.data_dir, tx_id)
+            fail DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
+        }
+        let conflict = try { check_osi_conflicts(eng.state, ws)? }
+        if conflict is .Err(e) {
+            remove_tx_workspace(eng.data_dir, tx_id)
+            eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+            fail e
+        }
+        let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+        if !ws.staged_ops.is_empty() && (!needs_excl || !needs_writer) {
+            fail DbError.TxConflict { msg: "Transaction lock mode changed during commitTransaction; retry" }
+        }
+        let commit_lsn = commit_ops_locked_ts(mut eng, ws.staged_ops, tnow)?
+        eng.state.metrics.tx_commits_total = eng.state.metrics.tx_commits_total + 1u64
+        remove_tx_workspace(eng.data_dir, tx_id)
+        let r = doc_empty_obj()
+        set_field(mut r, "committed", DocValue.Bool(true))
+        set_field(mut r, "txId", DocValue.Str(tx_id))
+        set_field(mut r, "commitLsn", DocValue.Int(commit_lsn.to_i64()))
+        if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+            set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        }
+        return ok_envelope(move r)
+    }
+
+    if action == "abortTransaction" {
+        let tx_id = match req.get("txId") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.InvalidQuery { msg: "abortTransaction requires string 'txId'" }
+        }
+        validate_tx_id(tx_id)?
+        let existed = path_exists(tx_staging_path(eng.data_dir, tx_id))
+        if existed {
+            let loaded = try { load_tx_workspace(eng.data_dir, tx_id)? }
+            match loaded {
+                .Ok(ws) => check_tx_owner_or_admin(principal, ws)?
+                .Err(_) => {
+                    if !principal_allows(principal, PermKind.DbAdmin, .None) {
+                        fail DbError.Forbidden { msg: "Transaction metadata unreadable; requires dbAdmin or root role" }
+                    }
+                }
+            }
+            remove_tx_workspace(eng.data_dir, tx_id)
+        }
+        let r = doc_empty_obj()
+        set_field(mut r, "aborted", DocValue.Bool(existed))
+        set_field(mut r, "txId", DocValue.Str(tx_id))
+        return ok_envelope(move r)
+    }
+
+    // Active stateful txId session
+    if req.get("txId") is .Some(.Str(tx_id)) {
+        if !tx_id.is_empty() {
+            let ws = load_tx_workspace(eng.data_dir, tx_id)?
+            check_tx_owner_or_admin(principal, ws)?
+            if tnow > ws.expires_at_ms {
+                remove_tx_workspace(eng.data_dir, tx_id)
+                fail DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
+            }
+            let ws_opt: Option<TxWorkspace> = .Some(ws)
+            let no_pending: Vec<PendingCursor> = []
+            let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+            let (res, _) = run_action_on_view(mut eng, action, req, mut ws_opt, mut no_pending, false, tnow, false, mut no_tx_vecs)?
+            if ws_opt is .Some(updated_ws) {
+                save_tx_workspace(eng.data_dir, updated_ws)?
+            }
+            return ok_envelope(move res)
+        }
+    }
+
+    // Auto-commit single operation
+    let no_ws: Option<TxWorkspace> = .None
+    let no_pending: Vec<PendingCursor> = []
+    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let (res, emitted) = run_action_on_view(mut eng, action, req, mut no_ws, mut no_pending, false, tnow, false, mut no_tx_vecs)?
+    if !read_only && !emitted.is_empty() {
+        let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+        let lsn = commit_ops_locked_ts(mut eng, emitted, tnow)?
+        set_field(mut res, "lsn", DocValue.Int(lsn.to_i64()))
+        if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+            set_field(mut res, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        }
+    }
+    ok_envelope(move res)
+}
+
+/// Reload `auth.bdb` read-only (under shared lock if present, never acquiring an exclusive write lock
+/// or truncating `wal.log`) and verify authentication + basic permissions.
+priv fn precheck_auth_readonly(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    supplied_key: Option<str>,
+    tnow: i64,
+) -> Principal needs { std.sys.Fs } fails { DbError } {
+    let cred = extract_credential(req, supplied_key)
+    if action == "setupAuth" {
+        if eng.api_key is .Some(expected) {
+            if !expected.is_empty() {
+                if !std.crypto.ct_eq(std.bytes.of_str(cred).view_of(), std.bytes.of_str(expected).view_of()) {
+                    eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
+                    fail DbError.Unauthorized { msg: "Invalid API key for setupAuth" }
+                }
+            }
+        }
+        if auth_store_exists(eng.data_dir)? {
+            let lock_fd = acquire_lock(eng, false)?
+            defer std.sys.Fs.close_quiet(move lock_fd)
+            let store = load_auth_store(eng.data_dir)?
+            let already_init = store.initialized
+            eng.state.auth = store
+            if already_init {
+                fail DbError.Forbidden { msg: "Auth is already initialized" }
+            }
+        }
+        return Principal { username: "setup", is_open_mode: true, roles: [] }
+    }
+    let has_legacy = match eng.api_key {
+        .Some(k) => !k.is_empty()
+        .None => false
+    }
+    let has_auth_file = auth_store_exists(eng.data_dir)?
+    if cred.is_empty() && (has_legacy || has_auth_file) {
+        eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
+        fail DbError.Unauthorized { msg: "Missing authentication credential" }
+    }
+    if has_auth_file {
+        let lock_fd = acquire_lock(eng, false)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        eng.state.auth = load_auth_store(eng.data_dir)?
+    } else {
+        eng.state.auth = AuthStore.empty()
+    }
+    let principal = try {
+        authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
+    } catch {
+        e => {
+            eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
+            fail e
+        }
+    }
+    check_perm_for_action(principal, action, req)?
+    if action == "groupCommit" || action == "transaction" {
+        let _ = check_nested_batch_perms(principal, action, req)?
+    }
+    principal
+}
+
+priv fn collect_prewarm_cols_from_ops(
+    ops: Vec<DocValue>,
+    mut include: Vec<str>,
+    mut exclude: std.Set<str>,
+) {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let sub = ops[i]
+        if sub.get("action") is .Some(.Str(sa)) {
+            if sub.get("collection") is .Some(.Str(scn)) {
+                if !scn.is_empty() {
+                    if sa == "dropCollection" || sa == "dropIndex" {
+                        let _ = exclude.insert(scn)
+                    } else if sa == "insertOne" || sa == "insertMany"
+                        || sa == "updateOne" || sa == "updateMany" || sa == "findOneAndUpdate"
+                        || sa == "deleteOne" || sa == "deleteMany"
+                        || sa == "find" || sa == "findOne" || sa == "explain"
+                        || sa == "count" || sa == "countDocuments" || sa == "distinct"
+                        || sa == "vectorSearch" || sa == "aggregate"
+                    {
+                        if !include.contains(scn) {
+                            include.push(scn)
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn prewarm_command_sidecars(mut eng: Engine, action: str, req: DocValue) needs { std.sys.Fs } {
+    let include: Vec<str> = []
+    let exclude: std.Set<str> = std.Set.new<str>()
+    if action == "groupCommit" {
+        if req.get("batches") is .Some(.Arr(batches)) {
+            let bi: u64 = 0u64
+            while bi < batches.len() {
+                if batches[bi].get("ops") is .Some(.Arr(ops)) {
+                    collect_prewarm_cols_from_ops(ops, mut include, mut exclude)
+                }
+                bi = bi + 1u64
+            }
+        }
+    } else if action == "transaction" {
+        if req.get("ops") is .Some(.Arr(ops)) {
+            collect_prewarm_cols_from_ops(ops, mut include, mut exclude)
+        }
+    } else if action == "updateMany" {
+        if req.get("collection") is .Some(.Str(scn)) {
+            if !scn.is_empty() {
+                include.push(scn)
+            }
+        }
+    } else {
+        return
+    }
+    let ti: u64 = 0u64
+    while ti < include.len() {
+        let cn = include[ti]
+        if !exclude.contains(cn) {
+            if eng.state.cols.remove(cn) is .Some(col) {
+                prewarm_clean_sidecars_only(mut col, eng.data_dir)
+                prewarm_col_pages_bounded(mut col, eng.data_dir)
+                eng.state.cols.insert(cn.clone(), move col)
+            }
+        }
+        ti = ti + 1u64
+    }
+}
+
+/// Authenticate read-only, synchronize disk/WAL state, and pre-warm clean index sidecars outside
+/// `execute_command_result`'s step-budget frame so cold-start replay and sidecar loading each stay
+/// strictly isolated and unauthenticated callers never acquire exclusive write locks or truncate `wal.log`.
+pub fn pre_sync_for_command(
+    mut eng: Engine,
+    req: DocValue,
+    supplied_key: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if !(req is .Obj(_)) { return }
+    let action = match req.get("action") {
+        .Some(.Str(s)) => s
+        _ => return
+    }
+    if action == "ping" || action == "health" { return }
+    let tnow = wall_now_ms()
+    if action == "login" {
+        let lock_fd = acquire_lock(eng, false)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        sync_state_locked(mut eng, false)?
+        return
+    }
+    if action == "setupAuth" {
+        let _ = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
+        return
+    }
+    if eng.state.is_replica && is_write_or_ddl_action(action) { return }
+    let pre_principal = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
+    let has_tx_id = match req.get("txId") {
+        .Some(.Str(tx_s)) => !tx_s.is_empty()
+        _ => false
+    }
+    let (needs_excl, needs_writer) = command_lock_mode(action, req, pre_principal, eng, has_tx_id)
+    let lock_fd = acquire_lock(eng, needs_excl)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    sync_state_locked(mut eng, needs_writer)?
+    // Re-verify against freshly synced auth.bdb so concurrent revocation cannot prewarm sidecars.
+    let cred = extract_credential(req, supplied_key)
+    let principal = try {
+        authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
+    } catch {
+        e => {
+            eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
+            fail e
+        }
+    }
+    check_perm_for_action(principal, action, req)?
+    if action == "groupCommit" || action == "transaction" {
+        let _ = check_nested_batch_perms(principal, action, req)?
+    }
+    if !has_tx_id {
+        prewarm_command_sidecars(mut eng, action, req)
+    }
+}
+
+/// Execute a JSON RPC command and convert any `DbError` into a structured HTTP/JSON reply.
+pub fn execute_command(mut eng: Engine, req: DocValue, supplied_key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        if (try { pre_sync_for_command(mut eng, req, supplied_key)? }) is .Err(e) {
+            eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+            fail e
+        }
+        let doc = execute_command_result(mut eng, req, supplied_key)?
+        CommandReply { status: 200u16, body_json: encode_doc(doc) }
+    } catch {
+        e => CommandReply { status: e.http_status(), body_json: e.to_json() }
+    }
+}
+
+/// Execute a raw JSON string command (used by HTTP, CGI, CLI, and REPL).
+pub fn execute_json_command(mut eng: Engine, body: [u8], supplied_key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let req = try {
+        parse_doc_bytes(body)?
+    } catch {
+        e => return CommandReply { status: e.http_status(), body_json: e.to_json() }
+    }
+    execute_command(mut eng, req, supplied_key)
+}
+
+/// Execute a `find`, `aggregate`, or `vectorSearch` command and serialize documents as NDJSON lines.
+pub fn execute_ndjson_stream(
+    mut eng: Engine,
+    req: DocValue,
+    supplied_key: Option<str>,
+) -> (u16, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let reply = try {
+        if (try { pre_sync_for_command(mut eng, req, supplied_key)? }) is .Err(e) {
+            eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+            fail e
+        }
+        execute_command_result(mut eng, req, supplied_key)?
+    } catch {
+        e => return (e.http_status(), "${e.to_json()}\n")
+    }
+    let out = ""
+    if reply.get("result") is .Some(res) {
+        if res.get("documents") is .Some(.Arr(docs)) {
+            let i: u64 = 0u64
+            while i < docs.len() {
+                out.push(encode_doc(docs[i]))
+                out.push("\n")
+                i = i + 1u64
+            }
+            return (200u16, out)
+        }
+        if res.get("document") is .Some(doc) {
+            return (200u16, "${encode_doc(doc)}\n")
+        }
+    }
+    (200u16, "${encode_doc(reply)}\n")
+}

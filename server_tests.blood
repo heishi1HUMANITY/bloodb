@@ -1,0 +1,34 @@
+namespace bloodb
+
+test "http app serves studio health api and rest routes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_http_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let eng_shared: std.sync.Shared<std.sync.Mutex<Engine>> = std.sync.Shared.new_mutex<Engine>(Engine.new(tmp.path(), .None))
+        defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
+
+        provide { BloodbHttpApp(eng_shared) } {
+            let r_home = http.call_req(http.TestReq.get("/"))
+            assert r_home.status == 200u16
+            let home_body = r_home.body_text()?
+            assert home_body.contains("BlooDB Studio")
+
+            let r_health = http.call_req(http.TestReq.get("/health"))
+            assert r_health.status == 200u16
+            assert r_health.body_text()?.contains("\"ok\":true")
+
+            let r_ins = http.call_req(http.TestReq.post("/db/users/insert").body_json(r#"{"document":{"_id":"u1","name":"Ada"}}"#))
+            assert r_ins.status == 200u16
+
+            let r_find = http.call_req(http.TestReq.post("/db/users/find").body_json(r#"{"filter":{"_id":"u1"}}"#))
+            assert r_find.status == 200u16
+            let fb = r_find.body_text()?
+            assert fb.contains("Ada")
+            assert fb.contains("ID_LOOKUP")
+
+            let r_rpc = http.call_req(http.TestReq.post("/api").body_json(r#"{"action":"count","collection":"users"}"#))
+            assert r_rpc.status == 200u16
+            assert r_rpc.body_text()?.contains("\"count\":1")
+        }
+    }
+}

@@ -1,0 +1,504 @@
+namespace bloodb
+
+/// Magic bytes for slotted compressed page records inside `<col>.pages`: `BPAG`.
+pub const PAGE_MAGIC: [u8; 4] = [66u8, 80u8, 65u8, 71u8]
+/// Header length of each page: 4B magic + 4B page_id + 4B payload_len + 32B sha256.
+pub const PAGE_HDR_LEN: u64 = 44u64
+/// Target uncompressed bytes per page (~16 KiB).
+pub const PAGE_TARGET_BYTES: u64 = 16_384u64
+/// Default max resident pages per collection LRU buffer pool.
+pub const DEFAULT_MAX_CACHED_PAGES: u64 = 256u64
+
+/// On-disk location of one document inside `<col>.pages`.
+@derive(Copy)
+pub struct PageLoc {
+    pub page_id: u32,
+    pub slot: u16,
+    pub lsn: u64,
+}
+
+/// Byte offset and total framed length of one page inside `<col>.pages`.
+@derive(Copy)
+pub struct PageSpan {
+    pub offset: u64,
+    pub length: u32,
+}
+
+/// Bounded per-collection LRU buffer pool caching decoded pages keyed by `(gen, page_id)`.
+pub struct PageCache {
+    pub max_pages: u64,
+    pub gen: u64,
+    pub pages: std.Map<u32, Vec<(str, DocValue)>>,
+    pub lru: Vec<u32>,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+/// Create a new empty LRU page cache.
+pub fn PageCache.new(max_pages: u64) -> PageCache {
+    let cap = if max_pages == 0u64 { 1u64 } else { max_pages }
+    PageCache {
+        max_pages: cap,
+        gen: 0u64,
+        pages: std.Map.new<u32, Vec<(str, DocValue)>>(),
+        lru: [],
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+/// Clear all cached pages and advance the cache generation to `new_gen`.
+pub fn PageCache.invalidate(mut cache: PageCache, new_gen: u64) {
+    cache.pages.clear()
+    cache.lru.clear()
+    cache.gen = new_gen
+}
+
+/// Directory path holding all collection `.pages` files.
+pub fn pages_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "pages")
+}
+
+/// Legacy path to `<data_dir>/pages/<col>.pages` (used when `col_gen == 0`).
+pub fn col_pages_path(data_dir: str, col_name: str) -> str {
+    std.path.join(pages_dir(data_dir), "${col_name}.pages")
+}
+
+/// Path to `<data_dir>/pages/<col>.<pad12(col_gen)>.pages` (falls back to `<col>.pages` when `col_gen == 0`).
+pub fn col_pages_path_for_gen(data_dir: str, col_name: str, col_gen: u64) -> str {
+    if col_gen == 0u64 {
+        col_pages_path(data_dir, col_name)
+    } else {
+        std.path.join(pages_dir(data_dir), "${col_name}.${pad_lsn(col_gen)}.pages")
+    }
+}
+
+/// Legacy path to `<data_dir>/pages/<col>.pdir` (no longer written; kept for cleanup/tests).
+pub fn col_pdir_path(data_dir: str, col_name: str) -> str {
+    std.path.join(pages_dir(data_dir), "${col_name}.pdir")
+}
+
+priv fn lru_touch(mut cache: PageCache, page_id: u32) {
+    if !cache.lru.is_empty() && cache.lru.len() <= cache.max_pages && cache.lru[cache.lru.len() - 1u64] == page_id {
+        return
+    }
+    let i: u64 = 0u64
+    while i < cache.lru.len() {
+        if cache.lru[i] == page_id {
+            let _ = try cache.lru.remove(i)
+            break
+        }
+        i = i + 1u64
+    }
+    cache.lru.push(page_id)
+    while cache.lru.len() > cache.max_pages {
+        if (try cache.lru.remove(0u64)) is .Ok(victim) {
+            let _ = cache.pages.remove(victim)
+            cache.evictions = cache.evictions + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn find_doc_in_entries(entries: Vec<(str, DocValue)>, slot: u16, id_key: str) -> Option<DocValue> {
+    let slot_u = slot.to_u64()
+    if slot_u < entries.len() {
+        let (sk, sv) = entries[slot_u]
+        if sk == id_key {
+            return .Some(sv.clone())
+        }
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (ek, ev) = entries[i]
+        if ek == id_key {
+            return .Some(ev.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn encode_page_frame(page_id: u32, entries: Vec<(str, DocValue)>) -> Vec<u8> fails { DbError } {
+    let arr: Vec<DocValue> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (k, d) = entries[i]
+        let row = doc_empty_obj()
+        set_field(mut row, "k", DocValue.Str(k.clone()))
+        set_field(mut row, "d", d.clone())
+        arr.push(move row)
+        i = i + 1u64
+    }
+    let root = doc_empty_obj()
+    set_field(mut root, "entries", DocValue.Arr(arr))
+    let raw_bson = encode_bson(root)?
+    let packed = compress_block(raw_bson.view_of())
+    let digest = std.crypto.sha256(packed.view_of())
+    let out = std.bytes.Bytes.with_capacity(PAGE_HDR_LEN + packed.len())
+    out.push_bytes(PAGE_MAGIC)
+    out.push_u32_le(page_id)
+    out.push_u32_le(packed.len().to_u32())
+    out.push_bytes(digest)
+    out.push_bytes(packed.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_page_frame(data: [u8], expected_page_id: u32) -> Vec<(str, DocValue)> fails { DbError } {
+    if data.len < PAGE_HDR_LEN {
+        fail DbError.Corrupt { msg: "Truncated page header" }
+    }
+    if data[0] != PAGE_MAGIC[0] || data[1] != PAGE_MAGIC[1] || data[2] != PAGE_MAGIC[2] || data[3] != PAGE_MAGIC[3] {
+        fail DbError.Corrupt { msg: "Invalid BPAG page magic" }
+    }
+    let pid = read_u32_le(data, 4u64)?
+    if pid != expected_page_id {
+        fail DbError.Corrupt { msg: "Page ID mismatch: expected ${expected_page_id}, got ${pid}" }
+    }
+    let plen = read_u32_le(data, 8u64)?.to_u64()
+    if PAGE_HDR_LEN + plen != data.len {
+        fail DbError.Corrupt { msg: "Page payload length mismatch" }
+    }
+    let want_digest = data[12u64..44u64]
+    let payload = data[PAGE_HDR_LEN..data.len]
+    let got_digest = std.crypto.sha256(payload)
+    if !std.crypto.ct_eq(got_digest, want_digest) {
+        fail DbError.Corrupt { msg: "Page ${pid} SHA-256 checksum mismatch" }
+    }
+    let raw_bson = decompress_block(payload)?
+    let root = decode_bson(raw_bson.view_of())?
+    let out: Vec<(str, DocValue)> = []
+    if root.get("entries") is .Some(.Arr(rows)) {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let row = rows[i]
+            if row.get("k") is .Some(.Str(k)) {
+                if row.get("d") is .Some(d) {
+                    out.push((k, d))
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+/// Open a `.pages` file without following symlinks or blocking on FIFOs, verifying it is a regular
+/// file whose `(dev, inode)` matches `lstat` to close the TOCTOU swap window.
+priv fn open_regular_page_nofollow(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DbError } {
+    let lst = try { std.sys.Fs.lstat(path)? } catch {
+        e => match e.kind {
+            .NotFound => fail io_err("open pages file", e)
+            .Denied => fail io_err("open pages file", e)
+            _ => fail DbError.Corrupt { msg: "Refusing page file '${path}': ${e.kind.message()}" }
+        }
+    }
+    if !(lst.kind is std.sys.FileKind.File) {
+        fail DbError.Corrupt { msg: "Refusing non-regular page file" }
+    }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        e => match e.kind {
+            .NotFound => fail io_err("open pages file", e)
+            .Denied => fail io_err("open pages file", e)
+            _ => fail DbError.Corrupt { msg: "Refusing page file '${path}': ${e.kind.message()}" }
+        }
+    }
+    let fst = match (try { std.sys.Fs.stat_fd(fd)? }) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_err("stat pages file", e)
+        }
+    }
+    if !(fst.kind is std.sys.FileKind.File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail DbError.Corrupt { msg: "Refusing non-regular page file" }
+    }
+    if lst.dev != fst.dev || lst.inode != fst.inode || lst.inode_hi != fst.inode_hi {
+        std.sys.Fs.close_quiet(move fd)
+        fail DbError.Corrupt { msg: "Page file changed during open" }
+    }
+    fd
+}
+
+/// Zero-clone single-document lookup inside one slotted page via the generational LRU buffer pool.
+pub fn pager_get_doc_in_page(
+    data_dir: str,
+    col_name: str,
+    col_gen: u64,
+    span: PageSpan,
+    page_id: u32,
+    slot: u16,
+    id_key: str,
+    mut cache: PageCache,
+) -> Option<DocValue> needs { std.sys.Fs } fails { DbError } {
+    if cache.gen != col_gen {
+        cache.invalidate(col_gen)
+    }
+    let hit = false
+    let found: Option<DocValue> = .None
+    if cache.pages.get_view(page_id) is .Some(cached) {
+        hit = true
+        found = find_doc_in_entries(cached, slot, id_key)
+    }
+    if hit {
+        cache.hits = cache.hits + 1u64
+        lru_touch(mut cache, page_id)
+        return found
+    }
+    cache.misses = cache.misses + 1u64
+    let pages_path = col_pages_path_for_gen(data_dir, col_name, col_gen)
+    let fd = open_regular_page_nofollow(pages_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = try { std.sys.Fs.read_exact_at(fd, span.offset, span.length.to_u64())? } catch {
+        e => fail io_err("read page ${page_id}", e)
+    }
+    let entries = decode_page_frame(raw.view_of(), page_id)?
+    cache.pages.insert(page_id, move entries)
+    if cache.pages.get_view(page_id) is .Some(cached) {
+        found = find_doc_in_entries(cached, slot, id_key)
+    }
+    lru_touch(mut cache, page_id)
+    found
+}
+
+/// Read one slotted page through the generational LRU buffer pool (single `read_exact_at` on miss).
+pub fn pager_read_page(
+    data_dir: str,
+    col_name: str,
+    col_gen: u64,
+    span: PageSpan,
+    page_id: u32,
+    mut cache: PageCache,
+) -> Vec<(str, DocValue)> needs { std.sys.Fs } fails { DbError } {
+    if cache.gen != col_gen {
+        cache.invalidate(col_gen)
+    }
+    if cache.pages.lookup(page_id) is .Some(cached) {
+        cache.hits = cache.hits + 1u64
+        lru_touch(mut cache, page_id)
+        return cached
+    }
+    cache.misses = cache.misses + 1u64
+    let pages_path = col_pages_path_for_gen(data_dir, col_name, col_gen)
+    let fd = open_regular_page_nofollow(pages_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = try { std.sys.Fs.read_exact_at(fd, span.offset, span.length.to_u64())? } catch {
+        e => fail io_err("read page ${page_id}", e)
+    }
+    let entries = decode_page_frame(raw.view_of(), page_id)?
+    cache.pages.insert(page_id, entries.clone())
+    lru_touch(mut cache, page_id)
+    entries
+}
+
+/// Flush a collection's documents into flat generational `pages/<col>.<pad12(col_gen)>.pages` + return `(spans, doc_locs)`.
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn pager_write_collection_pages_gen(
+    data_dir: str,
+    col_name: str,
+    col_gen: u64,
+    docs: Vec<(str, u64, DocValue)>,
+) -> (Vec<PageSpan>, std.Map<str, PageLoc>) needs { std.sys.Fs } fails { DbError } {
+    let pdir = pages_dir(data_dir)
+    let pdir_existed = path_exists(pdir)
+    try { std.sys.Fs.make_dir_all(pdir)? } catch {
+        e => fail io_err("create pages dir", e)
+    }
+    if !pdir_existed {
+        sync_parent_dir(pdir)?
+    }
+    let spans: Vec<PageSpan> = []
+    let locs: std.Map<str, PageLoc> = std.Map.new<str, PageLoc>()
+    let file_buf = std.bytes.Bytes.new()
+    let cur_entries: Vec<(str, DocValue)> = []
+    let cur_est_bytes: u64 = 0u64
+    let page_id: u32 = 0u32
+    let i: u64 = 0u64
+    while i < docs.len() {
+        let (id_key, dlsn, doc) = docs[i]
+        let est = encode_bson(doc)?.len() + id_key.len() + 32u64
+        if !cur_entries.is_empty() && cur_est_bytes + est > PAGE_TARGET_BYTES {
+            let pbytes = encode_page_frame(page_id, cur_entries)?
+            spans.push(PageSpan { offset: file_buf.len(), length: pbytes.len().to_u32() })
+            file_buf.push_bytes(pbytes.view_of())
+            page_id = page_id + 1u32
+            cur_entries.clear()
+            cur_est_bytes = 0u64
+        }
+        let slot = cur_entries.len().to_u16()
+        locs.insert(id_key.clone(), PageLoc { page_id, slot, lsn: dlsn })
+        cur_entries.push((id_key.clone(), doc.clone()))
+        cur_est_bytes = cur_est_bytes + est
+        i = i + 1u64
+    }
+    if !cur_entries.is_empty() {
+        let pbytes = encode_page_frame(page_id, cur_entries)?
+        spans.push(PageSpan { offset: file_buf.len(), length: pbytes.len().to_u32() })
+        file_buf.push_bytes(pbytes.view_of())
+    }
+    let ppath = col_pages_path_for_gen(data_dir, col_name, col_gen)
+    try { std.sys.Fs.write_durable(ppath, file_buf.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write collection pages", e)
+    }
+    (spans, locs)
+}
+
+/// Verify every sequential `BPAG` frame in a `.pages` file (nofollow) and return all `(id_key, doc)` entries.
+pub fn pager_verify_and_read_all_entries(path: str) -> Vec<(str, DocValue)> needs { std.sys.Fs } fails { DbError } {
+    let fd = open_regular_page_nofollow(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = try { std.sys.Fs.size(fd)? } catch {
+        e => fail io_err("stat pages file", e)
+    }
+    if fsize == 0u64 {
+        fail DbError.Corrupt { msg: "Empty .pages file '${path}'" }
+    }
+    let raw = try { std.sys.Fs.read_exact_at(fd, 0u64, fsize)? } catch {
+        e => fail io_err("read pages file", e)
+    }
+    let data = raw.view_of()
+    let out: Vec<(str, DocValue)> = []
+    let off: u64 = 0u64
+    let expected_pid: u32 = 0u32
+    while off < data.len {
+        let rem = data.len - off
+        if rem < PAGE_HDR_LEN {
+            fail DbError.Corrupt { msg: "Truncated BPAG header in '${path}' at byte ${off}" }
+        }
+        let plen = read_u32_le(data, off + 8u64)?.to_u64()
+        if plen > rem - PAGE_HDR_LEN {
+            fail DbError.Corrupt { msg: "Truncated BPAG payload in '${path}' at byte ${off}" }
+        }
+        let frame_end = off + PAGE_HDR_LEN + plen
+        let fentries = decode_page_frame(data[off..frame_end], expected_pid)?
+        let fi: u64 = 0u64
+        while fi < fentries.len() {
+            out.push(fentries[fi].clone())
+            fi = fi + 1u64
+        }
+        off = frame_end
+        if off < data.len && expected_pid == 4_294_967_295u32 {
+            fail DbError.Corrupt { msg: "BPAG page ID overflow in '${path}'" }
+        }
+        expected_pid = expected_pid + 1u32
+    }
+    out
+}
+
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn gc_orphan_pages_inner(
+    data_dir: str,
+    active_gens: std.Map<str, u64>,
+    active_sidecars_opt: Option<view std.Set<str>>,
+) needs { std.sys.Fs } {
+    // Defense-in-depth: never treat on-disk pages/sidecars as orphans when snapshot.bdb is missing/unreadable.
+    if active_gens.is_empty() && (try std.sys.Fs.lstat(std.path.join(data_dir, "snapshot.bdb"))) is .Err(_) {
+        return
+    }
+    let pdir = pages_dir(data_dir)
+    if !path_exists(pdir) { return }
+    let entries = match (try std.sys.Fs.list(pdir)) {
+        .Ok(list) => list
+        .Err(_) => return
+    }
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let ename = entries[ei].name
+        if !(entries[ei].kind is .Dir) {
+            if ename.ends_with(".pdir") && ename.len() > 5u64 {
+                let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
+            } else if ename.ends_with(".idx") && ename.len() > 4u64 {
+                if active_sidecars_opt is .Some(active_sidecars) {
+                    if !active_sidecars.contains(ename) {
+                        let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
+                    }
+                }
+            } else if ename.ends_with(".pages") && ename.len() > 6u64 {
+                let stem = ename[0u64..ename.len() - 6u64]
+                let dot_opt: Option<u64> = rfind_byte(stem, 46u8)
+                let remove_it = match dot_opt {
+                    .Some(dot) => {
+                        let col_part = stem[0u64..dot]
+                        let gen_part = stem[dot + 1u64..stem.len()]
+                        if is_ascii_digits(gen_part) {
+                            let fgen_opt: Option<u64> = try std.num.parse_u64(gen_part)
+                            match fgen_opt {
+                                .Some(fgen) => {
+                                    if fgen == 0u64 {
+                                        true
+                                    } else {
+                                        match active_gens.lookup(col_part) {
+                                            .Some(ag) => ag != fgen
+                                            .None => true
+                                        }
+                                    }
+                                }
+                                .None => (try { validate_col_name(col_part)? }) is .Ok(_)
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    .None => {
+                        // Legacy `<col>.pages`: keep only if active collection is still at gen 0
+                        match active_gens.lookup(stem) {
+                            .Some(ag) => ag != 0u64
+                            .None => true
+                        }
+                    }
+                }
+                if remove_it {
+                    let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
+                }
+            }
+        }
+        ei = ei + 1u64
+    }
+}
+
+/// Remove orphaned `.pages` files and obsolete legacy `.pdir` files not referenced by `active_gens` (leaves `.idx` untouched).
+pub fn gc_orphan_page_files(data_dir: str, active_gens: std.Map<str, u64>) needs { std.sys.Fs } {
+    gc_orphan_pages_inner(data_dir, active_gens, .None)
+}
+
+/// Remove orphaned `.pages` files, obsolete legacy `.pdir` files, and `.idx` sidecars not in `active_sidecars`.
+pub fn gc_orphan_page_and_index_files(
+    data_dir: str,
+    active_gens: std.Map<str, u64>,
+    active_sidecars: std.Set<str>,
+) needs { std.sys.Fs } {
+    gc_orphan_pages_inner(data_dir, active_gens, .Some(active_sidecars))
+}
+
+/// Remove legacy `<col>.pages` and `<col>.pdir` when a collection is dropped.
+pub fn remove_col_page_files(data_dir: str, col_name: str) needs { std.sys.Fs } {
+    let pp = col_pages_path(data_dir, col_name)
+    let dp = col_pdir_path(data_dir, col_name)
+    if path_exists(pp) { let _ = try std.sys.Fs.remove(pp) }
+    if path_exists(dp) { let _ = try std.sys.Fs.remove(dp) }
+}

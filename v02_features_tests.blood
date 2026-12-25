@@ -1,0 +1,467 @@
+namespace bloodb
+
+priv fn v02_exec_ok(mut eng: Engine, json: str, key: Option<str>) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+    if reply.status != 200u16 {
+        fail DbError.InvalidQuery { msg: "Expected 200, got ${reply.status}: ${reply.body_json}" }
+    }
+    parse_doc(reply.body_json)?
+}
+
+priv fn make_op_msg(req_id: i32, body: DocValue) -> Vec<u8> fails { DbError } {
+    let bson_body = encode_bson(body)?
+    let total_len: u32 = (16u64 + 4u64 + 1u64 + bson_body.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(0u32)
+    out.push_byte(0u8)
+    out.push_bytes(bson_body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "bson zstd roundtrip decimal128 datetime and bytes ext json" {
+    let d1 = parse_decimal("12.340")?
+    let d2 = parse_decimal("0.66")?
+    let sum = decimal_add(d1, d2)?
+    assert sum.to_str() == "13"
+    let prod = decimal_mul(parse_decimal("1.50")?, parse_decimal("2.0")?)?
+    assert prod.to_str() == "3"
+
+    let src = parse_doc(r#"{"_id":"b1","price":{"$numberDecimal":"99.95"},"at":{"$date":"2026-01-02T03:04:05Z"},"raw":{"$binary":{"base64":"aGVsbG8=","subType":"00"}},"n":42}"#)?
+    let encoded = encode_bson(src)?
+    let packed = compress_block(encoded.view_of())
+    let unpacked = decompress_block(packed.view_of())?
+    let decoded = decode_bson(unpacked.view_of())?
+    assert doc_eq(src, decoded)
+    assert (decoded.get("price") ?? DocValue.Null) is .Decimal(_)
+    assert (decoded.get("at") ?? DocValue.Null) is .DateTime(_)
+    assert (decoded.get("raw") ?? DocValue.Null) is .Bytes(_)
+}
+
+test "paged storage lazy cold start and bounded lru eviction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_pager_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let dir = tmp.path()
+
+        let eng = Engine.new(dir, .None)
+        // Insert enough large documents to span multiple ~16 KiB pages
+        let pad = ""
+        let pi: u64 = 0u64
+        while pi < 2500u64 {
+            pad.push("x")
+            pi = pi + 1u64
+        }
+        let i: u64 = 0u64
+        while i < 20u64 {
+            let doc = doc_empty_obj()
+            set_field(mut doc, "_id", DocValue.Str("p_${i}"))
+            set_field(mut doc, "payload", DocValue.Str(pad.clone()))
+            let req = doc_empty_obj()
+            set_field(mut req, "action", DocValue.Str("insertOne"))
+            set_field(mut req, "collection", DocValue.Str("blobs"))
+            set_field(mut req, "document", move doc)
+            let rep = execute_command(mut eng, req, .None)
+            assert rep.status == 200u16
+            i = i + 1u64
+        }
+        let _ = v02_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        assert path_exists(col_pages_path_for_gen(dir, "blobs", 1u64))
+        assert !path_exists(col_pdir_path(dir, "blobs"))
+
+        // Cold start into a fresh Engine: zero docs loaded into RAM before query!
+        let eng2 = Engine.new(dir, .None)
+        let _ = v02_exec_ok(mut eng2, r#"{"action":"stats"}"#, .None)?
+        let col = eng2.state.cols.lookup("blobs") ?? Collection.new("blobs")
+        assert col.docs.len() == 0u64
+        assert col.doc_locs.len() == 20u64
+        assert col.page_spans.len() >= 2u64
+
+        // Set tiny LRU cache capacity = 2 and verify misses & evictions
+        col.page_cache = PageCache.new(2u64)
+        let k: u64 = 0u64
+        while k < 20u64 {
+            let got = col_get_doc(mut col, dir, "\"p_${k}\"")?
+            assert got is .Some(_)
+            k = k + 1u64
+        }
+        assert col.page_cache.misses >= 2u64
+        if col.page_spans.len() > 2u64 {
+            assert col.page_cache.evictions > 0u64
+        }
+    }
+}
+
+test "mvcc readLsn snapshot reads and group commit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_mvcc_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let eng = Engine.new(tmp.path(), .None)
+
+        let r1 = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"i1","v":10}}"#, .None)?
+        let lsn1 = ((r1.get("result") ?? doc_empty_obj()).get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+        let _ = v02_exec_ok(mut eng, r#"{"action":"updateOne","collection":"items","filter":{"_id":"i1"},"update":{"$set":{"v":20}}}"#, .None)?
+
+        let old_read = v02_exec_ok(mut eng, "{\"action\":\"findOne\",\"collection\":\"items\",\"readLsn\":${lsn1},\"filter\":{\"_id\":\"i1\"}}", .None)?
+        let old_v = ((old_read.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("v") ?? DocValue.Null
+        assert old_v == DocValue.Int(10i64)
+
+        let cur_read = v02_exec_ok(mut eng, r#"{"action":"findOne","collection":"items","filter":{"_id":"i1"}}"#, .None)?
+        let cur_v = ((cur_read.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("v") ?? DocValue.Null
+        assert cur_v == DocValue.Int(20i64)
+
+        // Group commit coalescing 2 batches into one fsync
+        let gc = v02_exec_ok(mut eng, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"items","document":{"_id":"g1","v":1}}]},{"ops":[{"action":"insertOne","collection":"items","document":{"_id":"g2","v":2}}]}]}"#, .None)?
+        assert ((gc.get("result") ?? doc_empty_obj()).get("committedBatches") ?? DocValue.Null) == DocValue.Int(2i64)
+        let cnt = v02_exec_ok(mut eng, r#"{"action":"count","collection":"items"}"#, .None)?
+        assert ((cnt.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(3i64)
+    }
+}
+
+test "optimizer sort limit covered or merge partial ttl and hash lookup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_opt_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let eng = Engine.new(tmp.path(), .None)
+
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createIndex","collection":"users","key":{"city":1,"age":-1}}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createIndex","collection":"users","key":{"email":1},"unique":true,"partialFilterExpression":{"active":true}}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertMany","collection":"users","documents":[{"_id":"u1","city":"Tokyo","age":35,"active":true,"email":"a@x.com"},{"_id":"u2","city":"Tokyo","age":28,"active":false},{"_id":"u3","city":"Osaka","age":40,"active":false}]}"#, .None)?
+
+        // IXSCAN_COVERED: docsExamined == 0
+        let cov = v02_exec_ok(mut eng, r#"{"action":"find","collection":"users","filter":{"city":"Tokyo"},"projection":{"_id":0,"city":1,"age":1}}"#, .None)?
+        let cov_st = (cov.get("result") ?? doc_empty_obj()).get("stats") ?? doc_empty_obj()
+        assert ((cov_st.get("plan") ?? DocValue.Str("")).as_str() ?? "").starts_with("IXSCAN_COVERED")
+        assert (cov_st.get("docsExamined") ?? DocValue.Int(-1i64)) == DocValue.Int(0i64)
+
+        // IXSCAN_SORT_LIMIT
+        let sl = v02_exec_ok(mut eng, r#"{"action":"find","collection":"users","filter":{"city":"Tokyo"},"sort":{"city":1,"age":-1},"limit":1}"#, .None)?
+        let sl_plan = ((sl.get("result") ?? doc_empty_obj()).get("plan") ?? DocValue.Str("")).as_str() ?? ""
+        assert sl_plan.starts_with("IXSCAN_SORT_LIMIT")
+
+        // OR_INDEX_MERGE
+        let orm = v02_exec_ok(mut eng, r#"{"action":"explain","collection":"users","filter":{"$or":[{"city":"Tokyo"},{"_id":"u3"}]}}"#, .None)?
+        assert ((orm.get("result") ?? doc_empty_obj()).get("plan") ?? DocValue.Str("")) == DocValue.Str("OR_INDEX_MERGE")
+
+        // Partial index allows duplicate email when active=false
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"users","document":{"_id":"u4","city":"Kyoto","age":22,"active":false,"email":"a@x.com"}}"#, .None)?
+
+        // TTL index expiration via sweepTtl
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createIndex","collection":"sessions","key":{"createdAt":1},"expireAfterSeconds":60}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"sessions","document":{"_id":"old","createdAt":{"$date":"2020-01-01T00:00:00Z"}}}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"sessions","document":{"_id":"new","createdAt":{"$date":"2099-01-01T00:00:00Z"}}}"#, .None)?
+        let sw = v02_exec_ok(mut eng, r#"{"action":"sweepTtl"}"#, .None)?
+        assert ((sw.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Null) == DocValue.Int(1i64)
+        let sc = v02_exec_ok(mut eng, r#"{"action":"count","collection":"sessions"}"#, .None)?
+        assert ((sc.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(1i64)
+
+        // Hash $lookup cross-type numeric join (Int 10 vs Decimal 10.00) + leading $match pushdown
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"orders","document":{"_id":"o1","code":10,"status":"paid"}}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"refs","document":{"_id":"r1","code":{"$numberDecimal":"10.00"},"label":"OK"}}"#, .None)?
+        let agg = v02_exec_ok(mut eng, r#"{"action":"aggregate","collection":"orders","pipeline":[{"$match":{"status":"paid"}},{"$lookup":{"from":"refs","localField":"code","foreignField":"code","as":"meta"}}]}"#, .None)?
+        let adocs = match (agg.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert adocs.len() == 1u64
+        let m_arr = match adocs[0].get("meta") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert m_arr.len() == 1u64
+    }
+}
+
+test "bm25 english japanese text search and vector search" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_search_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let eng = Engine.new(tmp.path(), .None)
+
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createIndex","collection":"docs","key":{"title":"text","body":"text"},"weights":{"title":2.0,"body":1.0}}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertMany","collection":"docs","documents":[{"_id":"d1","title":"Blood DB","body":"高速なドキュメントデータベース"},{"_id":"d2","title":"Cooking","body":"今日はカレーを作ります"}]}"#, .None)?
+
+        let en = v02_exec_ok(mut eng, r#"{"action":"find","collection":"docs","filter":{"$text":{"$search":"blood"}},"projection":{"score":{"$meta":"textScore"}}}"#, .None)?
+        let en_docs = match (en.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert en_docs.len() == 1u64
+        assert (en_docs[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+
+        let jp = v02_exec_ok(mut eng, r#"{"action":"find","collection":"docs","filter":{"$text":{"$search":"データベース"}}}"#, .None)?
+        let jp_docs = match (jp.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert jp_docs.len() == 1u64
+        assert (jp_docs[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+
+        // Vector search (cosine, l2, dot)
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createVectorIndex","collection":"vecs","name":"v_emb","path":"emb","dimensions":3,"metric":"cosine"}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertMany","collection":"vecs","documents":[{"_id":"x","emb":[1.0,0.0,0.0]},{"_id":"y","emb":[0.0,1.0,0.0]},{"_id":"z","emb":[0.9,0.1,0.0]}]}"#, .None)?
+        let vs = v02_exec_ok(mut eng, r#"{"action":"vectorSearch","collection":"vecs","index":"v_emb","queryVector":[1.0,0.0,0.0],"limit":2}"#, .None)?
+        let vh = match (vs.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert vh.len() == 2u64
+        assert (vh[0].get("_id") ?? DocValue.Null) == DocValue.Str("x")
+        assert (vh[1].get("_id") ?? DocValue.Null) == DocValue.Str("z")
+        assert vec_similarity([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], "l2") == 1.0
+        assert vec_similarity([2.0, 3.0], [4.0, 5.0], "dot") == 23.0
+    }
+}
+
+test "schema rbac cursors changes backup pitr and mongo wire packet" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_sec_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let dir = tmp.path()
+        let eng = Engine.new(dir, .None)
+
+        // JSON Schema strict/warn
+        let _ = v02_exec_ok(mut eng, r#"{"action":"setSchema","collection":"profiles","level":"strict","schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"age":{"type":"integer","minimum":0}}}}"#, .None)?
+        let bad_sc = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p1","age":-1}}"#).view_of(), .None)
+        assert bad_sc.status == 400u16
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p1","name":"Ada","age":36}}"#, .None)?
+
+        // Cursors (batchSize + getMore + killCursors)
+        let _ = v02_exec_ok(mut eng, r#"{"action":"insertMany","collection":"nums","documents":[{"_id":"1"},{"_id":"2"},{"_id":"3"},{"_id":"4"},{"_id":"5"}]}"#, .None)?
+        let pg1 = v02_exec_ok(mut eng, r#"{"action":"find","collection":"nums","filter":{},"sort":{"_id":1},"batchSize":2}"#, .None)?
+        let cid = ((pg1.get("result") ?? doc_empty_obj()).get("cursorId") ?? DocValue.Str("")).as_str() ?? ""
+        assert !cid.is_empty()
+        let pg2 = v02_exec_ok(mut eng, "{\"action\":\"getMore\",\"cursorId\":\"${cid}\",\"batchSize\":2}", .None)?
+        assert ((pg2.get("result") ?? doc_empty_obj()).get("hasMore") ?? DocValue.Bool(false)) == DocValue.Bool(true)
+        let kill_r = v02_exec_ok(mut eng, "{\"action\":\"killCursors\",\"cursorIds\":[\"${cid}\"]}", .None)?
+        assert ((kill_r.get("result") ?? doc_empty_obj()).get("cursorsKilled") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+
+        // Change stream watch + SSE format
+        let w = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":0,"collection":"profiles"}"#, .None)?
+        let evs = match (w.get("result") ?? doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert !evs.is_empty()
+        let sse_txt = format_change_stream_sse(load_change_events_from_wal(dir, 0u64, .Some("profiles"), 10u64)?, 0u64)
+        assert sse_txt.contains("event: upsert")
+
+        // MongoDB Wire Protocol OP_MSG packet roundtrip
+        let ping_pkt = make_op_msg(7i32, parse_doc(r#"{"ping":1}"#)?)?
+        let ping_resp = handle_mongo_wire_packet(mut eng, ping_pkt.view_of(), 1i32)?
+        let (pdoc, _) = decode_bson_prefix(ping_resp.view_of(), 21u64)?
+        assert (pdoc.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+
+        // Hot backup + accidental drop + PITR recovery
+        let pre_drop_lsn = eng.state.last_lsn
+        let bk_dir = std.path.join(dir, "hot_backup")
+        let _ = v02_exec_ok(mut eng, "{\"action\":\"backup\",\"destDir\":\"${bk_dir}\"}", .None)?
+        assert path_exists(std.path.join(bk_dir, "backup_manifest.json"))
+        let _ = v02_exec_ok(mut eng, r#"{"action":"dropCollection","collection":"profiles"}"#, .None)?
+        let rest_dir = std.path.join(dir, "restored")
+        let _ = restore_pitr(dir, rest_dir, .Some(pre_drop_lsn), .None)?
+        let eng_rest = Engine.new(rest_dir, .None)
+        let rc = v02_exec_ok(mut eng_rest, r#"{"action":"count","collection":"profiles"}"#, .None)?
+        assert ((rc.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+
+        // Argon2id multi-user RBAC (collection-scoped read)
+        let setup = v02_exec_ok(mut eng, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
+        let root_tok = ((setup.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+        assert root_tok.starts_with("bdb_tok_")
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createUser","username":"reader","password":"readerpass","roles":[{"role":"read","collection":"nums"}]}"#, .Some(root_tok))?
+        let login = v02_exec_ok(mut eng, r#"{"action":"login","username":"reader","password":"readerpass"}"#, .None)?
+        let r_tok = ((login.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+        let ok_r = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"count","collection":"nums"}"#).view_of(), .Some(r_tok.clone()))
+        assert ok_r.status == 200u16
+        let forb_r = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"count","collection":"profiles"}"#).view_of(), .Some(r_tok.clone()))
+        assert forb_r.status == 403u16
+        let forb_w = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"nums","document":{"_id":"99"}}"#).view_of(), .Some(r_tok))
+        assert forb_w.status == 403u16
+    }
+}
+
+test "m3 change stream op_index resumeToken change_ring sse and wire update upserted" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/m3_changes_wire"
+        let eng = Engine.new(dir, .None)
+
+        // Build 150-doc atomic insertMany at LSN 1
+        let docs_arr: Vec<DocValue> = []
+        let i: u64 = 0u64
+        while i < 150u64 {
+            let d = doc_empty_obj()
+            set_field(mut d, "_id", DocValue.Str("doc_${i}"))
+            set_field(mut d, "i", DocValue.Int(i.to_i64()))
+            docs_arr.push(move d)
+            i = i + 1u64
+        }
+        let ins_req = doc_empty_obj()
+        set_field(mut ins_req, "action", DocValue.Str("insertMany"))
+        set_field(mut ins_req, "collection", DocValue.Str("ev"))
+        set_field(mut ins_req, "documents", DocValue.Arr(docs_arr))
+        let _ = execute_command_result(mut eng, ins_req, .None)?
+        assert eng.state.last_lsn == 1u64
+        assert change_ring_covers(eng.state, 0u64, .None)
+        assert change_ring_covers(eng.state, 1u64, .Some(99u64))
+
+        // First page limit=100 -> resumeLsn=1, resumeOpIndex=99, resumeToken="1:99"
+        let p1 = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":0,"limit":100}"#, .None)?
+        let r1 = p1.get("result") ?? doc_empty_obj()
+        let e1 = match r1.get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert e1.len() == 100u64
+        assert (r1.get("resumeLsn") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (r1.get("resumeOpIndex") ?? DocValue.Null) == DocValue.Int(99i64)
+        assert (r1.get("resumeToken") ?? DocValue.Null) == DocValue.Str("1:99")
+
+        // Resume via resumeToken, sinceLsn+sinceOpIndex, and string sinceLsn all return ops 100..149
+        let p2_tok = v02_exec_ok(mut eng, r#"{"action":"watch","resumeToken":"1:99","limit":100}"#, .None)?
+        let r2_tok = p2_tok.get("result") ?? doc_empty_obj()
+        let e2_tok = match r2_tok.get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert e2_tok.len() == 50u64
+        assert (r2_tok.get("resumeToken") ?? DocValue.Null) == DocValue.Str("1:149")
+
+        let p2_pair = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":1,"sinceOpIndex":99,"limit":100}"#, .None)?
+        let e2_pair = match (p2_pair.get("result") ?? doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert e2_pair.len() == 50u64
+
+        let p2_str = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":"1:99","limit":100}"#, .None)?
+        let e2_str = match (p2_str.get("result") ?? doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert e2_str.len() == 50u64
+
+        // Integer sinceLsn=1 skips entire frame 1
+        let p_int = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":1,"limit":100}"#, .None)?
+        let r_int = p_int.get("result") ?? doc_empty_obj()
+        let e_int = match r_int.get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert e_int.is_empty()
+        assert (r_int.get("resumeToken") ?? DocValue.Null) == DocValue.Str("1")
+
+        // Negative sinceLsn/limit clamp; malformed resumeToken & negative sinceOpIndex fail 400
+        let p_neg = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":-5,"limit":3}"#, .None)?
+        assert (match (p_neg.get("result") ?? doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs.len(), _ => 0u64 }) == 3u64
+        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"bad:token"}"#).view_of(), .None).status == 400u16
+        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"1:"}"#).view_of(), .None).status == 400u16
+        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","sinceLsn":1,"sinceOpIndex":-1}"#).view_of(), .None).status == 400u16
+        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"1:2","sinceOpIndex":3}"#).view_of(), .None).status == 400u16
+
+        // Cold engine has floor_lsn=0 until sync, then matches WAL exactly via load_change_events_hot
+        let _ = v02_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        let eng2 = Engine.new(dir, .None)
+        let w2 = v02_exec_ok(mut eng2, r#"{"action":"watch","resumeToken":"1:99","limit":100}"#, .None)?
+        let e_cold = match (w2.get("result") ?? doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert e_cold.len() == 50u64
+
+        // SSE token formatting
+        let evs_wal = load_change_events_from_wal_at(dir, 1u64, .Some(148u64), .None, 10u64)?
+        let sse = format_change_stream_sse_token(evs_wal, 1u64, .Some(149u64))
+        assert sse.contains("id: 1:149")
+        let hb = format_change_stream_sse_token([], 1u64, .Some(149u64))
+        assert hb.contains("id: 1:149") && hb.contains("\"resumeToken\":\"1:149\"")
+
+        // Mongo wire update returns upserted array and counts upserts in n
+        let wire_upd = parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w1"},"u":{"$set":{"x":1}},"upsert":true}]}"#)?
+        let wire_res = dispatch_mongo_cmd(mut eng, wire_upd)
+        assert (wire_res.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (wire_res.get("n") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let ups = match wire_res.get("upserted") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert ups.len() == 1u64
+        assert (ups[0].get("index") ?? DocValue.Null) == DocValue.Int(0i64)
+        assert (ups[0].get("_id") ?? DocValue.Null) == DocValue.Str("w1")
+
+        // Mongo wire update conflicting _id returns ok:1.0 with writeErrors (code 11000)
+        let _ = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"insert":"wire_c","documents":[{"_id":"w2","v":2}]}"#)?)
+        let wire_dup = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true}]}"#)?)
+        assert (wire_dup.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (wire_dup.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(0i64)
+        let werrs = match wire_dup.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert werrs.len() == 1u64
+        assert (werrs[0].get("index") ?? DocValue.Null) == DocValue.Int(0i64)
+        assert (werrs[0].get("code") ?? DocValue.Null) == DocValue.Int(11000i64)
+        assert (werrs[0].get("codeName") ?? DocValue.Null) == DocValue.Str("DUPLICATE_KEY")
+
+        // Ordered batch stops at index 1 while reporting committed index 0 in upserted & n
+        let wire_ord = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w_ok1"},"u":{"$set":{"x":1}},"upsert":true},{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true},{"q":{"_id":"w_skip"},"u":{"$set":{"x":3}},"upsert":true}]}"#)?)
+        assert (wire_ord.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (wire_ord.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(1i64)
+        let o_ups = match wire_ord.get("upserted") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert o_ups.len() == 1u64 && (o_ups[0].get("_id") ?? DocValue.Null) == DocValue.Str("w_ok1")
+        let o_errs = match wire_ord.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert o_errs.len() == 1u64 && (o_errs[0].get("index") ?? DocValue.Null) == DocValue.Int(1i64)
+
+        // Unordered batch continues past index 1 error and reports index 0 & 2 upserts
+        let wire_unord = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"update":"wire_c","ordered":false,"updates":[{"q":{"_id":"w_ok2"},"u":{"$set":{"x":1}},"upsert":true},{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true},{"q":{"_id":"w_ok3"},"u":{"$set":{"x":3}},"upsert":true}]}"#)?)
+        assert (wire_unord.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (wire_unord.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(2i64)
+        let u_ups = match wire_unord.get("upserted") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert u_ups.len() == 2u64
+        assert (u_ups[0].get("index") ?? DocValue.Null) == DocValue.Int(0i64)
+        assert (u_ups[1].get("index") ?? DocValue.Null) == DocValue.Int(2i64)
+        let u_errs = match wire_unord.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert u_errs.len() == 1u64 && (u_errs[0].get("index") ?? DocValue.Null) == DocValue.Int(1i64)
+
+        // parse_resume_token rejects values > i64::MAX
+        assert parse_resume_token("9223372036854775808:0") is .None
+        assert parse_resume_token("9223372036854775807:0") is .Some(_)
+
+        // groupCommit multi-batch change events each restart op_index at 0 per LSN frame
+        let gc_base_lsn = eng.state.last_lsn
+        let _ = v02_exec_ok(mut eng, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"gc_ev","document":{"_id":"a1"}},{"action":"insertOne","collection":"gc_ev","document":{"_id":"a2"}}]},{"ops":[{"action":"insertOne","collection":"gc_ev","document":{"_id":"b1"}}]}]}"#, .None)?
+        let gc_w = v02_exec_ok(mut eng, "{\"action\":\"watch\",\"sinceLsn\":${gc_base_lsn},\"limit\":10}", .None)?
+        let gc_evs = match (gc_w.get("result") ?? doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert gc_evs.len() == 3u64
+        assert (gc_evs[0].get("opIndex") ?? DocValue.Null) == DocValue.Int(0i64)
+        assert (gc_evs[1].get("opIndex") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (gc_evs[2].get("lsn") ?? DocValue.Null) == DocValue.Int((gc_base_lsn + 2u64).to_i64())
+        assert (gc_evs[2].get("opIndex") ?? DocValue.Null) == DocValue.Int(0i64)
+        let gc_wal = load_change_events_from_wal_at(dir, gc_base_lsn, .None, .None, 10u64)?
+        assert gc_wal.len() == 3u64
+        assert gc_wal[2].lsn == gc_base_lsn + 2u64 && gc_wal[2].op_index == 0u64
+
+        // record_change_event_with_floor trims on whole-LSN boundaries (never splits an LSN)
+        let ring: Vec<ChangeEvent> = []
+        let floor: u64 = 0u64
+        let ri: u64 = 0u64
+        while ri < MAX_CHANGE_EVENTS + 260u64 {
+            let lsn = (ri / 10u64) + 1u64
+            let opi = ri % 10u64
+            record_change_event_with_floor(mut ring, mut floor, ChangeEvent {
+                lsn,
+                op_index: opi,
+                timestamp_ms: 0i64,
+                op_type: "upsert",
+                collection: "r",
+                document_key: "\"k\"",
+                full_document: .None,
+            })
+            ri = ri + 1u64
+        }
+        assert floor > 0u64
+        assert !ring.is_empty()
+        assert ring[0].lsn == floor + 1u64 && ring[0].op_index == 0u64
+    }
+}
+
+
+test "m4 zero copy index updates and no match writeback warm indexes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/m4_perf_warm"
+        let eng = Engine.new(dir, .None)
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createIndex","collection":"docs","key":{"cat":1}}"#, .None)?
+        let _ = v02_exec_ok(mut eng, r#"{"action":"createIndex","collection":"docs","key":{"body":"text"}}"#, .None)?
+        let i: u64 = 0u64
+        while i < 120u64 {
+            let cat = if (i % 3u64) == 0u64 { "alpha" } else { "beta" }
+            let cmd = "{\"action\":\"insertOne\",\"collection\":\"docs\",\"document\":{\"_id\":\"d${i}\",\"cat\":\"${cat}\",\"body\":\"doc ${i} bloodb index perf\"}}"
+            let _ = v02_exec_ok(mut eng, cmd, .None)?
+            i = i + 1u64
+        }
+        let _ = v02_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+
+        // Corrupt cat_1 sidecar; a no-match updateOne warms the rebuilt index back into eng.state.cols
+        // so the subsequent find does NOT rebuild a second time (indexRebuildsTotal stays 1, not 2!).
+        let b0 = index_sidecar_path(dir, index_sidecar_filename("docs", 1u64, "b", 0u64))
+        std.sys.Fs.remove(b0)?
+        let cold = Engine.new(dir, .None)
+        let u = v02_exec_ok(mut cold, r#"{"action":"updateOne","collection":"docs","filter":{"cat":"nonexistent"},"update":{"$set":{"x":1}}}"#, .None)?
+        assert (((u.get("result") ?? doc_empty_obj()).get("matchedCount") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64) == 0i64
+        assert cold.state.metrics.index_rebuilds_total == 1u64
+        let f = v02_exec_ok(mut cold, r#"{"action":"find","collection":"docs","filter":{"cat":"alpha"}}"#, .None)?
+        assert ((f.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Null) is .Arr(xs) && xs.len() == 40u64
+        assert cold.state.metrics.index_rebuilds_total == 1u64
+
+        // Same writeback check for no-match deleteOne on text index!
+        let t0 = index_sidecar_path(dir, index_sidecar_filename("docs", 1u64, "t", 0u64))
+        std.sys.Fs.remove(t0)?
+        let cold2 = Engine.new(dir, .None)
+        let d = v02_exec_ok(mut cold2, r#"{"action":"deleteOne","collection":"docs","filter":{"$text":{"$search":"absenttoken"}}}"#, .None)?
+        assert (((d.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64) == 0i64
+        assert cold2.state.metrics.index_rebuilds_total == 1u64
+        let ft = v02_exec_ok(mut cold2, r#"{"action":"find","collection":"docs","filter":{"$text":{"$search":"bloodb"}}}"#, .None)?
+        assert ((ft.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Null) is .Arr(xst) && xst.len() == 120u64
+        assert cold2.state.metrics.index_rebuilds_total == 1u64
+    }
+}

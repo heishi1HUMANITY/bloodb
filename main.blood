@@ -1,0 +1,25 @@
+namespace bloodb
+
+/// Unified 5-mode BlooDB entrypoint:
+/// auto-detects RFC 3875 CGI (`GATEWAY_INTERFACE` or `*.cgi` binary name),
+/// otherwise runs CLI subcommands (`serve` incl. `--mongo-port`/`--tls-cert`/`--replica-of`, `cgi`, `query`, `import`, `export`, `checkpoint`, `backup`, `pitr`, `stats`, `shell`).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if is_cgi_invocation("") {
+            run_cgi()
+            return 0u8
+        }
+        let args: Vec<str> = []
+        let i: u64 = 0u64
+        loop {
+            match std.sys.Env.arg(i) {
+                .Some(a) => {
+                    args.push(a)
+                    i = i + 1u64
+                }
+                .None => break
+            }
+        }
+        run_cli(args)
+    }
+}

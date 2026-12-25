@@ -1,0 +1,241 @@
+namespace bloodb
+
+/// Serialize WAL frames strictly after `from_lsn` for replication streaming (`GET /repl/wal` / `replPull`).
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn repl_pull_doc(data_dir: str, from_lsn: u64, limit: u64) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    let cap = if limit == 0u64 { 500u64 } else { limit }
+    let all = read_all_wal_frames_since_opts(data_dir, from_lsn, .Some(cap), true)?
+    let arr: Vec<DocValue> = []
+    let batch_last_lsn: u64 = 0u64
+    let has_frame = false
+    let i: u64 = 0u64
+    while i < all.len() && arr.len() < cap {
+        let f = all[i]
+        let ops_doc = encode_tx_ops(f.ops)
+        let digest = std.crypto.sha256(std.bytes.of_str(encode_doc(ops_doc)).view_of())
+        let fo = doc_empty_obj()
+        set_field(mut fo, "lsn", DocValue.Int(f.lsn.to_i64()))
+        set_field(mut fo, "txId", DocValue.Int(f.tx_id.to_i64()))
+        set_field(mut fo, "timestampMs", DocValue.Int(f.timestamp_ms))
+        set_field(mut fo, "ops", move ops_doc)
+        set_field(mut fo, "sha256", DocValue.Str(hex_encode(digest)))
+        batch_last_lsn = f.lsn
+        has_frame = true
+        arr.push(move fo)
+        i = i + 1u64
+    }
+    let primary_last = wal_max_known_lsn(data_dir)?
+    if has_frame && batch_last_lsn > primary_last { primary_last = batch_last_lsn }
+    let out_batch_last = if has_frame {
+        batch_last_lsn
+    } else if from_lsn <= primary_last {
+        from_lsn
+    } else {
+        primary_last
+    }
+    let out = doc_empty_obj()
+    set_field(mut out, "fromLsn", DocValue.Int(from_lsn.to_i64()))
+    set_field(mut out, "lastLsn", DocValue.Int(primary_last.to_i64()))
+    set_field(mut out, "batchLastLsn", DocValue.Int(out_batch_last.to_i64()))
+    set_field(mut out, "frames", DocValue.Arr(arr))
+    out
+}
+
+/// Apply pulled primary WAL frames onto a replica `Engine` in strict contiguous LSN order.
+/// Requires valid `sha256` on every frame and validates ops on shadow state before appending replica WAL.
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn repl_apply_pull_doc(mut eng: Engine, pull_doc: DocValue) -> u64 needs { std.sys.Fs } fails { DbError } {
+    ensure_data_dir(eng)?
+    let primary_last_i = (pull_doc.get("lastLsn") ?? DocValue.Int(eng.state.last_lsn.to_i64())).as_i64() ?? eng.state.last_lsn.to_i64()
+    let primary_last = if primary_last_i < 0i64 { 0u64 } else { primary_last_i.to_u64() }
+    let applied: u64 = 0u64
+    if pull_doc.get("frames") is .Some(.Arr(frames)) {
+        // Pre-validate strict LSN contiguity and required sha256 across the batch before mutating state or WAL
+        let expect_lsn = eng.state.last_lsn
+        let vi: u64 = 0u64
+        while vi < frames.len() {
+            let fobj = frames[vi]
+            let flsn_i = match fobj.get("lsn") {
+                .Some(lv) => match lv.as_i64() {
+                    .Some(n) => n
+                    .None => fail DbError.Corrupt { msg: "Replica frame has non-integer 'lsn'" }
+                }
+                .None => fail DbError.Corrupt { msg: "Replica frame missing 'lsn'" }
+            }
+            if flsn_i <= 0i64 {
+                fail DbError.Corrupt { msg: "Replica frame has invalid LSN=${flsn_i}" }
+            }
+            let flsn = flsn_i.to_u64()
+            let want_hex = match fobj.get("sha256") {
+                .Some(.Str(s)) => {
+                    if s.is_empty() {
+                        fail DbError.Corrupt { msg: "Replica frame LSN=${flsn} has empty 'sha256'" }
+                    }
+                    s
+                }
+                _ => fail DbError.Corrupt { msg: "Replica frame LSN=${flsn} missing required 'sha256'" }
+            }
+            let ops_doc = match fobj.get("ops") {
+                .Some(d) => d
+                .None => fail DbError.Corrupt { msg: "Replica frame LSN=${flsn} missing 'ops'" }
+            }
+            let got_hex = hex_encode(std.crypto.sha256(std.bytes.of_str(encode_doc(ops_doc)).view_of()))
+            if !std.crypto.ct_eq(std.bytes.of_str(got_hex).view_of(), std.bytes.of_str(want_hex).view_of()) {
+                fail DbError.Corrupt { msg: "Replica frame LSN=${flsn} SHA-256 mismatch" }
+            }
+            if flsn > expect_lsn {
+                if flsn != expect_lsn + 1u64 {
+                    fail DbError.Corrupt { msg: "Replication LSN gap: expected LSN=${expect_lsn + 1u64}, got LSN=${flsn}" }
+                }
+                expect_lsn = flsn
+            }
+            vi = vi + 1u64
+        }
+
+        let i: u64 = 0u64
+        while i < frames.len() {
+            let fobj = frames[i]
+            let flsn = ((fobj.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64).to_u64()
+            if flsn > eng.state.last_lsn {
+                let frame_res = try {
+                    let ftx_i = (fobj.get("txId") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+                    let ftx = if ftx_i < 0i64 { 0u64 } else { ftx_i.to_u64() }
+                    let fts = (fobj.get("timestampMs") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+                    let ops_doc = match fobj.get("ops") {
+                        .Some(d) => d
+                        .None => fail DbError.Corrupt { msg: "Replica frame LSN=${flsn} missing 'ops'" }
+                    }
+                    let ops = decode_tx_ops(ops_doc)?
+                    // Validate and apply on shadow state BEFORE appending to replica WAL
+                    let touched = ops_touched_cols(ops)
+                    let shadow: std.Map<str, Collection> = std.Map.new<str, Collection>()
+                    let shadow_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
+                    let t: u64 = 0u64
+                    while t < touched.len() {
+                        let cn = touched[t].clone()
+                        if eng.state.cols.get_view(cn) is .Some(c) {
+                            shadow.insert(cn.clone(), c.to_owned())
+                        }
+                        if eng.state.col_ddl_lsns.lookup(cn) is .Some(dl) {
+                            shadow_ddl.insert(cn, dl)
+                        }
+                        t = t + 1u64
+                    }
+                    let pending_mvcc: Vec<MvccEntry> = []
+                    let pending_changes: Vec<ChangeEvent> = []
+                    let frame_rebuilds: u64 = 0u64
+                    let j: u64 = 0u64
+                    while j < ops.len() {
+                        capture_op_mvcc_and_change(mut shadow, eng.data_dir, flsn, fts, ops[j], mut pending_mvcc, mut pending_changes)?
+                        let (_, rb) = apply_op_to_cols_paged_ddl_counted(mut shadow, mut shadow_ddl, eng.data_dir, ops[j], Option.Some(flsn))?
+                        frame_rebuilds = frame_rebuilds + rb
+                        j = j + 1u64
+                    }
+                    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + frame_rebuilds
+                    let appended = append_wal_frame(eng.wal_path(), flsn, ftx, fts, ops)?
+                    flush_mvcc_frame(mut eng.state, flsn, move pending_mvcc)
+                    flush_change_events(mut eng.state, move pending_changes)
+                    let u: u64 = 0u64
+                    while u < touched.len() {
+                        let cn = touched[u].clone()
+                        if shadow.remove(cn) is .Some(updated) {
+                            eng.state.cols.insert(cn.clone(), move updated)
+                        } else {
+                            let _ = eng.state.cols.remove(cn)
+                        }
+                        if shadow_ddl.lookup(cn) is .Some(dl) {
+                            record_col_ddl_lsn(mut eng.state.col_ddl_lsns, cn, dl)
+                        }
+                        u = u + 1u64
+                    }
+                    eng.state.last_lsn = flsn
+                    if ftx > eng.state.next_tx_num { eng.state.next_tx_num = ftx }
+                    eng.state.wal_valid_bytes = eng.state.wal_valid_bytes + appended
+                    eng.state.wal_frames = eng.state.wal_frames + 1u64
+                    applied = applied + 1u64
+                }
+                if frame_res is .Err(e) {
+                    eng.state.replica_lag_lsn = if primary_last > eng.state.last_lsn { primary_last - eng.state.last_lsn } else { 0u64 }
+                    fail e
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    eng.state.replica_lag_lsn = if primary_last > eng.state.last_lsn { primary_last - eng.state.last_lsn } else { 0u64 }
+    if applied > 0u64 && (eng.state.wal_valid_bytes >= eng.checkpoint_bytes || eng.state.wal_frames >= eng.checkpoint_frames) {
+        let _ = try_auto_checkpoint(mut eng)
+    }
+    applied
+}
+
+/// Perform outbound HTTP GET to `primary_url/repl/wal?fromLsn=...` without holding any engine or file lock.
+pub fn repl_fetch_pull_doc(
+    primary_url: str,
+    from_lsn: u64,
+    api_key: Option<str>,
+) -> DocValue needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { DbError } {
+    let base = primary_url.trim().clone()
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    let url = "${base}/repl/wal?fromLsn=${from_lsn}"
+    let hdrs: Vec<(str, str)> = []
+    if api_key is .Some(k) {
+        if !k.is_empty() {
+            hdrs.push(("X-API-Key", k.clone()))
+        }
+    }
+    let opts = http.RequestOptions {
+        headers: hdrs,
+        timeout: .Some(http.ClientTimeout { connect_ms: 2_000u64, headers_ms: 4_000u64, total_ms: 6_000u64, idle_ms: 5_000u64 }),
+    }
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let resp = provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        try {
+            http.Client.get(url, opts)?
+        } catch {
+            e => fail DbError.Io { msg: "Replica sync HTTP error: ${std.text.show(e)}" }
+        }
+    }
+    let body_txt = try {
+        resp.text()?
+    } catch {
+        _ => fail DbError.Io { msg: "Replica sync non-UTF8 response" }
+    }
+    if !resp.is_ok() {
+        fail DbError.Io { msg: "Replica sync failed HTTP ${resp.status}: ${body_txt}" }
+    }
+    let parsed = parse_doc(body_txt)?
+    match parsed.get("result") {
+        .Some(r) => r
+        .None => parsed
+    }
+}
+
+/// Pull and apply one batch of WAL frames from `primary_url/repl/wal?fromLsn=...`.
+@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
+pub fn repl_sync_once(
+    mut eng: Engine,
+    primary_url: str,
+    api_key: Option<str>,
+) -> DocValue needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { DbError } {
+    let pull_doc = repl_fetch_pull_doc(primary_url, eng.state.last_lsn, api_key)?
+    let synced = repl_apply_pull_doc(mut eng, pull_doc)?
+    let out = doc_empty_obj()
+    set_field(mut out, "syncedFrames", DocValue.Int(synced.to_i64()))
+    set_field(mut out, "lastLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
+    set_field(mut out, "replicaLagLsn", DocValue.Int(eng.state.replica_lag_lsn.to_i64()))
+    out
+}
+
+/// Promote a read-only replica into a writable primary.
+pub fn repl_promote_locked(mut eng: Engine) -> DocValue {
+    eng.state.is_replica = false
+    eng.state.primary_url = .None
+    eng.state.replica_lag_lsn = 0u64
+    let out = doc_empty_obj()
+    set_field(mut out, "role", DocValue.Str("primary"))
+    set_field(mut out, "lastLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
+    out
+}

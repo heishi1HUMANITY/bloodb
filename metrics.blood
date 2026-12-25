@@ -1,0 +1,153 @@
+namespace bloodb
+
+/// Operational counters and latency histogram buckets exported via `metrics` and `GET /metrics`.
+pub struct Metrics {
+    pub commands_total: u64,
+    pub reads_total: u64,
+    pub writes_total: u64,
+    pub tx_commits_total: u64,
+    pub tx_conflicts_total: u64,
+    pub group_commits_total: u64,
+    pub batched_frames_total: u64,
+    pub ttl_deleted_total: u64,
+    pub validation_warnings_total: u64,
+    pub auth_failures_total: u64,
+    pub checkpoint_errors_total: u64,
+    pub repl_errors_total: u64,
+    pub index_rebuilds_total: u64,
+    pub lat_le_100: u64,
+    pub lat_le_500: u64,
+    pub lat_le_1000: u64,
+    pub lat_le_5000: u64,
+    pub lat_le_25000: u64,
+    pub lat_inf: u64,
+}
+
+/// Zero-initialized `Metrics`.
+pub fn Metrics.new() -> Metrics {
+    Metrics {
+        commands_total: 0u64,
+        reads_total: 0u64,
+        writes_total: 0u64,
+        tx_commits_total: 0u64,
+        tx_conflicts_total: 0u64,
+        group_commits_total: 0u64,
+        batched_frames_total: 0u64,
+        ttl_deleted_total: 0u64,
+        validation_warnings_total: 0u64,
+        auth_failures_total: 0u64,
+        checkpoint_errors_total: 0u64,
+        repl_errors_total: 0u64,
+        index_rebuilds_total: 0u64,
+        lat_le_100: 0u64,
+        lat_le_500: 0u64,
+        lat_le_1000: 0u64,
+        lat_le_5000: 0u64,
+        lat_le_25000: 0u64,
+        lat_inf: 0u64,
+    }
+}
+
+/// Record one query latency observation in microseconds.
+pub fn Metrics.observe_query_us(mut m: Metrics, us: u64) {
+    if us <= 100u64 { m.lat_le_100 = m.lat_le_100 + 1u64 }
+    if us <= 500u64 { m.lat_le_500 = m.lat_le_500 + 1u64 }
+    if us <= 1000u64 { m.lat_le_1000 = m.lat_le_1000 + 1u64 }
+    if us <= 5000u64 { m.lat_le_5000 = m.lat_le_5000 + 1u64 }
+    if us <= 25000u64 { m.lat_le_25000 = m.lat_le_25000 + 1u64 }
+    m.lat_inf = m.lat_inf + 1u64
+}
+
+/// Render standard Prometheus exposition text (`text/plain; version=0.0.4`).
+pub fn render_prometheus(
+    m: Metrics,
+    last_lsn: u64,
+    wal_bytes: u64,
+    page_hits: u64,
+    page_misses: u64,
+    page_evictions: u64,
+    replica_lag_lsn: u64,
+) -> str {
+    let out = ""
+    out.push("# HELP bloodb_commands_total Total RPC commands handled\n")
+    out.push("# TYPE bloodb_commands_total counter\n")
+    out.push("bloodb_commands_total ${m.commands_total}\n")
+    out.push("# TYPE bloodb_reads_total counter\n")
+    out.push("bloodb_reads_total ${m.reads_total}\n")
+    out.push("# TYPE bloodb_writes_total counter\n")
+    out.push("bloodb_writes_total ${m.writes_total}\n")
+    out.push("# TYPE bloodb_tx_commits_total counter\n")
+    out.push("bloodb_tx_commits_total ${m.tx_commits_total}\n")
+    out.push("# TYPE bloodb_tx_conflicts_total counter\n")
+    out.push("bloodb_tx_conflicts_total ${m.tx_conflicts_total}\n")
+    out.push("# TYPE bloodb_group_commits_total counter\n")
+    out.push("bloodb_group_commits_total ${m.group_commits_total}\n")
+    out.push("# TYPE bloodb_batched_frames_total counter\n")
+    out.push("bloodb_batched_frames_total ${m.batched_frames_total}\n")
+    out.push("# TYPE bloodb_page_cache_hits_total counter\n")
+    out.push("bloodb_page_cache_hits_total ${page_hits}\n")
+    out.push("# TYPE bloodb_page_cache_misses_total counter\n")
+    out.push("bloodb_page_cache_misses_total ${page_misses}\n")
+    out.push("# TYPE bloodb_page_cache_evictions_total counter\n")
+    out.push("bloodb_page_cache_evictions_total ${page_evictions}\n")
+    out.push("# TYPE bloodb_ttl_deleted_total counter\n")
+    out.push("bloodb_ttl_deleted_total ${m.ttl_deleted_total}\n")
+    out.push("# TYPE bloodb_validation_warnings_total counter\n")
+    out.push("bloodb_validation_warnings_total ${m.validation_warnings_total}\n")
+    out.push("# TYPE bloodb_auth_failures_total counter\n")
+    out.push("bloodb_auth_failures_total ${m.auth_failures_total}\n")
+    out.push("# TYPE bloodb_checkpoint_errors_total counter\n")
+    out.push("bloodb_checkpoint_errors_total ${m.checkpoint_errors_total}\n")
+    out.push("# TYPE bloodb_repl_errors_total counter\n")
+    out.push("bloodb_repl_errors_total ${m.repl_errors_total}\n")
+    out.push("# TYPE bloodb_index_rebuilds_total counter\n")
+    out.push("bloodb_index_rebuilds_total ${m.index_rebuilds_total}\n")
+    out.push("# TYPE bloodb_last_lsn gauge\n")
+    out.push("bloodb_last_lsn ${last_lsn}\n")
+    out.push("# TYPE bloodb_wal_bytes gauge\n")
+    out.push("bloodb_wal_bytes ${wal_bytes}\n")
+    out.push("# TYPE bloodb_replica_lag_lsn gauge\n")
+    out.push("bloodb_replica_lag_lsn ${replica_lag_lsn}\n")
+    out.push("# TYPE bloodb_query_duration_us histogram\n")
+    out.push("bloodb_query_duration_us_bucket{le=\"100\"} ${m.lat_le_100}\n")
+    out.push("bloodb_query_duration_us_bucket{le=\"500\"} ${m.lat_le_500}\n")
+    out.push("bloodb_query_duration_us_bucket{le=\"1000\"} ${m.lat_le_1000}\n")
+    out.push("bloodb_query_duration_us_bucket{le=\"5000\"} ${m.lat_le_5000}\n")
+    out.push("bloodb_query_duration_us_bucket{le=\"25000\"} ${m.lat_le_25000}\n")
+    out.push("bloodb_query_duration_us_bucket{le=\"+Inf\"} ${m.lat_inf}\n")
+    out.push("bloodb_query_duration_us_count ${m.lat_inf}\n")
+    out
+}
+
+/// Convert metrics snapshot to JSON `DocValue`.
+pub fn Metrics.to_doc(
+    m: Metrics,
+    last_lsn: u64,
+    wal_bytes: u64,
+    page_hits: u64,
+    page_misses: u64,
+    page_evictions: u64,
+    replica_lag_lsn: u64,
+) -> DocValue {
+    let o = doc_empty_obj()
+    set_field(mut o, "commandsTotal", DocValue.Int(m.commands_total.to_i64()))
+    set_field(mut o, "readsTotal", DocValue.Int(m.reads_total.to_i64()))
+    set_field(mut o, "writesTotal", DocValue.Int(m.writes_total.to_i64()))
+    set_field(mut o, "txCommitsTotal", DocValue.Int(m.tx_commits_total.to_i64()))
+    set_field(mut o, "txConflictsTotal", DocValue.Int(m.tx_conflicts_total.to_i64()))
+    set_field(mut o, "groupCommitsTotal", DocValue.Int(m.group_commits_total.to_i64()))
+    set_field(mut o, "batchedFramesTotal", DocValue.Int(m.batched_frames_total.to_i64()))
+    set_field(mut o, "pageCacheHits", DocValue.Int(page_hits.to_i64()))
+    set_field(mut o, "pageCacheMisses", DocValue.Int(page_misses.to_i64()))
+    set_field(mut o, "pageCacheEvictions", DocValue.Int(page_evictions.to_i64()))
+    set_field(mut o, "ttlDeletedTotal", DocValue.Int(m.ttl_deleted_total.to_i64()))
+    set_field(mut o, "validationWarningsTotal", DocValue.Int(m.validation_warnings_total.to_i64()))
+    set_field(mut o, "authFailuresTotal", DocValue.Int(m.auth_failures_total.to_i64()))
+    set_field(mut o, "checkpointErrorsTotal", DocValue.Int(m.checkpoint_errors_total.to_i64()))
+    set_field(mut o, "replErrorsTotal", DocValue.Int(m.repl_errors_total.to_i64()))
+    set_field(mut o, "indexRebuildsTotal", DocValue.Int(m.index_rebuilds_total.to_i64()))
+    set_field(mut o, "lastLsn", DocValue.Int(last_lsn.to_i64()))
+    set_field(mut o, "walBytes", DocValue.Int(wal_bytes.to_i64()))
+    set_field(mut o, "replicaLagLsn", DocValue.Int(replica_lag_lsn.to_i64()))
+    o
+}

@@ -1,0 +1,759 @@
+namespace bloodb
+
+priv fn reg_exec_ok(mut eng: Engine, json: str, key: Option<str>) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+    if reply.status != 200u16 {
+        fail DbError.InvalidQuery { msg: "Regression expected 200, got ${reply.status}: ${reply.body_json}" }
+    }
+    parse_doc(reply.body_json)?
+}
+
+priv fn reg_doc_ids(docs: Vec<DocValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < docs.len() {
+        out.push(id_to_key(docs[i].get("_id") ?? DocValue.Null))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn reg_assert_str_vecs_eq(a: Vec<str>, b: Vec<str>) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i = i + 1u64
+    }
+}
+
+priv fn reg_assert_f64_close(a: f64, b: f64, tol: f64) {
+    let diff = if a >= b { a - b } else { b - a }
+    assert diff <= tol
+}
+
+priv fn reg_assert_rev_graph_eq(idx: VectorIndex) {
+    let fwd: u64 = 0u64
+    let gks = idx.graph.keys_view()
+    let gi: u64 = 0u64
+    while gi < gks.len() {
+        let src = gks[gi]
+        assert idx.vectors.contains(src)
+        if idx.graph.get_view(src) is .Some(adj) {
+            let seen: std.Set<str> = std.Set.new<str>()
+            let ai: u64 = 0u64
+            while ai < adj.len() {
+                let nb = adj[ai]
+                assert nb != src
+                assert idx.vectors.contains(nb)
+                assert seen.insert(nb.clone())
+                if idx.rev_graph.get_view(nb) is .Some(srcs) {
+                    assert srcs.contains(src)
+                } else {
+                    assert false
+                }
+                fwd = fwd + 1u64
+                ai = ai + 1u64
+            }
+        }
+        gi = gi + 1u64
+    }
+    let rev: u64 = 0u64
+    let rks = idx.rev_graph.keys_view()
+    let ri: u64 = 0u64
+    while ri < rks.len() {
+        let tgt = rks[ri]
+        assert idx.vectors.contains(tgt)
+        if idx.rev_graph.get_view(tgt) is .Some(srcs) {
+            assert !srcs.is_empty()
+            let seen_s: std.Set<str> = std.Set.new<str>()
+            let si: u64 = 0u64
+            while si < srcs.len() {
+                let src = srcs[si]
+                assert src != tgt
+                assert idx.vectors.contains(src)
+                assert seen_s.insert(src.clone())
+                if idx.graph.get_view(src) is .Some(adj) {
+                    assert adj.contains(tgt)
+                } else {
+                    assert false
+                }
+                rev = rev + 1u64
+                si = si + 1u64
+            }
+        }
+        ri = ri + 1u64
+    }
+    assert fwd == rev
+}
+
+priv fn reg_corrupt_byte_at(path: str, off: u64, mask: u8) needs { std.sys.Fs } fails { DbError } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_err("read corrupt ${path}", e) }
+    assert off < data.len()
+    data[off] = data[off] ^ mask
+    try { std.sys.Fs.write(path, data)? } catch { e => fail io_err("write corrupt ${path}", e) }
+}
+
+priv fn reg_truncate_to(path: str, new_len: u64) needs { std.sys.Fs } fails { DbError } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_err("read trunc ${path}", e) }
+    assert new_len < data.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < new_len {
+        out.push(data[i])
+        i = i + 1u64
+    }
+    try { std.sys.Fs.write(path, out)? } catch { e => fail io_err("write trunc ${path}", e) }
+}
+
+priv fn reg_lcg_f64(mut s: u64) -> f64 {
+    s = std.u64.wrapping_add(std.u64.wrapping_mul(s, 6364136223846793005u64), 1442695040888963407u64)
+    let u = (s >> 40u64) % 1000u64
+    (u.to_f64() - 500.0) / 250.0
+}
+
+priv fn reg_append_torn_bw4l(wp: str) -> (u64, u64) needs { std.sys.Fs } fails { DbError } {
+    let raw = try { std.sys.Fs.read(wp)? } catch { e => fail io_err("read wal for torn", e) }
+    let base_len = raw.len()
+    assert base_len >= 12u64
+    let fd = try { std.sys.Fs.open(wp, std.sys.OpenHow.Append)? } catch { e => fail io_err("open wal append", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let torn: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 12u64 {
+        torn.push(raw[i])
+        i = i + 1u64
+    }
+    let _ = try std.sys.Fs.write_all(fd, torn.view_of())
+    let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    (base_len, base_len + 12u64)
+}
+
+test "regression differential index vs COLLSCAN parity across btree compound sparse partial multikey sort covered" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/reg_diff_collscan"
+        let eng = Engine.new(dir, .None)
+
+        // Create identical unindexed (raw) and heavily indexed (idx) collections
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createIndex","collection":"idx","name":"score_1","key":{"score":1}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createIndex","collection":"idx","name":"grp_score","key":{"grp":1,"score":-1}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createIndex","collection":"idx","name":"opt_sparse","key":{"opt":1},"sparse":true}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createIndex","collection":"idx","name":"act_partial","key":{"score":1},"partialFilterExpression":{"active":true}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createIndex","collection":"idx","name":"tags_mk","key":{"tags":1}}"#, .None)?
+
+        let lock_fd = acquire_lock(eng, true)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+
+        let ops: Vec<TxOp> = []
+        let i: u64 = 0u64
+        while i < 40u64 {
+            let d = doc_empty_obj()
+            let id = "p_${i}"
+            let grp = if i % 3u64 == 0u64 { "gA" } else if i % 3u64 == 1u64 { "gB" } else { "gC" }
+            set_field(mut d, "_id", DocValue.Str(id.clone()))
+            set_field(mut d, "grp", DocValue.Str(grp))
+            set_field(mut d, "score", DocValue.Int(((i * 17u64) % 23u64).to_i64()))
+            set_field(mut d, "active", DocValue.Bool(i % 2u64 == 0u64))
+            // Mix present, explicit null, and missing for sparse index parity
+            if i % 4u64 == 0u64 {
+                set_field(mut d, "opt", DocValue.Int((i * 3u64).to_i64()))
+            } else if i % 4u64 == 1u64 {
+                set_field(mut d, "opt", DocValue.Null)
+            }
+            if i % 5u64 == 0u64 {
+                set_field(mut d, "tags", DocValue.Arr([DocValue.Str("x"), DocValue.Str("y")]))
+            } else if i % 5u64 == 1u64 {
+                set_field(mut d, "tags", DocValue.Arr([DocValue.Str("y"), DocValue.Str("z")]))
+            } else if i % 5u64 == 2u64 {
+                set_field(mut d, "tags", DocValue.Arr([DocValue.Str("x")]))
+            } else {
+                set_field(mut d, "tags", DocValue.Arr([]))
+            }
+            ops.push(TxOp.PutDoc { col: "raw", id_key: "\"${id}\"", lsn: 0u64, doc: d.clone() })
+            ops.push(TxOp.PutDoc { col: "idx", id_key: "\"${id}\"", lsn: 0u64, doc: d })
+            i = i + 1u64
+        }
+        let _ = commit_ops_locked_ts(mut eng, ops, 1000i64)?
+        let _ = checkpoint_locked(mut eng)?
+
+        let queries: Vec<(str, str, str)> = [
+            // B-tree eq, range, $in, $ne
+            (r#"{"score":10}"#, r#"{"_id":1}"#, r#"{}"#),
+            (r#"{"score":{"$gte":5,"$lte":12}}"#, r#"{"score":1,"_id":1}"#, r#"{}"#),
+            (r#"{"score":{"$in":[1,5,10,99]}}"#, r#"{"_id":1}"#, r#"{}"#),
+            (r#"{"score":{"$ne":10}}"#, r#"{"_id":1}"#, r#"{}"#),
+            // Compound prefix + range + sort pushdown + non-pushdown
+            (r#"{"grp":"gA","score":{"$gte":6}}"#, r#"{"score":-1,"_id":1}"#, r#"{}"#),
+            (r#"{"grp":"gB"}"#, r#"{"score":1,"_id":1}"#, r#"{"_id":1,"grp":1}"#),
+            // Sparse index: sort-only, $eq null, literal null, $exists false/true
+            (r#"{}"#, r#"{"opt":1,"_id":1}"#, r#"{}"#),
+            (r#"{"opt":{"$eq":null}}"#, r#"{"_id":1}"#, r#"{}"#),
+            (r#"{"opt":null}"#, r#"{"_id":1}"#, r#"{}"#),
+            (r#"{"opt":{"$exists":true}}"#, r#"{"_id":1}"#, r#"{}"#),
+            (r#"{"opt":{"$exists":false}}"#, r#"{"_id":1}"#, r#"{}"#),
+            // Partial index: matching & non-matching predicates
+            (r#"{"active":true,"score":{"$gte":8}}"#, r#"{"score":1,"_id":1}"#, r#"{}"#),
+            (r#"{"active":false,"score":{"$gte":8}}"#, r#"{"score":1,"_id":1}"#, r#"{}"#),
+            (r#"{"score":{"$gte":8}}"#, r#"{"score":1,"_id":1}"#, r#"{}"#),
+            // Multikey: element match, exact array match, $in, sort non-pushdown
+            (r#"{"tags":"y"}"#, r#"{"_id":1}"#, r#"{}"#),
+            (r#"{"tags":["x","y"]}"#, r#"{"_id":1}"#, r#"{}"#),
+            (r#"{"tags":{"$in":["x","z"]}}"#, r#"{"tags":1,"_id":1}"#, r#"{}"#),
+            // Covered projection edge cases: unprojected sort field, missing -> null fidelity, $exists exclusion
+            (r#"{"score":{"$gte":0}}"#, r#"{"score":1,"_id":1}"#, r#"{"_id":0,"score":1}"#),
+            (r#"{"opt":{"$gt":0}}"#, r#"{"opt":1,"_id":1}"#, r#"{"_id":0,"opt":1,"grp":1}"#),
+            (r#"{"opt":{"$exists":true}}"#, r#"{"_id":1}"#, r#"{"_id":1,"opt":1}"#),
+        ]
+
+        let raw_col = eng.state.cols.lookup("raw") ?? Collection.new("raw")
+        let idx_col = eng.state.cols.lookup("idx") ?? Collection.new("idx")
+        let qi: u64 = 0u64
+        while qi < queries.len() {
+            let (fj, sj, pj) = queries[qi]
+            let f = parse_doc(fj)?
+            let s = parse_doc(sj)?
+            let p = parse_doc(pj)?
+            let (raw_docs, raw_st) = query_collection_paged(mut raw_col, dir, f.clone(), s.clone(), p.clone(), 0u64, .None)?
+            let (idx_docs, _) = query_collection_paged(mut idx_col, dir, f, s, p, 0u64, .None)?
+            assert raw_st.plan == "COLLSCAN"
+            assert raw_docs.len() == idx_docs.len()
+            let di: u64 = 0u64
+            while di < raw_docs.len() {
+                assert doc_strict_eq(raw_docs[di], idx_docs[di])
+                di = di + 1u64
+            }
+            qi = qi + 1u64
+        }
+    }
+}
+
+test "regression differential text index fast removal and vector cosine l2 dot vs brute force oracle" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. TextIndex incremental update/delete (text_idx_remove_doc_fast) vs fresh full rebuild oracle
+        let tdir = "/reg_diff_text"
+        let te = Engine.new(tdir, .None)
+        let _ = reg_exec_ok(mut te, r#"{"action":"createTextIndex","collection":"docs","name":"t0","key":{"title":"text","body":"text"},"weights":{"title":2.5,"body":1.0}}"#, .None)?
+        let _ = reg_exec_ok(mut te, r#"{"action":"insertMany","collection":"docs","documents":[
+            {"_id":"d1","title":"Blood DB Engine","body":"fast fast データベース検索","tags":["alpha","beta"]},
+            {"_id":"d2","title":"Tea Guide","body":["緑茶","データベース","green tea"],"tags":["gamma"]},
+            {"_id":"d3","title":"Systems Rust","body":"blood storage wal snapshot","tags":["alpha"]},
+            {"_id":"d4","title":"Repeat Repeat","body":"repeat token engine","tags":["delta"]}
+        ]}"#, .None)?
+        let _ = reg_exec_ok(mut te, r#"{"action":"checkpoint"}"#, .None)?
+
+        // Non-text update leaves text sidecar_dirty == false; text updates/deletes trigger text_idx_remove_doc_fast
+        let _ = reg_exec_ok(mut te, r#"{"action":"updateOne","collection":"docs","filter":{"_id":"d1"},"update":{"$set":{"extra":123}}}"#, .None)?
+        if te.state.cols.get_view("docs") is .Some(tc0) {
+            assert !tc0.text_indexes[0].sidecar_dirty
+        } else {
+            assert false
+        }
+        let _ = reg_exec_ok(mut te, r#"{"action":"updateOne","collection":"docs","filter":{"_id":"d1"},"update":{"$set":{"title":"Blood Updated","body":"snapshot データベース"}}}"#, .None)?
+        let _ = reg_exec_ok(mut te, r#"{"action":"updateOne","collection":"docs","filter":{"_id":"d2"},"update":{"$set":{"body":["抹茶","coffee"]}}}"#, .None)?
+        let _ = reg_exec_ok(mut te, r#"{"action":"deleteOne","collection":"docs","filter":{"_id":"d4"}}"#, .None)?
+        let _ = reg_exec_ok(mut te, r#"{"action":"insertOne","collection":"docs","document":{"_id":"d5","title":"Engine 検索","body":"wal blood 検索"}}"#, .None)?
+
+        let tcol = te.state.cols.lookup("docs") ?? Collection.new("docs")
+        ensure_text_indexes_loaded(mut tcol, tdir)?
+        let fast_idx = tcol.text_indexes[0].clone()
+        // Build fresh oracle directly from final collection docs
+        let oracle_idx = TextIndex.new(fast_idx.name.clone(), fast_idx.fields.clone())
+        let entries = col_all_docs_entries(mut tcol, tdir)?
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let (idk, _, doc) = entries[ei]
+            oracle_idx.insert_doc(doc, idk)
+            ei = ei + 1u64
+        }
+        // Structural parity: doc_lens, total_len, postings
+        assert fast_idx.doc_lens.len() == oracle_idx.doc_lens.len()
+        reg_assert_f64_close(fast_idx.total_len, oracle_idx.total_len, 1e-12)
+        let dkeys = oracle_idx.doc_lens.keys_view()
+        let dk_i: u64 = 0u64
+        while dk_i < dkeys.len() {
+            let k = dkeys[dk_i]
+            reg_assert_f64_close(fast_idx.doc_lens.lookup(k) ?? -1.0, oracle_idx.doc_lens.lookup(k) ?? -2.0, 1e-12)
+            dk_i = dk_i + 1u64
+        }
+        assert fast_idx.postings.len() == oracle_idx.postings.len()
+        let pterms = oracle_idx.postings.keys_view()
+        let pt_i: u64 = 0u64
+        while pt_i < pterms.len() {
+            let term = pterms[pt_i]
+            let pm_o = oracle_idx.postings.lookup(term) ?? std.Map.new<str, f64>()
+            let pm_f = fast_idx.postings.lookup(term) ?? std.Map.new<str, f64>()
+            assert pm_f.len() == pm_o.len()
+            let pm_ks = pm_o.keys_view()
+            let mk: u64 = 0u64
+            while mk < pm_ks.len() {
+                let doc_k = pm_ks[mk]
+                reg_assert_f64_close(pm_f.lookup(doc_k) ?? -1.0, pm_o.lookup(doc_k) ?? -2.0, 1e-12)
+                mk = mk + 1u64
+            }
+            pt_i = pt_i + 1u64
+        }
+        // BM25 query score parity (EN, JP, removed term, multi-term)
+        let tqs: Vec<str> = ["blood", "データベース", "検索", "repeat", "fast", "blood wal"]
+        let tqi: u64 = 0u64
+        while tqi < tqs.len() {
+            let res_f = fast_idx.bm25_search(tqs[tqi])
+            let res_o = oracle_idx.bm25_search(tqs[tqi])
+            assert res_f.len() == res_o.len()
+            let ri: u64 = 0u64
+            while ri < res_o.len() {
+                let (idf, sf) = res_f[ri]
+                let (ido, so) = res_o[ri]
+                assert idf == ido
+                reg_assert_f64_close(sf, so, 1e-12)
+                ri = ri + 1u64
+            }
+            tqi = tqi + 1u64
+        }
+
+        // 2. VectorIndex differential parity vs brute-force vec_similarity across cosine, l2, dot
+        let metrics: Vec<str> = ["cosine", "l2", "dot"]
+        let mi: u64 = 0u64
+        while mi < metrics.len() {
+            let metric = metrics[mi]
+            let vdir = "/reg_diff_vec_${metric}"
+            std.sys.Fs.make_dir_all(pages_dir(vdir))?
+            let vidx = VectorIndex.new("v_${metric}", "emb", 4u64, metric)
+            let seed: u64 = 987654321u64 + mi * 17u64
+            let n: u64 = 0u64
+            while n < 40u64 {
+                let d = doc_empty_obj()
+                set_field(mut d, "_id", DocValue.Str("v_${n}"))
+                set_field(mut d, "emb", DocValue.Arr([
+                    DocValue.Float(reg_lcg_f64(mut seed)),
+                    DocValue.Float(reg_lcg_f64(mut seed)),
+                    DocValue.Float(reg_lcg_f64(mut seed)),
+                    DocValue.Float(reg_lcg_f64(mut seed)),
+                ]))
+                vidx.insert_doc(d, "\"v_${n}\"")?
+                n = n + 1u64
+            }
+            // Update 10 and delete 10 (even 0..18)
+            let u: u64 = 1u64
+            while u < 20u64 {
+                let d = doc_empty_obj()
+                set_field(mut d, "_id", DocValue.Str("v_${u}"))
+                set_field(mut d, "emb", DocValue.Arr([
+                    DocValue.Float(reg_lcg_f64(mut seed) + 0.5),
+                    DocValue.Float(reg_lcg_f64(mut seed)),
+                    DocValue.Float(reg_lcg_f64(mut seed)),
+                    DocValue.Float(reg_lcg_f64(mut seed)),
+                ]))
+                vidx.insert_doc(d, "\"v_${u}\"")?
+                u = u + 2u64
+            }
+            let dl: u64 = 0u64
+            while dl < 20u64 {
+                vidx.remove_doc("\"v_${dl}\"")
+                dl = dl + 2u64
+            }
+            reg_assert_rev_graph_eq(vidx)
+
+            // Save & reload sidecar, verify rev_graph & exact brute-force top-1/top-5 parity
+            let sf = save_vector_index_sidecar(vdir, "vc", 0u64, 1u64, 5u64, vidx.clone())?
+            let loaded = load_vector_index_sidecar(vdir, sf, "vc", 1u64, 5u64, vidx)?
+            reg_assert_rev_graph_eq(loaded)
+            let qv: Vec<f64> = [0.7, -0.2, 0.4, 0.1]
+            let got_top = loaded.search(qv, 5u64, .None)?
+            let brute: Vec<(str, f64)> = []
+            let vks = loaded.vectors.keys_view()
+            let vk: u64 = 0u64
+            while vk < vks.len() {
+                if loaded.vectors.get_view(vks[vk]) is .Some(vec_v) {
+                    let sim = vec_similarity(qv.view_of(), vec_v.view_of(), metric)
+                    brute.push((vks[vk].clone(), sim))
+                }
+                vk = vk + 1u64
+            }
+            brute.sort_by({ (a: (str, f64), b: (str, f64)) -> Ordering =>
+                let (ka, sa) = a
+                let (kb, sb) = b
+                sim_desc_cmp(sa, ka, sb, kb)
+            })
+            assert got_top.len() == 5u64
+            let ti: u64 = 0u64
+            while ti < 5u64 {
+                let (gid, gs) = got_top[ti]
+                let (bid, bs) = brute[ti]
+                assert gid == bid
+                reg_assert_f64_close(gs, bs, 1e-12)
+                ti = ti + 1u64
+            }
+            mi = mi + 1u64
+        }
+    }
+}
+
+test "regression checkpoint gen 1->2->3 BIDX carry-forward and corrupt rebuild recovery across all 3 kinds" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/reg_bidx_gen"
+        let eng = Engine.new(dir, .None)
+
+        // Create dirty_col and clean_col, each with B-tree, Text, and Vector indexes
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createIndex","collection":"dirty","name":"b0","key":{"val":1}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"dirty","name":"t0","key":{"txt":"text"}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createVectorIndex","collection":"dirty","name":"v0","path":"emb","dimensions":2,"metric":"cosine"}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createIndex","collection":"clean","name":"b0","key":{"val":1}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"clean","name":"t0","key":{"txt":"text"}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createVectorIndex","collection":"clean","name":"v0","path":"emb","dimensions":2,"metric":"cosine"}"#, .None)?
+
+        let _ = reg_exec_ok(mut eng, r#"{"action":"insertMany","collection":"dirty","documents":[{"_id":"d1","val":10,"txt":"alpha beta","emb":[1.0,0.0]},{"_id":"d2","val":20,"txt":"beta gamma","emb":[0.0,1.0]}]}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"insertMany","collection":"clean","documents":[{"_id":"c1","val":99,"txt":"stable doc","emb":[1.0,0.0]}]}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+
+        // Gen 1 assertions + warm cache
+        assert path_exists(col_pages_path_for_gen(dir, "dirty", 1u64))
+        assert path_exists(col_pages_path_for_gen(dir, "clean", 1u64))
+        assert path_exists(index_sidecar_path(dir, index_sidecar_filename("clean", 1u64, "b", 0u64)))
+        assert path_exists(index_sidecar_path(dir, index_sidecar_filename("clean", 1u64, "t", 0u64)))
+        assert path_exists(index_sidecar_path(dir, index_sidecar_filename("clean", 1u64, "v", 0u64)))
+        let _ = reg_exec_ok(mut eng, r#"{"action":"findOne","collection":"dirty","filter":{"_id":"d1"}}"#, .None)?
+
+        // Gen 2: update dirty, leave clean untouched -> clean sidecars stay at gen 1!
+        let _ = reg_exec_ok(mut eng, r#"{"action":"updateOne","collection":"dirty","filter":{"_id":"d1"},"update":{"$set":{"val":11,"txt":"alpha updated","emb":[0.9,0.1]}}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        assert eng.state.checkpoint_gen == 2u64
+        let rd2 = reg_exec_ok(mut eng, r#"{"action":"findOne","collection":"dirty","filter":{"_id":"d1"}}"#, .None)?
+        assert (((rd2.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("val") ?? DocValue.Null) == DocValue.Int(11i64)
+        assert path_exists(col_pages_path_for_gen(dir, "dirty", 2u64))
+        assert !path_exists(col_pages_path_for_gen(dir, "dirty", 1u64))
+        assert path_exists(col_pages_path_for_gen(dir, "clean", 1u64))
+        assert !path_exists(col_pages_path_for_gen(dir, "clean", 2u64))
+        assert path_exists(index_sidecar_path(dir, index_sidecar_filename("clean", 1u64, "b", 0u64)))
+        assert !path_exists(index_sidecar_path(dir, index_sidecar_filename("clean", 2u64, "b", 0u64)))
+
+        // Gen 3: delete d2 and update d1 -> no stale rollback, clean still carried forward at gen 1
+        let _ = reg_exec_ok(mut eng, r#"{"action":"deleteOne","collection":"dirty","filter":{"_id":"d2"}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"updateOne","collection":"dirty","filter":{"_id":"d1"},"update":{"$set":{"val":12}}}"#, .None)?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        assert eng.state.checkpoint_gen == 3u64
+        assert eng.state.metrics.index_rebuilds_total == 0u64
+        let rd3 = reg_exec_ok(mut eng, r#"{"action":"findOne","collection":"dirty","filter":{"_id":"d1"}}"#, .None)?
+        assert (((rd3.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("val") ?? DocValue.Null) == DocValue.Int(12i64)
+        let rd3_gone = reg_exec_ok(mut eng, r#"{"action":"findOne","collection":"dirty","filter":{"_id":"d2"}}"#, .None)?
+        assert ((rd3_gone.get("result") ?? doc_empty_obj()).get("document") ?? DocValue.Null) is .Null
+        if eng.state.cols.get_view("clean") is .Some(cc) {
+            assert cc.pages_gen == 1u64
+            assert cc.indexes[0].sidecar_gen == 1u64
+            assert cc.text_indexes[0].sidecar_gen == 1u64
+            assert cc.vector_indexes[0].sidecar_gen == 1u64
+        } else {
+            assert false
+        }
+
+        // Corrupt ALL 3 sidecars on dirty (gen 3):
+        //  b0 -> flip payload byte, t0 -> flip header byte, v0 -> truncate to 20 bytes
+        let b_path = index_sidecar_path(dir, index_sidecar_filename("dirty", 3u64, "b", 0u64))
+        let t_path = index_sidecar_path(dir, index_sidecar_filename("dirty", 3u64, "t", 0u64))
+        let v_path = index_sidecar_path(dir, index_sidecar_filename("dirty", 3u64, "v", 0u64))
+        let b_raw = try { std.sys.Fs.read(b_path)? } catch { e => fail io_err("read b0", e) }
+        reg_corrupt_byte_at(b_path, b_raw.len() - 1u64, 0xFFu8)?
+        reg_corrupt_byte_at(t_path, 4u64, 0x01u8)?
+        reg_truncate_to(v_path, 20u64)?
+
+        // 1. Cold ID_LOOKUP must bypass all corrupt sidecars with index_rebuilds_total == 0
+        let e_id = Engine.new(dir, .None)
+        let rid = reg_exec_ok(mut e_id, r#"{"action":"findOne","collection":"dirty","filter":{"_id":"d1"}}"#, .None)?
+        assert (((rid.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("val") ?? DocValue.Null) == DocValue.Int(12i64)
+        assert e_id.state.metrics.index_rebuilds_total == 0u64
+
+        // 2. Cold secondary / text / vector queries each recover cleanly and increment index_rebuilds_total by 1 each (total 3)
+        let rb_res = reg_exec_ok(mut e_id, r#"{"action":"find","collection":"dirty","filter":{"val":12}}"#, .None)?
+        assert match ((rb_res.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Null) { .Arr(a) => a.len(), _ => 0u64 } == 1u64
+        assert e_id.state.metrics.index_rebuilds_total == 1u64
+
+        let rt_res = reg_exec_ok(mut e_id, r#"{"action":"find","collection":"dirty","filter":{"$text":{"$search":"updated"}}}"#, .None)?
+        assert match ((rt_res.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Null) { .Arr(a) => a.len(), _ => 0u64 } == 1u64
+        assert e_id.state.metrics.index_rebuilds_total == 2u64
+
+        let rv_res = reg_exec_ok(mut e_id, r#"{"action":"vectorSearch","collection":"dirty","index":"v0","queryVector":[1.0,0.0],"limit":1}"#, .None)?
+        assert match ((rv_res.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Null) { .Arr(a) => a.len(), _ => 0u64 } == 1u64
+        assert e_id.state.metrics.index_rebuilds_total == 3u64
+
+        // 3. Delete all 3 sidecars on clean (gen 1) and confirm clean rebuild fallback (3 more rebuilds)
+        try { std.sys.Fs.remove(index_sidecar_path(dir, index_sidecar_filename("clean", 1u64, "b", 0u64)))? } catch { e => fail io_err("rm cb", e) }
+        try { std.sys.Fs.remove(index_sidecar_path(dir, index_sidecar_filename("clean", 1u64, "t", 0u64)))? } catch { e => fail io_err("rm ct", e) }
+        try { std.sys.Fs.remove(index_sidecar_path(dir, index_sidecar_filename("clean", 1u64, "v", 0u64)))? } catch { e => fail io_err("rm cv", e) }
+        let e_del = Engine.new(dir, .None)
+        let _ = reg_exec_ok(mut e_del, r#"{"action":"find","collection":"clean","filter":{"val":99}}"#, .None)?
+        let _ = reg_exec_ok(mut e_del, r#"{"action":"find","collection":"clean","filter":{"$text":{"$search":"stable"}}}"#, .None)?
+        let _ = reg_exec_ok(mut e_del, r#"{"action":"vectorSearch","collection":"clean","index":"v0","queryVector":[1.0,0.0],"limit":1}"#, .None)?
+        assert e_del.state.metrics.index_rebuilds_total == 3u64
+    }
+}
+
+priv layer FakeRegCommitFs(saw_excl_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(r#from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is std.os.FlockMode.Exclusive {
+            let one: std.Vec<u8> = [1u8]
+            std.sys.Fs.write(saw_excl_path, one)?
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(r#from, to)? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv layer FakeRegPageFs(target_path: str, fake_kind: std.sys.FileKind, swap_inode: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if swap_inode {
+            return std.sys.Stat {
+                kind: st.kind,
+                len: st.len,
+                modified: st.modified,
+                inode: st.inode + 1u64,
+                inode_hi: st.inode_hi,
+                mode: st.mode,
+                dev: st.dev,
+                changed: st.changed,
+                nlink: st.nlink,
+            }
+        }
+        st
+    }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(r#from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !swap_inode && path == target_path {
+            fail std.sys.io_of(std.os.EIO, "MUST_NOT_OPEN_NON_REGULAR:${path}")
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_os(path)?
+        if !swap_inode {
+            return std.sys.Stat {
+                kind: fake_kind,
+                len: st.len,
+                modified: st.modified,
+                inode: st.inode,
+                inode_hi: st.inode_hi,
+                mode: st.mode,
+                dev: st.dev,
+                changed: st.changed,
+                nlink: st.nlink,
+            }
+        }
+        st
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(r#from, to)? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+test "regression crash durability BW4L bit-flips torn tails and security LOCK_SH and non-regular pages" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. BW4L bit-flips across every header field & short torn tails
+        let d1 = "/reg_bw4l_sec"
+        let doc = parse_doc(r#"{"_id":"w1","v":123}"#)?
+        let frame = encode_wal_frame(1u64, 7u64, 1700000000000i64, [TxOp.PutDoc { col: "c", id_key: "\"w1\"", lsn: 1u64, doc }])?
+        let fb = frame.view_of()
+        assert fb.len > WAL_HDR_LEN_V4
+        let flip_offsets: Vec<u64> = [0u64, 4u64, 12u64, 20u64, 28u64, 32u64, 64u64, fb.len - 1u64]
+        let fi: u64 = 0u64
+        while fi < flip_offsets.len() {
+            let copy: Vec<u8> = []
+            let bi: u64 = 0u64
+            while bi < fb.len {
+                copy.push(fb[bi])
+                bi = bi + 1u64
+            }
+            copy[flip_offsets[fi]] = copy[flip_offsets[fi]] ^ 0x01u8
+            let r = try { scan_wal_bytes("wal.log", copy.view_of(), 0u64, 0u64, false)? }
+            assert r is .Err(DbError.Corrupt { .. })
+            fi = fi + 1u64
+        }
+        // Oversized payload_len (0xFFFFFFFF) at offset 28..32 on 32B partial header fails closed Corrupt
+        let ov32: Vec<u8> = []
+        let oi: u64 = 0u64
+        while oi < 32u64 {
+            ov32.push(fb[oi])
+            oi = oi + 1u64
+        }
+        ov32[28u64] = 0xFFu8
+        ov32[29u64] = 0xFFu8
+        ov32[30u64] = 0xFFu8
+        ov32[31u64] = 0xFFu8
+        let r_ov = try { scan_wal_bytes("wal.log", ov32.view_of(), 0u64, 0u64, false)? }
+        assert r_ov is .Err(DbError.Corrupt { .. })
+
+        // Short torn prefixes (1B, 3B, 10B, 67B, hdr+1B) truncate cleanly with exact torn_bytes
+        let torn_lens: Vec<u64> = [1u64, 3u64, 10u64, 67u64, WAL_HDR_LEN_V4 + 1u64]
+        let ti: u64 = 0u64
+        while ti < torn_lens.len() {
+            let tl = torn_lens[ti]
+            let part: Vec<u8> = []
+            let pi: u64 = 0u64
+            while pi < tl {
+                part.push(fb[pi])
+                pi = pi + 1u64
+            }
+            let sr = scan_wal_bytes("wal.log", part.view_of(), 0u64, 0u64, false)?
+            assert sr.frames.is_empty()
+            assert sr.valid_bytes == 0u64
+            assert sr.torn_bytes == tl
+            ti = ti + 1u64
+        }
+
+        // 2. Unauth / read-only / scoped commitTransaction LOCK_SH non-truncation & ALL 4 staging files preserved
+        let eng = Engine.new(d1, .None)
+        let sa = reg_exec_ok(mut eng, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
+        let root_tok = ((sa.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createUser","username":"ro","password":"ropassword","roles":[{"role":"read","collection":"pub"}]}"#, .Some(root_tok.clone()))?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"createUser","username":"bob","password":"bobpassword","roles":[{"role":"readWrite","collection":"pub"},{"role":"readWrite","collection":"secret"},{"role":"dbAdmin","collection":"pub"}]}"#, .Some(root_tok.clone()))?
+        let ro_tok = (((reg_exec_ok(mut eng, r#"{"action":"login","username":"ro","password":"ropassword"}"#, .None)?).get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+        let bob_tok = (((reg_exec_ok(mut eng, r#"{"action":"login","username":"bob","password":"bobpassword"}"#, .None)?).get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+
+        let tx_root = (((reg_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some(root_tok.clone()))?).get("result") ?? doc_empty_obj()).get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let _ = reg_exec_ok(mut eng, "{\"action\":\"insertOne\",\"collection\":\"secret\",\"txId\":\"${tx_root}\",\"document\":{\"_id\":\"s1\",\"v\":1}}", .Some(root_tok.clone()))?
+        let tx_root_empty = (((reg_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some(root_tok.clone()))?).get("result") ?? doc_empty_obj()).get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let tx_revoked = (((reg_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some(bob_tok.clone()))?).get("result") ?? doc_empty_obj()).get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let _ = reg_exec_ok(mut eng, "{\"action\":\"insertOne\",\"collection\":\"secret\",\"txId\":\"${tx_revoked}\",\"document\":{\"_id\":\"s2\",\"v\":2}}", .Some(bob_tok.clone()))?
+        let tx_idx = (((reg_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some(bob_tok.clone()))?).get("result") ?? doc_empty_obj()).get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let _ = reg_exec_ok(mut eng, "{\"action\":\"createIndex\",\"collection\":\"pub\",\"txId\":\"${tx_idx}\",\"key\":{\"k\":1}}", .Some(bob_tok.clone()))?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"updateUser","username":"bob","roles":[{"role":"readWrite","collection":"pub"}]}"#, .Some(root_tok.clone()))?
+        let _ = reg_exec_ok(mut eng, r#"{"action":"insertOne","collection":"pub","document":{"_id":"seed","v":0}}"#, .Some(root_tok.clone()))?
+        let (_, torn_len) = reg_append_torn_bw4l(eng.wal_path())?
+
+        let e_chk = Engine.new(d1, .None)
+        let saw_excl = "/reg_saw_excl"
+        provide { FakeRegCommitFs(saw_excl) } {
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .None).status == 401u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(ro_tok)).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok.clone())).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok.clone())).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok.clone())).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok)).status == 403u16
+        }
+        assert !path_exists(saw_excl)
+        assert file_size_or_zero(eng.wal_path()) == torn_len
+        assert e_chk.state.recovered_torn_bytes == 0u64
+        assert path_exists(tx_staging_path(d1, tx_root))
+        assert path_exists(tx_staging_path(d1, tx_root_empty))
+        assert path_exists(tx_staging_path(d1, tx_revoked))
+        assert path_exists(tx_staging_path(d1, tx_idx))
+
+        // 3. FIFO, symlink, and inode-swap .pages rejection for BOTH gen == 0 (legacy) and gen > 0
+        let pg_dir = "/reg_pages_sec"
+        let pdoc = parse_doc(r#"{"_id":"x1","v":5}"#)?
+        let gens: Vec<u64> = [0u64, 1u64]
+        let gi: u64 = 0u64
+        while gi < gens.len() {
+            let g = gens[gi]
+            let (spans, locs) = pager_write_collection_pages_gen(pg_dir, "pc", g, [("\"x1\"", 1u64, pdoc.clone())])?
+            let loc = locs.lookup("\"x1\"") ?? PageLoc { page_id: 0u32, slot: 0u16, lsn: 0u64 }
+            let pp = col_pages_path_for_gen(pg_dir, "pc", g)
+            provide { FakeRegPageFs(pp, std.sys.FileKind.Other, false) } {
+                let c1 = PageCache.new(4u64)
+                assert (try { pager_read_page(pg_dir, "pc", g, spans[0], 0u32, mut c1)? }) is .Err(DbError.Corrupt { .. })
+                let c2 = PageCache.new(4u64)
+                assert (try { pager_get_doc_in_page(pg_dir, "pc", g, spans[0], loc.page_id, loc.slot, "\"x1\"", mut c2)? }) is .Err(DbError.Corrupt { .. })
+            }
+            provide { FakeRegPageFs(pp, std.sys.FileKind.Symlink, false) } {
+                let c1 = PageCache.new(4u64)
+                assert (try { pager_read_page(pg_dir, "pc", g, spans[0], 0u32, mut c1)? }) is .Err(DbError.Corrupt { .. })
+            }
+            provide { FakeRegPageFs(pp, std.sys.FileKind.File, true) } {
+                let c1 = PageCache.new(4u64)
+                assert (try { pager_read_page(pg_dir, "pc", g, spans[0], 0u32, mut c1)? }) is .Err(DbError.Corrupt { .. })
+            }
+            gi = gi + 1u64
+        }
+
+        // 4. strict_doc_key NaN vs "f:nan" and wire_mongo SASL MechanismUnavailable + bulk update writeErrors
+        let nan_v = DocValue.Float(0.0 / 0.0)
+        assert strict_doc_key(nan_v) == "f:nan"
+        assert strict_doc_key(nan_v) != strict_doc_key(DocValue.Str("f:nan"))
+        assert canonical_scalar_key(nan_v) != canonical_scalar_key(DocValue.Str("f:nan"))
+        let sasl_resp = dispatch_mongo_cmd(mut e_chk, parse_doc(r#"{"saslStart":1,"mechanism":"SCRAM-SHA-256"}"#)?)
+        assert (sasl_resp.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (sasl_resp.get("codeName") ?? DocValue.Str("")) == DocValue.Str("MechanismUnavailable")
+        let upd_resp = dispatch_mongo_cmd(mut e_chk, parse_doc(r#"{"update":"pub","updates":[{"q":{"_id":"seed"},"u":{"$set":{"v":99}}}]}"#)?)
+        assert (upd_resp.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (upd_resp.get("n") ?? DocValue.Int(1i64)) == DocValue.Int(0i64)
+        let werrs = match upd_resp.get("writeErrors") {
+            .Some(.Arr(a)) => a
+            _ => []
+        }
+        assert werrs.len() == 1u64
+        assert (werrs[0].get("codeName") ?? DocValue.Str("")) == DocValue.Str("UNAUTHORIZED")
+    }
+}

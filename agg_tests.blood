@@ -1,0 +1,93 @@
+namespace bloodb
+
+test "aggregation unwind group sort limit" {
+    let docs: Vec<DocValue> = [
+        parse_doc(r#"{"dept":"eng","tags":["blood","db"],"salary":100}"#)?,
+        parse_doc(r#"{"dept":"eng","tags":["db"],"salary":200}"#)?,
+        parse_doc(r#"{"dept":"ops","tags":["linux"],"salary":150}"#)?,
+    ]
+    let pipe = match parse_doc(r#"[
+        {"$match":{"dept":"eng"}},
+        {"$unwind":"$tags"},
+        {"$group":{"_id":"$tags","total":{"$sum":"$salary"},"avg":{"$avg":"$salary"},"cnt":{"$count":{}}}},
+        {"$sort":{"total":-1}}
+    ]"#)? {
+        .Arr(p) => p
+        _ => []
+    }
+    let out = run_pipeline(move docs, pipe, std.Map.new<str, Vec<DocValue>>())?
+    assert out.len() == 2u64
+    assert (out[0].get("_id") ?? DocValue.Null) == DocValue.Str("db")
+    assert (out[0].get("total") ?? DocValue.Null) == DocValue.Int(300i64)
+    assert (out[0].get("avg") ?? DocValue.Null) == DocValue.Float(150.0)
+    assert (out[0].get("cnt") ?? DocValue.Null) == DocValue.Int(2i64)
+}
+
+test "aggregation lookup join and facet" {
+    let users: Vec<DocValue> = [
+        parse_doc(r#"{"_id":"u1","name":"Ada"}"#)?,
+        parse_doc(r#"{"_id":"u2","name":"Lin"}"#)?,
+    ]
+    let orders: Vec<DocValue> = [
+        parse_doc(r#"{"_id":"o1","userId":"u1","amt":50}"#)?,
+        parse_doc(r#"{"_id":"o2","userId":"u1","amt":75}"#)?,
+        parse_doc(r#"{"_id":"o3","userId":"u2","amt":20}"#)?,
+    ]
+    let tables: std.Map<str, Vec<DocValue>> = std.Map.new<str, Vec<DocValue>>()
+    tables.insert("orders", orders)
+    let pipe = match parse_doc(r#"[
+        {"$lookup":{"from":"orders","localField":"_id","foreignField":"userId","as":"orders"}},
+        {"$addFields":{"orderCount":{"$size":"$orders"}}},
+        {"$facet":{
+            "ada":[{"$match":{"name":"Ada"}}],
+            "totalUsers":[{"$count":"n"}]
+        }}
+    ]"#)? {
+        .Arr(p) => p
+        _ => []
+    }
+    let targets = pipeline_lookup_targets(pipe)
+    assert targets.len() == 1u64
+    assert targets[0] == "orders"
+    let out = run_pipeline(move users, pipe, tables)?
+    assert out.len() == 1u64
+    let ada_arr = out[0].get("ada") ?? doc_empty_arr()
+    match ada_arr {
+        .Arr(items) => {
+            assert items.len() == 1u64
+            assert (items[0].get("orderCount") ?? DocValue.Null) == DocValue.Int(2i64)
+        }
+        _ => assert false
+    }
+}
+
+test "m3 iter5 group separates non-finite floats null Bytes and $binary" {
+    let raw: Vec<u8> = [171u8]
+    let docs: Vec<DocValue> = [
+        DocValue.Obj([DocField { key: "v", val: DocValue.Float(1.0 / 0.0) }]),
+        DocValue.Obj([DocField { key: "v", val: DocValue.Float(-1.0 / 0.0) }]),
+        DocValue.Obj([DocField { key: "v", val: DocValue.Float(0.0 / 0.0) }]),
+        DocValue.Obj([DocField { key: "v", val: DocValue.Null }]),
+        DocValue.Obj([DocField { key: "v", val: DocValue.Bytes(raw) }]),
+        DocValue.Obj([DocField { key: "v", val: DocValue.Obj([DocField { key: r"$binary", val: DocValue.Str("ab") }]) }]),
+        DocValue.Obj([DocField { key: "v", val: DocValue.Int(1i64) }]),
+        DocValue.Obj([DocField { key: "v", val: DocValue.Float(1.0) }]),
+        DocValue.Obj([DocField { key: "v", val: parse_doc(r#"{"a":1,"b":2}"#)? }]),
+        DocValue.Obj([DocField { key: "v", val: parse_doc(r#"{"b":2,"a":1}"#)? }]),
+    ]
+    let pipe = match parse_doc(r#"[{"$group":{"_id":"$v","c":{"$sum":1}}}]"#)? {
+        .Arr(p) => p
+        _ => []
+    }
+    let out = run_pipeline(move docs, pipe, std.Map.new<str, Vec<DocValue>>())?
+    // 4 (+Inf,-Inf,NaN,Null) + 2 (Bytes, $binary) + 1 (Int 1 / Float 1.0) + 1 (reordered obj) = 8 buckets
+    assert out.len() == 8u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert (out[i].get("c") ?? DocValue.Null) == DocValue.Int(1i64)
+        i = i + 1u64
+    }
+    assert (out[6].get("c") ?? DocValue.Null) == DocValue.Int(2i64)
+    assert (out[7].get("c") ?? DocValue.Null) == DocValue.Int(2i64)
+}
+
