@@ -4286,7 +4286,7 @@ pub fn restore_pitr(
         }
     }
     // Replay strictly in memory before creating dest_dir or writing any persistent files
-    let dest_eng = Engine.new(dest_dir, .None)
+    let dest_eng = Engine.new("", .None)
     let replayed: u64 = 0u64
     let stopped_by_ts = false
     let i: u64 = 0u64
@@ -4309,7 +4309,7 @@ pub fn restore_pitr(
         }
         let j: u64 = 0u64
         while j < f.ops.len() {
-            let _ = apply_op_to_cols_paged_ddl(mut dest_eng.state.cols, mut dest_eng.state.col_ddl_lsns, dest_dir, f.ops[j], Option.Some(f.lsn))?
+            let _ = apply_op_to_cols_paged_ddl(mut dest_eng.state.cols, mut dest_eng.state.col_ddl_lsns, "", f.ops[j], Option.Some(f.lsn))?
             j = j + 1u64
         }
         dest_eng.state.last_lsn = f.lsn
@@ -4342,12 +4342,13 @@ pub fn restore_pitr(
             wi = wi + 1u64
         }
     }
-    // All validation passed; acquire exclusive destination lock and re-verify emptiness before writing
-    let dest_lock_fd = lock_and_validate_fresh_dest_dir(source_dir, dest_dir, "PITR")?
+    // All validation passed; acquire exclusive destination lock and use validated_dest for all writes
+    let (dest_lock_fd, validated_dest) = lock_and_validate_fresh_dest_dir(source_dir, dest_dir, "PITR")?
     defer std.sys.Fs.close_quiet(move dest_lock_fd)
+    dest_eng.data_dir = validated_dest.clone()
     ensure_data_dir(dest_eng)?
     if replayed > 0u64 {
-        let dest_arch = wal_archive_dir(dest_dir)
+        let dest_arch = wal_archive_dir(validated_dest)
         let arch_existed = path_exists_checked(dest_arch, "stat dest wal_archive dir")?
         try { std.sys.Fs.make_dir_all(dest_arch)? } catch {
             e => fail io_err("create dest wal_archive dir", e)
@@ -4360,11 +4361,11 @@ pub fn restore_pitr(
             e => fail io_err("write dest wal archive segment", e)
         }
     }
-    // Persist clean checkpointed state into dest_dir
+    // Persist clean checkpointed state into validated_dest
     let _ = checkpoint_locked(mut dest_eng)?
     // Copy auth.bdb if present in source_dir
     if src_auth_opt is .Some(ab) {
-        try { std.sys.Fs.write_durable(auth_store_path(dest_dir), ab.view_of(), std.os.SyncMode.Stable)? } catch {
+        try { std.sys.Fs.write_durable(auth_store_path(validated_dest), ab.view_of(), std.os.SyncMode.Stable)? } catch {
             e => fail io_err("write dest auth.bdb", e)
         }
     }
@@ -4379,7 +4380,7 @@ pub fn restore_pitr(
     }
     let out = doc_empty_obj()
     set_field(mut out, "sourceDir", DocValue.Str(source_dir.clone()))
-    set_field(mut out, "destDir", DocValue.Str(dest_dir.clone()))
+    set_field(mut out, "destDir", DocValue.Str(validated_dest))
     set_field(mut out, "restoredLsn", DocValue.Int(dest_eng.state.last_lsn.to_i64()))
     set_field(mut out, "replayedFrames", DocValue.Int(replayed.to_i64()))
     set_field(mut out, "totalCollections", DocValue.Int(cnames.len().to_i64()))

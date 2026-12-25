@@ -5800,3 +5800,234 @@ test "p0_4 concurrent pitr backup and db creation on same dest_dir preserve comm
     }
 }
 
+priv layer SwapLinkAfterLockFs(
+    link_path: str,
+    new_target: str,
+    flag_path: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(r#from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd, how)?
+        if how is std.os.FlockMode.ExclusiveNonBlocking {
+            let already = (try { std.sys.Fs.exists(flag_path)? }) is .Ok(true)
+            if !already {
+                let one: std.Vec<u8> = [1u8]
+                std.sys.Fs.write(flag_path, one)?
+                std.sys.Fs.remove(link_path)?
+                std.sys.Fs.symlink(new_target, link_path)?
+            }
+        }
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(r#from, to)? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { std.sys.Fs.symlink(target, link)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv fn assert_p05_symlink_dotdot_suite(
+    base_dir: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError, std.sys.IoError, std.Malformed } {
+    let src_db = std.path.join(base_dir, "src")
+    let es = Engine.new(src_db, .None)
+    let _ = exec_ok(mut es, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
+    let lg = exec_ok(mut es, r#"{"action":"login","username":"admin","password":"strongpassword"}"#, .None)?
+    let auth_tok = ((lg.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+    let _ = exec_ok(mut es, r#"{"action":"insertOne","collection":"shared","document":{"_id":"a1","owner":"procA"}}"#, .Some(auth_tok.clone()))?
+    let _ = checkpoint_locked(mut es)?
+    let _ = exec_ok(mut es, r#"{"action":"insertOne","collection":"shared","document":{"_id":"a2","owner":"procA"}}"#, .Some(auth_tok.clone()))?
+
+    // Real container with sub/ and populated victim_db; decoy base_dir/victim_db stays empty.
+    let real_container = std.path.join(base_dir, "real_container")
+    let real_sub = std.path.join(real_container, "sub")
+    std.sys.Fs.make_dir_all(real_sub)?
+    let real_victim = std.path.join(real_container, "victim_db")
+    p04_populate_process_b(real_victim)?
+    let ev = Engine.new(real_victim, .None)
+    let v_snap = std.sys.Fs.read(ev.snap_path())?
+    let v_wal = std.sys.Fs.read(ev.wal_path())?
+    let v_p1 = col_pages_path_for_gen(real_victim, "b_keep", 1u64)
+    let v_p1_bytes = std.sys.Fs.read(v_p1)?
+
+    let decoy_victim = std.path.join(base_dir, "victim_db")
+    std.sys.Fs.make_dir_all(decoy_victim)?
+
+    let link_abs = std.path.join(base_dir, "link_abs")
+    let link_rel = std.path.join(base_dir, "link_rel")
+    std.sys.Fs.symlink(real_sub, link_abs)?
+    std.sys.Fs.symlink("real_container/sub", link_rel)?
+
+    // 1. Exact P0-5 attack: lexical normalize(link/../victim_db) is empty decoy, OS target is populated real_victim.
+    let bad_victims: Vec<str> = [
+        "${link_abs}/../victim_db",
+        "${link_rel}/../victim_db",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_victims.len() {
+        let bv = bad_victims[bi]
+        assert (try { restore_pitr(src_db, bv, .None, .None)? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { perform_hot_backup(src_db, bv, 2u64, 1u64, 1000i64)? }) is .Err(DbError.ValidationFailed { .. })
+        let r_bk = execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${bv}\"}").view_of(), .Some(auth_tok.clone()))
+        assert r_bk.status == 400u16 && r_bk.body_json.contains("VALIDATION_FAILED")
+        bi = bi + 1u64
+    }
+    assert bytes_equal(std.sys.Fs.read(ev.snap_path())?.view_of(), v_snap.view_of())
+    assert bytes_equal(std.sys.Fs.read(ev.wal_path())?.view_of(), v_wal.view_of())
+    assert bytes_equal(std.sys.Fs.read(v_p1)?.view_of(), v_p1_bytes.view_of())
+    p04_assert_proc_b_intact(real_victim)?
+    assert (std.sys.Fs.list(decoy_victim)?).is_empty()
+
+    // 2. Source aliasing, trailing symlink, and missing component before '..' via intermediate symlink.
+    let link_src = std.path.join(base_dir, "link_src")
+    std.sys.Fs.symlink(pages_dir(src_db), link_src)?
+    let empty_leaf = std.path.join(real_container, "empty_leaf")
+    std.sys.Fs.make_dir_all(empty_leaf)?
+    let sym_leaf = std.path.join(real_container, "sym_leaf")
+    std.sys.Fs.symlink(empty_leaf, sym_leaf)?
+    let bad_aliases: Vec<str> = [
+        "${link_src}/..",
+        "${link_src}/../wal_archive/x",
+        "${link_src}/../..",
+        "${link_abs}/../sym_leaf",
+        "${link_abs}/../sym_leaf/",
+        "${base_dir}/no_such_dir/../fresh_x",
+    ]
+    let ai: u64 = 0u64
+    while ai < bad_aliases.len() {
+        let ba = bad_aliases[ai]
+        assert (try { restore_pitr(src_db, ba, .None, .None)? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { perform_hot_backup(src_db, ba, 2u64, 1u64, 1000i64)? }) is .Err(DbError.ValidationFailed { .. })
+        ai = ai + 1u64
+    }
+    assert !path_exists(std.path.join(base_dir, "fresh_x"))
+    assert !path_exists(std.path.join(base_dir, "no_such_dir"))
+    assert (std.sys.Fs.list(empty_leaf)?).is_empty()
+
+    // 3. Valid PITR/backup via intermediate symlink + '..' when lexical normalize paths hold populated DBs.
+    let decoy_pitr = std.path.join(base_dir, "good_pitr")
+    let decoy_bk = std.path.join(base_dir, "good_bk")
+    p04_populate_process_b(decoy_pitr)?
+    p04_populate_process_b(decoy_bk)?
+    let real_good_pitr = std.path.join(real_container, "good_pitr")
+    std.sys.Fs.make_dir_all(real_good_pitr)?
+    let real_good_new = std.path.join(real_container, "good_new")
+    let real_good_bk = std.path.join(real_container, "good_bk")
+
+    let _ = restore_pitr(src_db, "${link_abs}/../good_pitr", .None, .None)?
+    let _ = restore_pitr(src_db, "${link_rel}/../good_new", .Some(1u64), .None)?
+    let _ = perform_hot_backup(src_db, "${link_abs}/../good_bk", 2u64, 1u64, 1000i64)?
+
+    let rp1 = Engine.new(real_good_pitr, .None)
+    let c_rp1 = exec_ok(mut rp1, r#"{"action":"count","collection":"shared"}"#, .Some(auth_tok.clone()))?
+    assert ((c_rp1.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(2i64)
+    assert path_exists(auth_store_path(real_good_pitr))
+
+    let rp2 = Engine.new(real_good_new, .None)
+    let c_rp2 = exec_ok(mut rp2, r#"{"action":"count","collection":"shared"}"#, .Some(auth_tok.clone()))?
+    assert ((c_rp2.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(1i64)
+
+    let mdoc = parse_doc(std.sys.Fs.read_text(std.path.join(real_good_bk, "backup_manifest.json"))?)?
+    assert (mdoc.get("version") ?? DocValue.Null) == DocValue.Str("BlooDB-Backup-1")
+    assert path_exists(auth_store_path(real_good_bk))
+
+    p04_assert_proc_b_intact(decoy_pitr)?
+    p04_assert_proc_b_intact(decoy_bk)?
+
+    // 4. Retargeting intermediate symlink immediately after lock succeeds must fail post-lock re-verification
+    //    and never touch other_victim_parent/swap_*.
+    let other_parent = std.path.join(base_dir, "other_victim_parent")
+    let other_sub = std.path.join(other_parent, "sub")
+    std.sys.Fs.make_dir_all(other_sub)?
+    let other_swap_pitr = std.path.join(other_parent, "swap_pitr")
+    let other_swap_bk = std.path.join(other_parent, "swap_bk")
+    p04_populate_process_b(other_swap_pitr)?
+    p04_populate_process_b(other_swap_bk)?
+
+    let real_swap_pitr = std.path.join(real_container, "swap_pitr")
+    let real_swap_bk = std.path.join(real_container, "swap_bk")
+    std.sys.Fs.make_dir_all(real_swap_pitr)?
+    std.sys.Fs.make_dir_all(real_swap_bk)?
+
+    let link_swap1 = std.path.join(base_dir, "link_swap1")
+    let link_swap2 = std.path.join(base_dir, "link_swap2")
+    std.sys.Fs.symlink(real_sub, link_swap1)?
+    std.sys.Fs.symlink(real_sub, link_swap2)?
+    let flag_sw1 = std.path.join(base_dir, "flag_sw1")
+    let flag_sw2 = std.path.join(base_dir, "flag_sw2")
+    provide { SwapLinkAfterLockFs(link_swap1, other_sub, flag_sw1) } {
+        assert (try { restore_pitr(src_db, "${link_swap1}/../swap_pitr", .None, .None)? }) is .Err(DbError.ValidationFailed { .. })
+    }
+    assert path_exists(flag_sw1)
+    assert !path_exists(std.path.join(real_swap_pitr, "snapshot.bdb"))
+    p04_assert_proc_b_intact(other_swap_pitr)?
+
+    provide { SwapLinkAfterLockFs(link_swap2, other_sub, flag_sw2) } {
+        assert (try { perform_hot_backup(src_db, "${link_swap2}/../swap_bk", 2u64, 1u64, 1000i64)? }) is .Err(DbError.ValidationFailed { .. })
+    }
+    assert path_exists(flag_sw2)
+    assert !path_exists(std.path.join(real_swap_bk, "backup_manifest.json"))
+    p04_assert_proc_b_intact(other_swap_bk)?
+
+    // 5. TOCTOU race through intermediate symlink + '..': Process B populates real_container/race_sym
+    //    while decoy base_dir/race_sym stays empty.
+    let real_race = std.path.join(real_container, "race_sym")
+    let decoy_race = std.path.join(base_dir, "race_sym")
+    std.sys.Fs.make_dir_all(real_race)?
+    std.sys.Fs.make_dir_all(decoy_race)?
+    let flag_race = std.path.join(base_dir, "flag_p05_race")
+    provide { PopulateDestOnTriggerFs(es.wal_path(), "", "", real_race, flag_race) } {
+        assert (try { restore_pitr(src_db, "${link_abs}/../race_sym", .None, .None)? }) is .Err(DbError.ValidationFailed { .. })
+    }
+    assert path_exists(flag_race)
+    p04_assert_proc_b_intact(real_race)?
+    assert (std.sys.Fs.list(decoy_race)?).is_empty()
+}
+
+test "p0_5 pitr and backup resolve intermediate symlinks with dotdot and write strictly to validated locked path" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert_p05_symlink_dotdot_suite("/p05_mem")?
+    }
+    provide { std.sys.Host } {
+        let t_root = std.r#test.TempDir.with_prefix("bloodb_p05_")?
+        defer { std.r#test.TempDir.close(move t_root) ?? () }
+        assert_p05_symlink_dotdot_suite(t_root.path())?
+    }
+}
+
+

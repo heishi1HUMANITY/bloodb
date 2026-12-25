@@ -1140,6 +1140,82 @@ def t1_p04_pitr_and_backup_dest_safety_and_atomic_validation(ctx: TestContext) -
         ctx.assert_eq(ctx.q("count", db=race_db)["count"], expected_cnt)
 
 
+@register(1, "wal_integrity_and_pitr", [4, 20], "P0-5: PITR and backup resolve intermediate symlinks + '..' and write strictly to the validated locked path")
+def t1_p05_pitr_and_backup_intermediate_symlink_dotdot_safety(ctx: TestContext) -> None:
+    ctx.q("insertOne", document={"_id": "a1", "owner": "procA"})
+    ctx.q("checkpoint", col=None)
+    ctx.q("insertOne", document={"_id": "a2", "owner": "procA"})
+
+    real_container = ctx.root / "real_container"
+    real_sub = real_container / "sub"
+    real_sub.mkdir(parents=True)
+    real_victim = real_container / "victim_db"
+    ctx.q("insertOne", col="b_keep", document={"_id": "b1", "owner": "procB"}, db=real_victim)
+    ctx.q("checkpoint", col=None, db=real_victim)
+    ctx.q("insertOne", col="b_keep", document={"_id": "b2", "owner": "procB"}, db=real_victim)
+    v_snap = (real_victim / "snapshot.bdb").read_bytes()
+    v_wal = (real_victim / "wal.log").read_bytes()
+    v_pages = {p.name: p.read_bytes() for p in (real_victim / "pages").iterdir() if p.is_file()}
+
+    # Decoy directory at lexical normalize(link/../victim_db) is empty.
+    decoy_victim = ctx.root / "victim_db"
+    decoy_victim.mkdir()
+
+    link_abs = ctx.root / "link_abs"
+    link_rel = ctx.root / "link_rel"
+    link_abs.symlink_to(real_sub)
+    link_rel.symlink_to("real_container/sub")
+
+    for bad_victim in (f"{link_abs}/../victim_db", f"{link_rel}/../victim_db"):
+        p_pitr = ctx.run_cli("pitr", "--data", ctx.db, "--dest", bad_victim, allow_codes=(1,))
+        ctx.assert_in("VALIDATION_FAILED", p_pitr.stdout)
+        ctx.q_fail("restorePitr", col=None, codes=("VALIDATION_FAILED",), destDir=bad_victim)
+        p_bk = ctx.run_cli("backup", "--data", ctx.db, "--dest", bad_victim, allow_codes=(1,))
+        ctx.assert_in("VALIDATION_FAILED", p_bk.stdout)
+        ctx.q_fail("backup", col=None, codes=("VALIDATION_FAILED",), destDir=bad_victim)
+
+    ctx.assert_eq((real_victim / "snapshot.bdb").read_bytes(), v_snap)
+    ctx.assert_eq((real_victim / "wal.log").read_bytes(), v_wal)
+    ctx.assert_eq({p.name: p.read_bytes() for p in (real_victim / "pages").iterdir() if p.is_file()}, v_pages)
+    ctx.assert_eq(ctx.q("count", col="b_keep", db=real_victim)["count"], 2)
+    ctx.assert_eq(list(decoy_victim.iterdir()), [], "decoy dir must remain untouched with no lock file")
+
+    # Source-aliasing, trailing symlink, and missing component before '..' must all fail VALIDATION_FAILED.
+    link_src_pages = ctx.root / "link_to_src_pages"
+    link_src_pages.symlink_to(ctx.db / "pages")
+    empty_leaf = real_container / "empty_leaf"
+    empty_leaf.mkdir()
+    sym_leaf = real_container / "sym_leaf"
+    sym_leaf.symlink_to(empty_leaf)
+    for bad in (
+        f"{link_src_pages}/..",
+        f"{link_src_pages}/../wal_archive/sub",
+        f"{link_abs}/../sym_leaf",
+        f"{link_abs}/../sym_leaf/",
+        f"{ctx.root}/missing_dir/../out",
+    ):
+        ctx.q_fail("restorePitr", col=None, codes=("VALIDATION_FAILED",), destDir=bad)
+        ctx.q_fail("backup", col=None, codes=("VALIDATION_FAILED",), destDir=bad)
+    ctx.assert_true(not (ctx.root / "out").exists(), "missing_dir/../out must not create lexical sibling")
+    ctx.assert_eq(list(empty_leaf.iterdir()), [])
+
+    # Valid PITR/backup via intermediate symlink + '..' when lexical normalize paths hold populated DBs.
+    decoy_pitr = ctx.root / "fresh_pitr"
+    decoy_bk = ctx.root / "fresh_bk"
+    for d in (decoy_pitr, decoy_bk):
+        ctx.q("insertOne", col="keep", document={"_id": "k1", "owner": "decoy"}, db=d)
+        ctx.q("checkpoint", col=None, db=d)
+
+    real_fresh_pitr = real_container / "fresh_pitr"
+    real_fresh_bk = real_container / "fresh_bk"
+    ctx.run_cli("pitr", "--data", ctx.db, "--dest", f"{link_abs}/../fresh_pitr", allow_codes=(0,))
+    ctx.run_cli("backup", "--data", ctx.db, "--dest", f"{link_rel}/../fresh_bk", allow_codes=(0,))
+
+    ctx.assert_eq(ctx.q("count", db=real_fresh_pitr)["count"], 2)
+    verify_backup_manifest(real_fresh_bk)
+    ctx.assert_eq(ctx.q("count", col="keep", db=decoy_pitr)["count"], 1)
+    ctx.assert_eq(ctx.q("count", col="keep", db=decoy_bk)["count"], 1)
+
 
 # --- Area 3: Upsert _id Duplicate Check & _id Immutability (Feature #13) ---
 
