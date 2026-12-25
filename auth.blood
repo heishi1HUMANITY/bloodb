@@ -54,7 +54,6 @@ priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { DbError
 }
 
 /// Compute Argon2id password hash hex (`4 MiB`, `t=3`, `p=1`, `32B` output).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn hash_password_argon2id(password: str, salt: [u8]) -> str fails { DbError } {
     let pw_b = std.bytes.of_str(password)
     let out = try { std.crypto.argon2id(pw_b.view_of(), salt, 4096u32, 3u32, 1u32, 32u64)? } catch {
@@ -202,7 +201,7 @@ pub fn save_auth_store(data_dir: str, store: AuthStore) needs { std.sys.Fs } fai
     }
     set_field(mut root, "users", DocValue.Arr(uarr))
     let raw = encode_bson(root)?
-    let packed = compress_block(raw.view_of())
+    let packed = compress_block_checked(raw.view_of())?
     try { std.sys.Fs.write_durable(auth_store_path(data_dir), packed.view_of(), std.os.SyncMode.Stable)? } catch {
         e => fail io_err("write auth.bdb", e)
     }

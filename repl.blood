@@ -1,7 +1,6 @@
 namespace bloodb
 
 /// Serialize WAL frames strictly after `from_lsn` for replication streaming (`GET /repl/wal` / `replPull`).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn repl_pull_doc(data_dir: str, from_lsn: u64, limit: u64) -> DocValue needs { std.sys.Fs } fails { DbError } {
     let cap = if limit == 0u64 { 500u64 } else { limit }
     let all = read_all_wal_frames_since_opts(data_dir, from_lsn, .Some(cap), true)?
@@ -43,7 +42,6 @@ pub fn repl_pull_doc(data_dir: str, from_lsn: u64, limit: u64) -> DocValue needs
 
 /// Apply pulled primary WAL frames onto a replica `Engine` in strict contiguous LSN order.
 /// Requires valid `sha256` on every frame and validates ops on shadow state before appending replica WAL.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn repl_apply_pull_doc(mut eng: Engine, pull_doc: DocValue) -> u64 needs { std.sys.Fs } fails { DbError } {
     ensure_data_dir(eng)?
     let primary_last_i = (pull_doc.get("lastLsn") ?? DocValue.Int(eng.state.last_lsn.to_i64())).as_i64() ?? eng.state.last_lsn.to_i64()
@@ -214,7 +212,6 @@ pub fn repl_fetch_pull_doc(
 }
 
 /// Pull and apply one batch of WAL frames from `primary_url/repl/wal?fromLsn=...`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn repl_sync_once(
     mut eng: Engine,
     primary_url: str,

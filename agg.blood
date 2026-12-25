@@ -349,6 +349,9 @@ priv fn run_unwind(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails {
                             set_path(mut nd, ixf, DocValue.Int(j.to_i64()))?
                         }
                         out.push(move nd)
+                        if out.len() > MAX_PIPELINE_DOCS {
+                            fail DbError.InvalidQuery { msg: "$$unwind exceeded maximum intermediate documents (${MAX_PIPELINE_DOCS})" }
+                        }
                         j = j + 1u64
                     }
                 }
@@ -374,6 +377,9 @@ priv fn run_unwind(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails {
                 }
             }
         }
+        if out.len() > MAX_PIPELINE_DOCS {
+            fail DbError.InvalidQuery { msg: "$$unwind exceeded maximum intermediate documents (${MAX_PIPELINE_DOCS})" }
+        }
         i = i + 1u64
     }
     out
@@ -384,6 +390,9 @@ priv fn run_lookup(
     spec: DocValue,
     lookup_tables: std.Map<str, Vec<DocValue>>,
 ) -> Vec<DocValue> fails { DbError } {
+    if docs.len() > MAX_QUERY_SCAN_DOCS {
+        fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum input documents (${MAX_QUERY_SCAN_DOCS})" }
+    }
     let from = match spec.get("from") {
         .Some(.Str(s)) => s
         _ => fail DbError.InvalidQuery { msg: r"$lookup requires string 'from'" }
@@ -404,12 +413,16 @@ priv fn run_lookup(
     let hash_idx: std.Map<str, Vec<u64>> = std.Map.new<str, Vec<u64>>()
     let missing_foreign: Vec<u64> = []
     if lookup_tables.get_view(from) is .Some(fdocs) {
+        if fdocs.len() > MAX_QUERY_SCAN_DOCS {
+            fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum foreign documents (${MAX_QUERY_SCAN_DOCS})" }
+        }
         let j: u64 = 0u64
         while j < fdocs.len() {
             let fvals = get_path_values(fdocs[j], foreign_field)
             if fvals.is_empty() {
                 missing_foreign.push(j)
             } else {
+                let single_scalar = fvals.len() == 1u64 && !(fvals[0] is .Arr(_))
                 let fi: u64 = 0u64
                 while fi < fvals.len() {
                     let fv = fvals[fi]
@@ -425,7 +438,7 @@ priv fn run_lookup(
                     } else {
                         let fk = canonical_scalar_key(fv)
                         let bucket = hash_idx.lookup(fk) ?? []
-                        if !bucket.contains(j) { bucket.push(j) }
+                        if single_scalar || !bucket.contains(j) { bucket.push(j) }
                         hash_idx.insert(fk, move bucket)
                     }
                     fi = fi + 1u64
@@ -435,23 +448,38 @@ priv fn run_lookup(
         }
     }
     let out: Vec<DocValue> = []
+    let joined_matches: u64 = 0u64
     let foreign_docs = lookup_tables.get_view(from)
     let i: u64 = 0u64
     while i < docs.len() {
         let local_vals = get_path_values(docs[i], local_field)
         let matches: Vec<DocValue> = []
         if foreign_docs is .Some(fdocs) {
-            let seen_idx: std.Set<u64> = std.Set.new<u64>()
             if local_vals.is_empty() {
                 let m: u64 = 0u64
                 while m < missing_foreign.len() {
-                    let fi = missing_foreign[m]
-                    if seen_idx.insert(fi) {
-                        matches.push(fdocs[fi].clone())
+                    joined_matches = joined_matches + 1u64
+                    if joined_matches > MAX_PIPELINE_DOCS {
+                        fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
                     }
+                    matches.push(fdocs[missing_foreign[m]].clone())
                     m = m + 1u64
                 }
+            } else if local_vals.len() == 1u64 && !(local_vals[0] is .Arr(_)) {
+                let lk = canonical_scalar_key(local_vals[0])
+                if hash_idx.get_view(lk) is .Some(bucket) {
+                    let b: u64 = 0u64
+                    while b < bucket.len() {
+                        joined_matches = joined_matches + 1u64
+                        if joined_matches > MAX_PIPELINE_DOCS {
+                            fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
+                        }
+                        matches.push(fdocs[bucket[b]].clone())
+                        b = b + 1u64
+                    }
+                }
             } else {
+                let seen_idx: std.Set<u64> = std.Set.new<u64>()
                 let li: u64 = 0u64
                 while li < local_vals.len() {
                     let lv = local_vals[li]
@@ -464,6 +492,10 @@ priv fn run_lookup(
                                 while b < bucket.len() {
                                     let fi = bucket[b]
                                     if seen_idx.insert(fi) {
+                                        joined_matches = joined_matches + 1u64
+                                        if joined_matches > MAX_PIPELINE_DOCS {
+                                            fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
+                                        }
                                         matches.push(fdocs[fi].clone())
                                     }
                                     b = b + 1u64
@@ -478,6 +510,10 @@ priv fn run_lookup(
                             while b < bucket.len() {
                                 let fi = bucket[b]
                                 if seen_idx.insert(fi) {
+                                    joined_matches = joined_matches + 1u64
+                                    if joined_matches > MAX_PIPELINE_DOCS {
+                                        fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
+                                    }
                                     matches.push(fdocs[fi].clone())
                                 }
                                 b = b + 1u64
@@ -496,8 +532,44 @@ priv fn run_lookup(
     out
 }
 
+priv fn peek_sort_top_k(pipeline: Vec<DocValue>, sort_idx: u64) -> Option<u64> {
+    if sort_idx + 1u64 >= pipeline.len() { return .None }
+    match pipeline[sort_idx + 1u64] {
+        .Obj(fs1) => {
+            if fs1.len() != 1u64 { return .None }
+            if fs1[0].key == r"$limit" {
+                if fs1[0].val.as_i64() is .Some(n) {
+                    if n >= 0i64 { return .Some(n.to_u64()) }
+                }
+            } else if fs1[0].key == r"$skip" {
+                if fs1[0].val.as_i64() is .Some(sk) {
+                    if sk >= 0i64 && sort_idx + 2u64 < pipeline.len() {
+                        match pipeline[sort_idx + 2u64] {
+                            .Obj(fs2) => {
+                                if fs2.len() == 1u64 && fs2[0].key == r"$limit" {
+                                    if fs2[0].val.as_i64() is .Some(lm) {
+                                        if lm >= 0i64 {
+                                            let sku = sk.to_u64()
+                                            let lmu = lm.to_u64()
+                                            if sku <= 18446744073709551615u64 - lmu {
+                                                return .Some(sku + lmu)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
 /// Execute a MongoDB aggregation pipeline over `input_docs` with preloaded `$lookup` tables.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn run_pipeline(
     move input_docs: Vec<DocValue>,
     pipeline: Vec<DocValue>,
@@ -515,10 +587,12 @@ pub fn run_pipeline(
                 let op = fields[0].key
                 let spec = fields[0].val
                 if op == r"$match" {
+                    validate_filter_syntax(spec)?
+                    let regex_cache = RegexCache.new()
                     let next: Vec<DocValue> = []
                     let j: u64 = 0u64
                     while j < docs.len() {
-                        if matches_filter(docs[j], spec)? {
+                        if matches_filter_cached(docs[j], spec, mut regex_cache)? {
                             next.push(docs[j].clone())
                         }
                         j = j + 1u64
@@ -571,7 +645,8 @@ pub fn run_pipeline(
                         j = j + 1u64
                     }
                 } else if op == r"$sort" {
-                    sort_docs(mut docs, spec)?
+                    let top_k = peek_sort_top_k(pipeline, i)
+                    sort_docs_limit(mut docs, spec, top_k)?
                 } else if op == r"$skip" {
                     let n = spec.as_i64() ?? -1i64
                     if n < 0i64 { fail DbError.InvalidQuery { msg: r"$skip must be non-negative" } }

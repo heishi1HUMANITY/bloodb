@@ -757,3 +757,373 @@ test "regression crash durability BW4L bit-flips torn tails and security LOCK_SH
         assert (werrs[0].get("codeName") ?? DocValue.Str("")) == DocValue.Str("UNAUTHORIZED")
     }
 }
+
+priv fn reg_nest_obj(wrappers: u64, leaf: DocValue) -> DocValue {
+    let cur = leaf.clone()
+    let i: u64 = 0u64
+    while i < wrappers {
+        let next = doc_empty_obj()
+        set_field(mut next, "a", cur.clone())
+        cur = next
+        i = i + 1u64
+    }
+    cur
+}
+
+priv fn reg_dot_path(seg: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 { out.push(".") }
+        out.push(seg)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn reg_bytes_repeat_a(target_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(target_len)
+    out.push_byte(97u8)
+    while out.len() < target_len {
+        let cur_len = out.len()
+        let need = target_len - cur_len
+        let take = if cur_len < need { cur_len } else { need }
+        let chunk = std.slice.to_vec<u8>(out.view_of()[0u64..take])
+        out.push_bytes(chunk.view_of())
+    }
+    out
+}
+
+priv fn reg_make_crafted_dec128_bson(hi_scale: i32) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x13u8)
+    body.push_bytes(std.bytes.of_str("d").view_of())
+    body.push_byte(0u8)
+    body.push_u64_le(42u64)
+    body.push_u32_le(hi_scale.to_u32())
+    body.push_u32_le(BSON_DEC_TAG)
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_le((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn reg_wrap_op_msg_bson(req_id: i32, bson_body: [u8]) -> Vec<u8> {
+    let total_len: u32 = (16u64 + 4u64 + 1u64 + bson_body.len).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(0u32)
+    out.push_byte(0u8)
+    out.push_bytes(bson_body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // --- P0-1: Depth, NUL field names, and uncompressed frame size parity ---
+        let d1 = "/reg_v012_p01"
+        let e1 = Engine.new(d1, .None)
+
+        // Depth-61 {} and [] (innermost container at depth 61) and 62-level scalar doc succeed
+        let ok61_obj = reg_nest_obj(61u64, doc_empty_obj())
+        set_field(mut ok61_obj, "_id", DocValue.Str("d61_obj"))
+        let req_ok1 = doc_empty_obj()
+        set_field(mut req_ok1, "action", DocValue.Str("insertOne"))
+        set_field(mut req_ok1, "collection", DocValue.Str("c"))
+        set_field(mut req_ok1, "document", ok61_obj)
+        assert execute_command(mut e1, req_ok1, .None).status == 200u16
+
+        let ok61_arr = reg_nest_obj(61u64, DocValue.Arr([]))
+        set_field(mut ok61_arr, "_id", DocValue.Str("d61_arr"))
+        let req_ok2 = doc_empty_obj()
+        set_field(mut req_ok2, "action", DocValue.Str("insertOne"))
+        set_field(mut req_ok2, "collection", DocValue.Str("c"))
+        set_field(mut req_ok2, "document", ok61_arr)
+        assert execute_command(mut e1, req_ok2, .None).status == 200u16
+
+        let ok62_scalar = reg_nest_obj(61u64, DocValue.Int(1i64))
+        set_field(mut ok62_scalar, "_id", DocValue.Str("d62_num"))
+        let req_ok3 = doc_empty_obj()
+        set_field(mut req_ok3, "action", DocValue.Str("insertOne"))
+        set_field(mut req_ok3, "collection", DocValue.Str("c"))
+        set_field(mut req_ok3, "document", ok62_scalar)
+        assert execute_command(mut e1, req_ok3, .None).status == 200u16
+
+        let lsn_after_ok = e1.state.last_lsn
+        let wal_size_after_ok = file_size_or_zero(e1.wal_path())
+
+        // Depth-62 {} and [] rejected with VALIDATION_FAILED without advancing LSN or WAL
+        let bad62_obj = reg_nest_obj(62u64, doc_empty_obj())
+        set_field(mut bad62_obj, "_id", DocValue.Str("bad62_obj"))
+        let req_bad1 = doc_empty_obj()
+        set_field(mut req_bad1, "action", DocValue.Str("insertOne"))
+        set_field(mut req_bad1, "collection", DocValue.Str("c"))
+        set_field(mut req_bad1, "document", bad62_obj)
+        let rep_bad1 = execute_command(mut e1, req_bad1, .None)
+        assert rep_bad1.status == 400u16 && rep_bad1.body_json.contains("VALIDATION_FAILED")
+
+        let bad62_arr = reg_nest_obj(62u64, DocValue.Arr([]))
+        set_field(mut bad62_arr, "_id", DocValue.Str("bad62_arr"))
+        let req_bad2 = doc_empty_obj()
+        set_field(mut req_bad2, "action", DocValue.Str("insertOne"))
+        set_field(mut req_bad2, "collection", DocValue.Str("c"))
+        set_field(mut req_bad2, "document", bad62_arr)
+        let rep_bad2 = execute_command(mut e1, req_bad2, .None)
+        assert rep_bad2.status == 400u16 && rep_bad2.body_json.contains("VALIDATION_FAILED")
+
+        // 62-segment $set dot path setting {} rejected
+        let _ = reg_exec_ok(mut e1, r#"{"action":"insertOne","collection":"c","document":{"_id":"dot_t"}}"#, .None)?
+        let lsn_before_dot = e1.state.last_lsn
+        let wal_before_dot = file_size_or_zero(e1.wal_path())
+        let set_obj = doc_empty_obj()
+        set_field(mut set_obj, reg_dot_path("a", 62u64), doc_empty_obj())
+        let upd_obj = doc_empty_obj()
+        set_field(mut upd_obj, r"$set", set_obj)
+        let req_dot = doc_empty_obj()
+        set_field(mut req_dot, "action", DocValue.Str("updateOne"))
+        set_field(mut req_dot, "collection", DocValue.Str("c"))
+        let f_dot = doc_empty_obj(); set_field(mut f_dot, "_id", DocValue.Str("dot_t"))
+        set_field(mut req_dot, "filter", f_dot)
+        set_field(mut req_dot, "update", upd_obj)
+        let rep_dot = execute_command(mut e1, req_dot, .None)
+        assert rep_dot.status == 400u16 && rep_dot.body_json.contains("VALIDATION_FAILED")
+        assert e1.state.last_lsn == lsn_before_dot
+        assert file_size_or_zero(e1.wal_path()) == wal_before_dot
+
+        // NUL byte in field name rejected on insertOne, $set, and encode_bson
+        let nul_doc = doc_empty_obj()
+        set_field(mut nul_doc, "bad\u{0}k", DocValue.Int(1i64))
+        assert (try { encode_bson(nul_doc.clone())? }) is .Err(DbError.ValidationFailed { .. })
+        let req_nul = doc_empty_obj()
+        set_field(mut req_nul, "action", DocValue.Str("insertOne"))
+        set_field(mut req_nul, "collection", DocValue.Str("c"))
+        set_field(mut req_nul, "document", nul_doc.clone())
+        let rep_nul = execute_command(mut e1, req_nul, .None)
+        assert rep_nul.status == 400u16 && rep_nul.body_json.contains("VALIDATION_FAILED")
+        let req_nul_upd = doc_empty_obj()
+        set_field(mut req_nul_upd, "action", DocValue.Str("updateOne"))
+        set_field(mut req_nul_upd, "collection", DocValue.Str("c"))
+        let f_nul = doc_empty_obj(); set_field(mut f_nul, "_id", DocValue.Str("dot_t"))
+        set_field(mut req_nul_upd, "filter", f_nul)
+        let u_nul = doc_empty_obj(); set_field(mut u_nul, r"$set", nul_doc)
+        set_field(mut req_nul_upd, "update", u_nul)
+        let rep_nul_upd = execute_command(mut e1, req_nul_upd, .None)
+        assert rep_nul_upd.status == 400u16 && rep_nul_upd.body_json.contains("VALIDATION_FAILED")
+        assert lsn_after_ok + 1u64 == e1.state.last_lsn
+        assert file_size_or_zero(e1.wal_path()) >= wal_size_after_ok
+
+        // Checkpoint, cold reopen, and PITR all succeed cleanly on accepted depth-61/62 docs
+        let _ = reg_exec_ok(mut e1, r#"{"action":"checkpoint"}"#, .None)?
+        let e1_re = Engine.new(d1, .None)
+        let r_cnt = reg_exec_ok(mut e1_re, r#"{"action":"count","collection":"c"}"#, .None)?
+        assert ((r_cnt.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(4i64)
+        let _ = restore_pitr(d1, "/reg_v012_p01_pitr", .None, .None)?
+        let e1_pitr = Engine.new("/reg_v012_p01_pitr", .None)
+        let r_pcnt = reg_exec_ok(mut e1_pitr, r#"{"action":"count","collection":"c"}"#, .None)?
+        assert ((r_pcnt.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(4i64)
+
+        // Uncompressed > 64 MiB rejected cleanly by compress_block_checked & encode_wal_frame
+        let big65 = reg_bytes_repeat_a(MAX_BLOCK_UNCOMPRESSED + 1u64)
+        assert (try { compress_block_checked(big65.view_of())? }) is .Err(DbError.ValidationFailed { .. })
+        let s14_bytes = reg_bytes_repeat_a(14_000_000u64)
+        let s14 = s14_bytes.to_str() ?? ""
+        let big_ops: Vec<TxOp> = []
+        let bi: u64 = 0u64
+        while bi < 5u64 {
+            let bd = doc_empty_obj()
+            set_field(mut bd, "p", DocValue.Str(s14.clone()))
+            big_ops.push(TxOp.PutDoc { col: "c", id_key: "\"b${bi}\"", lsn: 1u64, doc: bd })
+            bi = bi + 1u64
+        }
+        assert (try { encode_wal_frame(1u64, 1u64, 1700000000000i64, big_ops)? }) is .Err(DbError.ValidationFailed { .. })
+
+        // --- P0-2: Strict filter/update validation & multikey negation ---
+        let d2 = "/reg_v012_p02"
+        let e2 = Engine.new(d2, .None)
+        let _ = reg_exec_ok(mut e2, r#"{"action":"insertMany","collection":"items","documents":[{"_id":"1","st":"old","v":1},{"_id":"2","st":"new","v":2},{"_id":"3","st":"new","v":3}]}"#, .None)?
+
+        // $expr.$in matches only "old"
+        let del_in = reg_exec_ok(mut e2, r#"{"action":"deleteMany","collection":"items","filter":{"$expr":{"$in":["$st",["old"]]}}}"#, .None)?
+        assert ((del_in.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let rem2 = reg_exec_ok(mut e2, r#"{"action":"count","collection":"items"}"#, .None)?
+        assert ((rem2.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+
+        // Unknown $expr & field operators rejected across find/count/updateMany/deleteMany/aggregate
+        let bad_reqs: Vec<str> = [
+            r#"{"action":"find","collection":"items","filter":{"$expr":{"$bogusOp":["$st","new"]}}}"#,
+            r#"{"action":"count","collection":"items","filter":{"st":{"$bogusOp":1}}}"#,
+            r#"{"action":"updateMany","collection":"items","filter":{"$expr":{"$bogusOp":["$st","new"]}},"update":{"$set":{"v":9}}}"#,
+            r#"{"action":"deleteMany","collection":"items","filter":{"st":{"$bogusOp":1}}}"#,
+            r#"{"action":"aggregate","collection":"items","pipeline":[{"$match":{"$expr":{"$bogusOp":["$st","new"]}}}]}"#,
+        ]
+        let br: u64 = 0u64
+        while br < bad_reqs.len() {
+            let rep = execute_json_command(mut e2, std.bytes.of_str(bad_reqs[br]).view_of(), .None)
+            assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
+            br = br + 1u64
+        }
+
+        // Missing filter, filter: null, and typo key 'fitler' rejected across all update/delete actions
+        let mut_bad: Vec<str> = [
+            r#"{"action":"deleteOne","collection":"items"}"#,
+            r#"{"action":"deleteMany","collection":"items"}"#,
+            r#"{"action":"deleteMany","collection":"items","filter":null}"#,
+            r#"{"action":"deleteMany","collection":"items","fitler":{"_id":"2"}}"#,
+            r#"{"action":"updateOne","collection":"items","update":{"$set":{"v":9}}}"#,
+            r#"{"action":"updateMany","collection":"items","update":{"$set":{"v":9}}}"#,
+            r#"{"action":"updateMany","collection":"items","filter":null,"update":{"$set":{"v":9}}}"#,
+            r#"{"action":"updateMany","collection":"items","fitler":{"_id":"2"},"update":{"$set":{"v":9}}}"#,
+            r#"{"action":"findOneAndUpdate","collection":"items","update":{"$set":{"v":9}}}"#,
+            r#"{"action":"findOneAndUpdate","collection":"items","filter":null,"update":{"$set":{"v":9}}}"#,
+            r#"{"action":"findOneAndUpdate","collection":"items","fitler":{"_id":"2"},"update":{"$set":{"v":9}}}"#,
+        ]
+        let mb: u64 = 0u64
+        while mb < mut_bad.len() {
+            let rep = execute_json_command(mut e2, std.bytes.of_str(mut_bad[mb]).view_of(), .None)
+            assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
+            mb = mb + 1u64
+        }
+
+        // updateMany and Wire multi:true forbid operator-less replacement; updateOne replacement works
+        let rep_um1 = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateMany","collection":"items","filter":{},"update":{"v":99}}"#).view_of(), .None)
+        assert rep_um1.status == 400u16 && rep_um1.body_json.contains("INVALID_QUERY")
+        let rep_um2 = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateMany","collection":"items","filter":{},"update":{}}"#).view_of(), .None)
+        assert rep_um2.status == 400u16 && rep_um2.body_json.contains("INVALID_QUERY")
+        let _ = reg_exec_ok(mut e2, r#"{"action":"updateOne","collection":"items","filter":{"_id":"2"},"update":{"st":"rep","v":22}}"#, .None)?
+        let w_multi = dispatch_mongo_cmd(mut e2, parse_doc(r#"{"update":"items","updates":[{"q":{},"u":{"v":77},"multi":true}]}"#)?)
+        let w_errs = match w_multi.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
+        assert w_errs.len() == 1u64
+        let w_bad_del = dispatch_mongo_cmd(mut e2, parse_doc(r#"{"delete":"items","deletes":[{"limit":0}]}"#)?)
+        assert (w_bad_del.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        let w_bad_key = dispatch_mongo_cmd(mut e2, parse_doc(r#"{"delete":"items","deletes":[{"q":{},"limit":0,"extra":1}]}"#)?)
+        assert (w_bad_key.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+
+        // Subdocument-array negation ($ne, $nin, $not) preserves doc with "keep" (unindexed & indexed)
+        let _ = reg_exec_ok(mut e2, r#"{"action":"insertMany","collection":"td","documents":[{"_id":1,"tags":[{"n":"keep"},{"n":"other"}]},{"_id":2,"tags":[{"n":"drop"}]},{"_id":3,"tags":[]}]}"#, .None)?
+        let neg_filters: Vec<str> = [
+            r#"{"tags.n":{"$ne":"keep"}}"#,
+            r#"{"tags.n":{"$nin":["keep"]}}"#,
+            r#"{"tags.n":{"$not":{"$eq":"keep"}}}"#,
+        ]
+        let pass: u64 = 0u64
+        while pass < 2u64 {
+            if pass == 1u64 {
+                let _ = reg_exec_ok(mut e2, r#"{"action":"createIndex","collection":"td","key":{"tags.n":1}}"#, .None)?
+            }
+            let ni: u64 = 0u64
+            while ni < neg_filters.len() {
+                let fr = reg_exec_ok(mut e2, "{\"action\":\"find\",\"collection\":\"td\",\"filter\":${neg_filters[ni]},\"sort\":{\"_id\":1}}", .None)?
+                let fdocs = match (fr.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(a)) => a, _ => [] }
+                reg_assert_str_vecs_eq(reg_doc_ids(fdocs), ["2", "3"])
+                ni = ni + 1u64
+            }
+            pass = pass + 1u64
+        }
+        let del_neg = reg_exec_ok(mut e2, r#"{"action":"deleteMany","collection":"td","filter":{"tags.n":{"$ne":"keep"}}}"#, .None)?
+        assert ((del_neg.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+        let keep_cnt = reg_exec_ok(mut e2, r#"{"action":"count","collection":"td"}"#, .None)?
+        assert ((keep_cnt.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+
+        // --- P0-3: $slice overflow, array index cap, crafted Decimal128, streaming WAL changes ---
+        let _ = reg_exec_ok(mut e2, r#"{"action":"insertOne","collection":"arr","document":{"_id":"a1","x":[1,2]}}"#, .None)?
+        let rep_sl = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateOne","collection":"arr","filter":{"_id":"a1"},"update":{"$push":{"x":{"$each":[3],"$slice":-9223372036854775808}}}}"#).view_of(), .None)
+        assert rep_sl.status == 400u16 && rep_sl.body_json.contains("INVALID_QUERY")
+        let rep_idx = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateOne","collection":"arr","filter":{"_id":"a1"},"update":{"$set":{"x.20000000":1}}}"#).view_of(), .None)
+        assert rep_idx.status == 400u16 && rep_idx.body_json.contains("INVALID_QUERY")
+
+        let bad_dec_hi = reg_make_crafted_dec128_bson(2_000_000_000i32)
+        let bad_dec_lo = reg_make_crafted_dec128_bson(-2_000_000_000i32)
+        assert (try { decode_bson(bad_dec_hi.view_of())? }) is .Err(DbError.Corrupt { .. })
+        assert (try { decode_bson(bad_dec_lo.view_of())? }) is .Err(DbError.Corrupt { .. })
+        let pkt_dec = reg_wrap_op_msg_bson(7i32, bad_dec_hi.view_of())
+        let resp_dec = handle_mongo_wire_packet(mut e2, pkt_dec.view_of(), 9i32)?
+        let (rdoc, _) = decode_bson_prefix(resp_dec.view_of(), 21u64)?
+        assert (rdoc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        // Extreme in-memory Decimal128 stays bounded
+        let _ = Decimal128.to_f64(Decimal128 { unscaled: 1i64, scale: 2_000_000_000i32 })
+        let _ = Decimal128.to_f64(Decimal128 { unscaled: 1i64, scale: -2_000_000_000i32 })
+        let _ = decimal_cmp(Decimal128 { unscaled: 1i64, scale: 2_000_000_000i32 }, Decimal128 { unscaled: 1i64, scale: -2_000_000_000i32 })
+
+        // Streaming WAL changes with limit=1 and future since_lsn
+        let d3 = "/reg_v012_p03_ch"
+        let e3 = Engine.new(d3, .None)
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            let _ = reg_exec_ok(mut e3, "{\"action\":\"insertOne\",\"collection\":\"ev\",\"document\":{\"_id\":\"e${ci}\",\"n\":${ci}}}", .None)?
+            ci = ci + 1u64
+        }
+        let _ = reg_exec_ok(mut e3, r#"{"action":"checkpoint"}"#, .None)?
+        let ev1 = load_change_events_from_wal(d3, 0u64, .None, 1u64)?
+        assert ev1.len() == 1u64 && ev1[0].lsn == 1u64
+        let ev_future = load_change_events_from_wal(d3, 999u64, .None, 10u64)?
+        assert ev_future.is_empty()
+
+        // --- P0-4: First checkpoint crash recovery, temp files, multiple gen=1 archives ---
+        assert is_blood_tmp_filename(".users.000000000001.pages.blood-tmp-12345-0")
+        assert is_blood_tmp_filename(".snapshot.bdb.blood-tmp-12345-2")
+        assert !is_blood_tmp_filename(".htaccess")
+        assert !is_blood_tmp_filename(".pages")
+        assert !is_blood_tmp_filename(".foo.blood-tmp-abc-0")
+
+        let d4 = "/reg_v012_p04"
+        let e4 = Engine.new(d4, .None)
+        let k4: u64 = 0u64
+        while k4 < 30u64 {
+            let _ = reg_exec_ok(mut e4, "{\"action\":\"insertOne\",\"collection\":\"users\",\"document\":{\"_id\":\"u${k4}\",\"v\":${k4}}}", .None)?
+            k4 = k4 + 1u64
+        }
+        let raw_wal = std.sys.Fs.read(e4.wal_path())?
+        let wv = raw_wal.view_of()
+        let foff: u64 = 0u64
+        let fcnt: u64 = 0u64
+        let end20: u64 = 0u64
+        while foff < wv.len {
+            match try_parse_wal_frame(wv, foff, 0u64, false) {
+                .Frame { next_off, .. } => {
+                    fcnt = fcnt + 1u64
+                    foff = next_off
+                    if fcnt == 20u64 { end20 = foff }
+                }
+                _ => break
+            }
+        }
+        assert fcnt == 30u64 && end20 > 0u64
+        let pdir4 = pages_dir(d4)
+        let adir4 = wal_archive_dir(d4)
+        std.sys.Fs.make_dir_all(pdir4)?
+        std.sys.Fs.make_dir_all(adir4)?
+        let junk: Vec<u8> = [1u8, 2u8, 3u8]
+        let t_pages = std.path.join(pdir4, ".users.000000000001.pages.blood-tmp-12345-0")
+        let t_arch = std.path.join(adir4, ".seg_000000000001_000000000030.wal.blood-tmp-12345-1")
+        let t_snap = std.path.join(d4, ".snapshot.bdb.blood-tmp-12345-2")
+        std.sys.Fs.write_durable(t_pages, junk.view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(t_arch, junk.view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(t_snap, junk.view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(std.path.join(adir4, "seg_000000000001_000000000020.wal"), wv[0u64..end20], std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(std.path.join(adir4, "seg_000000000001_000000000030.wal"), wv, std.os.SyncMode.Stable)?
+
+        // Read-only reopen returns all 30 docs
+        let e4_ro = Engine.new(d4, .None)
+        let c4_ro = reg_exec_ok(mut e4_ro, r#"{"action":"count","collection":"users"}"#, .None)?
+        assert ((c4_ro.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(30i64)
+        // Writer reopen cleans up all .blood-tmp-* files and checkpoints to gen=1
+        let e4_rw = Engine.new(d4, .None)
+        let _ = reg_exec_ok(mut e4_rw, r#"{"action":"insertOne","collection":"users","document":{"_id":"u30","v":30}}"#, .None)?
+        assert !path_exists(t_pages) && !path_exists(t_arch) && !path_exists(t_snap)
+        let cp4 = reg_exec_ok(mut e4_rw, r#"{"action":"checkpoint"}"#, .None)?
+        assert ((cp4.get("result") ?? doc_empty_obj()).get("checkpointGen") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+
+        // Genuine missing snapshot over gen=2 pages still fails closed mentioning pitr
+        let d4_bad = "/reg_v012_p04_bad"
+        std.sys.Fs.make_dir_all(pages_dir(d4_bad))?
+        std.sys.Fs.write_durable(std.path.join(pages_dir(d4_bad), "users.000000000002.pages"), junk.view_of(), std.os.SyncMode.Stable)?
+        let e4_bad = Engine.new(d4_bad, .None)
+        let bad_rep = execute_json_command(mut e4_bad, std.bytes.of_str(r#"{"action":"count","collection":"users"}"#).view_of(), .None)
+        assert bad_rep.status == 500u16 && bad_rep.body_json.contains("CORRUPT_STORAGE") && bad_rep.body_json.contains("pitr")
+    }
+}
+

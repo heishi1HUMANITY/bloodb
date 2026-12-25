@@ -13,8 +13,13 @@ priv fn write_u32_le_at(mut out: std.bytes.Bytes, at: u64, val: u32) {
     dst[3] = ((val >> 24u32) & 0xFFu32).to_u8()
 }
 
-priv fn push_cstring(mut out: std.bytes.Bytes, s: str) {
-    out.push_str(s)
+priv fn push_cstring(mut out: std.bytes.Bytes, s: str) fails { DbError } {
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    if std.bytes.find_byte(sv, 0u64, sv.len, 0u8) < sv.len {
+        fail DbError.ValidationFailed { msg: "BSON field name cannot contain NUL byte" }
+    }
+    out.push_bytes(sv)
     out.push_byte(0u8)
 }
 
@@ -25,25 +30,31 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
     match v {
         .Float(f) => {
             out.push_byte(0x01u8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
             out.push_u64_le(std.f64.to_bits(f))
         }
         .Str(s) => {
-            out.push_byte(0x02u8)
-            push_cstring(mut out, name)
             let b = std.bytes.of_str(s)
+            if b.len() + 1u64 > MAX_BLOCK_UNCOMPRESSED {
+                fail DbError.ValidationFailed { msg: "BSON string length ${b.len()} exceeds max ${MAX_BLOCK_UNCOMPRESSED}" }
+            }
+            out.push_byte(0x02u8)
+            push_cstring(mut out, name)?
             out.push_u32_le((b.len() + 1u64).to_u32())
             out.push_bytes(b.view_of())
             out.push_byte(0u8)
         }
         .Obj(fields) => {
             out.push_byte(0x03u8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
             encode_bson_obj_into(fields, mut out, depth + 1u64)?
         }
         .Arr(items) => {
+            if depth + 1u64 > MAX_DOC_DEPTH {
+                fail DbError.InvalidJson { msg: "BSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
+            }
             out.push_byte(0x04u8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
             let start = out.len()
             out.push_u32_le(0u32)
             let i: u64 = 0u64
@@ -54,43 +65,53 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
                 i = i + 1u64
             }
             out.push_byte(0u8)
-            write_u32_le_at(mut out, start, (out.len() - start).to_u32())
+            let blen = out.len() - start
+            if blen > MAX_BLOCK_UNCOMPRESSED {
+                fail DbError.ValidationFailed { msg: "BSON array size ${blen} exceeds max ${MAX_BLOCK_UNCOMPRESSED}" }
+            }
+            write_u32_le_at(mut out, start, blen.to_u32())
         }
         .Bytes(bs) => {
+            if bs.len() > MAX_BLOCK_UNCOMPRESSED {
+                fail DbError.ValidationFailed { msg: "BSON binary length ${bs.len()} exceeds max ${MAX_BLOCK_UNCOMPRESSED}" }
+            }
             out.push_byte(0x05u8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
             out.push_u32_le(bs.len().to_u32())
             out.push_byte(0x00u8)
             out.push_bytes(bs.view_of())
         }
         .Bool(b) => {
             out.push_byte(0x08u8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
             out.push_byte(if b { 1u8 } else { 0u8 })
         }
         .DateTime(ms) => {
             out.push_byte(0x09u8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
             out.push_u64_le(ms.to_u64())
         }
         .Null => {
             out.push_byte(0x0Au8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
         }
         .Int(n) => {
             if n >= -2147483648i64 && n <= 2147483647i64 {
                 out.push_byte(0x10u8)
-                push_cstring(mut out, name)
+                push_cstring(mut out, name)?
                 out.push_u32_le(n.to_i32().to_u32())
             } else {
                 out.push_byte(0x12u8)
-                push_cstring(mut out, name)
+                push_cstring(mut out, name)?
                 out.push_u64_le(n.to_u64())
             }
         }
         .Decimal(d) => {
+            if d.scale < 0i32 || d.scale > MAX_DECIMAL_SCALE {
+                fail DbError.ValidationFailed { msg: "Decimal scale ${d.scale} out of range 0..${MAX_DECIMAL_SCALE}" }
+            }
             out.push_byte(0x13u8)
-            push_cstring(mut out, name)
+            push_cstring(mut out, name)?
             out.push_u64_le(d.unscaled.to_u64())
             out.push_u32_le(d.scale.to_u32())
             out.push_u32_le(BSON_DEC_TAG)
@@ -99,6 +120,9 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
 }
 
 priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, depth: u64) fails { DbError } {
+    if depth > MAX_DOC_DEPTH {
+        fail DbError.InvalidJson { msg: "BSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
+    }
     let start = out.len()
     out.push_u32_le(0u32)
     let i: u64 = 0u64
@@ -107,7 +131,11 @@ priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, de
         i = i + 1u64
     }
     out.push_byte(0u8)
-    write_u32_le_at(mut out, start, (out.len() - start).to_u32())
+    let blen = out.len() - start
+    if blen > MAX_BLOCK_UNCOMPRESSED {
+        fail DbError.ValidationFailed { msg: "BSON object size ${blen} exceeds max ${MAX_BLOCK_UNCOMPRESSED}" }
+    }
+    write_u32_le_at(mut out, start, blen.to_u32())
 }
 
 /// Encode a `DocValue.Obj` into standard MongoDB binary BSON bytes.
@@ -252,6 +280,9 @@ priv fn decode_bson_at(data: [u8], mut pos: u64, as_array: bool, depth: u64) -> 
                 let tag = read_u32_le(data, pos + 12u64)?
                 pos = pos + 16u64
                 if tag == BSON_DEC_TAG {
+                    if hi_scale < 0i32 || hi_scale > MAX_DECIMAL_SCALE {
+                        fail DbError.Corrupt { msg: "Invalid BSON Decimal128 scale ${hi_scale}" }
+                    }
                     DocValue.Decimal(normalize_decimal(lo.to_i64(), hi_scale))
                 } else {
                     // Fallback for external zero/integer Decimal128
@@ -308,6 +339,14 @@ pub fn compress_block(raw: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Compress a binary block after verifying the uncompressed payload fits within `MAX_BLOCK_UNCOMPRESSED`.
+pub fn compress_block_checked(raw: [u8]) -> Vec<u8> fails { DbError } {
+    if raw.len > MAX_BLOCK_UNCOMPRESSED {
+        fail DbError.ValidationFailed { msg: "Uncompressed storage block size ${raw.len} exceeds max ${MAX_BLOCK_UNCOMPRESSED}" }
+    }
+    compress_block(raw)
+}
+
 /// Decompress a framed block produced by `compress_block`.
 pub fn decompress_block(framed: [u8]) -> Vec<u8> fails { DbError } {
     if framed.len == 0u64 {
@@ -315,6 +354,9 @@ pub fn decompress_block(framed: [u8]) -> Vec<u8> fails { DbError } {
     }
     let codec = framed[0]
     if codec == 0u8 {
+        if framed.len - 1u64 > MAX_BLOCK_UNCOMPRESSED {
+            fail DbError.Corrupt { msg: "Raw block exceeds max uncompressed limit" }
+        }
         let out = std.bytes.Bytes.with_capacity(framed.len - 1u64)
         out.push_bytes(framed[1u64..framed.len])
         return std.bytes.Bytes.into_vec(move out)

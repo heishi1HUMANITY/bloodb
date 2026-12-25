@@ -100,7 +100,6 @@ pub fn col_get_doc(mut col: Collection, data_dir: str, id_key: str) -> Option<Do
 }
 
 /// Materialize all live `(id_key, lsn, doc)` entries from RAM + on-disk pages (reading each page at most once).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn col_all_docs_entries(mut col: Collection, data_dir: str) -> Vec<(str, u64, DocValue)> needs { std.sys.Fs } fails { DbError } {
     let out: Vec<(str, u64, DocValue)> = []
     let seen: std.Set<str> = std.Set.new<str>()
@@ -143,7 +142,6 @@ pub fn col_all_docs_entries(mut col: Collection, data_dir: str) -> Vec<(str, u64
 }
 
 /// Materialize all live docs of `col` into a map `id_key -> DocValue`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn col_all_docs_map(mut col: Collection, data_dir: str) -> std.Map<str, DocValue> needs { std.sys.Fs } fails { DbError } {
     let entries = col_all_docs_entries(mut col, data_dir)?
     let out: std.Map<str, DocValue> = std.Map.new<str, DocValue>()
@@ -488,7 +486,6 @@ pub fn sync_loaded_indexes_into(
 
 /// Lazily load B-Tree secondary indexes from `BIDX` v1 sidecars, falling back cleanly to `.pages` rebuild.
 /// Returns the number of indexes that required rebuilding from `.pages`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn ensure_btree_indexes_loaded(mut col: Collection, data_dir: str) -> u64 needs { std.sys.Fs } fails { DbError } {
     let rebuild_slots: Vec<u64> = []
     let rebuild_dirty: Vec<bool> = []
@@ -552,7 +549,6 @@ pub fn ensure_btree_indexes_loaded(mut col: Collection, data_dir: str) -> u64 ne
 }
 
 /// Lazily load BM25 text indexes from `BIDX` v1 sidecars, falling back cleanly to `.pages` rebuild.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn ensure_text_indexes_loaded(mut col: Collection, data_dir: str) -> u64 needs { std.sys.Fs } fails { DbError } {
     let rebuild_slots: Vec<u64> = []
     let rebuild_dirty: Vec<bool> = []
@@ -666,7 +662,6 @@ priv fn sorted_vec_order_keys(keys: [str]) -> Vec<str> {
 }
 
 /// Lazily load NSW vector indexes from `BIDX` v1 sidecars, falling back cleanly to `.pages` rebuild.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn ensure_vector_indexes_loaded(mut col: Collection, data_dir: str) -> u64 needs { std.sys.Fs } fails { DbError } {
     let rebuild_slots: Vec<u64> = []
     let rebuild_dirty: Vec<bool> = []
@@ -727,7 +722,6 @@ pub fn ensure_vector_indexes_loaded(mut col: Collection, data_dir: str) -> u64 n
 }
 
 /// Lazily populate all secondary, text, and vector indexes and return how many fell back to `.pages` rebuild.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn ensure_indexes_loaded_counted(mut col: Collection, data_dir: str) -> u64 needs { std.sys.Fs } fails { DbError } {
     if col.indexes_ready { return 0u64 }
     let r1 = ensure_btree_indexes_loaded(mut col, data_dir)?
@@ -738,7 +732,6 @@ pub fn ensure_indexes_loaded_counted(mut col: Collection, data_dir: str) -> u64 
 }
 
 /// Lazily populate secondary, text, and vector indexes from sidecars or `<col>.pages` after a cold start.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn ensure_indexes_loaded(mut col: Collection, data_dir: str) needs { std.sys.Fs } fails { DbError } {
     let _ = ensure_indexes_loaded_counted(mut col, data_dir)?
 }
@@ -2289,7 +2282,6 @@ priv fn sort_has_text_score(sort_spec: DocValue) -> Option<str> {
 }
 
 /// Pure in-memory query runner (used by unit tests and MVCC snapshots).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn query_collection(
     col: Collection,
     filter: DocValue,
@@ -2298,6 +2290,12 @@ pub fn query_collection(
     skip: u64,
     limit: Option<u64>,
 ) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock } fails { DbError } {
+    validate_query_filter_syntax(filter, true)?
+    let regex_cache = RegexCache.new()
+    let top_k_opt: Option<u64> = match limit {
+        .Some(lim) => if skip <= 18446744073709551615u64 - lim { .Some(skip + lim) } else { .None }
+        .None => .None
+    }
     let t0 = std.sys.Clock.now()
     let (text_q_opt, rem_filter) = strip_text_clause(filter)
     let score_proj_field = proj_has_text_score(projection)
@@ -2317,7 +2315,10 @@ pub fn query_collection(
             touched.push(idk.clone())
             if col.docs.get_view(idk) is .Some(d) {
                 docs_examined = docs_examined + 1u64
-                if matches_filter(d, rem_filter)? {
+                if docs_examined > MAX_QUERY_SCAN_DOCS {
+                    fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                }
+                if matches_filter_cached(d, rem_filter, mut regex_cache)? {
                     let row = d.to_owned()
                     if score_proj_field is .Some(sf) {
                         set_field(mut row, sf, DocValue.Float(sc))
@@ -2330,7 +2331,7 @@ pub fn query_collection(
             i = i + 1u64
         }
         if score_sort_field is .None {
-            sort_docs(mut matched, sort_spec)?
+            sort_docs_limit(mut matched, sort_spec, top_k_opt)?
         }
         if skip >= matched.len() {
             matched = []
@@ -2379,7 +2380,7 @@ pub fn query_collection(
             keys_examined = 1u64
             if col.docs.get_view(idk) is .Some(d) {
                 docs_examined = 1u64
-                if matches_filter(d, filter)? {
+                if matches_filter_cached(d, filter, mut regex_cache)? {
                     matched.push(d.to_owned())
                 }
             }
@@ -2393,21 +2394,17 @@ pub fn query_collection(
                 touched_keys = candidate_ids.clone()
             } else {
                 skip_sort = sort_pushdown
-                let early_stop: Option<u64> = match limit {
-                    .Some(lim) => if sort_pushdown {
-                        if skip > 18446744073709551615u64 - lim { Option.None } else { Option.Some(skip + lim) }
-                    } else {
-                        Option.None
-                    }
-                    .None => Option.None
-                }
+                let early_stop: Option<u64> = if sort_pushdown { top_k_opt } else { .None }
                 let i: u64 = 0u64
                 while i < candidate_ids.len() {
                     let idk = candidate_ids[i].clone()
                     touched_keys.push(idk.clone())
                     if col.docs.get_view(idk) is .Some(d) {
                         docs_examined = docs_examined + 1u64
-                        if matches_filter(d, filter)? {
+                        if docs_examined > MAX_QUERY_SCAN_DOCS {
+                            fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                        }
+                        if matches_filter_cached(d, filter, mut regex_cache)? {
                             matched.push(d.to_owned())
                             if early_stop is .Some(need) {
                                 if matched.len() >= need { break }
@@ -2429,7 +2426,10 @@ pub fn query_collection(
                 touched_keys.push(idk.clone())
                 if col.docs.get_view(idk) is .Some(d) {
                     docs_examined = docs_examined + 1u64
-                    if matches_filter(d, filter)? {
+                    if docs_examined > MAX_QUERY_SCAN_DOCS {
+                        fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                    }
+                    if matches_filter_cached(d, filter, mut regex_cache)? {
                         matched.push(d.to_owned())
                     }
                 }
@@ -2447,7 +2447,10 @@ pub fn query_collection(
                 let idk = dkeys[i].clone()
                 if col.docs.get_view(idk) is .Some(d) {
                     docs_examined = docs_examined + 1u64
-                    if matches_filter(d, filter)? {
+                    if docs_examined > MAX_QUERY_SCAN_DOCS {
+                        fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                    }
+                    if matches_filter_cached(d, filter, mut regex_cache)? {
                         touched_keys.push(idk)
                         matched.push(d.to_owned())
                     }
@@ -2457,7 +2460,7 @@ pub fn query_collection(
         }
     }
     if !skip_sort {
-        sort_docs(mut matched, sort_spec)?
+        sort_docs_limit(mut matched, sort_spec, top_k_opt)?
     }
     if skip >= matched.len() {
         matched = []
@@ -2496,7 +2499,6 @@ pub fn query_collection(
 
 /// Paged query runner lazily reading `<col>.pages` through `col.page_cache` (with `ID_LOOKUP` fast-path
 /// before secondary index loading, `IXSCAN_COVERED`, `IXSCAN_SORT_LIMIT`, `OR_INDEX_MERGE`, and BM25 `$text`).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn query_collection_paged(
     mut col: Collection,
     data_dir: str,
@@ -2506,6 +2508,12 @@ pub fn query_collection_paged(
     skip: u64,
     limit: Option<u64>,
 ) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    validate_query_filter_syntax(filter, true)?
+    let regex_cache = RegexCache.new()
+    let top_k_opt: Option<u64> = match limit {
+        .Some(lim) => if skip <= 18446744073709551615u64 - lim { .Some(skip + lim) } else { .None }
+        .None => .None
+    }
     let t0 = std.sys.Clock.now()
     let (text_q_opt, rem_filter) = strip_text_clause(filter)
     let score_proj_field = proj_has_text_score(projection)
@@ -2526,14 +2534,7 @@ pub fn query_collection_paged(
             .Obj(fields) => fields.is_empty() || score_sort_field is .Some(_)
             _ => false
         }
-        let early_stop: Option<u64> = match limit {
-            .Some(lim) => if text_preserves_order {
-                if skip > 18446744073709551615u64 - lim { Option.None } else { Option.Some(skip + lim) }
-            } else {
-                Option.None
-            }
-            .None => Option.None
-        }
+        let early_stop: Option<u64> = if text_preserves_order { top_k_opt } else { .None }
         let i: u64 = 0u64
         while i < scored.len() {
             if early_stop is .Some(need) {
@@ -2543,7 +2544,10 @@ pub fn query_collection_paged(
             touched.push(idk.clone())
             if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
                 docs_examined = docs_examined + 1u64
-                if matches_filter(d, rem_filter)? {
+                if docs_examined > MAX_QUERY_SCAN_DOCS {
+                    fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                }
+                if matches_filter_cached(d, rem_filter, mut regex_cache)? {
                     let row = d
                     if score_proj_field is .Some(sf) {
                         set_field(mut row, sf, DocValue.Float(sc))
@@ -2556,7 +2560,7 @@ pub fn query_collection_paged(
             i = i + 1u64
         }
         if score_sort_field is .None {
-            sort_docs(mut matched, sort_spec)?
+            sort_docs_limit(mut matched, sort_spec, top_k_opt)?
         }
         if skip >= matched.len() {
             matched = []
@@ -2618,7 +2622,7 @@ pub fn query_collection_paged(
             keys_examined = 1u64
             if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
                 docs_examined = 1u64
-                if matches_filter(d, filter)? {
+                if matches_filter_cached(d, filter, mut regex_cache)? {
                     matched.push(d)
                 }
             }
@@ -2632,21 +2636,17 @@ pub fn query_collection_paged(
                 touched_keys = candidate_ids.clone()
             } else {
                 skip_sort = sort_pushdown
-                let early_stop: Option<u64> = match limit {
-                    .Some(lim) => if sort_pushdown {
-                        if skip > 18446744073709551615u64 - lim { Option.None } else { Option.Some(skip + lim) }
-                    } else {
-                        Option.None
-                    }
-                    .None => Option.None
-                }
+                let early_stop: Option<u64> = if sort_pushdown { top_k_opt } else { .None }
                 let i: u64 = 0u64
                 while i < candidate_ids.len() {
                     let idk = candidate_ids[i].clone()
                     touched_keys.push(idk.clone())
                     if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
                         docs_examined = docs_examined + 1u64
-                        if matches_filter(d, filter)? {
+                        if docs_examined > MAX_QUERY_SCAN_DOCS {
+                            fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                        }
+                        if matches_filter_cached(d, filter, mut regex_cache)? {
                             matched.push(d)
                             if early_stop is .Some(need) {
                                 if matched.len() >= need { break }
@@ -2668,7 +2668,10 @@ pub fn query_collection_paged(
                 touched_keys.push(idk.clone())
                 if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
                     docs_examined = docs_examined + 1u64
-                    if matches_filter(d, filter)? {
+                    if docs_examined > MAX_QUERY_SCAN_DOCS {
+                        fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                    }
+                    if matches_filter_cached(d, filter, mut regex_cache)? {
                         matched.push(d)
                     }
                 }
@@ -2685,7 +2688,10 @@ pub fn query_collection_paged(
             while i < all.len() {
                 let (idk, _, d) = all[i]
                 docs_examined = docs_examined + 1u64
-                if matches_filter(d, filter)? {
+                if docs_examined > MAX_QUERY_SCAN_DOCS {
+                    fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                }
+                if matches_filter_cached(d, filter, mut regex_cache)? {
                     touched_keys.push(idk.clone())
                     matched.push(d.clone())
                 }
@@ -2694,7 +2700,7 @@ pub fn query_collection_paged(
         }
     }
     if !skip_sort {
-        sort_docs(mut matched, sort_spec)?
+        sort_docs_limit(mut matched, sort_spec, top_k_opt)?
     }
     if skip >= matched.len() {
         matched = []
@@ -2815,7 +2821,6 @@ pub fn check_text_snapshot_conflict(
 }
 
 /// Execute a historical MVCC snapshot query as of `target_lsn`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn query_collection_at_lsn(
     mut eng: Engine,
     col_name: str,
@@ -2826,6 +2831,7 @@ pub fn query_collection_at_lsn(
     skip: u64,
     limit: Option<u64>,
 ) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    validate_query_filter_syntax(filter, true)?
     if target_lsn < eng.state.last_lsn {
         let (text_q_opt, _) = strip_text_clause(filter)
         let needs_defs = text_q_opt is .Some(_)
@@ -3050,7 +3056,7 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
     if page_entries.is_empty() && arch_entries.is_empty() {
         return
     }
-    let corrupt_msg = "Missing snapshot.bdb while persistent storage files exist; refusing access and GC to prevent data loss"
+    let corrupt_msg = "Missing snapshot.bdb while persistent storage files exist; refusing access and GC to prevent data loss (recover committed WAL history to a new directory with 'bloodb pitr --data <dir> --dest <new_dir>')"
     let gen1_page_files: Vec<(str, str)> = []
     let gen1_idx_files: Vec<(str, str, str, u16)> = []
     let referenced_cols: Vec<str> = []
@@ -3061,6 +3067,10 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
             fail DbError.Corrupt { msg: corrupt_msg }
         }
         let ename = pe.name
+        if is_blood_tmp_filename(ename) {
+            pi = pi + 1u64
+            continue
+        }
         if parse_gen1_page_col(ename) is .Some(col_part) {
             gen1_page_files.push((col_part.clone(), std.path.join(pdir, ename)))
             referenced_cols.push(col_part)
@@ -3072,11 +3082,18 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
         }
         pi = pi + 1u64
     }
-    let arch_seg_opt: Option<str> = if arch_entries.is_empty() {
-        .None
-    } else if arch_entries.len() == 1u64 {
-        let ae = arch_entries[0]
-        if (ae.kind is .Dir) || !ae.name.ends_with(".wal") {
+    let arch_segs: Vec<str> = []
+    let ai: u64 = 0u64
+    while ai < arch_entries.len() {
+        let ae = arch_entries[ai]
+        if ae.kind is .Dir {
+            fail DbError.Corrupt { msg: corrupt_msg }
+        }
+        if is_blood_tmp_filename(ae.name) {
+            ai = ai + 1u64
+            continue
+        }
+        if !ae.name.ends_with(".wal") {
             fail DbError.Corrupt { msg: corrupt_msg }
         }
         match parse_wal_seg_bounds(ae.name) {
@@ -3087,9 +3104,11 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
             }
             .None => fail DbError.Corrupt { msg: corrupt_msg }
         }
-        .Some(ae.name.clone())
-    } else {
-        fail DbError.Corrupt { msg: corrupt_msg }
+        arch_segs.push(ae.name.clone())
+        ai = ai + 1u64
+    }
+    if gen1_page_files.is_empty() && gen1_idx_files.is_empty() && arch_segs.is_empty() {
+        return
     }
     let wp = std.path.join(data_dir, "wal.log")
     if wal_readable_size(wp)? == 0u64 {
@@ -3104,7 +3123,9 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
     if wal_scan.frames.is_empty() || wal_scan.frames[0].lsn != 1u64 {
         fail DbError.Corrupt { msg: corrupt_msg }
     }
-    if arch_seg_opt is .Some(seg_name) {
+    let asi: u64 = 0u64
+    while asi < arch_segs.len() {
+        let seg_name = arch_segs[asi]
         let seg_path = std.path.join(arch_dir, seg_name)
         let (arch_scan, arch_digests) = try { scan_wal_from_with_digests(seg_path, 0u64, 0u64, false)? } catch {
             e => match e {
@@ -3125,6 +3146,7 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
             }
             dk = dk + 1u64
         }
+        asi = asi + 1u64
     }
     let wal_cols: std.Set<str> = std.Set.new<str>()
     let put_set: std.Set<str> = std.Set.new<str>()
@@ -3194,7 +3216,6 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
 }
 
 /// Synchronize in-memory `Engine.state` with on-disk `snapshot.bdb`, `wal.log`, and `auth.bdb` while caller holds `flock`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn sync_state_locked(mut eng: Engine, is_writer: bool) needs { std.sys.Fs } fails { DbError } {
     let sp = eng.snap_path()
     let wp = eng.wal_path()
@@ -3229,7 +3250,7 @@ pub fn sync_state_locked(mut eng: Engine, is_writer: bool) needs { std.sys.Fs } 
         }
     } else {
         if eng.state.checkpoint_gen > 0u64 || eng.state.ever_had_snapshot {
-            fail DbError.Corrupt { msg: "Missing snapshot.bdb: previously committed snapshot disappeared from disk" }
+            fail DbError.Corrupt { msg: "Missing snapshot.bdb: previously committed snapshot disappeared from disk (recover committed WAL history to a new directory with 'bloodb pitr --data <dir> --dest <new_dir>')" }
         }
         verify_missing_snapshot_storage(eng.data_dir)?
         if cur_wal_size < eng.state.wal_valid_bytes {
@@ -3341,9 +3362,12 @@ pub fn sync_state_locked(mut eng: Engine, is_writer: bool) needs { std.sys.Fs } 
             fail e
         }
     }
-    if is_writer && eng.state.checkpoint_gen > 0u64 {
-        // Protect every generation and .idx sidecar still referenced by snapshot.bdb (even after uncheckpointed DropCol/DropIndex in WAL).
-        gc_orphan_page_and_index_files(eng.data_dir, eng.state.snap_active_gens, eng.state.snap_active_sidecars)
+    if is_writer {
+        cleanup_stale_blood_tmp_files(eng.data_dir)
+        if eng.state.checkpoint_gen > 0u64 {
+            // Protect every generation and .idx sidecar still referenced by snapshot.bdb (even after uncheckpointed DropCol/DropIndex in WAL).
+            gc_orphan_page_and_index_files(eng.data_dir, eng.state.snap_active_gens, eng.state.snap_active_sidecars)
+        }
     }
 }
 
@@ -3424,7 +3448,6 @@ priv fn col_needs_sidecar_stage(data_dir: str, col: view Collection) -> bool nee
 /// Stage dirty collections into flat generational `.pages` files and dirty indexes into `BIDX` v1 `.idx` sidecars
 /// without mutating live state, archive active WAL strictly after staging succeeds and before switching `snapshot.bdb`,
 /// apply staged metadata + invalidate page caches, reset `wal.log`, and GC orphans.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn checkpoint_locked(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails { DbError } {
     if eng.state.checkpoint_gen == 18446744073709551615u64 {
         fail DbError.Corrupt { msg: "Snapshot checkpoint generation overflow (u64::MAX)" }
@@ -3690,7 +3713,8 @@ pub fn checkpoint_locked(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails
         }
     }
 
-    // Remove obsolete generation files, obsolete .idx sidecars, and any legacy .pdir files
+    // Remove obsolete generation files, obsolete .idx sidecars, stale temp files, and any legacy .pdir files
+    cleanup_stale_blood_tmp_files(eng.data_dir)
     gc_orphan_page_and_index_files(eng.data_dir, eng.state.snap_active_gens, eng.state.snap_active_sidecars)
 
     let out = doc_empty_obj()
@@ -3951,14 +3975,12 @@ pub fn record_op_mvcc_and_changes(
 }
 
 /// Atomically validate, WAL-log (`fsync`), record MVCC/ChangeStreams, and commit `ops` (caller holds `LOCK_EX`).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn commit_ops_locked(mut eng: Engine, ops: Vec<TxOp>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     let now_ms = wall_now_ms()
     commit_ops_locked_ts(mut eng, ops, now_ms)?
 }
 
 /// Same as `commit_ops_locked` with explicit `now_ms` (for deterministic tests / replication).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn commit_ops_locked_ts(mut eng: Engine, ops: Vec<TxOp>, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
     let empty_pb: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
     commit_ops_locked_ts_with_vecs(mut eng, ops, now_ms, mut empty_pb)?
@@ -4045,7 +4067,6 @@ pub fn commit_ops_locked_ts_with_vecs(
 }
 
 /// Group-Commit: atomically validate multiple independent op batches and coalesce them into ONE `fsync`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn commit_ops_group_locked(
     mut eng: Engine,
     batches: Vec<Vec<TxOp>>,
@@ -4187,7 +4208,6 @@ pub fn has_any_ttl_index(state: DbState) -> bool {
 
 /// Sweep all TTL indexes using B-Tree range scans (`expired_ttl_ids`) with checked cutoff math
 /// and `doc_matches_partial` enforcement, WAL-deleting expired matching documents.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
     if eng.state.is_replica { return 0u64 }
     let ttl_cols: Vec<str> = []
@@ -4257,7 +4277,6 @@ pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std
 
 /// Point-in-Time Recovery: replay `wal_archive/*.wal` + `wal.log` from `source_dir` up to `target_lsn` and/or `target_ts_ms`
 /// into a fresh database directory `dest_dir`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn restore_pitr(
     source_dir: str,
     dest_dir: str,
@@ -4467,6 +4486,7 @@ pub fn ensure_doc_id(mut eng: Engine, mut doc: DocValue) -> (str, DocValue) need
     if !(doc is .Obj(_)) {
         fail DbError.ValidationFailed { msg: "Document must be a JSON object" }
     }
+    validate_storable_doc(doc)?
     match doc.get("_id") {
         .Some(id) => (id_to_key(id), id)
         .None => {

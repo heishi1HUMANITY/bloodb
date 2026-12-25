@@ -175,63 +175,131 @@ pub fn load_change_events_from_wal_at(
     col_filter: Option<str>,
     limit: u64,
 ) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { DbError } {
-    let fetch_from = if since_op.is_some() && since_lsn > 0u64 { since_lsn - 1u64 } else { since_lsn }
-    let frames = read_all_wal_frames_since(data_dir, fetch_from)?
     let out: Vec<ChangeEvent> = []
-    let i: u64 = 0u64
-    while i < frames.len() {
-        let f = frames[i]
-        let ev_idx: u64 = 0u64
-        let j: u64 = 0u64
-        while j < f.ops.len() {
-            let maybe_ev: Option<ChangeEvent> = match f.ops[j] {
-                .PutDoc { col, id_key, doc, .. } => .Some(ChangeEvent {
-                    lsn: f.lsn,
-                    op_index: ev_idx,
-                    timestamp_ms: f.timestamp_ms,
-                    op_type: "upsert",
-                    collection: col.clone(),
-                    document_key: id_key.clone(),
-                    full_document: .Some(doc.clone()),
-                })
-                .DelDoc { col, id_key, .. } => .Some(ChangeEvent {
-                    lsn: f.lsn,
-                    op_index: ev_idx,
-                    timestamp_ms: f.timestamp_ms,
-                    op_type: "delete",
-                    collection: col.clone(),
-                    document_key: id_key.clone(),
-                    full_document: .None,
-                })
-                .DropCol { col } => .Some(ChangeEvent {
-                    lsn: f.lsn,
-                    op_index: ev_idx,
-                    timestamp_ms: f.timestamp_ms,
-                    op_type: "drop",
-                    collection: col.clone(),
-                    document_key: "",
-                    full_document: .None,
-                })
-                _ => .None
+    let fetch_from = if since_op.is_some() && since_lsn > 0u64 { since_lsn - 1u64 } else { since_lsn }
+    let arch_dir = wal_archive_dir(data_dir)
+    let segs = list_wal_segments_since(data_dir, fetch_from)?
+    let last_seen = fetch_from
+    let seen_digests: std.Map<u64, Vec<u8>> = std.Map.new<u64, Vec<u8>>()
+    let s: u64 = 0u64
+    while s < segs.len() {
+        let (seg_name, is_arch) = segs[s]
+        let p = if is_arch { std.path.join(arch_dir, seg_name) } else { std.path.join(data_dir, "wal.log") }
+        let raw_opt: Option<Vec<u8>> = match (try { std.sys.Fs.read(p)? }) {
+            .Ok(r) => .Some(r)
+            .Err(e) => {
+                if !is_arch && (e.kind is .NotFound) { .None } else { fail io_err("read WAL segment '${seg_name}'", e) }
             }
-            if maybe_ev is .Some(ev) {
-                ev_idx = ev_idx + 1u64
-                if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op) {
-                    let keep = match col_filter {
-                        .Some(cf) => cf.is_empty() || ev.collection == cf
-                        .None => true
-                    }
-                    if keep {
-                        out.push(move ev)
-                        if limit > 0u64 && out.len() >= limit {
-                            return out
+        }
+        if raw_opt is .Some(raw) {
+            let data = raw.view_of()
+            let pos: u64 = 0u64
+            let file_prev_lsn: u64 = 0u64
+            let saw_any = false
+            while pos < data.len {
+                match try_parse_wal_frame(data, pos, last_seen, true) {
+                    .Frame { frame, next_off, conflict_digest } => {
+                        saw_any = true
+                        if file_prev_lsn > 0u64 && frame.lsn != file_prev_lsn + 1u64 {
+                            fail DbError.Corrupt { msg: "Intra-file WAL LSN gap in '${seg_name}': expected ${file_prev_lsn + 1u64}, got ${frame.lsn}" }
                         }
+                        file_prev_lsn = frame.lsn
+                        if seen_digests.get_view(frame.lsn) is .Some(prev_dig) {
+                            if !std.crypto.ct_eq(prev_dig.view_of(), conflict_digest.view_of()) {
+                                fail DbError.Corrupt { msg: "Conflicting duplicate WAL frame at LSN=${frame.lsn} in '${seg_name}'" }
+                            }
+                        } else {
+                            seen_digests.insert(frame.lsn, conflict_digest.clone())
+                        }
+                        if last_seen == 0u64 {
+                            if frame.lsn != 1u64 {
+                                fail DbError.Corrupt { msg: "WAL sequence gap at start: expected LSN=1, got LSN=${frame.lsn} in '${seg_name}'" }
+                            }
+                        } else if frame.lsn != last_seen + 1u64 {
+                            fail DbError.Corrupt { msg: "WAL sequence gap: expected LSN=${last_seen + 1u64}, got LSN=${frame.lsn} in '${seg_name}'" }
+                        }
+                        last_seen = frame.lsn
+                        let ev_idx: u64 = 0u64
+                        let j: u64 = 0u64
+                        while j < frame.ops.len() {
+                            let maybe_ev: Option<ChangeEvent> = match frame.ops[j] {
+                                .PutDoc { col, id_key, doc, .. } => .Some(ChangeEvent {
+                                    lsn: frame.lsn,
+                                    op_index: ev_idx,
+                                    timestamp_ms: frame.timestamp_ms,
+                                    op_type: "upsert",
+                                    collection: col.clone(),
+                                    document_key: id_key.clone(),
+                                    full_document: .Some(doc.clone()),
+                                })
+                                .DelDoc { col, id_key, .. } => .Some(ChangeEvent {
+                                    lsn: frame.lsn,
+                                    op_index: ev_idx,
+                                    timestamp_ms: frame.timestamp_ms,
+                                    op_type: "delete",
+                                    collection: col.clone(),
+                                    document_key: id_key.clone(),
+                                    full_document: .None,
+                                })
+                                .DropCol { col } => .Some(ChangeEvent {
+                                    lsn: frame.lsn,
+                                    op_index: ev_idx,
+                                    timestamp_ms: frame.timestamp_ms,
+                                    op_type: "drop",
+                                    collection: col.clone(),
+                                    document_key: "",
+                                    full_document: .None,
+                                })
+                                _ => .None
+                            }
+                            if maybe_ev is .Some(ev) {
+                                ev_idx = ev_idx + 1u64
+                                if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op) {
+                                    let keep = match col_filter {
+                                        .Some(cf) => cf.is_empty() || ev.collection == cf
+                                        .None => true
+                                    }
+                                    if keep {
+                                        out.push(move ev)
+                                        if limit > 0u64 && out.len() >= limit {
+                                            return out
+                                        }
+                                    }
+                                }
+                            }
+                            j = j + 1u64
+                        }
+                        pos = next_off
+                    }
+                    .SkipOld { lsn, next_off, conflict_digest } => {
+                        saw_any = true
+                        if file_prev_lsn > 0u64 && lsn != file_prev_lsn + 1u64 {
+                            fail DbError.Corrupt { msg: "Intra-file WAL LSN gap in '${seg_name}': expected ${file_prev_lsn + 1u64}, got ${lsn}" }
+                        }
+                        file_prev_lsn = lsn
+                        if seen_digests.get_view(lsn) is .Some(prev_dig) {
+                            if !std.crypto.ct_eq(prev_dig.view_of(), conflict_digest.view_of()) {
+                                fail DbError.Corrupt { msg: "Conflicting duplicate WAL frame at LSN=${lsn} in '${seg_name}'" }
+                            }
+                        } else {
+                            seen_digests.insert(lsn, conflict_digest.clone())
+                        }
+                        pos = next_off
+                    }
+                    .Corrupt { msg } => fail DbError.Corrupt { msg }
+                    .Truncated => {
+                        if is_arch {
+                            fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' has ${data.len - pos} torn/trailing bytes" }
+                        }
+                        break
                     }
                 }
             }
-            j = j + 1u64
+            if is_arch && !saw_any {
+                fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' is empty" }
+            }
         }
-        i = i + 1u64
+        s = s + 1u64
     }
     out
 }

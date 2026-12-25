@@ -136,7 +136,7 @@ priv fn encode_page_frame(page_id: u32, entries: Vec<(str, DocValue)>) -> Vec<u8
     let root = doc_empty_obj()
     set_field(mut root, "entries", DocValue.Arr(arr))
     let raw_bson = encode_bson(root)?
-    let packed = compress_block(raw_bson.view_of())
+    let packed = compress_block_checked(raw_bson.view_of())?
     let digest = std.crypto.sha256(packed.view_of())
     let out = std.bytes.Bytes.with_capacity(PAGE_HDR_LEN + packed.len())
     out.push_bytes(PAGE_MAGIC)
@@ -296,7 +296,6 @@ pub fn pager_read_page(
 }
 
 /// Flush a collection's documents into flat generational `pages/<col>.<pad12(col_gen)>.pages` + return `(spans, doc_locs)`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn pager_write_collection_pages_gen(
     data_dir: str,
     col_name: str,
@@ -501,4 +500,74 @@ pub fn remove_col_page_files(data_dir: str, col_name: str) needs { std.sys.Fs } 
     let dp = col_pdir_path(data_dir, col_name)
     if path_exists(pp) { let _ = try std.sys.Fs.remove(pp) }
     if path_exists(dp) { let _ = try std.sys.Fs.remove(dp) }
+}
+
+/// Return true if `name` matches Blood's `write_durable` staging file format `.<leaf>.blood-tmp-<pid>-<n>`.
+pub fn is_blood_tmp_filename(name: str) -> bool {
+    if !name.starts_with(".") { return false }
+    let marker = ".blood-tmp-"
+    let found_opt: Option<u64> = .None
+    let pos: u64 = 0u64
+    let nb = std.bytes.of_str(name)
+    let nv = nb.view_of()
+    let mb = std.bytes.of_str(marker)
+    let mv = mb.view_of()
+    while pos + mv.len <= nv.len {
+        if bytes_equal(nv[pos..pos + mv.len], mv) {
+            found_opt = .Some(pos)
+        }
+        pos = pos + 1u64
+    }
+    let mpos = match found_opt {
+        .Some(p) => p
+        .None => return false
+    }
+    if mpos <= 1u64 { return false }
+    let tail = name[mpos + marker.len()..name.len()]
+    let dash_opt: Option<u64> = .None
+    let ti: u64 = 0u64
+    // Allow optional leading '-' on pid
+    if ti < tail.len() && tail.byte(ti) == 45u8 {
+        ti = ti + 1u64
+    }
+    let pid_start = ti
+    while ti < tail.len() && tail.byte(ti) >= 48u8 && tail.byte(ti) <= 57u8 {
+        ti = ti + 1u64
+    }
+    if ti == pid_start || ti >= tail.len() || tail.byte(ti) != 45u8 {
+        return false
+    }
+    dash_opt = .Some(ti)
+    let seq_start = ti + 1u64
+    if seq_start >= tail.len() { return false }
+    let si = seq_start
+    while si < tail.len() {
+        let b = tail.byte(si)
+        if b < 48u8 || b > 57u8 { return false }
+        si = si + 1u64
+    }
+    dash_opt.is_some()
+}
+
+priv fn cleanup_blood_tmp_in_dir(dir: str) needs { std.sys.Fs } {
+    if !path_exists(dir) { return }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(list) => list
+        .Err(_) => return
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if !(entries[i].kind is .Dir) && is_blood_tmp_filename(entries[i].name) {
+            let _ = try std.sys.Fs.remove(std.path.join(dir, entries[i].name))
+        }
+        i = i + 1u64
+    }
+}
+
+/// Remove leftover `.<leaf>.blood-tmp-<pid>-<n>` staging files across `data_dir`, `pages/`, and `wal_archive/`.
+/// Must only be called under `LOCK_EX` after startup validation/recovery has succeeded.
+pub fn cleanup_stale_blood_tmp_files(data_dir: str) needs { std.sys.Fs } {
+    cleanup_blood_tmp_in_dir(data_dir)
+    cleanup_blood_tmp_in_dir(pages_dir(data_dir))
+    cleanup_blood_tmp_in_dir(std.path.join(data_dir, "wal_archive"))
 }

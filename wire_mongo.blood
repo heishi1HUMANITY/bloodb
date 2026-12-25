@@ -72,7 +72,6 @@ priv fn wire_exec_rpc(mut eng: Engine, req: DocValue) -> DocValue needs { std.sy
 }
 
 /// Dispatch one MongoDB command BSON document against `eng`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let fields = match cmd {
         .Obj(fs) => fs
@@ -207,12 +206,27 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
                 let i: u64 = 0u64
                 while i < us.len() {
                     let uobj = us[i]
+                    match uobj {
+                        .Obj(ufields) => {
+                            let fi: u64 = 0u64
+                            while fi < ufields.len() {
+                                let fk = ufields[fi].key
+                                if fk != "q" && fk != "u" && fk != "upsert" && fk != "multi"
+                                    && fk != "collation" && fk != "arrayFilters" && fk != "hint" && fk != "c"
+                                {
+                                    fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire update spec" }
+                                }
+                                fi = fi + 1u64
+                            }
+                        }
+                        _ => fail DbError.InvalidQuery { msg: "Wire update spec must be an object" }
+                    }
                     let multi = uobj.get("multi") is .Some(.Bool(true))
                     let req = doc_empty_obj()
                     set_field(mut req, "action", DocValue.Str(if multi { "updateMany" } else { "updateOne" }))
                     set_field(mut req, "collection", DocValue.Str(col.clone()))
-                    set_field(mut req, "filter", uobj.get("q") ?? doc_empty_obj())
-                    set_field(mut req, "update", uobj.get("u") ?? doc_empty_obj())
+                    if uobj.get("q") is .Some(q) { set_field(mut req, "filter", q) }
+                    if uobj.get("u") is .Some(u) { set_field(mut req, "update", u) }
                     if uobj.get("upsert") is .Some(up) { set_field(mut req, "upsert", up) }
                     match (try wire_exec_rpc(mut eng, req)) {
                         .Ok(r) => {
@@ -255,11 +269,28 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
                 let i: u64 = 0u64
                 while i < ds.len() {
                     let dobj = ds[i]
-                    let lim = (dobj.get("limit") ?? DocValue.Int(1i64)).as_i64() ?? 1i64
+                    match dobj {
+                        .Obj(dfields) => {
+                            let fi: u64 = 0u64
+                            while fi < dfields.len() {
+                                let fk = dfields[fi].key
+                                if fk != "q" && fk != "limit" && fk != "collation" && fk != "hint" {
+                                    fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire delete spec" }
+                                }
+                                fi = fi + 1u64
+                            }
+                        }
+                        _ => fail DbError.InvalidQuery { msg: "Wire delete spec must be an object" }
+                    }
+                    let lim: i64 = match dobj.get("limit") {
+                        .Some(.Int(n)) => if n == 0i64 || n == 1i64 { n } else { fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" } }
+                        .Some(_) => fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" }
+                        .None => fail DbError.InvalidQuery { msg: "Wire delete spec requires 'limit' (0 or 1)" }
+                    }
                     let req = doc_empty_obj()
                     set_field(mut req, "action", DocValue.Str(if lim == 0i64 { "deleteMany" } else { "deleteOne" }))
                     set_field(mut req, "collection", DocValue.Str(col.clone()))
-                    set_field(mut req, "filter", dobj.get("q") ?? doc_empty_obj())
+                    if dobj.get("q") is .Some(q) { set_field(mut req, "filter", q) }
                     let r = wire_exec_rpc(mut eng, req)?
                     del_tot = del_tot + ((r.get("deletedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
                     i = i + 1u64
@@ -402,7 +433,6 @@ priv fn encode_op_reply(resp_id: i32, req_id: i32, docs: Vec<DocValue>) -> Vec<u
 }
 
 /// Handle a single raw MongoDB wire protocol frame (`OP_MSG` 2013 or legacy `OP_QUERY` 2004).
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn handle_mongo_wire_packet(
     mut eng: Engine,
     packet: [u8],
@@ -424,33 +454,39 @@ pub fn handle_mongo_wire_packet(
         let flag_bits = read_u32_le(packet, 16u64)?
         let end_off = if (flag_bits & 1u32) != 0u32 && msg_len >= 24u64 { msg_len - 4u64 } else { msg_len }
         let pos: u64 = 20u64
-        let body_doc = doc_empty_obj()
-        let seqs: Vec<(str, Vec<DocValue>)> = []
-        while pos < end_off {
-            let kind = packet[pos]
-            pos = pos + 1u64
-            if kind == 0u8 {
-                let (d, used) = decode_bson_prefix(packet, pos)?
-                body_doc = d
-                pos = pos + used
-            } else if kind == 1u8 {
-                let sec_len = read_i32_le(packet, pos)?.to_u64()
-                if sec_len < 5u64 || pos + sec_len > end_off {
-                    fail DbError.InvalidQuery { msg: "Invalid OP_MSG section kind 1 size" }
+        let (body_doc, seqs) = match (try {
+            let bdoc = doc_empty_obj()
+            let svec: Vec<(str, Vec<DocValue>)> = []
+            while pos < end_off {
+                let kind = packet[pos]
+                pos = pos + 1u64
+                if kind == 0u8 {
+                    let (d, used) = decode_bson_prefix(packet, pos)?
+                    bdoc = d
+                    pos = pos + used
+                } else if kind == 1u8 {
+                    let sec_len = read_i32_le(packet, pos)?.to_u64()
+                    if sec_len < 5u64 || pos + sec_len > end_off {
+                        fail DbError.InvalidQuery { msg: "Invalid OP_MSG section kind 1 size" }
+                    }
+                    let sec_end = pos + sec_len
+                    let (ident, spos) = wire_read_cstring(packet, pos + 4u64, sec_end)?
+                    let items: Vec<DocValue> = []
+                    while spos < sec_end {
+                        let (d, used) = decode_bson_prefix(packet, spos)?
+                        items.push(move d)
+                        spos = spos + used
+                    }
+                    svec.push((ident, items))
+                    pos = sec_end
+                } else {
+                    fail DbError.InvalidQuery { msg: "Unsupported OP_MSG section kind ${kind}" }
                 }
-                let sec_end = pos + sec_len
-                let (ident, spos) = wire_read_cstring(packet, pos + 4u64, sec_end)?
-                let items: Vec<DocValue> = []
-                while spos < sec_end {
-                    let (d, used) = decode_bson_prefix(packet, spos)?
-                    items.push(move d)
-                    spos = spos + used
-                }
-                seqs.push((ident, items))
-                pos = sec_end
-            } else {
-                fail DbError.InvalidQuery { msg: "Unsupported OP_MSG section kind ${kind}" }
             }
+            (bdoc, svec)
+        }) {
+            .Ok(v) => v
+            .Err(e) => return encode_op_msg_reply(next_resp_id, req_id, wire_err_doc(e.code(), e.message()))?
         }
         let si: u64 = 0u64
         while si < seqs.len() {

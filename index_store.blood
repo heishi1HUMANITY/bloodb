@@ -402,7 +402,6 @@ priv fn bidx_check_text_field_order(meta: DocValue, expected_idx: TextIndex) fai
 }
 
 /// Persist a `MemIndex` to `pages/<col>.<pad12(gen)>.b<slot>.idx` and return its filename.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn save_btree_index_sidecar(
     data_dir: str,
     col_name: str,
@@ -478,7 +477,6 @@ pub fn save_btree_index_sidecar(
 }
 
 /// Load and verify a `MemIndex` from a `BIDX` v1 sidecar file.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn load_btree_index_sidecar(
     data_dir: str,
     filename: str,
@@ -564,7 +562,6 @@ pub fn load_btree_index_sidecar(
 }
 
 /// Persist a `TextIndex` to `pages/<col>.<pad12(gen)>.t<slot>.idx` and return its filename.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn save_text_index_sidecar(
     data_dir: str,
     col_name: str,
@@ -699,7 +696,6 @@ pub fn save_text_index_sidecar(
 }
 
 /// Load and verify a `TextIndex` from a `BIDX` v1 sidecar file.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn load_text_index_sidecar(
     data_dir: str,
     filename: str,
@@ -792,7 +788,6 @@ pub fn load_text_index_sidecar(
 }
 
 /// Persist a `VectorIndex` using compact LE IEEE-754 floats + NSW adjacency lists.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn save_vector_index_sidecar(
     data_dir: str,
     col_name: str,
@@ -854,7 +849,6 @@ pub fn save_vector_index_sidecar(
 }
 
 /// Load and verify a `VectorIndex` from a compact LE binary `BIDX` v1 sidecar file.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn load_vector_index_sidecar(
     data_dir: str,
     filename: str,

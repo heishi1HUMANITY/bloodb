@@ -156,7 +156,7 @@ pub fn cursor_save_cols(
     set_field(mut o, "expiresAtMs", DocValue.Int(exp))
     set_field(mut o, "docs", DocValue.Arr(remaining.clone()))
     let raw = encode_bson(o)?
-    let packed = compress_block(raw.view_of())
+    let packed = compress_block_checked(raw.view_of())?
     try { std.sys.Fs.write_durable(cursor_path(data_dir, cid), packed.view_of(), std.os.SyncMode.Ordered)? } catch {
         e => fail io_err("persist cursor", e)
     }

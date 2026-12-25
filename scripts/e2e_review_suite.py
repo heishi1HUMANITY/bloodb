@@ -2474,8 +2474,8 @@ def t2_empty_collection_ops(ctx: TestContext) -> None:
     ctx.assert_eq(ctx.q("count")["count"], 0)
     ctx.assert_eq(ctx.q("distinct", field="x")["values"], [])
     ctx.assert_eq(ctx.q("aggregate", pipeline=[{"$count": "n"}])["documents"], [])
-    ctx.assert_eq(ctx.q("deleteMany")["deletedCount"], 0)
-    ctx.assert_eq(ctx.q("updateMany", update={"$set": {"x": 1}})["modifiedCount"], 0)
+    ctx.assert_eq(ctx.q("deleteMany", filter={})["deletedCount"], 0)
+    ctx.assert_eq(ctx.q("updateMany", filter={}, update={"$set": {"x": 1}})["modifiedCount"], 0)
     ctx.assert_eq(ctx.q("sweepTtl", col=None)["deletedCount"], 0)
     ctx.assert_eq(ctx.q("watch", col=None, sinceLsn=0, limit=10)["events"], [])
 
@@ -3320,6 +3320,412 @@ def t4_cgi_multiprocess_concurrent_workflow(ctx: TestContext) -> None:
     ctx.assert_eq(st, 200)
     st, _, cnt = ctx.cgi_call(payload=op("count", col="audit"), api_key=tok)
     ctx.assert_eq((st, json.loads(cnt)["result"]["count"]), (200, 24))
+
+
+# ---------------------------------------------------------------------------
+# v0.1.2 additional review P0 regression tests (P0-1 .. P0-4)
+# ---------------------------------------------------------------------------
+
+def _e2e_bson_encode_val(k: str, v: Any) -> bytes:
+    kb = k.encode("utf-8") + b"\x00"
+    if isinstance(v, bool):
+        return b"\x08" + kb + (b"\x01" if v else b"\x00")
+    if isinstance(v, int):
+        if -2147483648 <= v <= 2147483647:
+            return b"\x10" + kb + struct.pack("<i", v)
+        return b"\x12" + kb + struct.pack("<q", v)
+    if isinstance(v, float):
+        return b"\x01" + kb + struct.pack("<d", v)
+    if isinstance(v, str):
+        sb = v.encode("utf-8") + b"\x00"
+        return b"\x02" + kb + struct.pack("<i", len(sb)) + sb
+    if v is None:
+        return b"\x0a" + kb
+    if isinstance(v, dict):
+        return b"\x03" + kb + _e2e_bson_encode(v)
+    if isinstance(v, list):
+        return b"\x04" + kb + _e2e_bson_encode({str(i): x for i, x in enumerate(v)})
+    raise TypeError(f"Unsupported BSON value: {type(v)}")
+
+
+def _e2e_bson_encode(doc: Dict[str, Any]) -> bytes:
+    body = b"".join(_e2e_bson_encode_val(k, v) for k, v in doc.items()) + b"\x00"
+    return struct.pack("<i", len(body) + 4) + body
+
+
+def _e2e_bson_decode(buf: bytes, off: int = 0) -> Tuple[Dict[str, Any], int]:
+    total = struct.unpack_from("<i", buf, off)[0]
+    end = off + total
+    pos = off + 4
+    out: Dict[str, Any] = {}
+    while pos < end - 1:
+        t = buf[pos]
+        pos += 1
+        nul = buf.index(b"\x00", pos)
+        key = buf[pos:nul].decode("utf-8")
+        pos = nul + 1
+        if t == 0x01:
+            out[key] = struct.unpack_from("<d", buf, pos)[0]
+            pos += 8
+        elif t == 0x02:
+            slen = struct.unpack_from("<i", buf, pos)[0]
+            pos += 4
+            out[key] = buf[pos:pos + slen - 1].decode("utf-8")
+            pos += slen
+        elif t == 0x03:
+            val, pos = _e2e_bson_decode(buf, pos)
+            out[key] = val
+        elif t == 0x04:
+            val, pos = _e2e_bson_decode(buf, pos)
+            out[key] = [val[k] for k in sorted(val, key=int)]
+        elif t == 0x08:
+            out[key] = buf[pos] != 0
+            pos += 1
+        elif t == 0x0a:
+            out[key] = None
+        elif t == 0x10:
+            out[key] = struct.unpack_from("<i", buf, pos)[0]
+            pos += 4
+        elif t == 0x12:
+            out[key] = struct.unpack_from("<q", buf, pos)[0]
+            pos += 8
+        else:
+            raise ValueError(f"Unsupported BSON type {t:#x}")
+    return out, end
+
+
+def _e2e_op_msg_send(sock: socket.socket, req_id: int, bson_body: bytes) -> Dict[str, Any]:
+    payload = struct.pack("<I", 0) + b"\x00" + bson_body
+    pkt = struct.pack("<iiii", 16 + len(payload), req_id, 0, 2013) + payload
+    sock.sendall(pkt)
+
+    def recv_exact(n: int) -> bytes:
+        chunks: List[bytes] = []
+        got = 0
+        while got < n:
+            c = sock.recv(n - got)
+            if not c:
+                raise EOFError("Wire socket closed early")
+            chunks.append(c)
+            got += len(c)
+        return b"".join(chunks)
+
+    hdr = recv_exact(16)
+    msg_len, _rid, _rto, opcode = struct.unpack("<iiii", hdr)
+    rest = recv_exact(msg_len - 16)
+    if opcode != 2013:
+        raise AssertionFailure(f"Expected OP_MSG reply 2013, got {opcode}")
+    doc, _ = _e2e_bson_decode(rest, 5)
+    return doc
+
+
+def _e2e_nest_obj(wrappers: int, leaf: Any) -> Dict[str, Any]:
+    cur: Any = leaf
+    for _ in range(wrappers):
+        cur = {"a": cur}
+    return cur
+
+
+class _MongoServerHandle:
+    def __init__(self, ctx: TestContext, db_dir: Path) -> None:
+        self.ctx = ctx
+        self.db_dir = db_dir
+        self.http_port = free_port()
+        self.mongo_port = free_port()
+        self.base_url = f"http://127.0.0.1:{self.http_port}"
+        self.log_path = ctx.root / f"mongo_srv_{self.http_port}.log"
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self._lf: Optional[Any] = None
+
+    def __enter__(self) -> "_MongoServerHandle":
+        self._lf = open(self.log_path, "w", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            [
+                str(self.ctx.binary), "serve",
+                "--host", "127.0.0.1",
+                "--port", str(self.http_port),
+                "--mongo-port", str(self.mongo_port),
+                "--data", str(self.db_dir),
+            ],
+            stdout=self._lf, stderr=subprocess.STDOUT, text=True,
+            env=self.ctx.env, cwd=self.ctx.root,
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise AssertionFailure(f"Server exited early rc={self.proc.returncode}")
+            try:
+                with urllib.request.urlopen(self.base_url + "/health", timeout=1.0) as r:
+                    if r.status == 200:
+                        return self
+            except Exception:
+                pass
+            time.sleep(0.05)
+        raise AssertionFailure("Mongo+HTTP server failed to start")
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5.0)
+        if self._lf is not None:
+            self._lf.close()
+
+    def api(self, payload: Dict[str, Any], timeout: float = 30.0) -> Tuple[int, Dict[str, Any]]:
+        req = urllib.request.Request(
+            self.base_url + "/api",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return int(r.status), json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return int(e.code), json.loads(e.read().decode("utf-8"))
+
+
+@register(2, "p0_storage", [1, 2], "P0-1: Depth-62, 62-path $set, NUL key, and >64 MiB updateMany fail cleanly without corrupting DB")
+def t2_p0_1_write_read_parity(ctx: TestContext) -> None:
+    db = ctx.root / "p01_db"
+    with ctx.server(db=db) as srv:
+        ok_doc = _e2e_nest_obj(61, {})
+        ok_doc["_id"] = "ok61"
+        st, body = srv.api({"action": "insertOne", "collection": "c", "document": ok_doc})
+        ctx.assert_eq((st, body["ok"]), (200, True))
+
+        for bad_leaf in ({}, []):
+            bad_doc = _e2e_nest_obj(62, bad_leaf)
+            bad_doc["_id"] = "bad62"
+            st, body = srv.api({"action": "insertOne", "collection": "c", "document": bad_doc})
+            ctx.assert_eq((st, body.get("code")), (400, "VALIDATION_FAILED"))
+
+        st, _ = srv.api({"action": "insertOne", "collection": "c", "document": {"_id": "dot1"}})
+        ctx.assert_eq(st, 200)
+        dot62 = ".".join(["a"] * 62)
+        st, body = srv.api({"action": "updateOne", "collection": "c", "filter": {"_id": "dot1"}, "update": {"$set": {dot62: {}}}})
+        ctx.assert_eq((st, body.get("code")), (400, "VALIDATION_FAILED"))
+
+        st, body = srv.api({"action": "insertOne", "collection": "c", "document": {"_id": "nul1", "a\x00b": 1}})
+        ctx.assert_eq((st, body.get("code")), (400, "VALIDATION_FAILED"))
+
+        # Insert 5 docs individually, then updateMany with 15 MB compressible strings (>75 MiB uncompressed in 1 WAL frame)
+        st, _ = srv.api({"action": "insertMany", "collection": "big", "documents": [{"_id": f"b{i}", "v": ""} for i in range(5)]})
+        ctx.assert_eq(st, 200)
+        big_str = "a" * 15_000_000
+        st, body = srv.api(
+            {"action": "updateMany", "collection": "big", "filter": {}, "update": {"$set": {"v": big_str}}},
+            timeout=60.0,
+        )
+        ctx.assert_eq((st, body.get("code")), (400, "VALIDATION_FAILED"))
+
+    # Cold reopen + PITR succeed cleanly with all previously committed docs intact
+    with ctx.server(db=db) as srv2:
+        st, c1 = srv2.api({"action": "count", "collection": "c"})
+        ctx.assert_eq((st, c1["result"]["count"]), (200, 2))
+        st, c2 = srv2.api({"action": "count", "collection": "big"})
+        ctx.assert_eq((st, c2["result"]["count"]), (200, 5))
+    pitr_dest = ctx.root / "p01_pitr"
+    ctx.run_cli("pitr", "--data", db, "--dest", pitr_dest, allow_codes=(0,))
+    st_pitr = json.loads(ctx.run_cli("stats", "--data", pitr_dest, allow_codes=(0,)).stdout)["result"]
+    ctx.assert_eq(st_pitr["totalDocuments"], 7)
+
+
+@register(2, "p0_query", [12, 15], "P0-2: $expr.$in, strict filter/key checks, updateMany replacement ban, and multikey negation")
+def t2_p0_2_strict_filter_and_negation(ctx: TestContext) -> None:
+    db = ctx.root / "p02_db"
+    with _MongoServerHandle(ctx, db) as srv:
+        st, _ = srv.api({
+            "action": "insertMany",
+            "collection": "items",
+            "documents": [{"_id": f"i{i}", "st": "old" if i == 0 else "new", "v": i} for i in range(5)],
+        })
+        ctx.assert_eq(st, 200)
+
+        # $expr.$in deletes only 1 doc
+        st, r = srv.api({"action": "deleteMany", "collection": "items", "filter": {"$expr": {"$in": ["$st", ["old"]]}}})
+        ctx.assert_eq((st, r["result"]["deletedCount"]), (200, 1))
+
+        # Unknown $expr operator rejected
+        st, r = srv.api({"action": "deleteMany", "collection": "items", "filter": {"$expr": {"$bogusOp": ["$st", "new"]}}})
+        ctx.assert_eq((st, r.get("code")), (400, "INVALID_QUERY"))
+
+        # Missing / null / typo filter rejected
+        for bad in (
+            {"action": "deleteMany", "collection": "items"},
+            {"action": "deleteMany", "collection": "items", "filter": None},
+            {"action": "deleteMany", "collection": "items", "fitler": {"_id": "i1"}},
+            {"action": "updateMany", "collection": "items", "filter": {}, "update": {"v": 99}},
+        ):
+            st, r = srv.api(bad)
+            ctx.assert_eq((st, r.get("code")), (400, "INVALID_QUERY"), f"Expected rejection for {bad}")
+
+        # Empty REST POST body to /db/items/deleteMany rejected
+        req = urllib.request.Request(srv.base_url + "/db/items/deleteMany", data=b"", method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                rest_st, rest_body = int(resp.status), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            rest_st, rest_body = int(e.code), json.loads(e.read().decode("utf-8"))
+        ctx.assert_eq((rest_st, rest_body.get("code")), (400, "INVALID_QUERY"))
+
+        # Wire missing q and multi:true replacement rejected
+        with socket.create_connection(("127.0.0.1", srv.mongo_port), timeout=5.0) as sock:
+            rd = _e2e_op_msg_send(sock, 1, _e2e_bson_encode({"delete": "items", "deletes": [{"limit": 0}]}))
+            ctx.assert_eq(rd.get("ok"), 0.0)
+            ru = _e2e_op_msg_send(sock, 2, _e2e_bson_encode({"update": "items", "updates": [{"q": {}, "u": {"v": 99}, "multi": True}]}))
+            ctx.assert_eq(len(ru.get("writeErrors", [])), 1)
+
+        # All 4 remaining docs survived
+        st, rc = srv.api({"action": "count", "collection": "items"})
+        ctx.assert_eq((st, rc["result"]["count"]), (200, 4))
+
+        # Subdocument-array negation preserves doc containing "keep"
+        st, _ = srv.api({
+            "action": "insertMany",
+            "collection": "td",
+            "documents": [
+                {"_id": 1, "tags": [{"n": "keep"}, {"n": "other"}]},
+                {"_id": 2, "tags": [{"n": "drop"}]},
+                {"_id": 3, "tags": []},
+            ],
+        })
+        ctx.assert_eq(st, 200)
+        for filt in (
+            {"tags.n": {"$ne": "keep"}},
+            {"tags.n": {"$nin": ["keep"]}},
+            {"tags.n": {"$not": {"$eq": "keep"}}},
+        ):
+            st, rf = srv.api({"action": "find", "collection": "td", "filter": filt, "sort": {"_id": 1}})
+            ctx.assert_eq((st, [d["_id"] for d in rf["result"]["documents"]]), (200, [2, 3]))
+        st, rdel = srv.api({"action": "deleteMany", "collection": "td", "filter": {"tags.n": {"$ne": "keep"}}})
+        ctx.assert_eq((st, rdel["result"]["deletedCount"]), (200, 2))
+
+
+@register(3, "p0_limits", [12, 15], "P0-3: Server stays alive without exit 101 on heavy queries, streaming changes, and crafted inputs")
+def t3_p0_3_no_budget_abort(ctx: TestContext) -> None:
+    db = ctx.root / "p03_db"
+    with _MongoServerHandle(ctx, db) as srv:
+        # Insert 40,500 docs in batches of 5,000 (covers distinct 5500+, regex 10500+, sort 40500, self-$lookup 40500)
+        total = 40_500
+        for start in range(0, total, 5_000):
+            end = min(start + 5_000, total)
+            batch = [{"_id": i, "u": f"v{i}", "r": f"item-{i}-tok", "s": (i * 7919) % 100003} for i in range(start, end)]
+            st, r = srv.api({"action": "insertMany", "collection": "big", "documents": batch}, timeout=60.0)
+            ctx.assert_eq((st, r["ok"]), (200, True))
+        # Also create >250 KiB WAL archive via checkpoint
+        st, r = srv.api({"action": "checkpoint"}, timeout=60.0)
+        ctx.assert_eq((st, r["ok"]), (200, True))
+        arch_bytes = sum(p.stat().st_size for p in (db / "wal_archive").glob("*.wal"))
+        ctx.assert_true(arch_bytes > 250_000, f"Expected >250KB archive, got {arch_bytes}")
+
+        # 1. distinct over 40,500 unique values
+        st, r = srv.api({"action": "distinct", "collection": "big", "field": "u"}, timeout=60.0)
+        ctx.assert_eq((st, len(r["result"]["values"])), (200, total))
+
+        # 2. $regex count over 40,500 docs
+        st, r = srv.api({"action": "count", "collection": "big", "filter": {"r": {"$regex": "item-[0-9]+-tok"}}}, timeout=60.0)
+        ctx.assert_eq((st, r["result"]["count"]), (200, total))
+
+        # 3. Unindexed sort + limit: 10 over 40,500 docs
+        st, r = srv.api({"action": "find", "collection": "big", "sort": {"s": 1}, "limit": 10}, timeout=60.0)
+        ctx.assert_eq((st, len(r["result"]["documents"])), (200, 10))
+
+        # 4. Self-$lookup 1-to-1 + $limit: 5 over 40,500 docs
+        st, r = srv.api({
+            "action": "aggregate",
+            "collection": "big",
+            "pipeline": [
+                {"$lookup": {"from": "big", "localField": "_id", "foreignField": "_id", "as": "self"}},
+                {"$limit": 5},
+            ],
+        }, timeout=90.0)
+        ctx.assert_eq((st, len(r["result"]["documents"])), (200, 5))
+
+        # 5. GET /changes?sinceLsn=1&limit=1 and watch over >250KB archive
+        with urllib.request.urlopen(srv.base_url + "/changes?sinceLsn=1&limit=1", timeout=30.0) as resp:
+            ch_body = resp.read().decode("utf-8")
+            ch_status = resp.status
+        ch_evs = [e for e in parse_sse_events(ch_body) if e["event"] == "upsert"]
+        ctx.assert_eq((ch_status, len(ch_evs)), (200, 1))
+        st, wr = srv.api({"action": "watch", "sinceLsn": 0, "limit": 5}, timeout=30.0)
+        ctx.assert_eq((st, len(wr["result"]["events"])), (200, 5))
+
+        # 6. $push.$slice i64::MIN, x.20000000, Cartesian $lookup cap, crafted Wire Decimal128
+        st, _ = srv.api({"action": "insertOne", "collection": "arr", "document": {"_id": "a1", "x": [1]}})
+        ctx.assert_eq(st, 200)
+        st, r = srv.api({"action": "updateOne", "collection": "arr", "filter": {"_id": "a1"}, "update": {"$push": {"x": {"$each": [2], "$slice": -9223372036854775808}}}})
+        ctx.assert_eq((st, r.get("code")), (400, "INVALID_QUERY"))
+        st, r = srv.api({"action": "updateOne", "collection": "arr", "filter": {"_id": "a1"}, "update": {"$set": {"x.20000000": 1}}})
+        ctx.assert_eq((st, r.get("code")), (400, "INVALID_QUERY"))
+
+        # Cartesian self-$lookup exceeding MAX_PIPELINE_DOCS (1000 x 1000 = 1,000,000 > 500,000)
+        st, _ = srv.api({"action": "insertMany", "collection": "cart", "documents": [{"_id": i, "k": 1} for i in range(1_000)]})
+        ctx.assert_eq(st, 200)
+        st, r = srv.api({
+            "action": "aggregate",
+            "collection": "cart",
+            "pipeline": [{"$lookup": {"from": "cart", "localField": "k", "foreignField": "k", "as": "m"}}, {"$unwind": "$m"}],
+        }, timeout=60.0)
+        ctx.assert_eq((st, r.get("code")), (400, "INVALID_QUERY"))
+
+        # Crafted BSON Decimal128 with tag 0xBDB10001 and scale 2,000,000,000 over Mongo Wire
+        dec_body = b"\x13d\x00" + struct.pack("<QiI", 42, 2_000_000_000, 0xBDB10001) + b"\x00"
+        dec_bson = struct.pack("<i", len(dec_body) + 4) + dec_body
+        with socket.create_connection(("127.0.0.1", srv.mongo_port), timeout=5.0) as sock:
+            rd = _e2e_op_msg_send(sock, 1, dec_bson)
+            ctx.assert_eq(rd.get("ok"), 0.0)
+
+        # Server still alive & healthy
+        ctx.assert_true(srv.proc is not None and srv.proc.poll() is None, "Server process terminated unexpectedly")
+        with urllib.request.urlopen(srv.base_url + "/health", timeout=5.0) as resp:
+            ctx.assert_eq((resp.status, json.loads(resp.read().decode("utf-8")).get("ok")), (200, True))
+
+
+@register(2, "p0_recovery", [1, 3], "P0-4: Leftover .blood-tmp-* files and duplicate gen=1 archives recover cleanly and clean up")
+def t2_p0_4_first_checkpoint_recovery(ctx: TestContext) -> None:
+    db = ctx.root / "p04_db"
+    with ctx.server(db=db) as srv:
+        for i in range(30):
+            st, r = srv.api({"action": "insertOne", "collection": "users", "document": {"_id": f"u{i}", "v": i}})
+            ctx.assert_eq((st, r["ok"]), (200, True))
+
+    wal_bytes = (db / "wal.log").read_bytes()
+    # Parse BW4L frames (hdr=68B, plen at off+28) to slice valid 20-frame prefix
+    off = 0
+    end20 = 0
+    cnt = 0
+    while off < len(wal_bytes):
+        plen = struct.unpack_from("<I", wal_bytes, off + 28)[0]
+        off += 68 + plen
+        cnt += 1
+        if cnt == 20:
+            end20 = off
+    ctx.assert_eq(cnt, 30)
+    (db / "pages").mkdir(exist_ok=True)
+    (db / "wal_archive").mkdir(exist_ok=True)
+    t_pages = db / "pages" / ".users.000000000001.pages.blood-tmp-99999-0"
+    t_arch = db / "wal_archive" / ".seg_000000000001_000000000030.wal.blood-tmp-99999-1"
+    t_snap = db / ".snapshot.bdb.blood-tmp-99999-2"
+    t_pages.write_bytes(b"tmp")
+    t_arch.write_bytes(b"tmp")
+    t_snap.write_bytes(b"tmp")
+    (db / "wal_archive" / "seg_000000000001_000000000020.wal").write_bytes(wal_bytes[:end20])
+    (db / "wal_archive" / "seg_000000000001_000000000030.wal").write_bytes(wal_bytes)
+
+    with ctx.server(db=db) as srv2:
+        st, rc = srv2.api({"action": "count", "collection": "users"})
+        ctx.assert_eq((st, rc["result"]["count"]), (200, 30))
+        st, ri = srv2.api({"action": "insertOne", "collection": "users", "document": {"_id": "u30", "v": 30}})
+        ctx.assert_eq((st, ri["ok"]), (200, True))
+        ctx.assert_true(not t_pages.exists() and not t_arch.exists() and not t_snap.exists(), "Stale .blood-tmp-* files must be deleted")
+        st, cp = srv2.api({"action": "checkpoint"})
+        ctx.assert_eq((st, cp["result"]["checkpointGen"]), (200, 1))
+        st, rc2 = srv2.api({"action": "count", "collection": "users"})
+        ctx.assert_eq((st, rc2["result"]["count"]), (200, 31))
 
 
 # ---------------------------------------------------------------------------

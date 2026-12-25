@@ -2,6 +2,24 @@ namespace bloodb
 
 /// Maximum allowed nesting depth for parsed JSON/BSON documents to prevent stack exhaustion.
 pub const MAX_DOC_DEPTH: u64 = 64u64
+/// Nesting depth reserved for WAL (`{"ops":[{"doc":...}]}`) and Pager (`{"entries":[{"d":...}]}`) envelopes.
+pub const MAX_STORAGE_WRAPPER_DEPTH: u64 = 3u64
+/// Maximum allowed nesting depth for user documents so encoded storage frames always decode cleanly.
+pub const MAX_USER_DOC_DEPTH: u64 = 61u64
+/// Maximum allowed fractional scale for `Decimal128` values.
+pub const MAX_DECIMAL_SCALE: i32 = 38i32
+/// Maximum allowed numeric array index segment in dot-path mutations (prevents unbounded null-padding OOM).
+pub const MAX_ARRAY_PATH_INDEX: u64 = 100_000u64
+/// Maximum documents scanned by a single query before returning a typed `INVALID_QUERY` error.
+pub const MAX_QUERY_SCAN_DOCS: u64 = 1_000_000u64
+/// Maximum sort/join comparisons allowed in a single query before returning `INVALID_QUERY`.
+pub const MAX_QUERY_COMPARISONS: u64 = 10_000_000u64
+/// Maximum intermediate/joined documents produced by `$lookup` or `$unwind`.
+pub const MAX_PIPELINE_DOCS: u64 = 500_000u64
+/// Maximum serialized JSON/NDJSON response payload bytes (64 MiB).
+pub const MAX_RESPONSE_BYTES: u64 = 67_108_864u64
+/// Maximum absolute magnitude for `$push.$slice` (prevents `i64::MIN` negation overflow and huge allocations).
+pub const MAX_SLICE_ABS: i64 = 1_000_000i64
 
 /// Exact base-10 fixed-point decimal (`unscaled * 10^(-scale)`), normalized with `scale >= 0`.
 @derive(Copy)
@@ -42,6 +60,9 @@ pub fn parse_decimal(s: str) -> Decimal128 fails { DbError } {
     if t.is_empty() {
         fail DbError.InvalidJson { msg: "Empty decimal string" }
     }
+    if t.len() > 128u64 {
+        fail DbError.InvalidJson { msg: "Decimal string exceeds maximum length 128" }
+    }
     let pos: u64 = 0u64
     let neg = false
     if t.byte(0u64) == 45u8 {
@@ -67,7 +88,12 @@ pub fn parse_decimal(s: str) -> Decimal128 fails { DbError } {
             let ch = std.bytes.Bytes.with_capacity(1u64)
             ch.push_byte(b)
             digits.push(ch.to_str() ?? "0")
-            if seen_dot { frac_len = frac_len + 1i32 }
+            if seen_dot {
+                if frac_len >= MAX_DECIMAL_SCALE {
+                    fail DbError.InvalidJson { msg: "Decimal scale exceeds maximum ${MAX_DECIMAL_SCALE}" }
+                }
+                frac_len = frac_len + 1i32
+            }
         } else {
             fail DbError.InvalidJson { msg: "Invalid decimal character in '${s}'" }
         }
@@ -87,7 +113,14 @@ pub fn parse_decimal(s: str) -> Decimal128 fails { DbError } {
         .Some(v) => v
         .None => fail DbError.InvalidJson { msg: "Decimal out of 64-bit mantissa range: '${s}'" }
     }
-    let signed = if neg { 0i64 - mag } else { mag }
+    let signed = if neg {
+        if mag == -9223372036854775808i64 {
+            fail DbError.InvalidJson { msg: "Decimal out of 64-bit mantissa range: '${s}'" }
+        }
+        0i64 - mag
+    } else {
+        mag
+    }
     normalize_decimal(signed, frac_len)
 }
 
@@ -111,7 +144,7 @@ pub fn Decimal128.to_str(d: Decimal128) -> str {
         out.push(ds)
         return out
     }
-    let sc = d.scale.to_u64()
+    let sc = if d.scale > MAX_DECIMAL_SCALE { MAX_DECIMAL_SCALE.to_u64() } else { d.scale.to_u64() }
     let out = if neg { "-" } else { "" }
     if ds.len() <= sc {
         out.push("0.")
@@ -131,11 +164,24 @@ pub fn Decimal128.to_str(d: Decimal128) -> str {
     out
 }
 
-/// Convert `Decimal128` to approximate `f64`.
+/// Convert `Decimal128` to approximate `f64` in bounded O(1) steps.
 pub fn Decimal128.to_f64(d: Decimal128) -> f64 {
     let f = d.unscaled.to_f64()
+    if d.scale == 0i32 {
+        return f
+    }
+    if d.scale < 0i32 {
+        let lim = std.num.min(0i64 - d.scale.to_i64(), 310i64)
+        let i: i64 = 0i64
+        while i < lim {
+            f = f * 10.0
+            i = i + 1i64
+        }
+        return f
+    }
+    let lim = if d.scale > 325i32 { 325i32 } else { d.scale }
     let i: i32 = 0i32
-    while i < d.scale {
+    while i < lim {
         f = f / 10.0
         i = i + 1i32
     }
@@ -155,16 +201,20 @@ pub fn decimal_cmp(a: Decimal128, b: Decimal128) -> Ordering {
         return na.unscaled.cmp(nb.unscaled)
     }
     if na.unscaled == 0i64 && nb.unscaled == 0i64 { return .Equal }
-    let target_scale = if na.scale > nb.scale { na.scale } else { nb.scale }
-    let fa_opt = pow10_i64(target_scale - na.scale)
-    let fb_opt = pow10_i64(target_scale - nb.scale)
-    if fa_opt is .Some(fa) {
-        if fb_opt is .Some(fb) {
-            let ma_opt: Option<i64> = try na.unscaled.checked_mul(fa)
-            let mb_opt: Option<i64> = try nb.unscaled.checked_mul(fb)
-            if ma_opt is .Some(ma) {
-                if mb_opt is .Some(mb) {
-                    return ma.cmp(mb)
+    let target_scale: i64 = if na.scale.to_i64() > nb.scale.to_i64() { na.scale.to_i64() } else { nb.scale.to_i64() }
+    let diff_a = target_scale - na.scale.to_i64()
+    let diff_b = target_scale - nb.scale.to_i64()
+    if diff_a >= 0i64 && diff_a <= 18i64 && diff_b >= 0i64 && diff_b <= 18i64 {
+        let fa_opt = pow10_i64(diff_a.to_i32())
+        let fb_opt = pow10_i64(diff_b.to_i32())
+        if fa_opt is .Some(fa) {
+            if fb_opt is .Some(fb) {
+                let ma_opt: Option<i64> = try na.unscaled.checked_mul(fa)
+                let mb_opt: Option<i64> = try nb.unscaled.checked_mul(fb)
+                if ma_opt is .Some(ma) {
+                    if mb_opt is .Some(mb) {
+                        return ma.cmp(mb)
+                    }
                 }
             }
         }
@@ -174,12 +224,20 @@ pub fn decimal_cmp(a: Decimal128, b: Decimal128) -> Ordering {
 
 /// Add two `Decimal128` values exactly.
 pub fn decimal_add(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
-    let target_scale = if a.scale > b.scale { a.scale } else { b.scale }
-    let fa = match pow10_i64(target_scale - a.scale) {
+    let target_scale_i64: i64 = if a.scale.to_i64() > b.scale.to_i64() { a.scale.to_i64() } else { b.scale.to_i64() }
+    if target_scale_i64 < 0i64 || target_scale_i64 > MAX_DECIMAL_SCALE.to_i64() {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
+    }
+    let diff_a = target_scale_i64 - a.scale.to_i64()
+    let diff_b = target_scale_i64 - b.scale.to_i64()
+    if diff_a < 0i64 || diff_a > 18i64 || diff_b < 0i64 || diff_b > 18i64 {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
+    }
+    let fa = match pow10_i64(diff_a.to_i32()) {
         .Some(v) => v
         .None => fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
     }
-    let fb = match pow10_i64(target_scale - b.scale) {
+    let fb = match pow10_i64(diff_b.to_i32()) {
         .Some(v) => v
         .None => fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
     }
@@ -192,15 +250,27 @@ pub fn decimal_add(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError }
     let sum = try { ma.checked_add(mb)? } catch {
         _ => fail DbError.InvalidQuery { msg: "Decimal overflow during addition" }
     }
-    normalize_decimal(sum, target_scale)
+    let res = normalize_decimal(sum, target_scale_i64.to_i32())
+    if res.scale < 0i32 || res.scale > MAX_DECIMAL_SCALE {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
+    }
+    res
 }
 
 /// Multiply two `Decimal128` values exactly.
 pub fn decimal_mul(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
+    let sum_scale = a.scale.to_i64() + b.scale.to_i64()
+    if sum_scale < 0i64 || sum_scale > 1_000_000i64 {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during multiplication" }
+    }
     let prod = try { a.unscaled.checked_mul(b.unscaled)? } catch {
         _ => fail DbError.InvalidQuery { msg: "Decimal overflow during multiplication" }
     }
-    normalize_decimal(prod, a.scale + b.scale)
+    let res = normalize_decimal(prod, sum_scale.to_i32())
+    if res.scale < 0i32 || res.scale > MAX_DECIMAL_SCALE {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during multiplication" }
+    }
+    res
 }
 
 /// One key/value field inside a `DocValue.Obj`.
@@ -793,6 +863,9 @@ priv fn set_path_rec(mut cur: DocValue, parts: Vec<str>, idx: u64, move val: Doc
                 let list = items.clone()
                 match parse_idx_segment(seg) {
                     .Some(ai) => {
+                        if ai > MAX_ARRAY_PATH_INDEX {
+                            fail DbError.InvalidQuery { msg: "Array index ${ai} exceeds maximum allowed index ${MAX_ARRAY_PATH_INDEX}" }
+                        }
                         while list.len() <= ai {
                             list.push(DocValue.Null)
                         }
@@ -839,6 +912,9 @@ priv fn set_path_rec(mut cur: DocValue, parts: Vec<str>, idx: u64, move val: Doc
             let list = items.clone()
             match parse_idx_segment(seg) {
                 .Some(ai) => {
+                    if ai > MAX_ARRAY_PATH_INDEX {
+                        fail DbError.InvalidQuery { msg: "Array index ${ai} exceeds maximum allowed index ${MAX_ARRAY_PATH_INDEX}" }
+                    }
                     while list.len() <= ai {
                         list.push(DocValue.Null)
                     }
@@ -1272,9 +1348,6 @@ priv fn parse_json_num(data: [u8], mut pos: u64) -> DocValue fails { DbError } {
 }
 
 priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
-    if depth > MAX_DOC_DEPTH {
-        fail DbError.InvalidJson { msg: "JSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
-    }
     skip_ws(data, mut pos)
     if pos >= data.len { fail DbError.InvalidJson { msg: "Unexpected end of JSON input" } }
     let b = data[pos]
@@ -1293,6 +1366,9 @@ priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
         }
         34u8 => DocValue.Str(parse_json_str(data, mut pos)?)
         91u8 => {
+            if depth > MAX_DOC_DEPTH {
+                fail DbError.InvalidJson { msg: "JSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
+            }
             pos = pos + 1u64
             let arr: Vec<DocValue> = []
             skip_ws(data, mut pos)
@@ -1312,6 +1388,9 @@ priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
             DocValue.Arr(arr)
         }
         123u8 => {
+            if depth > MAX_DOC_DEPTH {
+                fail DbError.InvalidJson { msg: "JSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
+            }
             pos = pos + 1u64
             let fields: Vec<DocField> = []
             skip_ws(data, mut pos)
@@ -1448,10 +1527,128 @@ pub fn encode_doc_into(v: DocValue, mut out: std.bytes.Bytes) {
     }
 }
 
+/// Validate that `v` can be safely encoded and decoded inside WAL and Pager storage envelopes
+/// (enforces container depth `<= max_depth`, no NUL bytes in field names, and valid `Decimal128` scale).
+pub fn validate_storable_doc_at(v: DocValue, depth: u64, max_depth: u64) fails { DbError } {
+    match v {
+        .Obj(fields) => {
+            if depth > max_depth {
+                fail DbError.ValidationFailed { msg: "Document nesting depth exceeds maximum ${max_depth}" }
+            }
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let kb = std.bytes.of_str(fields[i].key)
+                let kv = kb.view_of()
+                if std.bytes.find_byte(kv, 0u64, kv.len, 0u8) < kv.len {
+                    fail DbError.ValidationFailed { msg: "Field name cannot contain NUL byte" }
+                }
+                match fields[i].val {
+                    .Obj(_) => validate_storable_doc_at(fields[i].val, depth + 1u64, max_depth)?
+                    .Arr(_) => validate_storable_doc_at(fields[i].val, depth + 1u64, max_depth)?
+                    _ => validate_storable_doc_at(fields[i].val, depth, max_depth)?
+                }
+                i = i + 1u64
+            }
+        }
+        .Arr(items) => {
+            if depth > max_depth {
+                fail DbError.ValidationFailed { msg: "Document nesting depth exceeds maximum ${max_depth}" }
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Obj(_) => validate_storable_doc_at(items[i], depth + 1u64, max_depth)?
+                    .Arr(_) => validate_storable_doc_at(items[i], depth + 1u64, max_depth)?
+                    _ => validate_storable_doc_at(items[i], depth, max_depth)?
+                }
+                i = i + 1u64
+            }
+        }
+        .Decimal(d) => {
+            if d.scale < 0i32 || d.scale > MAX_DECIMAL_SCALE {
+                fail DbError.ValidationFailed { msg: "Decimal scale ${d.scale} out of range 0..${MAX_DECIMAL_SCALE}" }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate a user document against `MAX_USER_DOC_DEPTH` (61), NUL field names, and `Decimal128` scale bounds.
+pub fn validate_storable_doc(doc: DocValue) fails { DbError } {
+    validate_storable_doc_at(doc, 0u64, MAX_USER_DOC_DEPTH)?
+}
+
+/// Encode `DocValue` compactly into `out`, failing `INVALID_QUERY` if `out.len()` exceeds `max_bytes`.
+pub fn encode_doc_into_checked(v: DocValue, mut out: std.bytes.Bytes, max_bytes: u64) fails { DbError } {
+    if out.len() > max_bytes {
+        fail DbError.InvalidQuery { msg: "Response payload exceeds maximum size (${max_bytes} bytes); add projection or limit" }
+    }
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .Float(f) => {
+            if f != f || f == (1.0 / 0.0) || f == (-1.0 / 0.0) {
+                out.push_str("null")
+            } else {
+                out.push_str(std.text.show<f64>(f))
+            }
+        }
+        .Str(s) => push_json_str(mut out, s)
+        .DateTime(ms) => {
+            out.push_str(r#"{"$date":"#)
+            out.push_i64(ms)
+            out.push_byte(125u8)
+        }
+        .Bytes(bs) => {
+            out.push_str(r#"{"$binary":""#)
+            out.push_str(hex_encode(bs.view_of()))
+            out.push_str("\"}")
+        }
+        .Decimal(d) => {
+            out.push_str(r#"{"$numberDecimal":""#)
+            out.push_str(d.to_str())
+            out.push_str("\"}")
+        }
+        .Arr(items) => {
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                encode_doc_into_checked(items[i], mut out, max_bytes)?
+                i = i + 1u64
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(fields) => {
+            out.push_byte(123u8)
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_str(mut out, fields[i].key)
+                out.push_byte(58u8)
+                encode_doc_into_checked(fields[i].val, mut out, max_bytes)?
+                i = i + 1u64
+            }
+            out.push_byte(125u8)
+        }
+    }
+    if out.len() > max_bytes {
+        fail DbError.InvalidQuery { msg: "Response payload exceeds maximum size (${max_bytes} bytes); add projection or limit" }
+    }
+}
+
 /// Encode `DocValue` as compact JSON string.
 pub fn encode_doc(v: DocValue) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
     encode_doc_into(v, mut out)
+    out.to_str() ?? "null"
+}
+
+/// Encode `DocValue` as compact JSON string bounded by `max_bytes`.
+pub fn encode_doc_checked(v: DocValue, max_bytes: u64) -> str fails { DbError } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    encode_doc_into_checked(v, mut out, max_bytes)?
     out.to_str() ?? "null"
 }
 

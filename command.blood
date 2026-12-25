@@ -771,12 +771,17 @@ priv fn run_vector_search_on_col(
     }
     let score_field = (spec.get("scoreField") ?? DocValue.Str("score")).as_str() ?? "score"
     let allowed: Option<std.Set<str>> = if spec.get("filter") is .Some(pf) {
+        validate_query_filter_syntax(pf, false)?
+        let regex_cache = RegexCache.new()
         let set: std.Set<str> = std.Set.new<str>()
         let all = col_all_docs_entries(mut col, data_dir)?
         let ai: u64 = 0u64
         while ai < all.len() {
+            if ai >= MAX_QUERY_SCAN_DOCS {
+                fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+            }
             let (idk, _, d) = all[ai]
-            if matches_filter(d, pf)? {
+            if matches_filter_cached(d, pf, mut regex_cache)? {
                 let _ = set.insert(idk.clone())
             }
             ai = ai + 1u64
@@ -1035,8 +1040,96 @@ priv fn tx_op_invalidates_vec(op: TxOp) -> bool {
     }
 }
 
+priv fn validate_req_keys_and_filter(req: DocValue, action: str, allowed: Vec<str>) -> DocValue fails { DbError } {
+    match req {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if !allowed.contains(fields[i].key) {
+                    fail DbError.InvalidQuery { msg: "Unknown field '${fields[i].key}' in ${action} request" }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: "${action} request must be a JSON object" }
+    }
+    match req.get("filter") {
+        .Some(f) => {
+            if !(f is .Obj(_)) {
+                fail DbError.InvalidQuery { msg: "${action} 'filter' must be a JSON object" }
+            }
+            validate_query_filter_syntax(f, true)?
+            f
+        }
+        .None => fail DbError.InvalidQuery { msg: "${action} requires 'filter' object (use {} to match all documents)" }
+    }
+}
+
+priv fn distinct_bucket_key(v: DocValue) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "b:1" } else { "b:0" }
+        .Int(n) => {
+            let f = n.to_f64()
+            "num:${std.f64.to_bits(if f == 0.0 { 0.0 } else { f })}"
+        }
+        .Float(f) => {
+            if f != f {
+                "num:nan"
+            } else if f == (1.0 / 0.0) {
+                "num:inf"
+            } else if f == (-1.0 / 0.0) {
+                "num:-inf"
+            } else {
+                "num:${std.f64.to_bits(if f == 0.0 { 0.0 } else { f })}"
+            }
+        }
+        .Decimal(d) => {
+            let f = d.to_f64()
+            if f != f {
+                "num:nan"
+            } else if f == (1.0 / 0.0) {
+                "num:inf"
+            } else if f == (-1.0 / 0.0) {
+                "num:-inf"
+            } else {
+                "num:${std.f64.to_bits(if f == 0.0 { 0.0 } else { f })}"
+            }
+        }
+        .Str(s) => "s:${encode_doc(DocValue.Str(s.clone()))}"
+        .DateTime(ms) => "d:${ms}"
+        .Bytes(bs) => "bin:${hex_encode(bs.view_of())}"
+        .Arr(items) => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str(distinct_bucket_key(items[i]))
+                i = i + 1u64
+            }
+            out.push_byte(93u8)
+            out.to_str() ?? "[]"
+        }
+        .Obj(fields) => {
+            let sorted = sort_doc_fields(fields)
+            let out = std.bytes.Bytes.new()
+            out.push_byte(123u8)
+            let i: u64 = 0u64
+            while i < sorted.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_str(mut out, sorted[i].key)
+                out.push_byte(58u8)
+                out.push_str(distinct_bucket_key(sorted[i].val))
+                i = i + 1u64
+            }
+            out.push_byte(125u8)
+            out.to_str() ?? "{}"
+        }
+    }
+}
+
 /// Execute a single logical command against `eng` + optional `TxWorkspace`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 priv fn run_action_on_view(
     mut eng: Engine,
     action: str,
@@ -1072,6 +1165,7 @@ priv fn run_action_on_view(
             fail DbError.ValidationFailed { msg: "validationLevel must be strict, moderate, or warn" }
         }
         let schema_val = schema_opt ?? DocValue.Null
+        validate_storable_doc_at(schema_val, 0u64, MAX_USER_DOC_DEPTH)?
         let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level }
         if ws_opt is .Some(w) {
             let nw = w.clone()
@@ -1091,6 +1185,7 @@ priv fn run_action_on_view(
         if level != "strict" && level != "moderate" && level != "warn" {
             fail DbError.ValidationFailed { msg: "Schema level must be strict, moderate, or warn" }
         }
+        validate_storable_doc_at(schema_val, 0u64, MAX_USER_DOC_DEPTH)?
         let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level: level.clone() }
         if ws_opt is .Some(w) {
             let nw = w.clone()
@@ -1149,6 +1244,7 @@ priv fn run_action_on_view(
         let tidx = text_index_from_def_doc(req)?
         let tname = tidx.name.clone()
         let def_doc = tidx.to_def_doc()
+        validate_storable_doc_at(def_doc, 0u64, MAX_USER_DOC_DEPTH)?
         let col = match ws_opt {
             .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
             .None => eng.state.cols.lookup(cname) ?? Collection.new(cname)
@@ -1172,6 +1268,7 @@ priv fn run_action_on_view(
         let vidx = vector_index_from_def_doc(req)?
         let vname = vidx.name.clone()
         let def_doc = vidx.to_def_doc()
+        validate_storable_doc_at(def_doc, 0u64, MAX_USER_DOC_DEPTH)?
         let (existed, col) = match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
             .None => match eng.state.cols.remove(cname) {
@@ -1202,6 +1299,7 @@ priv fn run_action_on_view(
     if action == "createIndex" {
         let cname = req_col(req)?
         let def = index_def_from_doc(req)?
+        validate_storable_doc_at(def.to_doc(), 0u64, MAX_USER_DOC_DEPTH)?
         let col = match ws_opt {
             .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
             .None => eng.state.cols.lookup(cname) ?? Collection.new(cname)
@@ -1660,6 +1758,7 @@ priv fn run_action_on_view(
             ws_opt = .Some(nw)
         }
         let vals: Vec<DocValue> = []
+        let buckets: std.Map<str, Vec<DocValue>> = std.Map.new<str, Vec<DocValue>>()
         let i: u64 = 0u64
         while i < docs.len() {
             let extracted = get_path_values(docs[i], field)
@@ -1669,23 +1768,39 @@ priv fn run_action_on_view(
                 if ev is .Arr(sub) {
                     let m: u64 = 0u64
                     while m < sub.len() {
+                        let bk = distinct_bucket_key(sub[m])
                         let dup = false
-                        let p: u64 = 0u64
-                        while p < vals.len() {
-                            if doc_eq(vals[p], sub[m]) { dup = true; break }
-                            p = p + 1u64
+                        if buckets.get_view(bk) is .Some(bvals) {
+                            let p: u64 = 0u64
+                            while p < bvals.len() {
+                                if doc_eq(bvals[p], sub[m]) { dup = true; break }
+                                p = p + 1u64
+                            }
                         }
-                        if !dup { vals.push(sub[m].clone()) }
+                        if !dup {
+                            let bvec = buckets.lookup(bk) ?? []
+                            bvec.push(sub[m].clone())
+                            buckets.insert(bk, move bvec)
+                            vals.push(sub[m].clone())
+                        }
                         m = m + 1u64
                     }
                 } else {
+                    let bk = distinct_bucket_key(ev)
                     let dup = false
-                    let p: u64 = 0u64
-                    while p < vals.len() {
-                        if doc_eq(vals[p], ev) { dup = true; break }
-                        p = p + 1u64
+                    if buckets.get_view(bk) is .Some(bvals) {
+                        let p: u64 = 0u64
+                        while p < bvals.len() {
+                            if doc_eq(bvals[p], ev) { dup = true; break }
+                            p = p + 1u64
+                        }
                     }
-                    if !dup { vals.push(ev.clone()) }
+                    if !dup {
+                        let bvec = buckets.lookup(bk) ?? []
+                        bvec.push(ev.clone())
+                        buckets.insert(bk, move bvec)
+                        vals.push(ev.clone())
+                    }
                 }
                 j = j + 1u64
             }
@@ -1697,7 +1812,12 @@ priv fn run_action_on_view(
     }
     if action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" {
         let cname = req_col(req)?
-        let filter = req.get("filter") ?? doc_empty_obj()
+        let allowed_keys: Vec<str> = if action == "findOneAndUpdate" {
+            ["action", "collection", "filter", "update", "upsert", "returnDocument", "returnNew", "sort", "projection", "txId", "apiKey", "token"]
+        } else {
+            ["action", "collection", "filter", "update", "upsert", "txId", "apiKey", "token"]
+        }
+        let filter = validate_req_keys_and_filter(req, action, allowed_keys)?
         let update = match req.get("update") {
             .Some(u) => u
             .None => fail DbError.InvalidQuery { msg: "${action} requires 'update' object" }
@@ -1708,6 +1828,16 @@ priv fn run_action_on_view(
             _ => req.get("returnNew") is .Some(.Bool(true))
         }
         let is_many = action == "updateMany"
+        if is_many {
+            match update {
+                .Obj(ufields) => {
+                    if ufields.is_empty() || !is_operator_obj(ufields) {
+                        fail DbError.InvalidQuery { msg: "updateMany requires update operator expressions (keys starting with '$')" }
+                    }
+                }
+                _ => fail DbError.InvalidQuery { msg: "Update specification must be a JSON object" }
+            }
+        }
         let (existed, col) = match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
             .None => match eng.state.cols.remove(cname) {
@@ -1782,6 +1912,7 @@ priv fn run_action_on_view(
                         found_ret = if return_after { updated.clone() } else { before_doc.clone() }
                     }
                     if changed {
+                        validate_storable_doc(updated)?
                         let old_opt: Option<DocValue> = .Some(move before_doc)
                         let _ = col_check_schema(col, old_opt, updated)?
                         let id_v = updated.get("_id") ?? DocValue.Null
@@ -1842,7 +1973,7 @@ priv fn run_action_on_view(
     }
     if action == "deleteOne" || action == "deleteMany" {
         let cname = req_col(req)?
-        let filter = req.get("filter") ?? doc_empty_obj()
+        let filter = validate_req_keys_and_filter(req, action, ["action", "collection", "filter", "txId", "apiKey", "token"])?
         let is_many = action == "deleteMany"
         let (existed, col) = match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
@@ -1965,6 +2096,7 @@ priv fn run_action_on_view(
                         loaded_input = true
                         agg_ran_vec = true
                     } else if op0 == r"$match" && ws_opt is .None {
+                        validate_query_filter_syntax(spec0, true)?
                         let consume: u64 = 1u64
                         let push_sort = DocValue.Null
                         let push_lim: Option<u64> = .None
@@ -2076,7 +2208,6 @@ priv fn run_action_on_view(
 }
 
 /// Core command execution returning `DocValue` or `DbError`.
-@budget(max_steps: 500_000_000, max_heap_allocs: 10_000_000)
 pub fn execute_command_result(
     mut eng: Engine,
     req: DocValue,
@@ -3118,7 +3249,8 @@ pub fn execute_command(mut eng: Engine, req: DocValue, supplied_key: Option<str>
             fail e
         }
         let doc = execute_command_result(mut eng, req, supplied_key)?
-        CommandReply { status: 200u16, body_json: encode_doc(doc) }
+        let body_json = encode_doc_checked(doc, MAX_RESPONSE_BYTES)?
+        CommandReply { status: 200u16, body_json: body_json }
     } catch {
         e => CommandReply { status: e.http_status(), body_json: e.to_json() }
     }
@@ -3152,17 +3284,40 @@ pub fn execute_ndjson_stream(
     let out = ""
     if reply.get("result") is .Some(res) {
         if res.get("documents") is .Some(.Arr(docs)) {
+            let total_bytes: u64 = 0u64
             let i: u64 = 0u64
             while i < docs.len() {
-                out.push(encode_doc(docs[i]))
+                let rem = if total_bytes >= MAX_RESPONSE_BYTES { 0u64 } else { MAX_RESPONSE_BYTES - total_bytes }
+                let line = try {
+                    encode_doc_checked(docs[i], rem)?
+                } catch {
+                    e => return (e.http_status(), "${e.to_json()}\n")
+                }
+                let line_bytes = line.len()
+                if line_bytes >= rem {
+                    let e = DbError.InvalidQuery { msg: "Response exceeds maximum size (${MAX_RESPONSE_BYTES} bytes)" }
+                    return (e.http_status(), "${e.to_json()}\n")
+                }
+                total_bytes = total_bytes + line_bytes + 1u64
+                out.push(line)
                 out.push("\n")
                 i = i + 1u64
             }
             return (200u16, out)
         }
         if res.get("document") is .Some(doc) {
-            return (200u16, "${encode_doc(doc)}\n")
+            let line = try {
+                encode_doc_checked(doc, MAX_RESPONSE_BYTES - 1u64)?
+            } catch {
+                e => return (e.http_status(), "${e.to_json()}\n")
+            }
+            return (200u16, "${line}\n")
         }
     }
-    (200u16, "${encode_doc(reply)}\n")
+    let line = try {
+        encode_doc_checked(reply, MAX_RESPONSE_BYTES - 1u64)?
+    } catch {
+        e => return (e.http_status(), "${e.to_json()}\n")
+    }
+    (200u16, "${line}\n")
 }
