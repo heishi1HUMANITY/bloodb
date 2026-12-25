@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 
 TMP_ROOT="$(mktemp -d -t bloodb_verify_XXXXXX)"
 cleanup() {
@@ -41,14 +41,14 @@ PY
 echo "=== Gate 1/6: blood check --all-errors & blood test (incl. 5-seed DST) ==="
 (cd "$REPO_ROOT" && blood check --all-errors && blood test)
 
-echo "=== Gate 2/6: Build dist/bloodb & dist/bloodb.cgi (v0.1.0) ==="
+echo "=== Gate 2/6: Build dist/bloodb & dist/bloodb.cgi (v0.1.1) ==="
 "$REPO_ROOT/scripts/build.sh"
 V1="$("$REPO_ROOT/dist/bloodb" --version)"
 V2="$("$REPO_ROOT/dist/bloodb.cgi" --version)"
 echo "$V1"
 echo "$V2"
-[[ "$V1" == "bloodb 0.1.0" ]]
-[[ "$V2" == "bloodb 0.1.0" ]]
+[[ "$V1" == "bloodb 0.1.1" ]]
+[[ "$V2" == "bloodb 0.1.1" ]]
 
 echo "=== Gate 3/6: CLI + Paged Zstd BSON + BW2L torn-tail recovery + Hot Backup + PITR ==="
 CLI_DB="$TMP_ROOT/cli_db"

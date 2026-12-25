@@ -1080,6 +1080,66 @@ def t1_p04_pitr_and_backup_dest_safety_and_atomic_validation(ctx: TestContext) -
     ctx.run_cli("pitr", "--data", ctx.db, "--dest", fresh_dst, "--lsn", "1", allow_codes=(0,))
     ctx.assert_eq(ctx.q("count", db=fresh_dst)["count"], 1)
 
+    # Concurrent multi-process PITR against the same destination: exactly 1 succeeds, 3 fail VALIDATION_FAILED.
+    conc_pitr_dst = ctx.root / "conc_pitr_dst"
+    def run_pitr_once(_idx: int) -> Tuple[int, str]:
+        p = ctx.run_cli("pitr", "--data", ctx.db, "--dest", conc_pitr_dst, allow_codes=(0, 1))
+        return p.returncode, p.stdout
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        pitr_results = list(ex.map(run_pitr_once, range(4)))
+    pitr_ok = [r for r in pitr_results if r[0] == 0]
+    pitr_fail = [r for r in pitr_results if r[0] != 0]
+    ctx.assert_eq(len(pitr_ok), 1, f"expected exactly 1 concurrent PITR success, got {pitr_results}")
+    ctx.assert_eq(len(pitr_fail), 3, f"expected 3 concurrent PITR rejections, got {pitr_results}")
+    for _, out in pitr_fail:
+        ctx.assert_in("VALIDATION_FAILED", out)
+    ctx.assert_eq(ctx.q("count", db=conc_pitr_dst)["count"], 2)
+
+    # Concurrent multi-process backup against the same destination: exactly 1 succeeds, 3 fail VALIDATION_FAILED.
+    conc_bk_dst = ctx.root / "conc_bk_dst"
+    def run_bk_once(_idx: int) -> Tuple[int, str]:
+        p = ctx.run_cli("backup", "--data", ctx.db, "--dest", conc_bk_dst, allow_codes=(0, 1))
+        return p.returncode, p.stdout
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        bk_results = list(ex.map(run_bk_once, range(4)))
+    bk_ok = [r for r in bk_results if r[0] == 0]
+    bk_fail = [r for r in bk_results if r[0] != 0]
+    ctx.assert_eq(len(bk_ok), 1, f"expected exactly 1 concurrent backup success, got {bk_results}")
+    ctx.assert_eq(len(bk_fail), 3, f"expected 3 concurrent backup rejections, got {bk_results}")
+    for _, out in bk_fail:
+        ctx.assert_in("VALIDATION_FAILED", out)
+    verify_backup_manifest(conc_bk_dst)
+
+    # Concurrent PITR vs Engine writer+checkpoint on the same destination: writer commits are never lost or corrupted.
+    for rnd in range(5):
+        race_db = ctx.root / f"conc_race_db_{rnd}"
+        barrier = threading.Barrier(2)
+
+        def race_pitr() -> Tuple[int, str]:
+            barrier.wait(timeout=10.0)
+            p = ctx.run_cli("pitr", "--data", ctx.db, "--dest", race_db, allow_codes=(0, 1))
+            return p.returncode, p.stdout
+
+        def race_writer() -> None:
+            barrier.wait(timeout=10.0)
+            ctx.q("insertOne", document={"_id": "w1", "owner": "writer"}, db=race_db)
+            ctx.q("checkpoint", col=None, db=race_db)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            fp = ex.submit(race_pitr)
+            fw = ex.submit(race_writer)
+            pr_rc, pr_out = fp.result()
+            fw.result()
+        if pr_rc != 0:
+            ctx.assert_in("VALIDATION_FAILED", pr_out)
+        wdoc = ctx.q("findOne", filter={"_id": "w1"}, db=race_db)["document"]
+        ctx.assert_eq(wdoc["owner"], "writer")
+        expected_cnt = 3 if pr_rc == 0 else 1
+        ctx.assert_eq(ctx.q("count", db=race_db)["count"], expected_cnt)
+
+
 
 # --- Area 3: Upsert _id Duplicate Check & _id Immutability (Feature #13) ---
 

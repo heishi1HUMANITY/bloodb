@@ -8,20 +8,25 @@ pub struct CommandReply {
 
 /// Acquire an advisory lock descriptor and return it (closing it releases the lock).
 priv fn acquire_lock(eng: Engine, exclusive: bool) -> std.os.Fd needs { std.sys.Fs } fails { DbError } {
-    ensure_data_dir(eng)?
+    try { std.sys.Fs.make_dir_all(eng.data_dir)? } catch {
+        e => fail io_err("create data_dir", e)
+    }
     let lp = eng.lock_path()
-    let fd = try { std.sys.Fs.open(lp, std.sys.OpenHow.ReadWriteCreate)? } catch {
+    let fd = try { std.sys.Fs.open(lp, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch {
         e => fail io_err("open lock file", e)
     }
     let mode = if exclusive { std.os.FlockMode.Exclusive } else { std.os.FlockMode.Shared }
     let res = try { std.sys.Fs.lock(fd, mode)? }
-    match res {
-        .Ok(()) => fd
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail io_err("acquire flock", e)
-        }
+    if res is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail io_err("acquire flock", e)
     }
+    let dir_res = try { ensure_data_dir(eng)? }
+    if dir_res is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    fd
 }
 
 /// Extract caller credential from transport header (`supplied`) or JSON body (`apiKey` / `token`).
@@ -2088,7 +2093,7 @@ pub fn execute_command_result(
     if action == "ping" || action == "health" {
         let r = doc_empty_obj()
         set_field(mut r, "status", DocValue.Str("ok"))
-        set_field(mut r, "engine", DocValue.Str("BlooDB 0.1.0"))
+        set_field(mut r, "engine", DocValue.Str("BlooDB 0.1.1"))
         set_field(mut r, "role", DocValue.Str(if eng.state.is_replica { "replica" } else { "primary" }))
         return ok_envelope(move r)
     }

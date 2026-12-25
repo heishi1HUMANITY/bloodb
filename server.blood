@@ -1,6 +1,6 @@
 namespace bloodb
 
-/// Server launch configuration for BlooDB v0.1.0.
+/// Server launch configuration for BlooDB v0.1.1.
 pub struct ServeOpts {
     pub data_dir: str,
     pub host: str,
@@ -622,7 +622,7 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
     defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
 
     let scheme = if use_tls { "https" } else { "http" }
-    let banner = "BlooDB 0.1.0 listening on ${scheme}://${opts.host}:${opts.port}/ (data: ${opts.data_dir})\n"
+    let banner = "BlooDB 0.1.1 listening on ${scheme}://${opts.host}:${opts.port}/ (data: ${opts.data_dir})\n"
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())
     if opts.mongo_port is .Some(mp) {
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str("BlooDB MongoDB wire gateway listening on tcp://${opts.host}:${mp}\n").view_of())

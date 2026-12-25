@@ -5338,3 +5338,465 @@ test "p0_4 pitr and backup validate source and empty dest without mutating dest 
         )?
     }
 }
+
+priv fn p04_populate_process_b(dest_dir: str) needs { std.sys.Fs } fails { DbError } {
+    let eb = Engine.new(dest_dir, .None)
+    try { std.sys.Fs.make_dir_all(dest_dir)? } catch { e => fail io_err("mkdir b", e) }
+    let d1 = parse_doc(r#"{"_id":"b1","owner":"procB","v":101}"#)?
+    let d2 = parse_doc(r#"{"_id":"b2","owner":"procB","v":202}"#)?
+    let _ = commit_ops_locked_ts(mut eb, [
+        TxOp.PutDoc { col: "shared", id_key: "\"b1\"", lsn: 0u64, doc: d1 },
+        TxOp.PutDoc { col: "b_keep", id_key: "\"b2\"", lsn: 0u64, doc: d2 },
+    ], 2000i64)?
+    let _ = checkpoint_locked(mut eb)?
+    let d3 = parse_doc(r#"{"_id":"b3","owner":"procB","v":303}"#)?
+    let _ = commit_ops_locked_ts(mut eb, [
+        TxOp.PutDoc { col: "b_keep", id_key: "\"b3\"", lsn: 0u64, doc: d3 },
+    ], 2001i64)?
+}
+
+priv fn p04_maybe_trigger_populate(dest_dir: str, flag_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let already = (try { std.sys.Fs.exists(flag_path)? }) is .Ok(true)
+    if already { return }
+    let one: std.Vec<u8> = [1u8]
+    std.sys.Fs.write(flag_path, one)?
+    let res = try { p04_populate_process_b(dest_dir)? }
+    if res is .Err(e) {
+        fail std.sys.io_of(std.os.EIO, e.message())
+    }
+}
+
+priv fn p04_assert_lock_is_held(lock_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let lr = try { std.sys.Fs.lock(probe, std.os.FlockMode.ExclusiveNonBlocking)? }
+    std.sys.Fs.close_quiet(move probe)
+    match lr {
+        .Ok(()) => fail std.sys.io_of(std.os.EBUSY, "EXPECTED_LOCK_HELD:${lock_path}")
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) {
+                fail e
+            }
+        }
+    }
+}
+
+priv layer PopulateDestOnTriggerFs(
+    trigger_open_path: str,
+    trigger_rename_path: str,
+    trigger_lock_path: str,
+    dest_dir: str,
+    flag_path: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        if !trigger_open_path.is_empty() && path == trigger_open_path {
+            p04_maybe_trigger_populate(dest_dir, flag_path)?
+        }
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if !trigger_open_path.is_empty() && path == trigger_open_path {
+            p04_maybe_trigger_populate(dest_dir, flag_path)?
+        }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(r#from, to)?
+        if !trigger_rename_path.is_empty() && to == trigger_rename_path {
+            p04_maybe_trigger_populate(dest_dir, flag_path)?
+        }
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !trigger_open_path.is_empty() && path == trigger_open_path {
+            p04_maybe_trigger_populate(dest_dir, flag_path)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if !trigger_lock_path.is_empty() && (how is std.os.FlockMode.ExclusiveNonBlocking) {
+            let st_fd = std.sys.Fs.stat_fd(fd)?
+            if (try { std.sys.Fs.lstat(trigger_lock_path)? }) is .Ok(st_lp) {
+                if st_fd.dev == st_lp.dev && st_fd.inode == st_lp.inode && st_fd.inode_hi == st_lp.inode_hi {
+                    p04_maybe_trigger_populate(dest_dir, flag_path)?
+                }
+            }
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(r#from, to)?
+        if !trigger_rename_path.is_empty() && to.display_safe() == trigger_rename_path {
+            p04_maybe_trigger_populate(dest_dir, flag_path)?
+        }
+    }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv layer VerifyDestLockHeldFs(
+    lock_path: str,
+    watch_path: str,
+    seen_flag_path: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if to == watch_path {
+            p04_assert_lock_is_held(lock_path)?
+            let one: std.Vec<u8> = [1u8]
+            std.sys.Fs.write(seen_flag_path, one)?
+        }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.display_safe() == watch_path {
+            p04_assert_lock_is_held(lock_path)?
+            let one: std.Vec<u8> = [1u8]
+            std.sys.Fs.write(seen_flag_path, one)?
+        }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv fn p04_assert_proc_b_intact(dest_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError, std.sys.IoError } {
+    let eb = Engine.new(dest_dir, .None)
+    let c_sh = exec_ok(mut eb, r#"{"action":"count","collection":"shared"}"#, .None)?
+    assert ((c_sh.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(1i64)
+    let c_bk = exec_ok(mut eb, r#"{"action":"count","collection":"b_keep"}"#, .None)?
+    assert ((c_bk.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(2i64)
+    let f_b1 = exec_ok(mut eb, r#"{"action":"findOne","collection":"shared","filter":{"_id":"b1"}}"#, .None)?
+    let d_b1 = (f_b1.get("result") ?? doc_empty_obj()).get("document") ?? DocValue.Null
+    assert (d_b1.get("owner") ?? DocValue.Null) == DocValue.Str("procB")
+    assert !path_exists(std.path.join(dest_dir, "backup_manifest.json"))
+}
+
+priv fn p04_assert_lock_released(lock_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+}
+
+priv fn assert_p04_toctou_and_lock_suite(
+    base_dir: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError, std.sys.IoError } {
+    let src_db = std.path.join(base_dir, "src")
+    let es = Engine.new(src_db, .None)
+    let _ = exec_ok(mut es, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
+    let auth_tok = ""
+    let lg = exec_ok(mut es, r#"{"action":"login","username":"admin","password":"strongpassword"}"#, .None)?
+    auth_tok = ((lg.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+    let _ = exec_ok(mut es, r#"{"action":"insertOne","collection":"shared","document":{"_id":"a1","owner":"procA"}}"#, .Some(auth_tok.clone()))?
+    let _ = checkpoint_locked(mut es)?
+    let _ = exec_ok(mut es, r#"{"action":"insertOne","collection":"shared","document":{"_id":"a2","owner":"procA"}}"#, .Some(auth_tok.clone()))?
+
+    // 1. Deterministic PITR TOCTOU (Process B populates dest_dir while Process A reads source WAL)
+    let d_pitr_race = std.path.join(base_dir, "pitr_race")
+    std.sys.Fs.make_dir_all(d_pitr_race)?
+    let f_pitr_race = std.path.join(base_dir, "flag_pitr_race")
+    provide { PopulateDestOnTriggerFs(es.wal_path(), "", "", d_pitr_race, f_pitr_race) } {
+        assert (try { restore_pitr(src_db, d_pitr_race, .None, .None)? }) is .Err(DbError.ValidationFailed { .. })
+    }
+    assert path_exists(f_pitr_race)
+    p04_assert_proc_b_intact(d_pitr_race)?
+
+    // 2. Deterministic PITR post-lock re-check (Process B populates dest_dir right before flock returns)
+    let d_pitr_post = std.path.join(base_dir, "pitr_post")
+    std.sys.Fs.make_dir_all(d_pitr_post)?
+    let lp_pitr_post = std.path.join(d_pitr_post, "bloodb.lock")
+    let f_pitr_post = std.path.join(base_dir, "flag_pitr_post")
+    provide { PopulateDestOnTriggerFs("", "", lp_pitr_post, d_pitr_post, f_pitr_post) } {
+        assert (try { restore_pitr(src_db, d_pitr_post, .None, .None)? }) is .Err(DbError.ValidationFailed { .. })
+    }
+    assert path_exists(f_pitr_post)
+    p04_assert_proc_b_intact(d_pitr_post)?
+
+    // 3. Deterministic Backup TOCTOU (Process B populates dest_dir during pre-backup checkpoint)
+    let d_bk_race = std.path.join(base_dir, "bk_race")
+    std.sys.Fs.make_dir_all(d_bk_race)?
+    let f_bk_race = std.path.join(base_dir, "flag_bk_race")
+    provide { PopulateDestOnTriggerFs("", es.snap_path(), "", d_bk_race, f_bk_race) } {
+        let r_bk = execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${d_bk_race}\"}").view_of(), .Some(auth_tok.clone()))
+        assert r_bk.status == 400u16 && r_bk.body_json.contains("VALIDATION_FAILED")
+    }
+    assert path_exists(f_bk_race)
+    p04_assert_proc_b_intact(d_bk_race)?
+
+    // 4. Deterministic Backup post-lock re-check (Process B populates dest_dir right before flock returns)
+    let d_bk_post = std.path.join(base_dir, "bk_post")
+    std.sys.Fs.make_dir_all(d_bk_post)?
+    let lp_bk_post = std.path.join(d_bk_post, "bloodb.lock")
+    let f_bk_post = std.path.join(base_dir, "flag_bk_post")
+    provide { PopulateDestOnTriggerFs("", "", lp_bk_post, d_bk_post, f_bk_post) } {
+        assert (try { perform_hot_backup(src_db, d_bk_post, 2u64, 2u64, 1000i64)? }) is .Err(DbError.ValidationFailed { .. })
+    }
+    assert path_exists(f_bk_post)
+    p04_assert_proc_b_intact(d_bk_post)?
+
+    // 5. Active lock contention rejects both restore_pitr and perform_hot_backup without writing files
+    let d_locked = std.path.join(base_dir, "locked_empty")
+    std.sys.Fs.make_dir_all(d_locked)?
+    let lp_locked = std.path.join(d_locked, "bloodb.lock")
+    let held_fd = std.sys.Fs.open(lp_locked, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let lr = try { std.sys.Fs.lock(held_fd, std.os.FlockMode.ExclusiveNonBlocking)? }
+    if lr is .Err(e) {
+        std.sys.Fs.close_quiet(move held_fd)
+        fail e
+    }
+    let lock_err_check = try {
+        assert (try { restore_pitr(src_db, d_locked, .None, .None)? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { perform_hot_backup(src_db, d_locked, 2u64, 2u64, 1000i64)? }) is .Err(DbError.ValidationFailed { .. })
+        let entries = std.sys.Fs.list(d_locked)?
+        assert entries.len() == 1u64 && entries[0].name == "bloodb.lock"
+    }
+    std.sys.Fs.close_quiet(move held_fd)
+    lock_err_check?
+
+    // 6. Verify lock is held continuously during snapshot.bdb/auth.bdb/backup_manifest.json writes, then released
+    let d_pitr_hold = std.path.join(base_dir, "pitr_hold")
+    let lp_pitr_hold = std.path.join(d_pitr_hold, "bloodb.lock")
+    let seen_snap = std.path.join(base_dir, "seen_snap")
+    provide { VerifyDestLockHeldFs(lp_pitr_hold, std.path.join(d_pitr_hold, "snapshot.bdb"), seen_snap) } {
+        let _ = restore_pitr(src_db, d_pitr_hold, .None, .None)?
+    }
+    assert path_exists(seen_snap)
+    p04_assert_lock_released(lp_pitr_hold)?
+
+    let d_pitr_hold2 = std.path.join(base_dir, "pitr_hold_auth")
+    let lp_pitr_hold2 = std.path.join(d_pitr_hold2, "bloodb.lock")
+    let seen_auth = std.path.join(base_dir, "seen_auth")
+    provide { VerifyDestLockHeldFs(lp_pitr_hold2, std.path.join(d_pitr_hold2, "auth.bdb"), seen_auth) } {
+        let _ = restore_pitr(src_db, d_pitr_hold2, .None, .None)?
+    }
+    assert path_exists(seen_auth)
+    p04_assert_lock_released(lp_pitr_hold2)?
+
+    let d_bk_hold = std.path.join(base_dir, "bk_hold")
+    let lp_bk_hold = std.path.join(d_bk_hold, "bloodb.lock")
+    let seen_manifest = std.path.join(base_dir, "seen_manifest")
+    provide { VerifyDestLockHeldFs(lp_bk_hold, std.path.join(d_bk_hold, "backup_manifest.json"), seen_manifest) } {
+        let _ = perform_hot_backup(src_db, d_bk_hold, 2u64, 2u64, 1000i64)?
+    }
+    assert path_exists(seen_manifest)
+    p04_assert_lock_released(lp_bk_hold)?
+}
+
+priv fn p04_worker_pitr(
+    src_db: str,
+    pitr_dst: str,
+    move c: std.sync.Shared<std.sync.Mutex<(u64, u64)>>,
+    start: std.sync.WaitFlag,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = start.wait_timeout(5_000_000_000u64)
+    let r = try { restore_pitr(src_db, pitr_dst, .None, .None)? }
+    std.sync.Shared.with_mutex<(u64, u64), ()>(c, { mut slot =>
+        if r is .Ok(_) { slot.0 = slot.0 + 1u64 } else if r is .Err(DbError.ValidationFailed { .. }) { slot.1 = slot.1 + 1u64 }
+    })
+    std.sync.Shared.release_mutex<(u64, u64)>(move c)
+}
+
+priv fn p04_worker_backup(
+    src_db: str,
+    bk_dst: str,
+    move c: std.sync.Shared<std.sync.Mutex<(u64, u64)>>,
+    start: std.sync.WaitFlag,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = start.wait_timeout(5_000_000_000u64)
+    let r = try { perform_hot_backup(src_db, bk_dst, 2u64, 1u64, 1000i64)? }
+    std.sync.Shared.with_mutex<(u64, u64), ()>(c, { mut slot =>
+        if r is .Ok(_) { slot.0 = slot.0 + 1u64 } else if r is .Err(DbError.ValidationFailed { .. }) { slot.1 = slot.1 + 1u64 }
+    })
+    std.sync.Shared.release_mutex<(u64, u64)>(move c)
+}
+
+priv fn p04_worker_race_pitr(
+    src_db: str,
+    r_dst: str,
+    move s: std.sync.Shared<std.sync.Mutex<(bool, bool)>>,
+    start: std.sync.WaitFlag,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = start.wait_timeout(5_000_000_000u64)
+    let pr = try { restore_pitr(src_db, r_dst, .None, .None)? }
+    std.sync.Shared.with_mutex<(bool, bool), ()>(s, { mut slot =>
+        slot.0 = pr is .Ok(_)
+    })
+    assert (pr is .Ok(_)) || (pr is .Err(DbError.ValidationFailed { .. }))
+    std.sync.Shared.release_mutex<(bool, bool)>(move s)
+}
+
+priv fn p04_worker_race_writer(
+    r_dst: str,
+    move s: std.sync.Shared<std.sync.Mutex<(bool, bool)>>,
+    start: std.sync.WaitFlag,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let _ = start.wait_timeout(5_000_000_000u64)
+    let ew = Engine.new(r_dst, .None)
+    let r1 = execute_json_command(mut ew, std.bytes.of_str(r#"{"action":"insertOne","collection":"items","document":{"_id":"w1","v":99}}"#).view_of(), .None)
+    let r2 = execute_json_command(mut ew, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+    std.sync.Shared.with_mutex<(bool, bool), ()>(s, { mut slot =>
+        slot.1 = (r1.status == 200u16) && (r2.status == 200u16)
+    })
+    std.sync.Shared.release_mutex<(bool, bool)>(move s)
+}
+
+test "p0_4 concurrent pitr backup and db creation on same dest_dir preserve committed data" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert_p04_toctou_and_lock_suite("/p04c_mem")?
+    }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t_root = std.r#test.TempDir.with_prefix("bloodb_p04_conc_")?
+        defer { std.r#test.TempDir.close(move t_root) ?? () }
+        let root = t_root.path()
+        assert_p04_toctou_and_lock_suite(root)?
+
+        let src_db = std.path.join(root, "par_src")
+        let es = Engine.new(src_db, .None)
+        let _ = exec_ok(mut es, r#"{"action":"insertOne","collection":"items","document":{"_id":"s1","v":1}}"#, .None)?
+        let _ = checkpoint_locked(mut es)?
+        let _ = exec_ok(mut es, r#"{"action":"insertOne","collection":"items","document":{"_id":"s2","v":2}}"#, .None)?
+
+        // Parallel 4x restore_pitr against the same dest_dir
+        let pitr_dst = std.path.join(root, "par_pitr_dst")
+        let pitr_counts = std.sync.Shared.new_mutex<(u64, u64)>((0u64, 0u64))
+        let pitr_start = std.sync.WaitFlag.new()
+        scope {
+            let t0 = fork { p04_worker_pitr(src_db, pitr_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(pitr_counts), pitr_start) }
+            let t1 = fork { p04_worker_pitr(src_db, pitr_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(pitr_counts), pitr_start) }
+            let t2 = fork { p04_worker_pitr(src_db, pitr_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(pitr_counts), pitr_start) }
+            let t3 = fork { p04_worker_pitr(src_db, pitr_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(pitr_counts), pitr_start) }
+            pitr_start.notify_all()
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        pitr_start.close()
+        let (p_ok, p_vf) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(pitr_counts, { mut slot => slot })
+        std.sync.Shared.release_mutex<(u64, u64)>(move pitr_counts)
+        assert p_ok == 1u64 && p_vf == 3u64
+        let pe = Engine.new(pitr_dst, .None)
+        let pc = exec_ok(mut pe, r#"{"action":"count","collection":"items"}"#, .None)?
+        assert ((pc.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(2i64)
+
+        // Parallel 4x perform_hot_backup against the same dest_dir
+        let bk_dst = std.path.join(root, "par_bk_dst")
+        let bk_counts = std.sync.Shared.new_mutex<(u64, u64)>((0u64, 0u64))
+        let bk_start = std.sync.WaitFlag.new()
+        scope {
+            let t0 = fork { p04_worker_backup(src_db, bk_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(bk_counts), bk_start) }
+            let t1 = fork { p04_worker_backup(src_db, bk_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(bk_counts), bk_start) }
+            let t2 = fork { p04_worker_backup(src_db, bk_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(bk_counts), bk_start) }
+            let t3 = fork { p04_worker_backup(src_db, bk_dst, std.sync.Shared.share<std.sync.Mutex<(u64, u64)>>(bk_counts), bk_start) }
+            bk_start.notify_all()
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        bk_start.close()
+        let (b_ok, b_vf) = std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(bk_counts, { mut slot => slot })
+        std.sync.Shared.release_mutex<(u64, u64)>(move bk_counts)
+        assert b_ok == 1u64 && b_vf == 3u64
+        let mraw = std.sys.Fs.read_text(std.path.join(bk_dst, "backup_manifest.json"))?
+        let mdoc = parse_doc(mraw)?
+        assert (mdoc.get("version") ?? DocValue.Null) == DocValue.Str("BlooDB-Backup-1")
+
+        // Parallel 2-way restore_pitr vs Engine writer+checkpoint across 5 rounds
+        let round: u64 = 0u64
+        while round < 5u64 {
+            let r_dst = std.path.join(root, "race_round_${round}")
+            let r_res = std.sync.Shared.new_mutex<(bool, bool)>((false, false))
+            let r_start = std.sync.WaitFlag.new()
+            scope {
+                let tp = fork { p04_worker_race_pitr(src_db, r_dst, std.sync.Shared.share<std.sync.Mutex<(bool, bool)>>(r_res), r_start) }
+                let tw = fork { p04_worker_race_writer(r_dst, std.sync.Shared.share<std.sync.Mutex<(bool, bool)>>(r_res), r_start) }
+                r_start.notify_all()
+                tp.join_ok()
+                tw.join_ok()
+            }
+            r_start.close()
+            let (p_won, w_ok) = std.sync.Shared.with_mutex<(bool, bool), (bool, bool)>(r_res, { mut slot => slot })
+            std.sync.Shared.release_mutex<(bool, bool)>(move r_res)
+            assert w_ok
+            let re = Engine.new(r_dst, .None)
+            let w_doc = exec_ok(mut re, r#"{"action":"findOne","collection":"items","filter":{"_id":"w1"}}"#, .None)?
+            let wd = (w_doc.get("result") ?? doc_empty_obj()).get("document") ?? DocValue.Null
+            assert (wd.get("v") ?? DocValue.Null) == DocValue.Int(99i64)
+            let rc = exec_ok(mut re, r#"{"action":"count","collection":"items"}"#, .None)?
+            let expected_cnt = if p_won { 3i64 } else { 1i64 }
+            assert ((rc.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(expected_cnt)
+            round = round + 1u64
+        }
+    }
+}
+

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 
 mkdir -p "$REPO_ROOT/dist"
 

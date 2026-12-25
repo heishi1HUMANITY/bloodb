@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.22" src="https://img.shields.io/badge/Blood-0.0.22-dc1f3a?style=flat-square&labelColor=090909"></a>
-  <a href="package.blood"><img alt="Version 0.1.0" src="https://img.shields.io/badge/Version-0.1.0-2a3042?style=flat-square&labelColor=090909"></a>
+  <a href="package.blood"><img alt="Version 0.1.1" src="https://img.shields.io/badge/Version-0.1.1-2a3042?style=flat-square&labelColor=090909"></a>
   <a href="#why-bloodb"><img alt="Safety: 0 unsafe, no C FFI" src="https://img.shields.io/badge/Safety-0%20unsafe%20%C2%B7%20no%20C%20FFI-2ea043?style=flat-square&labelColor=090909"></a>
   <a href="#notes--limits"><img alt="Status: pre-alpha" src="https://img.shields.io/badge/Status-pre--alpha-d29922?style=flat-square&labelColor=090909"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/heishi1HUMANITY/bloodb?style=flat-square&label=License&labelColor=090909&color=2a3042"></a>

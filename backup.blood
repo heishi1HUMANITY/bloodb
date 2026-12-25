@@ -164,6 +164,162 @@ pub fn validate_fresh_dest_dir(
     }
 }
 
+/// Validate `source_dir` and `dest_dir`, ensure `dest_dir` exists, acquire a non-blocking
+/// exclusive `flock` on `<dest_dir>/bloodb.lock` (never unlinking on failure), and re-verify
+/// under the lock that the lock file is a regular empty file with matching `(dev, inode)`,
+/// `dest_dir` does not alias or contain `source_dir`, and `dest_dir` contains no other entries.
+pub fn lock_and_validate_fresh_dest_dir(
+    source_dir: str,
+    dest_dir: str,
+    op_name: str,
+) -> std.os.Fd needs { std.sys.Fs } fails { DbError } {
+    if source_dir.trim().is_empty() {
+        fail DbError.ValidationFailed { msg: "${op_name} sourceDir cannot be empty" }
+    }
+    if dest_dir.trim().is_empty() {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be empty" }
+    }
+    let src_st = match (try { std.sys.Fs.stat(source_dir)? }) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail DbError.NotFound { msg: "${op_name} sourceDir '${source_dir}' does not exist" }
+            }
+            fail io_err("stat ${op_name} sourceDir", e)
+        }
+    }
+    if !(src_st.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is not a directory" }
+    }
+    let norm_src = std.path.normalize(source_dir)
+    let norm_dst = std.path.normalize(dest_dir)
+    if norm_src == norm_dst {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be the same as sourceDir" }
+    }
+    let resolved_src = match (try { std.sys.Fs.resolve(source_dir)? }) {
+        .Ok(r) => std.path.normalize(r)
+        .Err(_) => norm_src.clone()
+    }
+    match (try { std.sys.Fs.lstat(norm_dst)? }) {
+        .Ok(pre_lst) => {
+            if !(pre_lst.kind is std.sys.FileKind.Dir) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
+            }
+            if (src_st.dev != 0u64 || src_st.inode != 0u64 || src_st.inode_hi != 0u64)
+                && src_st.dev == pre_lst.dev
+                && src_st.inode == pre_lst.inode
+                && src_st.inode_hi == pre_lst.inode_hi
+            {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
+            }
+            let pre_res_dst = match (try { std.sys.Fs.resolve(norm_dst)? }) {
+                .Ok(r) => std.path.normalize(r)
+                .Err(_) => norm_dst.clone()
+            }
+            check_dest_against_source(norm_src, norm_dst, resolved_src, pre_res_dst, op_name)?
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail io_err("stat ${op_name} destDir", e)
+            }
+            let pre_res_dst = resolve_nonexistent_dest(norm_dst, op_name)?
+            check_dest_against_source(norm_src, norm_dst, resolved_src, pre_res_dst, op_name)?
+            try { std.sys.Fs.make_dir_all(norm_dst)? } catch {
+                me => fail io_err("create ${op_name} destDir", me)
+            }
+        }
+    }
+    let lock_path = std.path.join(norm_dst, "bloodb.lock")
+    if (try { std.sys.Fs.lstat(lock_path)? }) is .Ok(lp_pre) {
+        if !(lp_pre.kind is std.sys.FileKind.File) {
+            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
+        }
+    }
+    let fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch {
+        e => {
+            if (e.kind is .IsDir) || (e.kind is .Invalid) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
+            }
+            fail io_err("open ${op_name} destDir lock", e)
+        }
+    }
+    let lock_res = try { std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)? }
+    if lock_res is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock {
+            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' is locked by another concurrent operation" }
+        }
+        fail io_err("lock ${op_name} destDir", e)
+    }
+    let post_res = try {
+        let fd_st = try { std.sys.Fs.stat_fd(fd)? } catch {
+            e => fail io_err("stat_fd ${op_name} destDir lock", e)
+        }
+        if !(fd_st.kind is std.sys.FileKind.File) || fd_st.len != 0u64 {
+            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
+        }
+        let src_st2 = match (try { std.sys.Fs.stat(source_dir)? }) {
+            .Ok(s) => s
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    fail DbError.NotFound { msg: "${op_name} sourceDir '${source_dir}' does not exist" }
+                }
+                fail io_err("stat ${op_name} sourceDir", e)
+            }
+        }
+        if !(src_st2.kind is std.sys.FileKind.Dir) {
+            fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is not a directory" }
+        }
+        let dst_lst = try { std.sys.Fs.lstat(norm_dst)? } catch {
+            e => fail io_err("stat ${op_name} destDir", e)
+        }
+        if !(dst_lst.kind is std.sys.FileKind.Dir) {
+            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
+        }
+        if (src_st2.dev != 0u64 || src_st2.inode != 0u64 || src_st2.inode_hi != 0u64)
+            && src_st2.dev == dst_lst.dev
+            && src_st2.inode == dst_lst.inode
+            && src_st2.inode_hi == dst_lst.inode_hi
+        {
+            fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
+        }
+        let resolved_src2 = match (try { std.sys.Fs.resolve(source_dir)? }) {
+            .Ok(r) => std.path.normalize(r)
+            .Err(_) => norm_src.clone()
+        }
+        let resolved_dst2 = match (try { std.sys.Fs.resolve(norm_dst)? }) {
+            .Ok(r) => std.path.normalize(r)
+            .Err(_) => norm_dst.clone()
+        }
+        check_dest_against_source(norm_src, norm_dst, resolved_src2, resolved_dst2, op_name)?
+        let lp_st = try { std.sys.Fs.lstat(lock_path)? } catch {
+            e => fail io_err("lstat ${op_name} destDir lock", e)
+        }
+        if !(lp_st.kind is std.sys.FileKind.File)
+            || lp_st.dev != fd_st.dev
+            || lp_st.inode != fd_st.inode
+            || lp_st.inode_hi != fd_st.inode_hi
+        {
+            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' lock file changed during validation" }
+        }
+        let entries = try { std.sys.Fs.list(norm_dst)? } catch {
+            e => fail io_err("list ${op_name} destDir", e)
+        }
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            if entries[ei].name != "bloodb.lock" {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
+            }
+            ei = ei + 1u64
+        }
+    }
+    if post_res is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
 /// Copy one file if it exists (`NotFound` skipped; all other I/O errors fail closed),
 /// recording `(rel_path, size, sha256_hex)` into `manifest_files`.
 priv fn backup_copy_file(
@@ -235,9 +391,8 @@ pub fn perform_hot_backup(
     now_ms: i64,
 ) -> DocValue needs { std.sys.Fs } fails { DbError } {
     validate_fresh_dest_dir(data_dir, dest_dir, "Backup")?
-    try { std.sys.Fs.make_dir_all(dest_dir)? } catch {
-        e => fail io_err("create backup destDir", e)
-    }
+    let dest_lock_fd = lock_and_validate_fresh_dest_dir(data_dir, dest_dir, "Backup")?
+    defer std.sys.Fs.close_quiet(move dest_lock_fd)
     let files: Vec<DocValue> = []
     backup_copy_file(std.path.join(data_dir, "snapshot.bdb"), std.path.join(dest_dir, "snapshot.bdb"), "snapshot.bdb", mut files)?
     backup_copy_file(std.path.join(data_dir, "wal.log"), std.path.join(dest_dir, "wal.log"), "wal.log", mut files)?

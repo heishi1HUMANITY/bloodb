@@ -4342,7 +4342,9 @@ pub fn restore_pitr(
             wi = wi + 1u64
         }
     }
-    // All validation passed; now materialize dest_dir, WAL archive, checkpointed snapshot, and auth.bdb
+    // All validation passed; acquire exclusive destination lock and re-verify emptiness before writing
+    let dest_lock_fd = lock_and_validate_fresh_dest_dir(source_dir, dest_dir, "PITR")?
+    defer std.sys.Fs.close_quiet(move dest_lock_fd)
     ensure_data_dir(dest_eng)?
     if replayed > 0u64 {
         let dest_arch = wal_archive_dir(dest_dir)
@@ -4782,7 +4784,7 @@ pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
         i = i + 1u64
     }
     let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
-    set_field(mut out, "engine", DocValue.Str("BlooDB 0.1.0"))
+    set_field(mut out, "engine", DocValue.Str("BlooDB 0.1.1"))
     set_field(mut out, "dataDir", DocValue.Str(eng.data_dir.clone()))
     set_field(mut out, "lastLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
     set_field(mut out, "checkpointGen", DocValue.Int(eng.state.checkpoint_gen.to_i64()))
