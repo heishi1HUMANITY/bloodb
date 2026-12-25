@@ -378,3 +378,44 @@ test "m3 iter5 replacement dup _id rejection and strict_doc_key dirty-check" {
     assert apply_update(mut db, ub, false, 0i64)?
 }
 
+test "p0-2a standalone options empty logical arrays empty not and empty all" {
+    let doc_arr = parse_doc(r#"{"_id":1,"a":1,"x":[1,2],"s":"ABC"}"#)?
+    let doc_empty = parse_doc(r#"{"_id":2,"x":[]}"#)?
+    let doc_scalar = parse_doc(r#"{"_id":3,"x":"abc"}"#)?
+    let doc_missing = parse_doc(r#"{"_id":4}"#)?
+
+    let bad_filters: Vec<str> = [
+        r#"{"x":{"$options":"i"}}"#,
+        r#"{"x":{"$gt":1,"$options":"i"}}"#,
+        r#"{"x":{"$not":{"$options":"i"}}}"#,
+        r#"{"x":{"$elemMatch":{"$options":"i"}}}"#,
+        r#"{"x":{"$not":{}}}"#,
+        r#"{"x":{"$not":{"$not":{}}}}"#,
+        r#"{"$and":[]}"#,
+        r#"{"$or":[]}"#,
+        r#"{"$nor":[]}"#,
+        r#"{"$and":[{"a":1},{"$or":[]}]}"#,
+        r#"{"x":{"$all":"bad"}}"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_filters.len() {
+        let f = parse_doc(bad_filters[i])?
+        assert (try { validate_filter_syntax(f.clone())? }) is .Err(DbError.InvalidQuery { .. })
+        assert (try { matches_filter(doc_arr, f)? }) is .Err(DbError.InvalidQuery { .. })
+        i = i + 1u64
+    }
+
+    // Valid $regex + $options still works
+    let re_f = parse_doc(r#"{"s":{"$regex":"abc","$options":"i"}}"#)?
+    validate_filter_syntax(re_f.clone())?
+    assert matches_filter(doc_arr, re_f)?
+
+    // $all: [] is syntactically valid and always returns false
+    let all_empty = parse_doc(r#"{"x":{"$all":[]}}"#)?
+    validate_filter_syntax(all_empty.clone())?
+    assert !matches_filter(doc_arr, all_empty.clone())?
+    assert !matches_filter(doc_empty, all_empty.clone())?
+    assert !matches_filter(doc_scalar, all_empty.clone())?
+    assert !matches_filter(doc_missing, all_empty)?
+}
+

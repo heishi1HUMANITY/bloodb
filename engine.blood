@@ -3974,6 +3974,17 @@ pub fn record_op_mvcc_and_changes(
     flush_change_events(mut eng.state, move pc)
 }
 
+priv fn validate_tx_op_storable(op: TxOp) fails { DbError } {
+    match op {
+        .PutDoc { doc, .. } => validate_storable_doc(doc)?
+        .SetSchema { schema, .. } => validate_storable_schema(schema)?
+        .CreateIndex { def, .. } => validate_storable_index_def(def.to_doc())?
+        .CreateTextIndex { def, .. } => validate_storable_index_def(def)?
+        .CreateVectorIndex { def, .. } => validate_storable_index_def(def)?
+        _ => {}
+    }
+}
+
 /// Atomically validate, WAL-log (`fsync`), record MVCC/ChangeStreams, and commit `ops` (caller holds `LOCK_EX`).
 pub fn commit_ops_locked(mut eng: Engine, ops: Vec<TxOp>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     let now_ms = wall_now_ms()
@@ -4023,6 +4034,7 @@ pub fn commit_ops_locked_ts_with_vecs(
     let i: u64 = 0u64
     while i < ops.len() {
         let sop = stamp_tx_op_lsn(ops[i], new_lsn)
+        validate_tx_op_storable(sop)?
         // Capture pre-image from shadow immediately BEFORE applying this op.
         let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, new_lsn, now_ms, sop, mut pending_mvcc, mut pending_changes)?
         let (warned, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, sop, Option.Some(new_lsn), prev_opt, defer_vec, mut dirty_vec)?
@@ -4131,6 +4143,7 @@ pub fn commit_ops_group_locked_with_vecs(
             let i: u64 = 0u64
             while i < ops.len() {
                 let sop = stamp_tx_op_lsn(ops[i], next_lsn)
+                validate_tx_op_storable(sop)?
                 // Capture pre-image from progressing shadow immediately BEFORE applying this op.
                 let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, next_lsn, now_ms, sop, mut frame_mvcc, mut frame_changes)?
                 let (warned, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, sop, Option.Some(next_lsn), prev_opt, defer_vec, mut dirty_vec)?

@@ -2563,7 +2563,7 @@ def t2_nested_dot_path_and_deep_docs(ctx: TestContext) -> None:
     ctx.assert_eq(ctx.q("find", filter={"a.b.c": 10})["documents"], [])
 
 
-@register(2, "boundary", [15], "Empty arrays/objects and vacuous $in/$all/$and/$or filters")
+@register(2, "boundary", [15], "Empty arrays/objects, empty $in/$all return [], empty $and/$or/$nor fail INVALID_QUERY")
 def t2_empty_arrays_and_empty_objects(ctx: TestContext) -> None:
     docs = [
         {"_id": "e1", "arr": [], "obj": {}},
@@ -2577,11 +2577,12 @@ def t2_empty_arrays_and_empty_objects(ctx: TestContext) -> None:
             {"filter": {"arr": []}, "sort": {"_id": 1}},
             {"filter": {"arr": {"$in": []}}, "sort": {"_id": 1}},
             {"filter": {"arr": {"$all": []}}, "sort": {"_id": 1}},
-            {"filter": {"$and": []}, "sort": {"_id": 1}},
-            {"filter": {"$or": []}, "sort": {"_id": 1}},
             {"filter": {"obj": {}}, "sort": {"_id": 1}},
         ],
     )
+    ctx.assert_eq(ctx.q("find", filter={"arr": {"$all": []}})["documents"], [])
+    for bad_filt in ({"$and": []}, {"$or": []}, {"$nor": []}):
+        ctx.q_fail("find", codes=("INVALID_QUERY",), filter=bad_filt)
 
 
 @register(2, "boundary", [13], "Duplicate _id inside single insertMany fails atomically")
@@ -3726,6 +3727,176 @@ def t2_p0_4_first_checkpoint_recovery(ctx: TestContext) -> None:
         ctx.assert_eq((st, cp["result"]["checkpointGen"]), (200, 1))
         st, rc2 = srv2.api({"action": "count", "collection": "users"})
         ctx.assert_eq((st, rc2["result"]["count"]), (200, 31))
+
+
+def _e2e_op_query_send(sock: socket.socket, req_id: int, ns: str, query_doc: Dict[str, Any]) -> Dict[str, Any]:
+    body = _e2e_bson_encode(query_doc)
+    payload = struct.pack("<i", 0) + ns.encode("utf-8") + b"\x00" + struct.pack("<ii", 0, -1) + body
+    pkt = struct.pack("<iiii", 16 + len(payload), req_id, 0, 2004) + payload
+    sock.sendall(pkt)
+
+    def recv_exact(n: int) -> bytes:
+        chunks: List[bytes] = []
+        got = 0
+        while got < n:
+            c = sock.recv(n - got)
+            if not c:
+                raise EOFError("Wire socket closed early")
+            chunks.append(c)
+            got += len(c)
+        return b"".join(chunks)
+
+    hdr = recv_exact(16)
+    msg_len, _rid, _rto, opcode = struct.unpack("<iiii", hdr)
+    rest = recv_exact(msg_len - 16)
+    if opcode != 1:
+        raise AssertionFailure(f"Expected OP_REPLY 1, got {opcode}")
+    doc, _ = _e2e_bson_decode(rest, 20)
+    return doc
+
+
+@register(2, "p0_2a_query", [12, 15], "P0-2A: Standalone $options, empty $and/$or/$nor rejected; $all: [] matches 0 docs")
+def t2_p0_2a_filter_edge_cases(ctx: TestContext) -> None:
+    db = ctx.root / "p02a_db"
+    with _MongoServerHandle(ctx, db) as srv:
+        st, _ = srv.api({
+            "action": "insertMany",
+            "collection": "items",
+            "documents": [
+                {"_id": 1, "x": [1, 2]},
+                {"_id": 2, "x": []},
+                {"_id": 3, "x": "abc"},
+                {"_id": 4},
+            ],
+        })
+        ctx.assert_eq(st, 200)
+
+        for bf in ({"x": {"$options": "i"}}, {"$and": []}, {"$or": []}, {"$nor": []}, {"x": {"$not": {}}}):
+            for req in (
+                {"action": "deleteMany", "collection": "items", "filter": bf},
+                {"action": "updateMany", "collection": "items", "filter": bf, "update": {"$set": {"bad": True}}},
+                {"action": "find", "collection": "items", "filter": bf},
+                {"action": "count", "collection": "items", "filter": bf},
+                {"action": "aggregate", "collection": "items", "pipeline": [{"$match": bf}]},
+            ):
+                st, body = srv.api(req)
+                ctx.assert_eq((st, body.get("code")), (400, "INVALID_QUERY"), f"Expected INVALID_QUERY for {req}")
+
+            with socket.create_connection(("127.0.0.1", srv.mongo_port), timeout=5.0) as sock:
+                rd = _e2e_op_msg_send(sock, 1, _e2e_bson_encode({"delete": "items", "deletes": [{"q": bf, "limit": 0}]}))
+                ctx.assert_eq((rd.get("ok"), rd.get("codeName")), (0.0, "INVALID_QUERY"))
+                ru = _e2e_op_msg_send(sock, 2, _e2e_bson_encode({"update": "items", "updates": [{"q": bf, "u": {"$set": {"bad": True}}, "multi": True}]}))
+                ctx.assert_eq(len(ru.get("writeErrors", [])), 1)
+                ctx.assert_eq(ru["writeErrors"][0].get("codeName"), "INVALID_QUERY")
+
+        # Empty $all matches/updates/deletes 0 documents
+        st, rf = srv.api({"action": "find", "collection": "items", "filter": {"x": {"$all": []}}})
+        ctx.assert_eq((st, rf["result"]["documents"]), (200, []))
+        st, ru = srv.api({"action": "updateMany", "collection": "items", "filter": {"x": {"$all": []}}, "update": {"$set": {"hit": True}}})
+        ctx.assert_eq((st, ru["result"]["matchedCount"]), (200, 0))
+        st, rd = srv.api({"action": "deleteMany", "collection": "items", "filter": {"x": {"$all": []}}})
+        ctx.assert_eq((st, rd["result"]["deletedCount"]), (200, 0))
+
+        st, cp = srv.api({"action": "checkpoint"})
+        ctx.assert_eq((st, cp["ok"]), (200, True))
+
+    with _MongoServerHandle(ctx, db) as srv2:
+        st, rc = srv2.api({"action": "count", "collection": "items"})
+        ctx.assert_eq((st, rc["result"]["count"]), (200, 4))
+        st, rb = srv2.api({"action": "find", "collection": "items", "filter": {"bad": True}})
+        ctx.assert_eq((st, rb["result"]["documents"]), (200, []))
+
+
+@register(2, "p0_2b_wire_db", [12, 15], "P0-2B: Mongo Wire rejects non-bloodb databases across OP_MSG and OP_QUERY")
+def t2_p0_2b_wire_db_isolation(ctx: TestContext) -> None:
+    db = ctx.root / "p02b_db"
+    with _MongoServerHandle(ctx, db) as srv:
+        with socket.create_connection(("127.0.0.1", srv.mongo_port), timeout=5.0) as sock:
+            ri = _e2e_op_msg_send(sock, 1, _e2e_bson_encode({
+                "insert": "items",
+                "$db": "bloodb",
+                "documents": [{"_id": 1, "v": "a"}, {"_id": 2, "v": "b"}],
+            }))
+            ctx.assert_eq((ri.get("ok"), ri.get("n")), (1.0, 2))
+
+            # Cross-DB OP_MSG commands fail with InvalidNamespace (code 73)
+            for req_id, cmd in enumerate((
+                {"delete": "items", "$db": "other", "deletes": [{"q": {"_id": 2}, "limit": 1}]},
+                {"delete": "items", "$db": "admin", "deletes": [{"q": {"_id": 2}, "limit": 1}]},
+                {"find": "items", "$db": "other", "filter": {}},
+                {"update": "items", "$db": "other", "updates": [{"q": {"_id": 2}, "u": {"$set": {"v": "x"}}}]},
+                {"drop": "items", "$db": "other"},
+                {"listCollections": 1, "$db": "other"},
+            ), start=2):
+                resp = _e2e_op_msg_send(sock, req_id, _e2e_bson_encode(cmd))
+                ctx.assert_eq((resp.get("ok"), resp.get("code"), resp.get("codeName")), (0.0, 73, "InvalidNamespace"), f"cmd={cmd}")
+
+            # Raw duplicate $db rejected
+            dup_body = (
+                _e2e_bson_encode_val("delete", "items")
+                + _e2e_bson_encode_val("$db", "bloodb")
+                + _e2e_bson_encode_val("$db", "other")
+                + _e2e_bson_encode_val("deletes", [{"q": {"_id": 2}, "limit": 1}])
+                + b"\x00"
+            )
+            dup_bson = struct.pack("<i", len(dup_body) + 4) + dup_body
+            rdup = _e2e_op_msg_send(sock, 20, dup_bson)
+            ctx.assert_eq((rdup.get("ok"), rdup.get("codeName")), (0.0, "InvalidNamespace"))
+
+            # OP_QUERY cross-DB rejected
+            for req_id, (ns, qdoc) in enumerate((
+                ("other.$cmd", {"delete": "items", "deletes": [{"q": {"_id": 2}, "limit": 1}]}),
+                ("admin.$cmd", {"delete": "items", "deletes": [{"q": {"_id": 2}, "limit": 1}]}),
+                ("other.items", {}),
+            ), start=30):
+                roq = _e2e_op_query_send(sock, req_id, ns, qdoc)
+                ctx.assert_eq((roq.get("ok"), roq.get("code"), roq.get("codeName")), (0.0, 73, "InvalidNamespace"), f"ns={ns}")
+
+            # Admin handshake commands continue to succeed
+            rh = _e2e_op_msg_send(sock, 40, _e2e_bson_encode({"hello": 1, "$db": "admin"}))
+            ctx.assert_eq(rh.get("ok"), 1.0)
+            rp = _e2e_op_query_send(sock, 41, "admin.$cmd", {"ping": 1})
+            ctx.assert_eq(rp.get("ok"), 1.0)
+
+            # bloodb.items still has both IDs 1 and 2
+            rf = _e2e_op_msg_send(sock, 50, _e2e_bson_encode({"find": "items", "$db": "bloodb", "filter": {}, "sort": {"_id": 1}}))
+            ctx.assert_eq([d["_id"] for d in rf["cursor"]["firstBatch"]], [1, 2])
+
+
+@register(2, "p1_1_depth", [1, 2], "P1-1: Deep schema (>60) and partial index (>59) rejected; boundary depths checkpoint and PITR cleanly")
+def t2_p1_1_metadata_depth_checkpoint_pitr(ctx: TestContext) -> None:
+    db = ctx.root / "p11_db"
+    with ctx.server(db=db) as srv:
+        st, body = srv.api({"action": "createCollection", "collection": "sc_ok", "validator": _e2e_nest_obj(60, {})})
+        ctx.assert_eq((st, body["ok"]), (200, True))
+        st, body = srv.api({"action": "setSchema", "collection": "sc_ok_arr", "schema": _e2e_nest_obj(60, [])})
+        ctx.assert_eq((st, body["ok"]), (200, True))
+        for action, field in (("createCollection", "validator"), ("setSchema", "schema")):
+            st, body = srv.api({"action": action, "collection": "sc_bad", field: _e2e_nest_obj(61, {})})
+            ctx.assert_eq((st, body.get("code")), (400, "VALIDATION_FAILED"))
+
+        pf59 = {"a": _e2e_nest_obj(58, {})}
+        st, body = srv.api({"action": "createIndex", "collection": "ix_ok", "name": "pf59", "key": {"k": 1}, "partialFilterExpression": pf59})
+        ctx.assert_eq((st, body["ok"]), (200, True))
+
+        pf60 = {"a": _e2e_nest_obj(59, {})}
+        st, body = srv.api({"action": "createIndex", "collection": "ix_bad", "name": "pf60", "key": {"k": 1}, "partialFilterExpression": pf60})
+        ctx.assert_eq((st, body.get("code")), (400, "VALIDATION_FAILED"))
+
+        st, _ = srv.api({"action": "insertOne", "collection": "ix_ok", "document": {"_id": "d1", "k": 42}})
+        ctx.assert_eq(st, 200)
+        st, cp = srv.api({"action": "checkpoint"})
+        ctx.assert_eq((st, cp["ok"]), (200, True))
+
+    with ctx.server(db=db) as srv2:
+        st, rc = srv2.api({"action": "count", "collection": "ix_ok"})
+        ctx.assert_eq((st, rc["result"]["count"]), (200, 1))
+
+    pitr_dest = ctx.root / "p11_pitr"
+    ctx.run_cli("pitr", "--data", db, "--dest", pitr_dest, allow_codes=(0,))
+    st_pitr = json.loads(ctx.run_cli("stats", "--data", pitr_dest, allow_codes=(0,)).stdout)["result"]
+    ctx.assert_eq(st_pitr["totalDocuments"], 1)
+
 
 
 # ---------------------------------------------------------------------------

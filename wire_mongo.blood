@@ -6,6 +6,8 @@ pub const OP_QUERY: i32 = 2004i32
 pub const OP_MSG: i32 = 2013i32
 /// Maximum accepted wire message length (32 MiB).
 pub const MAX_WIRE_MSG_BYTES: u64 = 33_554_432u64
+/// Canonical single database name served by BlooDB's MongoDB Wire gateway.
+pub const WIRE_DEFAULT_DB: str = "bloodb"
 
 priv fn wire_read_cstring(data: [u8], pos: u64, end_off: u64) -> (str, u64) fails { DbError } {
     let i = pos
@@ -35,6 +37,53 @@ priv fn wire_err_doc(code_name: str, msg: str) -> DocValue {
     set_field(mut o, "errmsg", DocValue.Str(msg.clone()))
     set_field(mut o, "codeName", DocValue.Str(code_name.clone()))
     o
+}
+
+priv fn wire_err_doc_code(code: i64, code_name: str, msg: str) -> DocValue {
+    let o = doc_empty_obj()
+    set_field(mut o, "ok", DocValue.Float(0.0))
+    set_field(mut o, "code", DocValue.Int(code))
+    set_field(mut o, "errmsg", DocValue.Str(msg.clone()))
+    set_field(mut o, "codeName", DocValue.Str(code_name.clone()))
+    o
+}
+
+priv fn wire_is_admin_cmd(cname: str) -> bool {
+    cname == "hello" || cname == "ismaster" || cname == "isMaster"
+        || cname == "ping" || cname == "endSessions"
+        || cname == "saslStart" || cname == "saslContinue"
+        || cname == "buildInfo" || cname == "buildinfo"
+        || cname == "whatsmyuri"
+}
+
+priv fn wire_validate_cmd_db(fields: Vec<DocField>, allow_admin: bool) -> Option<DocValue> {
+    let seen_db = false
+    let db_name = ""
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == r"$db" {
+            if seen_db {
+                return .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Duplicate '$db' field in Mongo wire command"))
+            }
+            match fields[i].val {
+                .Str(s) => {
+                    seen_db = true
+                    db_name = s.clone()
+                }
+                _ => return .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Mongo wire '$db' field must be a string")),
+            }
+        }
+        i = i + 1u64
+    }
+    if seen_db {
+        if db_name.is_empty() {
+            return .Some(wire_err_doc_code(73i64, "InvalidNamespace", "Empty database name in Mongo wire command"))
+        }
+        if db_name != WIRE_DEFAULT_DB && !(allow_admin && db_name == "admin") {
+            return .Some(wire_err_doc_code(73i64, "InvalidNamespace", "Unsupported database '${db_name}'; BlooDB only supports database '${WIRE_DEFAULT_DB}'"))
+        }
+    }
+    .None
 }
 
 priv fn wire_error_code(e: DbError) -> i64 {
@@ -82,6 +131,9 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
     }
     let cname = fields[0].key
     let cval = fields[0].val
+    if wire_validate_cmd_db(fields, wire_is_admin_cmd(cname)) is .Some(err_doc) {
+        return err_doc
+    }
     if cname == "hello" || cname == "ismaster" || cname == "isMaster" {
         let o = wire_ok_doc()
         set_field(mut o, "ismaster", DocValue.Bool(!eng.state.is_replica))
@@ -202,55 +254,57 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
             let mod_tot: i64 = 0i64
             let upserted: Vec<DocValue> = []
             let write_errors: Vec<DocValue> = []
-            if cmd.get("updates") is .Some(.Arr(us)) {
-                let i: u64 = 0u64
-                while i < us.len() {
-                    let uobj = us[i]
-                    match uobj {
-                        .Obj(ufields) => {
-                            let fi: u64 = 0u64
-                            while fi < ufields.len() {
-                                let fk = ufields[fi].key
-                                if fk != "q" && fk != "u" && fk != "upsert" && fk != "multi"
-                                    && fk != "collation" && fk != "arrayFilters" && fk != "hint" && fk != "c"
-                                {
-                                    fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire update spec" }
-                                }
-                                fi = fi + 1u64
+            let us = match cmd.get("updates") {
+                .Some(.Arr(arr)) => arr
+                _ => fail DbError.InvalidQuery { msg: "Wire update requires 'updates' array" }
+            }
+            let i: u64 = 0u64
+            while i < us.len() {
+                let uobj = us[i]
+                match uobj {
+                    .Obj(ufields) => {
+                        let fi: u64 = 0u64
+                        while fi < ufields.len() {
+                            let fk = ufields[fi].key
+                            if fk != "q" && fk != "u" && fk != "upsert" && fk != "multi"
+                                && fk != "collation" && fk != "arrayFilters" && fk != "hint" && fk != "c"
+                            {
+                                fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire update spec" }
                             }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "Wire update spec must be an object" }
-                    }
-                    let multi = uobj.get("multi") is .Some(.Bool(true))
-                    let req = doc_empty_obj()
-                    set_field(mut req, "action", DocValue.Str(if multi { "updateMany" } else { "updateOne" }))
-                    set_field(mut req, "collection", DocValue.Str(col.clone()))
-                    if uobj.get("q") is .Some(q) { set_field(mut req, "filter", q) }
-                    if uobj.get("u") is .Some(u) { set_field(mut req, "update", u) }
-                    if uobj.get("upsert") is .Some(up) { set_field(mut req, "upsert", up) }
-                    match (try wire_exec_rpc(mut eng, req)) {
-                        .Ok(r) => {
-                            matched_tot = matched_tot + ((r.get("matchedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
-                            mod_tot = mod_tot + ((r.get("modifiedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
-                            if r.get("upsertedId") is .Some(uid) {
-                                let uentry = doc_empty_obj()
-                                set_field(mut uentry, "index", DocValue.Int(i.to_i64()))
-                                set_field(mut uentry, "_id", uid)
-                                upserted.push(move uentry)
-                            }
-                        }
-                        .Err(e) => {
-                            let werr = doc_empty_obj()
-                            set_field(mut werr, "index", DocValue.Int(i.to_i64()))
-                            set_field(mut werr, "code", DocValue.Int(wire_error_code(e)))
-                            set_field(mut werr, "codeName", DocValue.Str(e.code()))
-                            set_field(mut werr, "errmsg", DocValue.Str(e.message()))
-                            write_errors.push(move werr)
-                            if ordered { break }
+                            fi = fi + 1u64
                         }
                     }
-                    i = i + 1u64
+                    _ => fail DbError.InvalidQuery { msg: "Wire update spec must be an object" }
                 }
+                let multi = uobj.get("multi") is .Some(.Bool(true))
+                let req = doc_empty_obj()
+                set_field(mut req, "action", DocValue.Str(if multi { "updateMany" } else { "updateOne" }))
+                set_field(mut req, "collection", DocValue.Str(col.clone()))
+                if uobj.get("q") is .Some(q) { set_field(mut req, "filter", q) }
+                if uobj.get("u") is .Some(u) { set_field(mut req, "update", u) }
+                if uobj.get("upsert") is .Some(up) { set_field(mut req, "upsert", up) }
+                match (try wire_exec_rpc(mut eng, req)) {
+                    .Ok(r) => {
+                        matched_tot = matched_tot + ((r.get("matchedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
+                        mod_tot = mod_tot + ((r.get("modifiedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
+                        if r.get("upsertedId") is .Some(uid) {
+                            let uentry = doc_empty_obj()
+                            set_field(mut uentry, "index", DocValue.Int(i.to_i64()))
+                            set_field(mut uentry, "_id", uid)
+                            upserted.push(move uentry)
+                        }
+                    }
+                    .Err(e) => {
+                        let werr = doc_empty_obj()
+                        set_field(mut werr, "index", DocValue.Int(i.to_i64()))
+                        set_field(mut werr, "code", DocValue.Int(wire_error_code(e)))
+                        set_field(mut werr, "codeName", DocValue.Str(e.code()))
+                        set_field(mut werr, "errmsg", DocValue.Str(e.message()))
+                        write_errors.push(move werr)
+                        if ordered { break }
+                    }
+                }
+                i = i + 1u64
             }
             let o = wire_ok_doc()
             set_field(mut o, "n", DocValue.Int(matched_tot + upserted.len().to_i64()))
@@ -265,36 +319,38 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
         } else if cname == "delete" {
             let col = cval.as_str() ?? ""
             let del_tot: i64 = 0i64
-            if cmd.get("deletes") is .Some(.Arr(ds)) {
-                let i: u64 = 0u64
-                while i < ds.len() {
-                    let dobj = ds[i]
-                    match dobj {
-                        .Obj(dfields) => {
-                            let fi: u64 = 0u64
-                            while fi < dfields.len() {
-                                let fk = dfields[fi].key
-                                if fk != "q" && fk != "limit" && fk != "collation" && fk != "hint" {
-                                    fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire delete spec" }
-                                }
-                                fi = fi + 1u64
+            let ds = match cmd.get("deletes") {
+                .Some(.Arr(arr)) => arr
+                _ => fail DbError.InvalidQuery { msg: "Wire delete requires 'deletes' array" }
+            }
+            let i: u64 = 0u64
+            while i < ds.len() {
+                let dobj = ds[i]
+                match dobj {
+                    .Obj(dfields) => {
+                        let fi: u64 = 0u64
+                        while fi < dfields.len() {
+                            let fk = dfields[fi].key
+                            if fk != "q" && fk != "limit" && fk != "collation" && fk != "hint" {
+                                fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire delete spec" }
                             }
+                            fi = fi + 1u64
                         }
-                        _ => fail DbError.InvalidQuery { msg: "Wire delete spec must be an object" }
                     }
-                    let lim: i64 = match dobj.get("limit") {
-                        .Some(.Int(n)) => if n == 0i64 || n == 1i64 { n } else { fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" } }
-                        .Some(_) => fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" }
-                        .None => fail DbError.InvalidQuery { msg: "Wire delete spec requires 'limit' (0 or 1)" }
-                    }
-                    let req = doc_empty_obj()
-                    set_field(mut req, "action", DocValue.Str(if lim == 0i64 { "deleteMany" } else { "deleteOne" }))
-                    set_field(mut req, "collection", DocValue.Str(col.clone()))
-                    if dobj.get("q") is .Some(q) { set_field(mut req, "filter", q) }
-                    let r = wire_exec_rpc(mut eng, req)?
-                    del_tot = del_tot + ((r.get("deletedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
-                    i = i + 1u64
+                    _ => fail DbError.InvalidQuery { msg: "Wire delete spec must be an object" }
                 }
+                let lim: i64 = match dobj.get("limit") {
+                    .Some(.Int(n)) => if n == 0i64 || n == 1i64 { n } else { fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" } }
+                    .Some(_) => fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" }
+                    .None => fail DbError.InvalidQuery { msg: "Wire delete spec requires 'limit' (0 or 1)" }
+                }
+                let req = doc_empty_obj()
+                set_field(mut req, "action", DocValue.Str(if lim == 0i64 { "deleteMany" } else { "deleteOne" }))
+                set_field(mut req, "collection", DocValue.Str(col.clone()))
+                if dobj.get("q") is .Some(q) { set_field(mut req, "filter", q) }
+                let r = wire_exec_rpc(mut eng, req)?
+                del_tot = del_tot + ((r.get("deletedCount") ?? DocValue.Int(0i64)).as_i64() ?? 0i64)
+                i = i + 1u64
             }
             let o = wire_ok_doc()
             set_field(mut o, "n", DocValue.Int(del_tot))
@@ -392,7 +448,7 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
             wire_err_doc("CommandNotFound", "Unsupported Mongo wire command '${cname}'")
         }
     } catch {
-        e => wire_err_doc(e.code(), e.message())
+        e => wire_err_doc_code(wire_error_code(e), e.code(), e.message())
     }
     res
 }
@@ -509,15 +565,62 @@ pub fn handle_mongo_wire_packet(
         let n_ret = read_i32_le(packet, pos1 + 4u64)?
         let (qdoc, _) = decode_bson_prefix(packet, pos1 + 8u64)?
         if ns.ends_with(".$$cmd") {
+            let ns_db = ns[0u64..ns.len() - 5u64].clone()
+            if ns_db.is_empty() || ns_db.contains(".") {
+                return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Invalid Mongo wire command namespace '${ns}'")])?
+            }
+            let has_qdb = false
+            let qdb_err: Option<DocValue> = .None
+            match qdoc {
+                .Obj(qfields) => {
+                    let qi: u64 = 0u64
+                    while qi < qfields.len() {
+                        if qfields[qi].key == r"$db" {
+                            if has_qdb {
+                                qdb_err = .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Duplicate '$db' field in Mongo wire command"))
+                                break
+                            }
+                            match qfields[qi].val {
+                                .Str(qdb) => {
+                                    has_qdb = true
+                                    if qdb != ns_db {
+                                        qdb_err = .Some(wire_err_doc_code(73i64, "InvalidNamespace", "Database mismatch between OP_QUERY namespace '${ns_db}' and '$$db' '${qdb}'"))
+                                        break
+                                    }
+                                }
+                                _ => {
+                                    qdb_err = .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Mongo wire '$db' field must be a string"))
+                                    break
+                                }
+                            }
+                        }
+                        qi = qi + 1u64
+                    }
+                }
+                _ => {}
+            }
+            if qdb_err is .Some(err_doc) {
+                return encode_op_reply(next_resp_id, req_id, [err_doc])?
+            }
+            if !has_qdb && (qdoc is .Obj(_)) {
+                set_field(mut qdoc, r"$db", DocValue.Str(ns_db))
+            }
             let reply_doc = dispatch_mongo_cmd(mut eng, qdoc)
             return encode_op_reply(next_resp_id, req_id, [reply_doc])?
         }
-        // Extract collection after first '.'
+        // Extract database and collection around first '.'
         let dot_pos: u64 = 0u64
         while dot_pos < ns.len() && ns.byte(dot_pos) != 46u8 {
             dot_pos = dot_pos + 1u64
         }
-        let col_name = if dot_pos + 1u64 < ns.len() { ns[dot_pos + 1u64..ns.len()].clone() } else { ns }
+        if dot_pos == 0u64 || dot_pos >= ns.len() || dot_pos + 1u64 >= ns.len() {
+            return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Invalid Mongo wire namespace '${ns}'; expected '${WIRE_DEFAULT_DB}.<collection>'")])?
+        }
+        let db_name = ns[0u64..dot_pos].clone()
+        let col_name = ns[dot_pos + 1u64..ns.len()].clone()
+        if db_name != WIRE_DEFAULT_DB {
+            return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Unsupported database '${db_name}'; BlooDB only supports database '${WIRE_DEFAULT_DB}'")])?
+        }
         let find_req = doc_empty_obj()
         set_field(mut find_req, "action", DocValue.Str("find"))
         set_field(mut find_req, "collection", DocValue.Str(col_name))

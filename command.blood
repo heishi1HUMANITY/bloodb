@@ -1165,7 +1165,7 @@ priv fn run_action_on_view(
             fail DbError.ValidationFailed { msg: "validationLevel must be strict, moderate, or warn" }
         }
         let schema_val = schema_opt ?? DocValue.Null
-        validate_storable_doc_at(schema_val, 0u64, MAX_USER_DOC_DEPTH)?
+        validate_storable_schema(schema_val)?
         let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level }
         if ws_opt is .Some(w) {
             let nw = w.clone()
@@ -1185,7 +1185,7 @@ priv fn run_action_on_view(
         if level != "strict" && level != "moderate" && level != "warn" {
             fail DbError.ValidationFailed { msg: "Schema level must be strict, moderate, or warn" }
         }
-        validate_storable_doc_at(schema_val, 0u64, MAX_USER_DOC_DEPTH)?
+        validate_storable_schema(schema_val)?
         let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level: level.clone() }
         if ws_opt is .Some(w) {
             let nw = w.clone()
@@ -1244,7 +1244,7 @@ priv fn run_action_on_view(
         let tidx = text_index_from_def_doc(req)?
         let tname = tidx.name.clone()
         let def_doc = tidx.to_def_doc()
-        validate_storable_doc_at(def_doc, 0u64, MAX_USER_DOC_DEPTH)?
+        validate_storable_index_def(def_doc)?
         let col = match ws_opt {
             .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
             .None => eng.state.cols.lookup(cname) ?? Collection.new(cname)
@@ -1268,7 +1268,7 @@ priv fn run_action_on_view(
         let vidx = vector_index_from_def_doc(req)?
         let vname = vidx.name.clone()
         let def_doc = vidx.to_def_doc()
-        validate_storable_doc_at(def_doc, 0u64, MAX_USER_DOC_DEPTH)?
+        validate_storable_index_def(def_doc)?
         let (existed, col) = match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
             .None => match eng.state.cols.remove(cname) {
@@ -1299,7 +1299,7 @@ priv fn run_action_on_view(
     if action == "createIndex" {
         let cname = req_col(req)?
         let def = index_def_from_doc(req)?
-        validate_storable_doc_at(def.to_doc(), 0u64, MAX_USER_DOC_DEPTH)?
+        validate_storable_index_def(def.to_doc())?
         let col = match ws_opt {
             .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
             .None => eng.state.cols.lookup(cname) ?? Collection.new(cname)

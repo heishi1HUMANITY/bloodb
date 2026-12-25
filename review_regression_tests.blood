@@ -1127,3 +1127,273 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
     }
 }
 
+priv fn reg_make_op_query(req_id: i32, ns: str, qdoc: DocValue) -> Vec<u8> fails { DbError } {
+    let bson_body = encode_bson(qdoc)?
+    let ns_bytes = std.bytes.of_str(ns)
+    let total_len: u32 = (16u64 + 4u64 + ns_bytes.len() + 1u64 + 8u64 + bson_body.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(OP_QUERY.to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(ns_bytes.view_of())
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_u32_le(100u32)
+    out.push_bytes(bson_body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn reg_nest_and(levels: u64) -> DocValue {
+    let cur = doc_empty_obj()
+    set_field(mut cur, "x", DocValue.Int(1i64))
+    let i: u64 = 0u64
+    while i < levels {
+        let next = doc_empty_obj()
+        set_field(mut next, r"$and", DocValue.Arr([cur]))
+        cur = next
+        i = i + 1u64
+    }
+    cur
+}
+
+test "regression review P0-2A P0-2B P1-1" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // --- P0-2A: Filter validation & $all: [] semantics across all read/write paths ---
+        let d_a = "/reg_p02a"
+        let ea = Engine.new(d_a, .None)
+        let _ = reg_exec_ok(mut ea, r#"{"action":"insertMany","collection":"items","documents":[{"_id":1,"x":[1,2]},{"_id":2,"x":[]},{"_id":3,"x":"abc"},{"_id":4}]}"#, .None)?
+        let bad_filters: Vec<str> = [
+            r#"{"x":{"$options":"i"}}"#,
+            r#"{"$and":[]}"#,
+            r#"{"$or":[]}"#,
+            r#"{"$nor":[]}"#,
+            r#"{"x":{"$not":{}}}"#,
+        ]
+        let fi: u64 = 0u64
+        while fi < bad_filters.len() {
+            let bf = bad_filters[fi]
+            let reqs: Vec<str> = [
+                "{\"action\":\"deleteMany\",\"collection\":\"items\",\"filter\":${bf}}",
+                "{\"action\":\"deleteOne\",\"collection\":\"items\",\"filter\":${bf}}",
+                "{\"action\":\"updateMany\",\"collection\":\"items\",\"filter\":${bf},\"update\":{\"$$set\":{\"bad\":true}}}",
+                "{\"action\":\"updateOne\",\"collection\":\"items\",\"filter\":${bf},\"update\":{\"$$set\":{\"bad\":true}}}",
+                "{\"action\":\"findOneAndUpdate\",\"collection\":\"items\",\"filter\":${bf},\"update\":{\"$$set\":{\"bad\":true}}}",
+                "{\"action\":\"find\",\"collection\":\"items\",\"filter\":${bf}}",
+                "{\"action\":\"count\",\"collection\":\"items\",\"filter\":${bf}}",
+                "{\"action\":\"aggregate\",\"collection\":\"items\",\"pipeline\":[{\"$$match\":${bf}}]}",
+                "{\"action\":\"transaction\",\"ops\":[{\"action\":\"deleteMany\",\"collection\":\"items\",\"filter\":${bf}}]}",
+                "{\"action\":\"groupCommit\",\"batches\":[{\"ops\":[{\"action\":\"updateMany\",\"collection\":\"items\",\"filter\":${bf},\"update\":{\"$$set\":{\"bad\":true}}}]}]}",
+            ]
+            let ri: u64 = 0u64
+            while ri < reqs.len() {
+                let rep = execute_json_command(mut ea, std.bytes.of_str(reqs[ri]).view_of(), .None)
+                assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
+                ri = ri + 1u64
+            }
+            let wdel = dispatch_mongo_cmd(mut ea, parse_doc("{\"delete\":\"items\",\"deletes\":[{\"q\":${bf},\"limit\":0}]}")?)
+            assert (wdel.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+            assert (wdel.get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+            let wupd = dispatch_mongo_cmd(mut ea, parse_doc("{\"update\":\"items\",\"updates\":[{\"q\":${bf},\"u\":{\"$$set\":{\"bad\":true}},\"multi\":true}]}")?)
+            let werrs = match wupd.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
+            assert werrs.len() == 1u64 && (werrs[0].get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+            fi = fi + 1u64
+        }
+
+        // Missing/non-array updates/deletes rejected on wire
+        let w_no_upd = dispatch_mongo_cmd(mut ea, parse_doc(r#"{"update":"items"}"#)?)
+        assert (w_no_upd.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (w_no_upd.get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+        let w_no_del = dispatch_mongo_cmd(mut ea, parse_doc(r#"{"delete":"items"}"#)?)
+        assert (w_no_del.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (w_no_del.get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+
+        // $all: [] matches/updates/deletes 0 documents (not 2)
+        let f_all = reg_exec_ok(mut ea, r#"{"action":"find","collection":"items","filter":{"x":{"$all":[]}}}"#, .None)?
+        assert match (f_all.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(a)) => a.len(), _ => 99u64 } == 0u64
+        let u_all = reg_exec_ok(mut ea, r#"{"action":"updateMany","collection":"items","filter":{"x":{"$all":[]}},"update":{"$set":{"hit":true}}}"#, .None)?
+        assert ((u_all.get("result") ?? doc_empty_obj()).get("matchedCount") ?? DocValue.Int(-1i64)) == DocValue.Int(0i64)
+        let d_all = reg_exec_ok(mut ea, r#"{"action":"deleteMany","collection":"items","filter":{"x":{"$all":[]}}}"#, .None)?
+        assert ((d_all.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Int(-1i64)) == DocValue.Int(0i64)
+
+        let _ = reg_exec_ok(mut ea, r#"{"action":"checkpoint"}"#, .None)?
+        let ea_re = Engine.new(d_a, .None)
+        let cnt_a = reg_exec_ok(mut ea_re, r#"{"action":"count","collection":"items"}"#, .None)?
+        assert ((cnt_a.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(4i64)
+        let chk_bad = reg_exec_ok(mut ea_re, r#"{"action":"find","collection":"items","filter":{"bad":true}}"#, .None)?
+        assert match (chk_bad.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(a)) => a.len(), _ => 99u64 } == 0u64
+
+        // --- P0-2B: Mongo Wire database isolation (OP_MSG and OP_QUERY) ---
+        let d_b = "/reg_p02b"
+        let eb = Engine.new(d_b, .None)
+        let ins_ok = dispatch_mongo_cmd(mut eb, parse_doc(r#"{"insert":"items","$db":"bloodb","documents":[{"_id":1,"v":"a"},{"_id":2,"v":"b"}]}"#)?)
+        assert (ins_ok.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (ins_ok.get("n") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+
+        let bad_wire_cmds: Vec<str> = [
+            r#"{"delete":"items","$db":"other","deletes":[{"q":{"_id":2},"limit":1}]}"#,
+            r#"{"delete":"items","$db":"admin","deletes":[{"q":{"_id":2},"limit":1}]}"#,
+            r#"{"delete":"items","$db":"","deletes":[{"q":{"_id":2},"limit":1}]}"#,
+            r#"{"delete":"items","$db":123,"deletes":[{"q":{"_id":2},"limit":1}]}"#,
+            r#"{"find":"items","$db":"other","filter":{}}"#,
+            r#"{"update":"items","$db":"other","updates":[{"q":{"_id":2},"u":{"$set":{"v":"x"}}}]}"#,
+            r#"{"insert":"items","$db":"other","documents":[{"_id":3}]}"#,
+            r#"{"drop":"items","$db":"other"}"#,
+            r#"{"listCollections":1,"$db":"other"}"#,
+            r#"{"getMore":1,"collection":"items","$db":"other"}"#,
+            r#"{"killCursors":"items","cursors":[1],"$db":"other"}"#,
+            r#"{"aggregate":"items","$db":"other","pipeline":[]}"#,
+            r#"{"count":"items","$db":"other"}"#,
+            r#"{"distinct":"items","key":"v","$db":"other"}"#,
+            r#"{"createIndexes":"items","$db":"other","indexes":[{"name":"v_1","key":{"v":1}}]}"#,
+            r#"{"dropIndexes":"items","$db":"other","index":"v_1"}"#,
+        ]
+        let wi: u64 = 0u64
+        while wi < bad_wire_cmds.len() {
+            let pkt = reg_wrap_op_msg_bson((wi + 1u64).to_i32(), encode_bson(parse_doc(bad_wire_cmds[wi])?)?.view_of())
+            let resp_bytes = handle_mongo_wire_packet(mut eb, pkt.view_of(), (wi + 1u64).to_i32())?
+            let (rdoc, _) = decode_bson_prefix(resp_bytes.view_of(), 21u64)?
+            assert (rdoc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+            assert (rdoc.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(73i64)
+            assert (rdoc.get("codeName") ?? DocValue.Str("")) == DocValue.Str("InvalidNamespace")
+            wi = wi + 1u64
+        }
+
+        // Duplicate $db in raw BSON rejected via OP_MSG
+        let dup_db_cmd = DocValue.Obj([
+            DocField { key: "delete", val: DocValue.Str("items") },
+            DocField { key: r"$db", val: DocValue.Str("bloodb") },
+            DocField { key: r"$db", val: DocValue.Str("other") },
+            DocField { key: "deletes", val: DocValue.Arr([parse_doc(r#"{"q":{"_id":2},"limit":1}"#)?]) },
+        ])
+        let dup_pkt = reg_wrap_op_msg_bson(99i32, encode_bson(dup_db_cmd)?.view_of())
+        let dup_resp = handle_mongo_wire_packet(mut eb, dup_pkt.view_of(), 99i32)?
+        let (dup_doc, _) = decode_bson_prefix(dup_resp.view_of(), 21u64)?
+        assert (dup_doc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (dup_doc.get("codeName") ?? DocValue.Str("")) == DocValue.Str("InvalidNamespace")
+
+        // OP_QUERY namespace isolation (.$cmd and direct collection query)
+        let bad_oq: Vec<(str, str)> = [
+            ("other.$$cmd", r#"{"delete":"items","deletes":[{"q":{"_id":2},"limit":1}]}"#),
+            ("admin.$$cmd", r#"{"delete":"items","deletes":[{"q":{"_id":2},"limit":1}]}"#),
+            ("a.b.$$cmd", r#"{"find":"items","filter":{}}"#),
+            ("other.$$cmd", r#"{"find":"items","$db":"bloodb","filter":{}}"#),
+            ("other.items", r#"{}"#),
+            ("items", r#"{}"#),
+            (".items", r#"{}"#),
+        ]
+        let oqi: u64 = 0u64
+        while oqi < bad_oq.len() {
+            let (ns, qj) = bad_oq[oqi]
+            let pkt = reg_make_op_query((oqi + 200u64).to_i32(), ns, parse_doc(qj)?)?
+            let resp_bytes = handle_mongo_wire_packet(mut eb, pkt.view_of(), (oqi + 200u64).to_i32())?
+            let (rdoc, _) = decode_bson_prefix(resp_bytes.view_of(), 36u64)?
+            assert (rdoc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+            assert (rdoc.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(73i64)
+            assert (rdoc.get("codeName") ?? DocValue.Str("")) == DocValue.Str("InvalidNamespace")
+            oqi = oqi + 1u64
+        }
+
+        // Handshake/server commands on admin still succeed
+        let h_ok = dispatch_mongo_cmd(mut eb, parse_doc(r#"{"hello":1,"$db":"admin"}"#)?)
+        assert (h_ok.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        let p_pkt = reg_make_op_query(300i32, "admin.$$cmd", parse_doc(r#"{"ping":1}"#)?)?
+        let p_resp = handle_mongo_wire_packet(mut eb, p_pkt.view_of(), 300i32)?
+        let (p_doc, _) = decode_bson_prefix(p_resp.view_of(), 36u64)?
+        assert (p_doc.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+
+        // bloodb.items still retains both _id 1 and 2
+        let f_keep = dispatch_mongo_cmd(mut eb, parse_doc(r#"{"find":"items","$db":"bloodb","filter":{},"sort":{"_id":1}}"#)?)
+        let keep_docs = match (f_keep.get("cursor") ?? doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
+        reg_assert_str_vecs_eq(reg_doc_ids(keep_docs), ["1", "2"])
+
+        // --- P1-1: Schema and index metadata depth boundaries + checkpoint + reopen + PITR ---
+        let d_c = "/reg_p11"
+        let ec = Engine.new(d_c, .None)
+
+        // Schema depth 60 ({} and []) succeeds via createCollection and setSchema
+        let sc60_obj = reg_nest_obj(60u64, doc_empty_obj())
+        let req_sc1 = doc_empty_obj()
+        set_field(mut req_sc1, "action", DocValue.Str("createCollection"))
+        set_field(mut req_sc1, "collection", DocValue.Str("sc_obj"))
+        set_field(mut req_sc1, "validator", sc60_obj)
+        assert execute_command(mut ec, req_sc1, .None).status == 200u16
+
+        let sc60_arr = reg_nest_obj(60u64, DocValue.Arr([]))
+        let req_sc2 = doc_empty_obj()
+        set_field(mut req_sc2, "action", DocValue.Str("setSchema"))
+        set_field(mut req_sc2, "collection", DocValue.Str("sc_arr"))
+        set_field(mut req_sc2, "schema", sc60_arr)
+        assert execute_command(mut ec, req_sc2, .None).status == 200u16
+
+        let lsn_after_sc = ec.state.last_lsn
+        let wal_after_sc = file_size_or_zero(ec.wal_path())
+
+        // Schema depth 61 ({} and []) rejected without advancing LSN or WAL
+        let sc61_obj = reg_nest_obj(61u64, doc_empty_obj())
+        let req_sc_bad1 = doc_empty_obj()
+        set_field(mut req_sc_bad1, "action", DocValue.Str("createCollection"))
+        set_field(mut req_sc_bad1, "collection", DocValue.Str("sc_bad1"))
+        set_field(mut req_sc_bad1, "validator", sc61_obj)
+        let rep_sc_bad1 = execute_command(mut ec, req_sc_bad1, .None)
+        assert rep_sc_bad1.status == 400u16 && rep_sc_bad1.body_json.contains("VALIDATION_FAILED")
+
+        let sc61_arr = reg_nest_obj(61u64, DocValue.Arr([]))
+        let req_sc_bad2 = doc_empty_obj()
+        set_field(mut req_sc_bad2, "action", DocValue.Str("setSchema"))
+        set_field(mut req_sc_bad2, "collection", DocValue.Str("sc_bad2"))
+        set_field(mut req_sc_bad2, "schema", sc61_arr)
+        let rep_sc_bad2 = execute_command(mut ec, req_sc_bad2, .None)
+        assert rep_sc_bad2.status == 400u16 && rep_sc_bad2.body_json.contains("VALIDATION_FAILED")
+        assert ec.state.last_lsn == lsn_after_sc
+        assert file_size_or_zero(ec.wal_path()) == wal_after_sc
+
+        // Partial index depth 59 succeeds; depth 60 and 30 nested $and rejected without advancing LSN or WAL
+        let pf59 = doc_empty_obj()
+        set_field(mut pf59, "a", reg_nest_obj(58u64, doc_empty_obj()))
+        let req_ix_ok = doc_empty_obj()
+        set_field(mut req_ix_ok, "action", DocValue.Str("createIndex"))
+        set_field(mut req_ix_ok, "collection", DocValue.Str("ix_ok"))
+        set_field(mut req_ix_ok, "name", DocValue.Str("pf59"))
+        set_field(mut req_ix_ok, "key", parse_doc(r#"{"k":1}"#)?)
+        set_field(mut req_ix_ok, "partialFilterExpression", pf59)
+        assert execute_command(mut ec, req_ix_ok, .None).status == 200u16
+
+        let lsn_after_ix = ec.state.last_lsn
+        let wal_after_ix = file_size_or_zero(ec.wal_path())
+
+        let pf60 = doc_empty_obj()
+        set_field(mut pf60, "a", reg_nest_obj(59u64, doc_empty_obj()))
+        let req_ix_bad1 = doc_empty_obj()
+        set_field(mut req_ix_bad1, "action", DocValue.Str("createIndex"))
+        set_field(mut req_ix_bad1, "collection", DocValue.Str("ix_bad"))
+        set_field(mut req_ix_bad1, "name", DocValue.Str("pf60"))
+        set_field(mut req_ix_bad1, "key", parse_doc(r#"{"k":1}"#)?)
+        set_field(mut req_ix_bad1, "partialFilterExpression", pf60)
+        let rep_ix_bad1 = execute_command(mut ec, req_ix_bad1, .None)
+        assert rep_ix_bad1.status == 400u16 && rep_ix_bad1.body_json.contains("VALIDATION_FAILED")
+
+        let req_ix_bad2 = doc_empty_obj()
+        set_field(mut req_ix_bad2, "action", DocValue.Str("createIndex"))
+        set_field(mut req_ix_bad2, "collection", DocValue.Str("ix_bad"))
+        set_field(mut req_ix_bad2, "name", DocValue.Str("and30"))
+        set_field(mut req_ix_bad2, "key", parse_doc(r#"{"k":1}"#)?)
+        set_field(mut req_ix_bad2, "partialFilterExpression", reg_nest_and(30u64))
+        let rep_ix_bad2 = execute_command(mut ec, req_ix_bad2, .None)
+        assert rep_ix_bad2.status == 400u16 && rep_ix_bad2.body_json.contains("VALIDATION_FAILED")
+        assert ec.state.last_lsn == lsn_after_ix
+        assert file_size_or_zero(ec.wal_path()) == wal_after_ix
+
+        // Insert doc, checkpoint, cold reopen, and PITR all succeed cleanly
+        let _ = reg_exec_ok(mut ec, r#"{"action":"insertOne","collection":"ix_ok","document":{"_id":"r1","k":10}}"#, .None)?
+        let _ = reg_exec_ok(mut ec, r#"{"action":"checkpoint"}"#, .None)?
+        let ec_re = Engine.new(d_c, .None)
+        let c_re = reg_exec_ok(mut ec_re, r#"{"action":"count","collection":"ix_ok"}"#, .None)?
+        assert ((c_re.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let _ = restore_pitr(d_c, "/reg_p11_pitr", .None, .None)?
+        let ec_pitr = Engine.new("/reg_p11_pitr", .None)
+        let c_pitr = reg_exec_ok(mut ec_pitr, r#"{"action":"count","collection":"ix_ok"}"#, .None)?
+        assert ((c_pitr.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+    }
+}

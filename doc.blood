@@ -6,6 +6,16 @@ pub const MAX_DOC_DEPTH: u64 = 64u64
 pub const MAX_STORAGE_WRAPPER_DEPTH: u64 = 3u64
 /// Maximum allowed nesting depth for user documents so encoded storage frames always decode cleanly.
 pub const MAX_USER_DOC_DEPTH: u64 = 61u64
+/// Nesting depth reserved for collection schemas in `snapshot.bdb` (`{"cols":[{"schema":{"schema":...}}]}`).
+pub const MAX_SCHEMA_WRAPPER_DEPTH: u64 = 4u64
+/// Maximum allowed nesting depth for collection JSON Schema definitions (`64 - 4`).
+pub const MAX_SCHEMA_DOC_DEPTH: u64 = 60u64
+/// Nesting depth reserved for index definitions in `snapshot.bdb` (`{"cols":[{"indexes":[def]}]}`).
+pub const MAX_INDEX_DEF_WRAPPER_DEPTH: u64 = 4u64
+/// Maximum allowed nesting depth for serialized index definition documents (`def.to_doc()`, `64 - 4`).
+pub const MAX_INDEX_DEF_DEPTH: u64 = 60u64
+/// Maximum allowed nesting depth for `partialFilterExpression` inside an index definition (`{"cols":[{"indexes":[{"partialFilterExpression":...}]}]}`, `64 - 5`).
+pub const MAX_PARTIAL_FILTER_DEPTH: u64 = 59u64
 /// Maximum allowed fractional scale for `Decimal128` values.
 pub const MAX_DECIMAL_SCALE: i32 = 38i32
 /// Maximum allowed numeric array index segment in dot-path mutations (prevents unbounded null-padding OOM).
@@ -1576,6 +1586,17 @@ pub fn validate_storable_doc_at(v: DocValue, depth: u64, max_depth: u64) fails {
 /// Validate a user document against `MAX_USER_DOC_DEPTH` (61), NUL field names, and `Decimal128` scale bounds.
 pub fn validate_storable_doc(doc: DocValue) fails { DbError } {
     validate_storable_doc_at(doc, 0u64, MAX_USER_DOC_DEPTH)?
+}
+
+/// Validate a collection schema against `MAX_SCHEMA_DOC_DEPTH` (60), NUL field names, and `Decimal128` scale bounds.
+pub fn validate_storable_schema(schema: DocValue) fails { DbError } {
+    validate_storable_doc_at(schema, 0u64, MAX_SCHEMA_DOC_DEPTH)?
+}
+
+/// Validate an index definition document (`def.to_doc()`) against `MAX_INDEX_DEF_DEPTH` (60),
+/// NUL field names, and `Decimal128` scale bounds (bounding `partialFilterExpression` to depth 59).
+pub fn validate_storable_index_def(def_doc: DocValue) fails { DbError } {
+    validate_storable_doc_at(def_doc, 0u64, MAX_INDEX_DEF_DEPTH)?
 }
 
 /// Encode `DocValue` compactly into `out`, failing `INVALID_QUERY` if `out.len()` exceeds `max_bytes`.

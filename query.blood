@@ -515,17 +515,22 @@ priv fn matches_single_positive_op(
             _ => false
         }
     } else if op == r"$all" {
-        if !present { return false }
-        match (actual, rhs) {
-            (.Arr(items), .Arr(req)) => {
-                let j: u64 = 0u64
-                while j < req.len() {
-                    if !arr_contains_eq(items, req[j]) { return false }
-                    j = j + 1u64
+        match rhs {
+            .Arr(req) => {
+                if req.is_empty() || !present { return false }
+                match actual {
+                    .Arr(items) => {
+                        let j: u64 = 0u64
+                        while j < req.len() {
+                            if !arr_contains_eq(items, req[j]) { return false }
+                            j = j + 1u64
+                        }
+                        true
+                    }
+                    _ => false
                 }
-                true
             }
-            _ => false
+            _ => fail DbError.InvalidQuery { msg: r"$all expects an array" }
         }
     } else if op == r"$elemMatch" {
         if !present { return false }
@@ -587,15 +592,29 @@ priv fn matches_path_ops(
     ops: Vec<DocField>,
     mut regex_cache: RegexCache,
 ) -> bool fails { DbError } {
+    if ops.is_empty() {
+        fail DbError.InvalidQuery { msg: "Field operator object cannot be empty" }
+    }
     let regex_opts = ""
+    let has_options = false
+    let has_regex = false
     let k: u64 = 0u64
     while k < ops.len() {
         if ops[k].key == r"$options" {
+            has_options = true
             if ops[k].val is .Str(s) {
+                validate_regex_options(s)?
                 regex_opts = s.clone()
+            } else {
+                fail DbError.InvalidQuery { msg: r"$options must be a string" }
             }
+        } else if ops[k].key == r"$regex" {
+            has_regex = true
         }
         k = k + 1u64
+    }
+    if has_options && !has_regex {
+        fail DbError.InvalidQuery { msg: r"$options requires $regex" }
     }
     let i: u64 = 0u64
     while i < ops.len() {
@@ -701,6 +720,9 @@ pub fn matches_filter_cached(doc: DocValue, filter: DocValue, mut regex_cache: R
                 if key == r"$and" {
                     match cond {
                         .Arr(clauses) => {
+                            if clauses.is_empty() {
+                                fail DbError.InvalidQuery { msg: r"$and must be a non-empty array" }
+                            }
                             let j: u64 = 0u64
                             while j < clauses.len() {
                                 if !matches_filter_cached(doc, clauses[j], mut regex_cache)? { return false }
@@ -712,6 +734,9 @@ pub fn matches_filter_cached(doc: DocValue, filter: DocValue, mut regex_cache: R
                 } else if key == r"$or" {
                     match cond {
                         .Arr(clauses) => {
+                            if clauses.is_empty() {
+                                fail DbError.InvalidQuery { msg: r"$or must be a non-empty array" }
+                            }
                             let hit = false
                             let j: u64 = 0u64
                             while j < clauses.len() {
@@ -725,6 +750,9 @@ pub fn matches_filter_cached(doc: DocValue, filter: DocValue, mut regex_cache: R
                 } else if key == r"$nor" {
                     match cond {
                         .Arr(clauses) => {
+                            if clauses.is_empty() {
+                                fail DbError.InvalidQuery { msg: r"$nor must be a non-empty array" }
+                            }
                             let j: u64 = 0u64
                             while j < clauses.len() {
                                 if matches_filter_cached(doc, clauses[j], mut regex_cache)? { return false }
@@ -1109,18 +1137,29 @@ priv fn validate_expr_syntax(expr: DocValue, expect_arr: bool) fails { DbError }
 }
 
 priv fn validate_field_ops_syntax(ops: Vec<DocField>) fails { DbError } {
+    if ops.is_empty() {
+        fail DbError.InvalidQuery { msg: "Field operator object cannot be empty" }
+    }
     let regex_opts = ""
+    let has_options = false
+    let has_regex = false
     let k: u64 = 0u64
     while k < ops.len() {
         if ops[k].key == r"$options" {
+            has_options = true
             if ops[k].val is .Str(s) {
                 validate_regex_options(s)?
                 regex_opts = s.clone()
             } else {
                 fail DbError.InvalidQuery { msg: r"$options must be a string" }
             }
+        } else if ops[k].key == r"$regex" {
+            has_regex = true
         }
         k = k + 1u64
+    }
+    if has_options && !has_regex {
+        fail DbError.InvalidQuery { msg: r"$options requires $regex" }
     }
     let i: u64 = 0u64
     while i < ops.len() {
@@ -1199,6 +1238,9 @@ pub fn validate_query_filter_syntax(filter: DocValue, allow_top_text: bool) fail
                 if key == r"$and" || key == r"$or" || key == r"$nor" {
                     match cond {
                         .Arr(clauses) => {
+                            if clauses.is_empty() {
+                                fail DbError.InvalidQuery { msg: "${key} must be a non-empty array" }
+                            }
                             let j: u64 = 0u64
                             while j < clauses.len() {
                                 if !(clauses[j] is .Obj(_)) {
