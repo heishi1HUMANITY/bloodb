@@ -1155,6 +1155,9 @@ priv fn run_action_on_view(
         return (r, ops_out)
     }
     if action == "createCollection" {
+        if req.get("collation") is .Some(_) {
+            fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
+        }
         let cname = req_col(req)?
         let schema_opt: Option<DocValue> = match req.get("validator") {
             .Some(v) => Option.Some(v)
@@ -1519,6 +1522,9 @@ priv fn run_action_on_view(
         return (r, ops_out)
     }
     if action == "find" || action == "findOne" || action == "explain" {
+        if req.get("collation") is .Some(_) {
+            fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
+        }
         let cname = req_col(req)?
         let filter = req.get("filter") ?? doc_empty_obj()
         let sort_spec = req.get("sort") ?? DocValue.Null
@@ -1662,6 +1668,9 @@ priv fn run_action_on_view(
         return (r, ops_out)
     }
     if action == "count" || action == "countDocuments" {
+        if req.get("collation") is .Some(_) {
+            fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
+        }
         let cname = req_col(req)?
         let filter = req.get("filter") ?? doc_empty_obj()
         let read_lsn_opt = parse_read_lsn_opt(req)
@@ -1711,6 +1720,9 @@ priv fn run_action_on_view(
         return (r, ops_out)
     }
     if action == "distinct" {
+        if req.get("collation") is .Some(_) {
+            fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
+        }
         let cname = req_col(req)?
         let field = match req.get("field") {
             .Some(.Str(s)) => s
@@ -2037,6 +2049,9 @@ priv fn run_action_on_view(
         return (r, ops_out)
     }
     if action == "aggregate" {
+        if req.get("collation") is .Some(_) {
+            fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
+        }
         let cname = req_col(req)?
         let pipeline = match req.get("pipeline") {
             .Some(.Arr(p)) => p

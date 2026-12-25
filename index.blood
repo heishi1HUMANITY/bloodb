@@ -1244,6 +1244,9 @@ pub fn IndexDef.to_doc(def: IndexDef) -> DocValue {
 
 /// Deserialize `IndexDef` from a `DocValue` object.
 pub fn index_def_from_doc(d: DocValue) -> IndexDef fails { DbError } {
+    if d.get("collation") is .Some(_) {
+        fail DbError.InvalidQuery { msg: "Index 'collation' option is not supported" }
+    }
     let key_doc = match d.get("key") {
         .Some(k) => k
         .None => fail DbError.InvalidQuery { msg: "Index definition missing 'key' object" }

@@ -86,6 +86,17 @@ priv fn wire_validate_cmd_db(fields: Vec<DocField>, allow_admin: bool) -> Option
     .None
 }
 
+priv fn wire_reject_unsupported_cmd_opts(fields: Vec<DocField>, cname: str) fails { DbError } {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let fk = fields[i].key
+        if fk == "collation" || fk == "let" || fk == "hint" || fk == "arrayFilters" {
+            fail DbError.InvalidQuery { msg: "Unsupported option '${fk}' in Mongo wire '${cname}' command" }
+        }
+        i = i + 1u64
+    }
+}
+
 priv fn wire_error_code(e: DbError) -> i64 {
     match e {
         .DuplicateKey { .. } => 11000i64
@@ -176,6 +187,7 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
         return o
     }
     let res = try {
+        wire_reject_unsupported_cmd_opts(fields, cname)?
         if cname == "insert" {
             let col = cval.as_str() ?? ""
             let req = doc_empty_obj()
@@ -258,17 +270,16 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
                 .Some(.Arr(arr)) => arr
                 _ => fail DbError.InvalidQuery { msg: "Wire update requires 'updates' array" }
             }
-            let i: u64 = 0u64
-            while i < us.len() {
-                let uobj = us[i]
-                match uobj {
+            let vi: u64 = 0u64
+            while vi < us.len() {
+                match us[vi] {
                     .Obj(ufields) => {
                         let fi: u64 = 0u64
                         while fi < ufields.len() {
                             let fk = ufields[fi].key
-                            if fk != "q" && fk != "u" && fk != "upsert" && fk != "multi"
-                                && fk != "collation" && fk != "arrayFilters" && fk != "hint" && fk != "c"
-                            {
+                            if fk == "collation" || fk == "arrayFilters" || fk == "hint" || fk == "c" {
+                                fail DbError.InvalidQuery { msg: "Unsupported option '${fk}' in wire update spec" }
+                            } else if fk != "q" && fk != "u" && fk != "upsert" && fk != "multi" {
                                 fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire update spec" }
                             }
                             fi = fi + 1u64
@@ -276,6 +287,11 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
                     }
                     _ => fail DbError.InvalidQuery { msg: "Wire update spec must be an object" }
                 }
+                vi = vi + 1u64
+            }
+            let i: u64 = 0u64
+            while i < us.len() {
+                let uobj = us[i]
                 let multi = uobj.get("multi") is .Some(.Bool(true))
                 let req = doc_empty_obj()
                 set_field(mut req, "action", DocValue.Str(if multi { "updateMany" } else { "updateOne" }))
@@ -323,15 +339,17 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
                 .Some(.Arr(arr)) => arr
                 _ => fail DbError.InvalidQuery { msg: "Wire delete requires 'deletes' array" }
             }
-            let i: u64 = 0u64
-            while i < ds.len() {
-                let dobj = ds[i]
+            let vi: u64 = 0u64
+            while vi < ds.len() {
+                let dobj = ds[vi]
                 match dobj {
                     .Obj(dfields) => {
                         let fi: u64 = 0u64
                         while fi < dfields.len() {
                             let fk = dfields[fi].key
-                            if fk != "q" && fk != "limit" && fk != "collation" && fk != "hint" {
+                            if fk == "collation" || fk == "hint" {
+                                fail DbError.InvalidQuery { msg: "Unsupported option '${fk}' in wire delete spec" }
+                            } else if fk != "q" && fk != "limit" {
                                 fail DbError.InvalidQuery { msg: "Unknown field '${fk}' in wire delete spec" }
                             }
                             fi = fi + 1u64
@@ -339,10 +357,23 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
                     }
                     _ => fail DbError.InvalidQuery { msg: "Wire delete spec must be an object" }
                 }
-                let lim: i64 = match dobj.get("limit") {
-                    .Some(.Int(n)) => if n == 0i64 || n == 1i64 { n } else { fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" } }
+                match dobj.get("limit") {
+                    .Some(.Int(n)) => {
+                        if n != 0i64 && n != 1i64 {
+                            fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" }
+                        }
+                    }
                     .Some(_) => fail DbError.InvalidQuery { msg: "Wire delete 'limit' must be 0 or 1" }
                     .None => fail DbError.InvalidQuery { msg: "Wire delete spec requires 'limit' (0 or 1)" }
+                }
+                vi = vi + 1u64
+            }
+            let i: u64 = 0u64
+            while i < ds.len() {
+                let dobj = ds[i]
+                let lim: i64 = match dobj.get("limit") {
+                    .Some(.Int(n)) => n
+                    _ => 1i64
                 }
                 let req = doc_empty_obj()
                 set_field(mut req, "action", DocValue.Str(if lim == 0i64 { "deleteMany" } else { "deleteOne" }))

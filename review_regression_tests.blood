@@ -1397,3 +1397,85 @@ test "regression review P0-2A P0-2B P1-1" {
         assert ((c_pitr.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
     }
 }
+
+test "regression review P0 wire collation and unsupported options rejected" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/reg_p0_collation"
+        let eng = Engine.new(dir, .None)
+        let _ = reg_exec_ok(mut eng, r#"{"action":"insertMany","collection":"items","documents":[{"_id":1,"name":"KEEP"},{"_id":2,"name":"keep"},{"_id":3,"name":"drop"}]}"#, .None)?
+
+        // Exact reported scenario: delete & update with collation strength:1 must fail and keep all 3 docs
+        let wdel = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"delete":"items","deletes":[{"q":{"name":{"$ne":"keep"}},"limit":0,"collation":{"locale":"en","strength":1}}]}"#)?)
+        assert (wdel.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (wdel.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+        assert (wdel.get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+
+        let wupd = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"update":"items","updates":[{"q":{"name":{"$ne":"keep"}},"u":{"$set":{"touched":true}},"multi":true,"collation":{"locale":"en","strength":1}}]}"#)?)
+        assert (wupd.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (wupd.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+        assert (wupd.get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+
+        // Other unsupported spec options rejected
+        let bad_wire: Vec<str> = [
+            r#"{"update":"items","updates":[{"q":{"_id":3},"u":{"$set":{"touched":true}},"arrayFilters":[{"e.x":1}]}]}"#,
+            r#"{"update":"items","updates":[{"q":{"_id":3},"u":{"$set":{"touched":true}},"hint":{"name":1}}]}"#,
+            r#"{"update":"items","updates":[{"q":{"_id":3},"u":{"$set":{"touched":true}},"c":{"v":1}}]}"#,
+            r#"{"delete":"items","deletes":[{"q":{"_id":3},"limit":1,"hint":{"name":1}}]}"#,
+            // Multi-spec batch atomicity: valid first spec must NOT execute when second spec has collation
+            r#"{"delete":"items","deletes":[{"q":{"_id":3},"limit":1},{"q":{"name":{"$ne":"keep"}},"limit":0,"collation":{"locale":"en","strength":1}}]}"#,
+            r#"{"update":"items","updates":[{"q":{"_id":3},"u":{"$set":{"touched":true}}},{"q":{"name":{"$ne":"keep"}},"u":{"$set":{"touched":true}},"multi":true,"collation":{"locale":"en","strength":1}}]}"#,
+            // Top-level collation on other wire commands & inside createIndexes
+            r#"{"find":"items","filter":{},"collation":{"locale":"en","strength":1}}"#,
+            r#"{"count":"items","collation":{"locale":"en","strength":1}}"#,
+            r#"{"distinct":"items","key":"name","collation":{"locale":"en","strength":1}}"#,
+            r#"{"aggregate":"items","pipeline":[],"collation":{"locale":"en","strength":1}}"#,
+            r#"{"createIndexes":"items","indexes":[{"name":"name_1","key":{"name":1},"collation":{"locale":"en","strength":1}}]}"#,
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_wire.len() {
+            let resp = dispatch_mongo_cmd(mut eng, parse_doc(bad_wire[bi])?)
+            assert (resp.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+            assert (resp.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+            assert (resp.get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+            bi = bi + 1u64
+        }
+
+        // OP_QUERY bloodb.$cmd with delete + collation rejected
+        let oq_pkt = reg_make_op_query(77i32, "bloodb.$$cmd", parse_doc(r#"{"delete":"items","deletes":[{"q":{"name":{"$ne":"keep"}},"limit":0,"collation":{"locale":"en","strength":1}}]}"#)?)?
+        let oq_resp = handle_mongo_wire_packet(mut eng, oq_pkt.view_of(), 77i32)?
+        let (oq_doc, _) = decode_bson_prefix(oq_resp.view_of(), 36u64)?
+        assert (oq_doc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (oq_doc.get("codeName") ?? DocValue.Str("")) == DocValue.Str("INVALID_QUERY")
+
+        // HTTP/JSON RPC actions reject collation with 400 INVALID_QUERY
+        let bad_rpc: Vec<str> = [
+            r#"{"action":"find","collection":"items","filter":{},"collation":{"locale":"en","strength":1}}"#,
+            r#"{"action":"count","collection":"items","collation":{"locale":"en","strength":1}}"#,
+            r#"{"action":"distinct","collection":"items","field":"name","collation":{"locale":"en","strength":1}}"#,
+            r#"{"action":"aggregate","collection":"items","pipeline":[],"collation":{"locale":"en","strength":1}}"#,
+            r#"{"action":"createCollection","collection":"c_col","collation":{"locale":"en","strength":1}}"#,
+            r#"{"action":"createIndex","collection":"items","key":{"name":1},"collation":{"locale":"en","strength":1}}"#,
+            r#"{"action":"deleteMany","collection":"items","filter":{"name":{"$ne":"keep"}},"collation":{"locale":"en","strength":1}}"#,
+            r#"{"action":"updateMany","collection":"items","filter":{"name":{"$ne":"keep"}},"update":{"$set":{"touched":true}},"collation":{"locale":"en","strength":1}}"#,
+        ]
+        let ri: u64 = 0u64
+        while ri < bad_rpc.len() {
+            let rep = execute_json_command(mut eng, std.bytes.of_str(bad_rpc[ri]).view_of(), .None)
+            assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
+            ri = ri + 1u64
+        }
+
+        // All 3 original documents remain untouched (KEEP, keep, drop) and none have touched=true
+        let all_r = reg_exec_ok(mut eng, r#"{"action":"find","collection":"items","filter":{},"sort":{"_id":1}}"#, .None)?
+        let docs = match (all_r.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(a)) => a, _ => [] }
+        assert docs.len() == 3u64
+        reg_assert_str_vecs_eq(reg_doc_ids(docs), ["1", "2", "3"])
+        assert (docs[0].get("name") ?? DocValue.Null) == DocValue.Str("KEEP")
+        assert (docs[1].get("name") ?? DocValue.Null) == DocValue.Str("keep")
+        assert (docs[2].get("name") ?? DocValue.Null) == DocValue.Str("drop")
+        assert docs[0].get("touched") is .None
+        assert docs[1].get("touched") is .None
+        assert docs[2].get("touched") is .None
+    }
+}
+

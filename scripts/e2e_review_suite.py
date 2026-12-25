@@ -3898,6 +3898,73 @@ def t2_p1_1_metadata_depth_checkpoint_pitr(ctx: TestContext) -> None:
     ctx.assert_eq(st_pitr["totalDocuments"], 1)
 
 
+@register(2, "p0_wire_collation", [12, 15], "P0: Mongo Wire and HTTP reject unsupported collation without deleting/updating KEEP")
+def t2_p0_wire_collation_rejected(ctx: TestContext) -> None:
+    db = ctx.root / "p0_collation_db"
+    coll = {"locale": "en", "strength": 1}
+    with _MongoServerHandle(ctx, db) as srv:
+        st, _ = srv.api({
+            "action": "insertMany",
+            "collection": "items",
+            "documents": [
+                {"_id": 1, "name": "KEEP"},
+                {"_id": 2, "name": "keep"},
+                {"_id": 3, "name": "drop"},
+            ],
+        })
+        ctx.assert_eq(st, 200)
+
+        with socket.create_connection(("127.0.0.1", srv.mongo_port), timeout=5.0) as sock:
+            for req_id, cmd in enumerate((
+                {"delete": "items", "deletes": [{"q": {"name": {"$ne": "keep"}}, "limit": 0, "collation": coll}]},
+                {"update": "items", "updates": [{"q": {"name": {"$ne": "keep"}}, "u": {"$set": {"touched": True}}, "multi": True, "collation": coll}]},
+                {"delete": "items", "deletes": [{"q": {"_id": 3}, "limit": 1}, {"q": {"name": {"$ne": "keep"}}, "limit": 0, "collation": coll}]},
+                {"update": "items", "updates": [{"q": {"_id": 3}, "u": {"$set": {"touched": True}}}, {"q": {"name": {"$ne": "keep"}}, "u": {"$set": {"touched": True}}, "multi": True, "collation": coll}]},
+                {"update": "items", "updates": [{"q": {"_id": 3}, "u": {"$set": {"touched": True}}, "arrayFilters": [{"x": 1}]}]},
+                {"delete": "items", "deletes": [{"q": {"_id": 3}, "limit": 1, "hint": {"name": 1}}]},
+                {"find": "items", "filter": {}, "collation": coll},
+                {"count": "items", "collation": coll},
+                {"distinct": "items", "key": "name", "collation": coll},
+                {"aggregate": "items", "pipeline": [], "collation": coll},
+                {"createIndexes": "items", "indexes": [{"name": "name_1", "key": {"name": 1}, "collation": coll}]},
+            ), start=1):
+                resp = _e2e_op_msg_send(sock, req_id, _e2e_bson_encode(cmd))
+                ctx.assert_eq((resp.get("ok"), resp.get("code"), resp.get("codeName")), (0.0, 2, "INVALID_QUERY"), f"cmd={cmd}")
+
+            roq = _e2e_op_query_send(sock, 50, "bloodb.$cmd", {
+                "delete": "items",
+                "deletes": [{"q": {"name": {"$ne": "keep"}}, "limit": 0, "collation": coll}],
+            })
+            ctx.assert_eq((roq.get("ok"), roq.get("code"), roq.get("codeName")), (0.0, 2, "INVALID_QUERY"))
+
+        for req in (
+            {"action": "find", "collection": "items", "filter": {}, "collation": coll},
+            {"action": "count", "collection": "items", "collation": coll},
+            {"action": "distinct", "collection": "items", "field": "name", "collation": coll},
+            {"action": "aggregate", "collection": "items", "pipeline": [], "collation": coll},
+            {"action": "createCollection", "collection": "c_col", "collation": coll},
+            {"action": "createIndex", "collection": "items", "key": {"name": 1}, "collation": coll},
+            {"action": "deleteMany", "collection": "items", "filter": {"name": {"$ne": "keep"}}, "collation": coll},
+            {"action": "updateMany", "collection": "items", "filter": {"name": {"$ne": "keep"}}, "update": {"$set": {"touched": True}}, "collation": coll},
+        ):
+            st, body = srv.api(req)
+            ctx.assert_eq((st, body.get("code")), (400, "INVALID_QUERY"), f"req={req}")
+
+        st, cp = srv.api({"action": "checkpoint"})
+        ctx.assert_eq((st, cp["ok"]), (200, True))
+
+    with _MongoServerHandle(ctx, db) as srv2:
+        st, rf = srv2.api({"action": "find", "collection": "items", "filter": {}, "sort": {"_id": 1}})
+        ctx.assert_eq(st, 200)
+        docs = rf["result"]["documents"]
+        ctx.assert_eq(docs, [
+            {"_id": 1, "name": "KEEP"},
+            {"_id": 2, "name": "keep"},
+            {"_id": 3, "name": "drop"},
+        ])
+
+
+
 
 # ---------------------------------------------------------------------------
 # Runner CLI
