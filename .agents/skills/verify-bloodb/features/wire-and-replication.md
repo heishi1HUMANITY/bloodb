@@ -11,7 +11,7 @@ Users start primary with `--mongo-port` for wire clients and start a second `blo
 
 ## Driving it with the harness
 
-Run the dedicated E2E tests or Gate 6 of [`scripts/verify.sh`](../../../../scripts/verify.sh):
+Run the dedicated E2E tests or Gate 6 of [`scripts/verify.blood`](../../../../scripts/verify.blood):
 
 ```bash
 python3 scripts/e2e_review_suite.py dist/bloodb --filter wire --fail-fast

@@ -1,0 +1,184 @@
+/// BlooDB Build Driver (Pure Blood)
+///
+/// Builds both release artifacts:
+///   - dist/bloodb      (host-optimized native binary)
+///   - dist/bloodb.cgi  (portable generic-CPU CGI binary via isolated .blood-generic-db)
+///
+/// Usage:
+///   blood run scripts/build.blood
+namespace build;
+
+struct BuildError {
+    msg: str,
+}
+
+fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${s}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+fn find_repo_root() -> str needs { std.sys.Fs } fails { BuildError, std.sys.IoError } {
+    let dir = std.sys.Fs.resolve(".")?
+    let depth = 0u64
+    while depth < 32 {
+        let pkg = std.path.join(dir, "package.blood")
+        let entry = std.path.join(dir, "main.blood")
+        if std.sys.Fs.exists(pkg)? && std.sys.Fs.exists(entry)? {
+            return dir
+        }
+        let parent = try { std.path.parent(dir)? } catch { NotFound { .. } => fail BuildError { msg: "Could not locate bloodb repo root (package.blood + main.blood)" } }
+        if parent == dir || parent.is_empty() {
+            fail BuildError { msg: "Could not locate bloodb repo root (package.blood + main.blood)" }
+        }
+        dir = parent
+        depth = depth + 1
+    }
+    fail BuildError { msg: "Could not locate bloodb repo root within 32 parent directories" }
+}
+
+fn build_env(extra_generic: bool) -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME")
+    let out: Vec<str> = []
+    let saw_path = false
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        if extra_generic && (k == "BLOOD_CPU" || k == "BLOOD_OBJ_CACHE") {
+            continue
+        }
+        if k == "PATH" {
+            saw_path = true
+            let path_val = match home {
+                .Some(h) => "${h}/.blood/bin:${h}/.local/bin:${v}",
+                .None => v,
+            }
+            out.push("PATH=${path_val}")
+        } else {
+            out.push("${k}=${v}")
+        }
+    }
+    if !saw_path {
+        if home is .Some(h) {
+            out.push("PATH=${h}/.blood/bin:${h}/.local/bin:/usr/bin:/bin")
+        }
+    }
+    if extra_generic {
+        out.push("BLOOD_CPU=generic")
+        out.push("BLOOD_OBJ_CACHE=0")
+    }
+    out
+}
+
+fn resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("blood", .BinaryOnly) is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let cand = "${h}/.blood/bin/blood"
+        let ok = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return cand
+        }
+    }
+    "blood"
+}
+
+fn chmod_exec(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o755u32)?
+}
+
+fn format_size(bytes: u64) -> str {
+    if bytes >= 1048576 {
+        let mb100 = (bytes * 100 + 524288) / 1048576
+        let whole = mb100 / 100
+        let frac = mb100 % 100
+        if frac < 10 {
+            "${whole}.0${frac} MB"
+        } else {
+            "${whole}.${frac} MB"
+        }
+    } else if bytes >= 1024 {
+        let kb10 = (bytes * 10 + 512) / 1024
+        "${kb10 / 10}.${kb10 % 10} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+fn run_step(
+    blood_bin: str,
+    repo_root: str,
+    args: Vec<str>,
+    extra_generic: bool,
+    label: str,
+) needs { std.sys.Env, std.sys.Process } fails { BuildError, std.sys.IoError } {
+    let cmd = std.sys.command(blood_bin)
+    cmd.args = args.clone()
+    cmd.cwd = repo_root.clone()
+    cmd.env = .Some(build_env(extra_generic))
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail BuildError { msg: "${label} failed with exit code ${code}" }
+            }
+        },
+        .Signal { number } => {
+            fail BuildError { msg: "${label} terminated by signal ${number}" }
+        },
+        .Unknown => {
+            fail BuildError { msg: "${label} exited with unknown status" }
+        },
+    }
+}
+
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError, std.sys.IoError } {
+    let repo_root = find_repo_root()?
+    let dist_dir = std.path.join(repo_root, "dist")
+    std.sys.Fs.make_dir_all(dist_dir)?
+
+    let blood_bin = resolve_blood_bin()
+    let bin_native = std.path.join(dist_dir, "bloodb")
+    let bin_cgi = std.path.join(dist_dir, "bloodb.cgi")
+    let generic_db = std.path.join(repo_root, ".blood-generic-db")
+
+    println_out("[1/2] Building optimized native binary: dist/bloodb")?
+    run_step(blood_bin, repo_root, ["build", "bloodb.main", "-o", bin_native.clone()], false, "native build")?
+    chmod_exec(bin_native)?
+
+    println_out("[2/2] Building portable generic-CPU CGI binary: dist/bloodb.cgi")?
+    run_step(
+        blood_bin,
+        repo_root,
+        ["--db", generic_db, "build", "bloodb.main", "-o", bin_cgi.clone()],
+        true,
+        "portable CGI build",
+    )?
+    chmod_exec(bin_cgi)?
+
+    let st_native = std.sys.Fs.stat(bin_native)?
+    let st_cgi = std.sys.Fs.stat(bin_cgi)?
+    println_out("Built binaries:")?
+    println_out("  dist/bloodb      ${format_size(st_native.len)} (${st_native.len} bytes)")?
+    println_out("  dist/bloodb.cgi  ${format_size(st_cgi.len)} (${st_cgi.len} bytes)")?
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        try {
+            run()?
+        } catch {
+            BuildError { msg } => {
+                std.sys.Stdio.eprintln("[BUILD FAIL] ${msg}")
+                std.sys.Process.exit(1u8)
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("[BUILD FAIL] I/O error during build")
+                std.sys.Process.exit(1u8)
+            },
+        }
+    }
+}

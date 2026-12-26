@@ -4684,7 +4684,7 @@ def t2_review_p1_12_and_p2_23e_cgi_security_and_symlink_autodetect(ctx: TestCont
     st_auto, out_auto = run_cgi_bin({"BLOODB_DATA_DIR": str(outside), "REQUEST_METHOD": "GET"})
     ctx.assert_eq(st_auto, 200)
     ctx.assert_eq(json.loads(out_auto)["result"]["mode"], "cgi")
-    # --version without CGI env vars still works (preserves scripts/verify.sh)
+    # --version without CGI env vars still works (preserves scripts/verify.blood)
     vp = subprocess.run([str(cgi_link), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ctx.env, timeout=ctx.timeout)
     ctx.assert_eq(vp.returncode, 0)
     ctx.assert_in("bloodb ", vp.stdout.decode())

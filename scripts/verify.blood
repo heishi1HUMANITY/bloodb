@@ -1,0 +1,1796 @@
+/// BlooDB 6-Gate End-to-End Verification Suite (Pure Blood)
+///
+/// Gates:
+///   1/6: `blood check --all-errors` & `blood test` (incl. 5-seed DST)
+///   2/6: Build `dist/bloodb` & `dist/bloodb.cgi` via `scripts/build.blood` + version check
+///   3/6: CLI + Paged Zstd BSON + 17-byte BW2L torn-tail recovery + SHA-256 Hot Backup + PITR
+///   4/6: 8-Process Concurrent CGI ACID Bank Transfer Torture Test + Security Refusals
+///   5/6: Live HTTP (RBAC, BM25 EN/JA, Vector, Cursors, NDJSON, SSE, Metrics, SIGTERM restart)
+///        + Independent OpenSSL TLS 1.3 Interoperability
+///   6/6: Live MongoDB Wire Protocol (`--mongo-port` OP_QUERY/OP_MSG)
+///        + Streaming Replication (`--replica-of`, 403 guard, `replPromote`)
+///
+/// Usage:
+///   blood run scripts/verify.blood
+namespace verify;
+
+const EXPECTED_VERSION: str = "bloodb 0.2.0";
+
+struct VerifyError {
+    msg: str,
+}
+
+struct HttpResp {
+    status: u16,
+    body: str,
+}
+
+struct HeaderKV {
+    name: str,
+    value: str,
+}
+
+// ---------------------------------------------------------------------------
+// Output, Assertions, & Environment Helpers
+// ---------------------------------------------------------------------------
+
+fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${s}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+fn check_true(cond: bool, msg: str) fails { VerifyError } {
+    if !cond {
+        fail VerifyError { msg: msg.clone() }
+    }
+}
+
+fn check_eq_str(got: str, want: str, label: str) fails { VerifyError } {
+    if got != want {
+        fail VerifyError { msg: "${label}: expected '${want}', got '${got}'" }
+    }
+}
+
+fn check_eq_u64(got: u64, want: u64, label: str) fails { VerifyError } {
+    if got != want {
+        fail VerifyError { msg: "${label}: expected ${want}, got ${got}" }
+    }
+}
+
+fn check_eq_i64(got: i64, want: i64, label: str) fails { VerifyError } {
+    if got != want {
+        fail VerifyError { msg: "${label}: expected ${want}, got ${got}" }
+    }
+}
+
+fn check_eq_u16(got: u16, want: u16, label: str) fails { VerifyError } {
+    if got != want {
+        fail VerifyError { msg: "${label}: expected ${want}, got ${got}" }
+    }
+}
+
+fn find_repo_root() -> str needs { std.sys.Fs } fails { VerifyError, std.sys.IoError } {
+    let dir = std.sys.Fs.resolve(".")?
+    let depth = 0u64
+    while depth < 32 {
+        if std.sys.Fs.exists(std.path.join(dir, "package.blood"))?
+            && std.sys.Fs.exists(std.path.join(dir, "main.blood"))?
+        {
+            return dir
+        }
+        let parent = try { std.path.parent(dir)? } catch {
+            NotFound { .. } => fail VerifyError { msg: "Could not locate bloodb repo root" },
+        }
+        if parent == dir || parent.is_empty() {
+            fail VerifyError { msg: "Could not locate bloodb repo root" }
+        }
+        dir = parent
+        depth = depth + 1
+    }
+    fail VerifyError { msg: "Could not locate bloodb repo root within 32 parent directories" }
+}
+
+fn resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { VerifyError } {
+    if std.sys.which("blood", .BinaryOnly) is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let cand = "${h}/.blood/bin/blood"
+        let ok = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return cand
+        }
+    }
+    fail VerifyError { msg: "'blood' compiler not found on PATH or $$HOME/.blood/bin" }
+}
+
+fn is_stripped_env_key(k: str) -> bool {
+    k.starts_with("BLOODB_")
+        || k == "GATEWAY_INTERFACE"
+        || k == "REQUEST_METHOD"
+        || k == "SCRIPT_FILENAME"
+        || k == "CONTENT_LENGTH"
+        || k == "CONTENT_TYPE"
+        || k == "HTTP_ACCEPT"
+        || k == "HTTP_X_API_KEY"
+        || k == "HTTP_AUTHORIZATION"
+        || k == "QUERY_STRING"
+}
+
+fn tool_env() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME")
+    let out: Vec<str> = []
+    let saw_path = false
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        if k == "PATH" {
+            saw_path = true
+            let path_val = match home {
+                .Some(h) => "${h}/.blood/bin:${h}/.local/bin:${v}",
+                .None => v,
+            }
+            out.push("PATH=${path_val}")
+        } else {
+            out.push("${k}=${v}")
+        }
+    }
+    if !saw_path {
+        if home is .Some(h) {
+            out.push("PATH=${h}/.blood/bin:${h}/.local/bin:/usr/bin:/bin")
+        }
+    }
+    out
+}
+
+fn clean_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        if !is_stripped_env_key(k) {
+            out.push("${k}=${v}")
+        }
+    }
+    out
+}
+
+fn run_inherit(program: str, args: Vec<str>, cwd: str, env_list: Vec<str>, label: str) needs { std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_list.clone())
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail VerifyError { msg: "${label} failed with exit code ${code}" }
+            }
+        },
+        .Signal { number } => fail VerifyError { msg: "${label} terminated by signal ${number}" },
+        .Unknown => fail VerifyError { msg: "${label} exited with unknown status" },
+    }
+}
+
+fn run_capture(program: str, args: Vec<str>, env_list: Vec<str>, label: str) -> str needs { std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env_list.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail VerifyError { msg: "${label} failed (exit ${code}): stdout=${out.stdout} stderr=${out.stderr}" }
+            }
+            out.stdout
+        },
+        .Signal { number } => fail VerifyError { msg: "${label} terminated by signal ${number}" },
+        .Unknown => fail VerifyError { msg: "${label} exited with unknown status" },
+    }
+}
+
+fn run_with_stdin(program: str, args: Vec<str>, env_list: Vec<str>, stdin_bytes: [u8], label: str) -> std.sys.Output needs { std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env_list.clone())
+    let child = std.sys.spawn_stdin(cmd)?
+    if stdin_bytes.len > 0 {
+        try {
+            child.write_all(stdin_bytes)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                child.abort()
+                fail std.sys.IoError { kind: kind, path: path }
+            },
+        }
+    }
+    child.close_stdin()
+    let out = child.close()?
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail VerifyError { msg: "${label} failed (exit ${code}): stdout=${out.stdout} stderr=${out.stderr}" }
+            }
+            out
+        },
+        .Signal { number } => fail VerifyError { msg: "${label} terminated by signal ${number}" },
+        .Unknown => fail VerifyError { msg: "${label} exited with unknown status" },
+    }
+}
+
+fn hex_lower(digest: [u8; 32]) -> str {
+    let digits: [u8; 16] = [48u8, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i = 0u64
+    while i < 32 {
+        let b = digest[i]
+        out.push_byte(digits[((b >> 4u8) & 15u8).to_u64()])
+        out.push_byte(digits[(b & 15u8).to_u64()])
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000i64 })
+}
+
+// ---------------------------------------------------------------------------
+// Networking: Ephemeral Port, Background Server Lifecycle, HTTP/1.1 Client
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: 0u16,
+    }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+    let port = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+    }
+    std.sys.Net.close(move fd)?
+    port
+}
+
+fn start_server(bin_path: str, args: Vec<str>, env_list: Vec<str>, log_path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin_path)
+    cmd.args = args.clone()
+    cmd.env = .Some(env_list.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log_path.clone(), append: false },
+        stderr: .File { path: log_path.clone(), append: false },
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+fn stop_server(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = child.pid()
+    let _ = try {
+        std.sys.Process.kill(pid.to_u64(), std.sys.Signal.Term.number())?
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+    let waited = try { child.wait_within(5_000_000_000u64)? } catch { std.sys.IoError { .. } => .None }
+    match waited {
+        .Some(_) => {
+            let _ = try { let _ = child.close_exit()? } catch { std.sys.IoError { .. } => () }
+        },
+        .None => child.abort(),
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn decode_chunked_body(raw: str) -> str fails { VerifyError } {
+    let out = std.bytes.Bytes.new()
+    let pos = 0u64
+    let n = raw.len()
+    while pos < n {
+        let crlf = try { raw.find_from("\r\n", pos)? } catch {
+            NotFound { .. } => fail VerifyError { msg: "Malformed chunked HTTP body (missing size CRLF)" },
+        }
+        let size_line = raw[pos..crlf].trim()
+        // Strip optional chunk extension after ';'
+        let hex_part = try {
+            let semi = size_line.find(";")?
+            size_line[0..semi].trim()
+        } catch {
+            NotFound { .. } => size_line,
+        }
+        let chunk_len = try { std.num.parse_u64_radix(hex_part, 16u8)? } catch {
+            std.Malformed { .. } => fail VerifyError { msg: "Invalid chunk hex size: '${hex_part}'" },
+            std.Overflow { .. } => fail VerifyError { msg: "Chunk size overflow: '${hex_part}'" },
+        }
+        let data_start = crlf + 2
+        if chunk_len == 0 {
+            break
+        }
+        if data_start + chunk_len > n {
+            fail VerifyError { msg: "Truncated chunked HTTP body" }
+        }
+        out.push_str(raw[data_start..data_start + chunk_len])
+        pos = data_start + chunk_len
+        if pos + 2 <= n && raw[pos..pos + 2] == "\r\n" {
+            pos = pos + 2
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail VerifyError { msg: "Invalid UTF-8 in chunked HTTP body" } }
+}
+
+fn parse_http_response(raw: str) -> HttpResp fails { VerifyError } {
+    let sep = try { raw.find("\r\n\r\n")? } catch {
+        NotFound { .. } => fail VerifyError { msg: "Malformed HTTP response (missing CRLFCRLF): ${raw}" },
+    }
+    let hdr_block = raw[0..sep].clone()
+    let raw_body = raw[sep + 4..raw.len()].clone()
+
+    let lines = hdr_block.split("\r\n")
+    check_true(lines.len() > 0, "Empty HTTP status line")?
+    let status_parts = lines[0].split(" ")
+    check_true(status_parts.len() >= 2, "Malformed HTTP status line: ${lines[0]}")?
+    let status = try { std.num.parse_u16(status_parts[1])? } catch {
+        std.Malformed { .. } => fail VerifyError { msg: "Invalid HTTP status code: ${status_parts[1]}" },
+        std.Overflow { .. } => fail VerifyError { msg: "HTTP status overflow: ${status_parts[1]}" },
+    }
+
+    let is_chunked = false
+    let i = 1u64
+    while i < lines.len() {
+        let lower = ascii_lower(lines[i])
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true
+        }
+        i = i + 1
+    }
+    let body = if is_chunked { decode_chunked_body(raw_body)? } else { raw_body.clone() }
+    HttpResp { status: status, body: body }
+}
+
+fn http_request(
+    port: u16,
+    method: str,
+    path: str,
+    body: Option<str>,
+    headers: Vec<HeaderKV>,
+) -> HttpResp needs { std.sys.Net } fails { VerifyError, std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: port,
+    }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+    defer {
+        let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    }
+
+    let req = std.bytes.Bytes.with_capacity(512)
+    req.push_str("${method} ${path} HTTP/1.1\r\n")
+    req.push_str("Host: 127.0.0.1:${port}\r\n")
+    req.push_str("Connection: close\r\n")
+    for h in headers {
+        req.push_str("${h.name}: ${h.value}\r\n")
+    }
+    match body {
+        .Some(b) => {
+            req.push_str("Content-Length: ${b.len()}\r\n\r\n")
+            req.push_str(b)
+        },
+        .None => {
+            req.push_str("\r\n")
+        },
+    }
+    std.sys.Net.send(fd, req.view_of())?
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let n = std.sys.Net.recv_upto(fd, mut resp_buf, 65536u64)?
+        if n == 0 {
+            break
+        }
+    }
+    let raw = try { resp_buf.to_str()? } catch {
+        std.Malformed { .. } => fail VerifyError { msg: "Non-UTF-8 HTTP response from ${method} ${path}" },
+    }
+    parse_http_response(raw)?
+}
+
+fn http_get(port: u16, path: str, api_key: Option<str>) -> HttpResp needs { std.sys.Net } fails { VerifyError, std.sys.IoError } {
+    let hdrs: Vec<HeaderKV> = []
+    if api_key is .Some(k) {
+        hdrs.push(HeaderKV { name: "X-API-Key", value: k.clone() })
+    }
+    http_request(port, "GET", path, .None, hdrs)?
+}
+
+fn http_post(port: u16, path: str, json_body: str, api_key: Option<str>) -> HttpResp needs { std.sys.Net } fails { VerifyError, std.sys.IoError } {
+    let hdrs: Vec<HeaderKV> = [HeaderKV { name: "Content-Type", value: "application/json" }]
+    if api_key is .Some(k) {
+        hdrs.push(HeaderKV { name: "X-API-Key", value: k.clone() })
+    }
+    http_request(port, "POST", path, .Some(json_body.clone()), hdrs)?
+}
+
+fn wait_health(port: u16, log_path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { VerifyError } {
+    let attempt = 0u64
+    while attempt < 60 {
+        let ok = try {
+            let r = http_get(port, "/health", .None)?
+            if r.status == 200u16 {
+                let b = std.bytes.of_str(r.body)
+                try { std.json.Cursor.new(b.view_of()).field("ok")?.as_bool()? } catch { std.json.Bad { .. } => false }
+            } else {
+                false
+            }
+        } catch {
+            VerifyError { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return ()
+        }
+        sleep_ms(100i64)
+        attempt = attempt + 1
+    }
+    let log_txt = try { std.sys.Fs.read_text(log_path)? } catch {
+        std.sys.IoError { .. } => "<no server log>",
+        std.Malformed { .. } => "<binary server log>",
+    }
+    std.sys.Stdio.eprintln(log_txt)
+    fail VerifyError { msg: "Server on port ${port} failed health check within 6s" }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Helpers (std.json.Cursor wrappers)
+// ---------------------------------------------------------------------------
+
+fn json_ok(text: str) -> bool fails { VerifyError } {
+    let b = std.bytes.of_str(text)
+    try { std.json.Cursor.new(b.view_of()).field("ok")?.as_bool()? } catch {
+        std.json.Bad { .. } => fail VerifyError { msg: "Invalid JSON (missing 'ok'): ${text}" },
+    }
+}
+
+fn json_code(text: str) -> str fails { VerifyError } {
+    let b = std.bytes.of_str(text)
+    try { std.json.Cursor.new(b.view_of()).str_or("code", "")? } catch {
+        std.json.Bad { .. } => fail VerifyError { msg: "Invalid JSON reading 'code': ${text}" },
+    }
+}
+
+fn json_result_u64(text: str, key: str) -> u64 fails { VerifyError } {
+    let b = std.bytes.of_str(text)
+    try { std.json.Cursor.new(b.view_of()).field("result")?.field(key)?.as_u64()? } catch {
+        std.json.Bad { .. } => fail VerifyError { msg: "Missing result.${key} in: ${text}" },
+    }
+}
+
+fn json_result_str(text: str, key: str) -> str fails { VerifyError } {
+    let b = std.bytes.of_str(text)
+    try { std.json.Cursor.new(b.view_of()).field("result")?.field(key)?.as_str()? } catch {
+        std.json.Bad { .. } => fail VerifyError { msg: "Missing result.${key} in: ${text}" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 3: CLI + Paged Zstd BSON + BW2L Torn-Tail + Hot Backup + PITR
+// ---------------------------------------------------------------------------
+
+fn cli_query(bin_path: str, db_dir: str, payload: str, cenv: Vec<str>) -> str needs { std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    run_capture(bin_path, ["query", "--data", db_dir.clone(), payload.clone()], cenv, "cli query")?
+}
+
+fn gate3_cli_storage_backup_pitr(
+    bin_path: str,
+    tmp_root: str,
+    cenv: Vec<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { VerifyError, std.sys.IoError } {
+    println_out("=== Gate 3/6: CLI + Paged Zstd BSON + BW2L torn-tail recovery + Hot Backup + PITR ===")?
+    let cli_db = std.path.join(tmp_root, "cli_db")
+    let bk_dir = std.path.join(tmp_root, "bk")
+    let pitr_db = std.path.join(tmp_root, "pitr_db")
+    let ndjson_path = std.path.join(tmp_root, "users.ndjson")
+
+    let seed_ndjson = "{\"_id\":\"u1\",\"name\":\"Ada\",\"city\":\"Tokyo\",\"age\":36}\n{\"_id\":\"u2\",\"name\":\"Lin\",\"city\":\"Tokyo\",\"age\":28}\n{\"_id\":\"u3\",\"name\":\"Ken\",\"city\":\"Osaka\",\"age\":41}\n"
+    std.sys.write_text(ndjson_path, seed_ndjson)?
+
+    let _ = run_capture(bin_path, ["import", "--data", cli_db.clone(), "--collection", "users", ndjson_path], cenv, "import")?
+    let _ = cli_query(bin_path, cli_db, "{\"action\":\"createIndex\",\"collection\":\"users\",\"key\":{\"city\":1,\"age\":-1}}", cenv)?
+
+    let exp = cli_query(bin_path, cli_db, "{\"action\":\"explain\",\"collection\":\"users\",\"filter\":{\"city\":\"Tokyo\",\"age\":{\"$$gte\":30}}}", cenv)?
+    check_true(json_ok(exp)?, "explain not ok: ${exp}")?
+    check_eq_str(json_result_str(exp, "plan")?, "IXSCAN(city_1_age_-1)", "explain plan")?
+
+    // Inject 17 corrupt bytes simulating a torn BW2L tail at EOF of wal.log
+    let wal_path = std.path.join(cli_db, "wal.log")
+    {
+        let wfd = std.sys.Fs.open(wal_path, .Append)?
+        defer std.sys.Fs.close_quiet(move wfd)
+        let tail: [u8; 17] = [
+            66u8, 87, 50, 76, // "BW2L"
+            0xde, 0xad, 0xbe, 0xef,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        ]
+        std.sys.Fs.write_all(wfd, tail)?
+    }
+
+    // Recover via checkpoint -> writes BLOODB03 snapshot + slotted Zstd BSON pages
+    let cp = cli_query(bin_path, cli_db, "{\"action\":\"checkpoint\"}", cenv)?
+    check_true(json_ok(cp)?, "checkpoint not ok: ${cp}")?
+    check_eq_u64(json_result_u64(cp, "checkpointGen")?, 1u64, "checkpointGen")?
+
+    let snap_path = std.path.join(cli_db, "snapshot.bdb")
+    check_true(std.sys.Fs.exists(snap_path)?, "missing snapshot.bdb")?
+    let snap_bytes = std.sys.Fs.read(snap_path)?
+    check_true(snap_bytes.len() >= 8, "snapshot.bdb too short")?
+    let magic = try { std.text.from_utf8_slice(snap_bytes.view_of()[0..8])? } catch { std.Malformed { .. } => "" }
+    check_eq_str(magic, "BLOODB03", "snapshot magic")?
+
+    check_true(std.sys.Fs.exists(std.path.join(cli_db, "pages/users.000000000001.pages"))?, "missing generational pages file")?
+    check_true(!std.sys.Fs.exists(std.path.join(cli_db, "pages/users.pdir"))?, "unexpected legacy users.pdir")?
+    let wal_st = std.sys.Fs.stat(wal_path)?
+    check_eq_u64(wal_st.len, 0u64, "wal.log truncated after checkpoint")?
+
+    // Run online hot backup and verify every file's SHA-256 digest in backup_manifest.json
+    let _ = run_capture(bin_path, ["backup", "--data", cli_db.clone(), "--dest", bk_dir.clone()], cenv, "backup")?
+    let manifest_path = std.path.join(bk_dir, "backup_manifest.json")
+    check_true(std.sys.Fs.exists(manifest_path)?, "missing backup_manifest.json")?
+    let manifest_txt = try { std.sys.Fs.read_text(manifest_path)? } catch {
+        std.Malformed { .. } => fail VerifyError { msg: "Non-UTF-8 backup_manifest.json" },
+        _ => ?,
+    }
+    let m_bytes = std.bytes.of_str(manifest_txt)
+    let file_count = 0u64
+    try {
+        let cur = std.json.Cursor.new(m_bytes.view_of())
+        let ver = cur.field("version")?.as_str()?
+        check_eq_str(ver, "BlooDB-Backup-1", "backup manifest version")?
+        let files_cur = cur.field("files")?
+        while files_cur.next_elem()? is .Some(entry) {
+            let rel_path = entry.field("path")?.as_str()?
+            let want_bytes = entry.field("bytes")?.as_u64()?
+            let want_sha = entry.field("sha256")?.as_str()?
+            let full_path = std.path.join(bk_dir, rel_path)
+            check_true(std.sys.Fs.exists(full_path)?, "missing backed up file: ${full_path}")?
+            let data = std.sys.Fs.read(full_path)?
+            check_eq_u64(data.len(), want_bytes, "backup bytes for ${rel_path}")?
+            let got_sha = hex_lower(std.crypto.sha256(data.view_of()))
+            check_eq_str(got_sha, want_sha, "backup sha256 for ${rel_path}")?
+            file_count = file_count + 1
+        }
+    } catch {
+        std.json.Bad { .. } => fail VerifyError { msg: "Invalid backup_manifest.json: ${manifest_txt}" },
+        _ => ?,
+    }
+    check_true(file_count > 0, "backup manifest files empty")?
+
+    // Post-checkpoint insert (must be replayed from WAL on PITR)
+    let ins = cli_query(bin_path, cli_db, "{\"action\":\"insertOne\",\"collection\":\"users\",\"document\":{\"_id\":\"u4\",\"name\":\"Mina\",\"city\":\"Kyoto\",\"age\":31}}", cenv)?
+    check_true(json_ok(ins)?, "post-cp insertOne failed: ${ins}")?
+    let st = cli_query(bin_path, cli_db, "{\"action\":\"stats\"}", cenv)?
+    check_true(json_ok(st)?, "stats failed")?
+    check_eq_u64(json_result_u64(st, "totalDocuments")?, 4u64, "totalDocuments pre-drop")?
+    let pre_drop_lsn = json_result_u64(st, "lastLsn")?
+
+    // Accidental dropCollection
+    let dr = cli_query(bin_path, cli_db, "{\"action\":\"dropCollection\",\"collection\":\"users\"}", cenv)?
+    check_true(json_ok(dr)?, "dropCollection failed")?
+    let st2 = cli_query(bin_path, cli_db, "{\"action\":\"stats\"}", cenv)?
+    check_eq_u64(json_result_u64(st2, "totalDocuments")?, 0u64, "totalDocuments post-drop")?
+    let exp_after = run_capture(bin_path, ["export", "--data", cli_db.clone(), "--collection", "users"], cenv, "export after drop")?.trim()
+    check_eq_str(exp_after, "", "export after drop should be empty")?
+
+    // PITR recovery to pre_drop_lsn
+    let _ = run_capture(bin_path, ["pitr", "--data", cli_db, "--dest", pitr_db.clone(), "--lsn", "${pre_drop_lsn}"], cenv, "pitr")?
+    let pitr_st = cli_query(bin_path, pitr_db, "{\"action\":\"stats\"}", cenv)?
+    check_true(json_ok(pitr_st)?, "pitr stats failed")?
+    check_eq_u64(json_result_u64(pitr_st, "totalDocuments")?, 4u64, "pitr totalDocuments")?
+    let pitr_exp = run_capture(bin_path, ["export", "--data", pitr_db, "--collection", "users"], cenv, "pitr export")?.trim()
+    let exp_lines = pitr_exp.lines()
+    check_eq_u64(exp_lines.len(), 4u64, "pitr exported line count")?
+
+    println_out("[OK] Gate 3 passed: IXSCAN + BW2L 17-byte torn-tail + pages/ + SHA-256 backup + PITR (lsn=${pre_drop_lsn}) verified.")?
+}
+
+// ---------------------------------------------------------------------------
+// Gate 4: 8-Process Concurrent CGI ACID Bank Transfer Torture Test
+// ---------------------------------------------------------------------------
+
+fn cgi_env_for(
+    cenv: Vec<str>,
+    method: str,
+    accept: Option<str>,
+    body_len: Option<u64>,
+    data_dir: Option<str>,
+    api_key: Option<str>,
+) -> Vec<str> {
+    let env = cenv.clone()
+    env.push("GATEWAY_INTERFACE=CGI/1.1")
+    env.push("REQUEST_METHOD=${method}")
+    if accept is .Some(a) {
+        env.push("HTTP_ACCEPT=${a}")
+    }
+    if body_len is .Some(n) {
+        env.push("CONTENT_LENGTH=${n}")
+        env.push("CONTENT_TYPE=application/json")
+    }
+    if data_dir is .Some(d) {
+        env.push("BLOODB_DATA_DIR=${d}")
+    }
+    if api_key is .Some(k) {
+        env.push("HTTP_X_API_KEY=${k}")
+    }
+    env
+}
+
+fn parse_cgi_response(raw: str) -> HttpResp fails { VerifyError } {
+    let sep = try { raw.find("\r\n\r\n")? } catch {
+        NotFound { .. } => fail VerifyError { msg: "Malformed CGI output (missing CRLFCRLF): ${raw}" },
+    }
+    let hdr_block = raw[0..sep].clone()
+    let body = raw[sep + 4..raw.len()].clone()
+    let status = 0u16
+    for line in hdr_block.split("\r\n") {
+        if line.starts_with("Status:") {
+            let rest = line[7..line.len()].trim()
+            let parts = rest.split(" ")
+            check_true(parts.len() >= 1, "Empty CGI Status header")?
+            status = try { std.num.parse_u16(parts[0])? } catch {
+                std.Malformed { .. } => fail VerifyError { msg: "Invalid CGI status: ${rest}" },
+                std.Overflow { .. } => fail VerifyError { msg: "Overflow CGI status: ${rest}" },
+            }
+        }
+    }
+    check_true(status != 0u16, "Missing Status header in CGI response: ${hdr_block}")?
+    HttpResp { status: status, body: body }
+}
+
+fn cgi_get(cgi_bin: str, cenv: Vec<str>, accept: str, data_dir: Option<str>) -> HttpResp needs { std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    let env = cgi_env_for(cenv, "GET", .Some(accept.clone()), .None, data_dir, .None)
+    let out = run_capture(cgi_bin, [], env, "cgi GET")?
+    parse_cgi_response(out)?
+}
+
+fn cgi_post(cgi_bin: str, cenv: Vec<str>, payload: str, api_key: Option<str>, data_dir: Option<str>) -> HttpResp needs { std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    let body_bytes = std.bytes.of_str(payload)
+    let env = cgi_env_for(cenv, "POST", .None, .Some(body_bytes.len()), data_dir, api_key)
+    let out = run_with_stdin(cgi_bin, [], env, body_bytes.view_of(), "cgi POST")?
+    parse_cgi_response(out.stdout)?
+}
+
+fn xorshift64(state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+fn cgi_worker(wid: u64, cgi_bin: str, cenv: Vec<str>, cgi_db: str, api_tok: str) -> u64 needs { std.sys.Clock, std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    let rng = 0x9e37_79b9_7f4a_7c15u64 ^ (1000u64 + wid)
+    let committed = 0u64
+    let step = 0u64
+    while step < 5 {
+        rng = xorshift64(rng)
+        let src_i = rng % 4u64
+        rng = xorshift64(rng)
+        let dst_i = rng % 4u64
+        while dst_i == src_i {
+            rng = xorshift64(rng)
+            dst_i = rng % 4u64
+        }
+        rng = xorshift64(rng)
+        let amt = (rng % 50u64) + 1u64
+        let src = "a${src_i}"
+        let dst = "a${dst_i}"
+
+        let attempt = 0u64
+        let done = false
+        while attempt < 40 {
+            let b = cgi_post(cgi_bin, cenv, "{\"action\":\"beginTransaction\",\"ttlMs\":30000}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+            check_eq_u16(b.status, 200u16, "beginTransaction status")?
+            check_true(json_ok(b.body)?, "beginTransaction ok")?
+            let tx_id = json_result_str(b.body, "txId")?
+
+            let _ = cgi_post(cgi_bin, cenv, "{\"action\":\"findOne\",\"txId\":\"${tx_id}\",\"collection\":\"accounts\",\"filter\":{\"_id\":\"${src}\"}}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+            let _ = cgi_post(cgi_bin, cenv, "{\"action\":\"findOne\",\"txId\":\"${tx_id}\",\"collection\":\"accounts\",\"filter\":{\"_id\":\"${dst}\"}}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+
+            let s1 = cgi_post(cgi_bin, cenv, "{\"action\":\"updateOne\",\"txId\":\"${tx_id}\",\"collection\":\"accounts\",\"filter\":{\"_id\":\"${src}\"},\"update\":{\"$$inc\":{\"balance\":-${amt}}}}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+            let s2 = cgi_post(cgi_bin, cenv, "{\"action\":\"updateOne\",\"txId\":\"${tx_id}\",\"collection\":\"accounts\",\"filter\":{\"_id\":\"${dst}\"},\"update\":{\"$$inc\":{\"balance\":${amt}}}}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+            let s3 = cgi_post(cgi_bin, cenv, "{\"action\":\"insertOne\",\"txId\":\"${tx_id}\",\"collection\":\"ledger\",\"document\":{\"wid\":${wid},\"step\":${step},\"src\":\"${src}\",\"dst\":\"${dst}\",\"amt\":${amt}}}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+            check_eq_u16(s1.status, 200u16, "cgi worker updateOne src")?
+            check_eq_u16(s2.status, 200u16, "cgi worker updateOne dst")?
+            check_eq_u16(s3.status, 200u16, "cgi worker insertOne ledger")?
+
+            let cr = cgi_post(cgi_bin, cenv, "{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+            if cr.status == 200u16 {
+                committed = committed + 1
+                done = true
+                break
+            }
+            check_eq_u16(cr.status, 409u16, "expected 409 TX_CONFLICT on contention: ${cr.body}")?
+            check_eq_str(json_code(cr.body)?, "TX_CONFLICT", "expected TX_CONFLICT code")?
+            rng = xorshift64(rng)
+            sleep_ms((((rng % 4u64) + 1u64) * 10u64).to_i64())
+            attempt = attempt + 1
+        }
+        check_true(done, "Worker ${wid} exceeded 40 TX_CONFLICT retries at step ${step}")?
+        step = step + 1
+    }
+    committed
+}
+
+fn cgi_worker_res(wid: u64, cgi_bin: str, cenv: Vec<str>, cgi_db: str, api_tok: str) -> Result<u64, str> needs { std.sys.Clock, std.sys.Process } {
+    try {
+        .Ok(cgi_worker(wid, cgi_bin, cenv, cgi_db, api_tok)?)
+    } catch {
+        VerifyError { msg } => .Err("worker ${wid}: ${msg}"),
+        std.sys.IoError { .. } => .Err("worker ${wid}: I/O error"),
+    }
+}
+
+fn gate4_cgi_acid_torture(
+    cli_bin: str,
+    cgi_bin: str,
+    tmp_root: str,
+    cenv: Vec<str>,
+) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { VerifyError, std.sys.IoError } {
+    println_out("=== Gate 4/6: 8-Process Concurrent CGI ACID Bank Transfer Torture Test ===")?
+    let cgi_db = std.path.join(tmp_root, "cgi_db")
+
+    // Verify CGI refuses missing BLOODB_DATA_DIR, unauthenticated writes, and setupAuth over CGI
+    let nodir = cgi_get(cgi_bin, cenv, "application/json", .None)?
+    check_eq_u16(nodir.status, 403u16, "CGI missing BLOODB_DATA_DIR should be 403")?
+    let html_r = cgi_get(cgi_bin, cenv, "text/html", .Some(cgi_db.clone()))?
+    check_eq_u16(html_r.status, 200u16, "CGI Studio GET should be 200")?
+    check_true(html_r.body.contains("BlooDB Studio"), "CGI Studio HTML missing title")?
+    let unauth_w = cgi_post(cgi_bin, cenv, "{\"action\":\"insertOne\",\"collection\":\"accounts\",\"document\":{\"_id\":\"bad\"}}", .None, .Some(cgi_db.clone()))?
+    check_eq_u16(unauth_w.status, 403u16, "CGI unauth write should be 403")?
+    let unauth_sa = cgi_post(cgi_bin, cenv, "{\"action\":\"setupAuth\",\"username\":\"admin\",\"password\":\"strongpassword\"}", .None, .Some(cgi_db.clone()))?
+    check_eq_u16(unauth_sa.status, 403u16, "CGI setupAuth should be 403")?
+
+    // Bootstrap RBAC via CLI and authenticate subsequent CGI calls
+    let sa = cli_query(cli_bin, cgi_db, "{\"action\":\"setupAuth\",\"username\":\"admin\",\"password\":\"strongpassword\"}", cenv)?
+    check_true(json_ok(sa)?, "CLI setupAuth failed: ${sa}")?
+    let api_tok = json_result_str(sa, "token")?
+
+    let idx = 0u64
+    while idx < 4 {
+        let r = cgi_post(
+            cgi_bin,
+            cenv,
+            "{\"action\":\"insertOne\",\"collection\":\"accounts\",\"document\":{\"_id\":\"a${idx}\",\"balance\":1000}}",
+            .Some(api_tok.clone()),
+            .Some(cgi_db.clone()),
+        )?
+        check_eq_u16(r.status, 200u16, "seed account status")?
+        check_true(json_ok(r.body)?, "seed account ok")?
+        idx = idx + 1
+    }
+
+    let total_committed = 0u64
+    let worker_err = ""
+    scope {
+        let t0 = fork { cgi_worker_res(0u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let t1 = fork { cgi_worker_res(1u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let t2 = fork { cgi_worker_res(2u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let t3 = fork { cgi_worker_res(3u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let t4 = fork { cgi_worker_res(4u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let t5 = fork { cgi_worker_res(5u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let t6 = fork { cgi_worker_res(6u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let t7 = fork { cgi_worker_res(7u64, cgi_bin, cenv, cgi_db, api_tok) }
+        let results: Vec<Result<u64, str>> = [
+            std.tasks.Task.join_ok(move t0),
+            std.tasks.Task.join_ok(move t1),
+            std.tasks.Task.join_ok(move t2),
+            std.tasks.Task.join_ok(move t3),
+            std.tasks.Task.join_ok(move t4),
+            std.tasks.Task.join_ok(move t5),
+            std.tasks.Task.join_ok(move t6),
+            std.tasks.Task.join_ok(move t7),
+        ]
+        for r in results {
+            match r {
+                .Ok(n) => { total_committed = total_committed + n },
+                .Err(e) => {
+                    if worker_err.is_empty() {
+                        worker_err = e.clone()
+                    }
+                },
+            }
+        }
+    }
+    if !worker_err.is_empty() {
+        fail VerifyError { msg: worker_err }
+    }
+
+    check_eq_u64(total_committed, 40u64, "total CGI committed transfers")?
+
+    let accs = cgi_post(cgi_bin, cenv, "{\"action\":\"find\",\"collection\":\"accounts\",\"filter\":{}}", .Some(api_tok.clone()), .Some(cgi_db.clone()))?
+    check_eq_u16(accs.status, 200u16, "find accounts status")?
+    let acc_bytes = std.bytes.of_str(accs.body)
+    let total_bal = 0i64
+    try {
+        let docs = std.json.Cursor.new(acc_bytes.view_of()).field("result")?.field("documents")?
+        while docs.next_elem()? is .Some(d) {
+            total_bal = total_bal + d.field("balance")?.as_i64()?
+        }
+    } catch {
+        std.json.Bad { .. } => fail VerifyError { msg: "Invalid accounts JSON: ${accs.body}" },
+    }
+    check_eq_i64(total_bal, 4000i64, "Balance conservation violated")?
+
+    let led = cgi_post(cgi_bin, cenv, "{\"action\":\"count\",\"collection\":\"ledger\"}", .Some(api_tok), .Some(cgi_db))?
+    check_eq_u16(led.status, 200u16, "ledger count status")?
+    check_eq_u64(json_result_u64(led.body, "count")?, 40u64, "ledger count")?
+
+    println_out("[OK] Gate 4 passed: CGI security refusals + CLI auth bootstrap + 8 CGI workers, 40 ACID transfers, total balance strictly ${total_bal}, ledger count 40.")?
+}
+
+// ---------------------------------------------------------------------------
+// Gate 5: Live HTTP (RBAC, BM25, Vector, Cursors, NDJSON, SSE, Metrics, Restart)
+//         + Independent OpenSSL TLS 1.3 Interoperability
+// ---------------------------------------------------------------------------
+
+fn openssl_tls13_post(
+    openssl_bin: str,
+    port: u16,
+    cert_path: str,
+    cenv: Vec<str>,
+    payload: str,
+) -> HttpResp needs { std.sys.Process } fails { VerifyError, std.sys.IoError } {
+    let req = std.bytes.Bytes.with_capacity(512)
+    req.push_str("POST /api HTTP/1.1\r\n")
+    req.push_str("Host: localhost:${port}\r\n")
+    req.push_str("Content-Type: application/json\r\n")
+    req.push_str("Content-Length: ${payload.len()}\r\n")
+    req.push_str("Connection: close\r\n\r\n")
+    req.push_str(payload)
+
+    let out = run_with_stdin(
+        openssl_bin,
+        [
+            "s_client",
+            "-connect",
+            "127.0.0.1:${port}",
+            "-servername",
+            "localhost",
+            "-CAfile",
+            cert_path.clone(),
+            "-tls1_3",
+            "-verify_return_error",
+            "-ign_eof",
+        ],
+        cenv,
+        req.view_of(),
+        "openssl s_client TLS 1.3",
+    )?
+    let combined = "${out.stdout}\n${out.stderr}"
+    check_true(combined.contains("TLSv1.3"), "openssl s_client did not negotiate TLSv1.3: ${combined}")?
+    let http_pos = try { out.stdout.find("HTTP/1.1 ")? } catch {
+        NotFound { .. } => fail VerifyError { msg: "No HTTP/1.1 response in openssl s_client output: ${out.stdout}" },
+    }
+    let http_slice = out.stdout[http_pos..out.stdout.len()]
+    // Trim any trailing OpenSSL post-close trailer after JSON object if present
+    let parsed = parse_http_response(http_slice)?
+    let body = parsed.body.trim()
+    let trimmed_body = try {
+        let nl = body.find("\n")?
+        body[0..nl].trim()
+    } catch {
+        NotFound { .. } => body,
+    }
+    HttpResp { status: parsed.status, body: trimmed_body }
+}
+
+fn gate5_http_and_tls13(
+    bin_path: str,
+    tmp_root: str,
+    cenv: Vec<str>,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { VerifyError, std.sys.IoError } {
+    println_out("=== Gate 5/6: Live HTTP (RBAC, BM25, Vector, Cursors, NDJSON, SSE, Metrics, Restart) + TLS 1.3 ===")?
+    let http_db = std.path.join(tmp_root, "http_db")
+    let srv_log = std.path.join(tmp_root, "server.log")
+    let port = free_port()?
+
+    // Gate 5a: Live HTTP feature suite
+    {
+        let srv = start_server(
+            bin_path,
+            ["serve", "--host", "127.0.0.1", "--port", "${port}", "--data", http_db.clone(), "--api-key", "secret123"],
+            cenv,
+            srv_log,
+        )?
+        defer stop_server(move srv)
+        wait_health(port, srv_log)?
+
+        let root_r = http_get(port, "/", .None)?
+        check_eq_u16(root_r.status, 200u16, "GET / status")?
+        check_true(root_r.body.contains("BlooDB Studio"), "GET / missing BlooDB Studio")?
+
+        let hlth = http_get(port, "/health", .None)?
+        check_eq_u16(hlth.status, 200u16, "GET /health status")?
+        check_true(json_ok(hlth.body)?, "GET /health ok")?
+
+        let unauth = http_post(port, "/api", "{\"action\":\"stats\"}", .None)?
+        check_eq_u16(unauth.status, 401u16, "unauth /api stats should be 401")?
+
+        // Argon2id multi-user RBAC
+        let sa = http_post(port, "/api", "{\"action\":\"setupAuth\",\"username\":\"admin\",\"password\":\"strongpassword\"}", .Some("secret123"))?
+        check_eq_u16(sa.status, 200u16, "setupAuth status")?
+        check_true(json_ok(sa.body)?, "setupAuth ok")?
+        let root_tok = json_result_str(sa.body, "token")?
+        check_true(root_tok.starts_with("bdb_tok_"), "root token prefix: ${root_tok}")?
+
+        let lg = http_post(port, "/api", "{\"action\":\"login\",\"username\":\"admin\",\"password\":\"strongpassword\"}", .None)?
+        check_eq_u16(lg.status, 200u16, "admin login status")?
+        check_true(json_ok(lg.body)?, "admin login ok")?
+        let admin_tok = json_result_str(lg.body, "token")?
+
+        let cu = http_post(
+            port,
+            "/api",
+            "{\"action\":\"createUser\",\"username\":\"docs_reader\",\"password\":\"readerpassword\",\"roles\":[{\"role\":\"read\",\"collection\":\"docs\"}]}",
+            .Some(admin_tok),
+        )?
+        check_eq_u16(cu.status, 200u16, "createUser status")?
+        check_true(json_ok(cu.body)?, "createUser ok")?
+
+        let rlg = http_post(port, "/api", "{\"action\":\"login\",\"username\":\"docs_reader\",\"password\":\"readerpassword\"}", .None)?
+        check_eq_u16(rlg.status, 200u16, "reader login status")?
+        check_true(json_ok(rlg.body)?, "reader login ok")?
+        let r_tok = json_result_str(rlg.body, "token")?
+
+        // Populate docs + secret_col
+        let ci = http_post(port, "/api", "{\"action\":\"createIndex\",\"collection\":\"docs\",\"key\":{\"title\":\"text\",\"body\":\"text\"},\"weights\":{\"title\":2.0,\"body\":1.0}}", .Some("secret123"))?
+        check_eq_u16(ci.status, 200u16, "createIndex text status")?
+
+        let im = http_post(
+            port,
+            "/api",
+            "{\"action\":\"insertMany\",\"collection\":\"docs\",\"documents\":[{\"_id\":\"d1\",\"title\":\"Blood DB\",\"body\":\"高速なドキュメントデータベース\"},{\"_id\":\"d2\",\"title\":\"Tea\",\"body\":\"今日は緑茶を飲みます\"},{\"_id\":\"d3\",\"title\":\"Rust\",\"body\":\"システムプログラミング\"}]}",
+            .Some("secret123"),
+        )?
+        check_eq_u16(im.status, 200u16, "insertMany docs status")?
+
+        let sc = http_post(port, "/db/secret_col/insert", "{\"document\":{\"_id\":\"s1\",\"val\":\"classified\"}}", .Some("secret123"))?
+        check_eq_u16(sc.status, 200u16, "insert secret_col status")?
+
+        // Verify collection-scoped RBAC enforcement
+        let ok_d = http_post(port, "/api", "{\"action\":\"count\",\"collection\":\"docs\"}", .Some(r_tok.clone()))?
+        check_eq_u16(ok_d.status, 200u16, "RBAC allow docs count")?
+        check_eq_u64(json_result_u64(ok_d.body, "count")?, 3u64, "docs count")?
+
+        let deny_s = http_post(port, "/api", "{\"action\":\"count\",\"collection\":\"secret_col\"}", .Some(r_tok.clone()))?
+        check_eq_u16(deny_s.status, 403u16, "RBAC deny secret_col")?
+
+        let deny_w = http_post(port, "/api", "{\"action\":\"insertOne\",\"collection\":\"docs\",\"document\":{\"_id\":\"d9\"}}", .Some(r_tok.clone()))?
+        check_eq_u16(deny_w.status, 403u16, "RBAC deny write on docs")?
+
+        // BM25 EN + JP text search
+        let en = http_post(port, "/api", "{\"action\":\"find\",\"collection\":\"docs\",\"filter\":{\"$$text\":{\"$$search\":\"blood\"}},\"projection\":{\"score\":{\"$$meta\":\"textScore\"}}}", .Some(r_tok.clone()))?
+        check_eq_u16(en.status, 200u16, "BM25 EN status")?
+        {
+            let eb = std.bytes.of_str(en.body)
+            let ids: Vec<str> = []
+            try {
+                let docs = std.json.Cursor.new(eb.view_of()).field("result")?.field("documents")?
+                while docs.next_elem()? is .Some(d) {
+                    ids.push(d.field("_id")?.as_str()?)
+                }
+            } catch { std.json.Bad { .. } => fail VerifyError { msg: "Bad EN BM25 JSON: ${en.body}" } }
+            check_eq_u64(ids.len(), 1u64, "BM25 EN count")?
+            check_eq_str(ids[0], "d1", "BM25 EN _id")?
+        }
+
+        let jp = http_post(port, "/api", "{\"action\":\"find\",\"collection\":\"docs\",\"filter\":{\"$$text\":{\"$$search\":\"データベース\"}}}", .Some(r_tok.clone()))?
+        check_eq_u16(jp.status, 200u16, "BM25 JP status")?
+        {
+            let jb = std.bytes.of_str(jp.body)
+            let ids: Vec<str> = []
+            try {
+                let docs = std.json.Cursor.new(jb.view_of()).field("result")?.field("documents")?
+                while docs.next_elem()? is .Some(d) {
+                    ids.push(d.field("_id")?.as_str()?)
+                }
+            } catch { std.json.Bad { .. } => fail VerifyError { msg: "Bad JP BM25 JSON: ${jp.body}" } }
+            check_eq_u64(ids.len(), 1u64, "BM25 JP count")?
+            check_eq_str(ids[0], "d1", "BM25 JP _id")?
+        }
+
+        // Vector search
+        let cvi = http_post(port, "/api", "{\"action\":\"createVectorIndex\",\"collection\":\"vecs\",\"name\":\"v_emb\",\"path\":\"emb\",\"dimensions\":3,\"metric\":\"cosine\"}", .Some("secret123"))?
+        check_eq_u16(cvi.status, 200u16, "createVectorIndex status")?
+        let vim = http_post(port, "/api", "{\"action\":\"insertMany\",\"collection\":\"vecs\",\"documents\":[{\"_id\":\"vx\",\"emb\":[1.0,0.0,0.0]},{\"_id\":\"vy\",\"emb\":[0.0,1.0,0.0]},{\"_id\":\"vz\",\"emb\":[0.95,0.05,0.0]}]}", .Some("secret123"))?
+        check_eq_u16(vim.status, 200u16, "insertMany vecs status")?
+        let vs = http_post(port, "/api", "{\"action\":\"vectorSearch\",\"collection\":\"vecs\",\"index\":\"v_emb\",\"queryVector\":[1.0,0.0,0.0],\"limit\":2}", .Some("secret123"))?
+        check_eq_u16(vs.status, 200u16, "vectorSearch status")?
+        {
+            let vb = std.bytes.of_str(vs.body)
+            let vids: Vec<str> = []
+            try {
+                let docs = std.json.Cursor.new(vb.view_of()).field("result")?.field("documents")?
+                while docs.next_elem()? is .Some(d) {
+                    vids.push(d.field("_id")?.as_str()?)
+                }
+            } catch { std.json.Bad { .. } => fail VerifyError { msg: "Bad vectorSearch JSON: ${vs.body}" } }
+            check_eq_u64(vids.len(), 2u64, "vectorSearch len")?
+            check_eq_str(vids[0], "vx", "vectorSearch[0]")?
+            check_eq_str(vids[1], "vz", "vectorSearch[1]")?
+        }
+
+        // Pinned cursor (batchSize + getMore) + NDJSON stream (/api/stream)
+        let p1 = http_post(port, "/api", "{\"action\":\"find\",\"collection\":\"docs\",\"filter\":{},\"sort\":{\"_id\":1},\"batchSize\":2}", .Some(r_tok.clone()))?
+        check_eq_u16(p1.status, 200u16, "cursor page 1 status")?
+        let cid = ""
+        {
+            let pb = std.bytes.of_str(p1.body)
+            let cnt = 0u64
+            try {
+                let res = std.json.Cursor.new(pb.view_of()).field("result")?
+                let docs = res.field("documents")?
+                while docs.next_elem()? is .Some(_) {
+                    cnt = cnt + 1
+                }
+                check_true(res.field("hasMore")?.as_bool()?, "cursor page 1 hasMore")?
+                cid = res.field("cursorId")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail VerifyError { msg: "Bad cursor page 1 JSON: ${p1.body}" },
+                _ => ?,
+            }
+            check_eq_u64(cnt, 2u64, "cursor page 1 doc count")?
+        }
+        let p2 = http_post(port, "/api", "{\"action\":\"getMore\",\"cursorId\":\"${cid}\",\"batchSize\":2}", .Some(r_tok.clone()))?
+        check_eq_u16(p2.status, 200u16, "cursor page 2 status")?
+        {
+            let pb2 = std.bytes.of_str(p2.body)
+            let cnt2 = 0u64
+            try {
+                let res = std.json.Cursor.new(pb2.view_of()).field("result")?
+                let docs = res.field("documents")?
+                while docs.next_elem()? is .Some(_) {
+                    cnt2 = cnt2 + 1
+                }
+                check_true(!res.field("hasMore")?.as_bool()?, "cursor page 2 hasMore should be false")?
+            } catch {
+                std.json.Bad { .. } => fail VerifyError { msg: "Bad cursor page 2 JSON: ${p2.body}" },
+                _ => ?,
+            }
+            check_eq_u64(cnt2, 1u64, "cursor page 2 doc count")?
+        }
+
+        let ndj = http_post(port, "/api/stream", "{\"action\":\"find\",\"collection\":\"docs\",\"filter\":{},\"sort\":{\"_id\":1}}", .Some(r_tok.clone()))?
+        check_eq_u16(ndj.status, 200u16, "/api/stream status")?
+        {
+            let stream_ids: Vec<str> = []
+            for raw_line in ndj.body.trim().lines() {
+                let l = raw_line.trim()
+                if !l.is_empty() {
+                    let lb = std.bytes.of_str(l)
+                    let id = try { std.json.Cursor.new(lb.view_of()).field("_id")?.as_str()? } catch {
+                        std.json.Bad { .. } => fail VerifyError { msg: "Bad NDJSON line: ${l}" },
+                    }
+                    stream_ids.push(id)
+                }
+            }
+            check_eq_u64(stream_ids.len(), 3u64, "NDJSON line count")?
+            check_eq_str(stream_ids[0], "d1", "NDJSON[0]")?
+            check_eq_str(stream_ids[1], "d2", "NDJSON[1]")?
+            check_eq_str(stream_ids[2], "d3", "NDJSON[2]")?
+        }
+
+        // Change stream SSE (GET /changes)
+        let sse = http_get(port, "/changes?since=0&collection=docs", .Some(r_tok))?
+        check_eq_u16(sse.status, 200u16, "GET /changes status")?
+        check_true(sse.body.contains("event: upsert") && sse.body.contains("d1"), "SSE missing upsert/d1: ${sse.body}")?
+
+        // Prometheus metrics (GET /metrics)
+        let met = http_get(port, "/metrics", .Some("secret123"))?
+        check_eq_u16(met.status, 200u16, "GET /metrics status")?
+        check_true(met.body.contains("bloodb_"), "Prometheus metrics missing bloodb_ prefix")?
+
+        // REST endpoints + $lookup/$facet
+        let r1 = http_post(port, "/db/users/insert", "{\"document\":{\"_id\":\"u1\",\"name\":\"Ada\"}}", .Some("secret123"))?
+        check_eq_u16(r1.status, 200u16, "REST users insert")?
+        check_true(json_ok(r1.body)?, "REST users insert ok")?
+        let r2 = http_post(port, "/db/orders/insert", "{\"document\":{\"_id\":\"o1\",\"userId\":\"u1\",\"amt\":250}}", .Some("secret123"))?
+        check_eq_u16(r2.status, 200u16, "REST orders o1 insert")?
+        let r3 = http_post(port, "/db/orders/insert", "{\"document\":{\"_id\":\"o2\",\"userId\":\"u1\",\"amt\":150}}", .Some("secret123"))?
+        check_eq_u16(r3.status, 200u16, "REST orders o2 insert")?
+
+        let agg = http_post(
+            port,
+            "/api",
+            "{\"action\":\"aggregate\",\"collection\":\"users\",\"pipeline\":[{\"$$lookup\":{\"from\":\"orders\",\"localField\":\"_id\",\"foreignField\":\"userId\",\"as\":\"orders\"}},{\"$$facet\":{\"joined\":[{\"$$addFields\":{\"cnt\":{\"$$size\":\"$$orders\"}}}],\"total\":[{\"$$count\":\"n\"}]}}]}",
+            .Some("secret123"),
+        )?
+        check_eq_u16(agg.status, 200u16, "aggregate status")?
+        check_true(json_ok(agg.body)?, "aggregate ok")?
+        {
+            let ab = std.bytes.of_str(agg.body)
+            try {
+                let f = std.json.Cursor.new(ab.view_of()).field("result")?.field("documents")?.index(0u64)?
+                let cnt = f.field("joined")?.index(0u64)?.field("cnt")?.as_u64()?
+                let tot = f.field("total")?.index(0u64)?.field("n")?.as_u64()?
+                check_eq_u64(cnt, 2u64, "$$lookup+$$facet joined[0].cnt")?
+                check_eq_u64(tot, 1u64, "$$lookup+$$facet total[0].n")?
+            } catch {
+                std.json.Bad { .. } => fail VerifyError { msg: "Bad aggregate JSON: ${agg.body}" },
+                _ => ?,
+            }
+        }
+        println_out("[OK] Gate 5a passed: RBAC, BM25 EN+JP, Vector, Cursors, NDJSON, SSE, Metrics, $$lookup/$$facet verified.")?
+    }
+
+    // Gate 5b: SIGTERM restart durability
+    {
+        let srv2 = start_server(
+            bin_path,
+            ["serve", "--host", "127.0.0.1", "--port", "${port}", "--data", http_db, "--api-key", "secret123"],
+            cenv,
+            srv_log,
+        )?
+        defer stop_server(move srv2)
+        wait_health(port, srv_log)?
+
+        let fnd = http_post(port, "/db/users/find", "{\"filter\":{\"_id\":\"u1\"}}", .Some("secret123"))?
+        check_eq_u16(fnd.status, 200u16, "post-restart find status")?
+        check_true(json_ok(fnd.body)?, "post-restart find ok")?
+        let fb = std.bytes.of_str(fnd.body)
+        let name = try { std.json.Cursor.new(fb.view_of()).field("result")?.field("documents")?.index(0u64)?.field("name")?.as_str()? } catch {
+            std.json.Bad { .. } => fail VerifyError { msg: "Bad post-restart JSON: ${fnd.body}" },
+        }
+        check_eq_str(name, "Ada", "post-restart document name")?
+        println_out("[OK] Gate 5b passed: Data survived SIGTERM restart cleanly.")?
+    }
+
+    // Gate 5c: Live TLS 1.3 verification via independent OpenSSL oracle
+    let openssl_bin = match std.sys.which("openssl", .BinaryOnly) {
+        .Some(p) => p,
+        .None => fail VerifyError { msg: "'openssl' binary required on PATH for Gate 5c independent TLS 1.3 interop test" },
+    }
+    let tls_db = std.path.join(tmp_root, "tls_db")
+    let tls_log = std.path.join(tmp_root, "tls_server.log")
+    let tls_cert = std.path.join(tmp_root, "server.crt")
+    let tls_key = std.path.join(tmp_root, "server.key")
+    let tls_port = free_port()?
+
+    let _ = run_capture(
+        openssl_bin,
+        [
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "1",
+            "-subj", "/CN=localhost",
+            "-addext", "basicConstraints=critical,CA:FALSE",
+            "-addext", "keyUsage=critical,digitalSignature",
+            "-addext", "extendedKeyUsage=serverAuth",
+            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-keyout", tls_key.clone(),
+            "-out", tls_cert.clone(),
+        ],
+        cenv,
+        "openssl req self-signed cert",
+    )?
+
+    {
+        let tls_srv = start_server(
+            bin_path,
+            ["serve", "--host", "127.0.0.1", "--port", "${tls_port}", "--data", tls_db, "--tls-cert", tls_cert.clone(), "--tls-key", tls_key],
+            cenv,
+            tls_log,
+        )?
+        defer stop_server(move tls_srv)
+
+        let ins_resp = HttpResp { status: 0u16, body: "" }
+        let ready = false
+        let attempt = 0u64
+        let last_err = ""
+        while attempt < 60 {
+            let res = try {
+                let r = openssl_tls13_post(
+                    openssl_bin,
+                    tls_port,
+                    tls_cert,
+                    cenv,
+                    "{\"action\":\"insertOne\",\"collection\":\"tls_items\",\"document\":{\"_id\":\"t1\",\"ok\":true}}",
+                )?
+                ins_resp = r
+                true
+            } catch {
+                VerifyError { msg } => {
+                    last_err = msg
+                    false
+                },
+                std.sys.IoError { .. } => {
+                    last_err = "io error"
+                    false
+                },
+            }
+            if res {
+                ready = true
+                break
+            }
+            sleep_ms(100i64)
+            attempt = attempt + 1
+        }
+        if !ready {
+            let ltxt = try { std.sys.Fs.read_text(tls_log)? } catch {
+                std.sys.IoError { .. } => "<no tls log>",
+                std.Malformed { .. } => "<binary tls log>",
+            }
+            std.sys.Stdio.eprintln(ltxt)
+            fail VerifyError { msg: "TLS 1.3 server failed to respond: ${last_err}" }
+        }
+        check_eq_u16(ins_resp.status, 200u16, "TLS 1.3 insertOne status")?
+        check_true(json_ok(ins_resp.body)?, "TLS 1.3 insertOne ok: ${ins_resp.body}")?
+
+        let fnd_resp = openssl_tls13_post(
+            openssl_bin,
+            tls_port,
+            tls_cert,
+            cenv,
+            "{\"action\":\"findOne\",\"collection\":\"tls_items\",\"filter\":{\"_id\":\"t1\"}}",
+        )?
+        check_eq_u16(fnd_resp.status, 200u16, "TLS 1.3 findOne status")?
+        let fb = std.bytes.of_str(fnd_resp.body)
+        let doc_ok = try { std.json.Cursor.new(fb.view_of()).field("result")?.field("document")?.field("ok")?.as_bool()? } catch {
+            std.json.Bad { .. } => fail VerifyError { msg: "Bad TLS findOne JSON: ${fnd_resp.body}" },
+        }
+        check_true(doc_ok, "TLS 1.3 findOne document.ok should be true")?
+        println_out("[OK] Gate 5c passed: Native TLSv1.3 HTTPS insertOne/findOne verified via OpenSSL oracle.")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 6: Independent BSON / MongoDB Wire Client + Streaming Replication
+// ---------------------------------------------------------------------------
+
+enum BVal {
+    Null,
+    Bool { v: bool },
+    Int32 { v: i32 },
+    Int64 { v: i64 },
+    Double { v: f64 },
+    Str { v: str },
+    Doc { entries: Vec<BField> },
+    Arr { items: Vec<BVal> },
+}
+
+struct BField {
+    key: str,
+    val: BVal,
+}
+
+fn bf(key: str, move val: BVal) -> BField {
+    BField { key: key.clone(), val: move val }
+}
+
+fn encode_bson_elem(mut out: std.bytes.Bytes, key: str, val: BVal) {
+    match val {
+        .Null => {
+            out.push_byte(0x0au8)
+            out.push_str(key)
+            out.push_byte(0u8)
+        },
+        .Bool { v } => {
+            out.push_byte(0x08u8)
+            out.push_str(key)
+            out.push_byte(0u8)
+            out.push_byte(if v { 1u8 } else { 0u8 })
+        },
+        .Int32 { v } => {
+            out.push_byte(0x10u8)
+            out.push_str(key)
+            out.push_byte(0u8)
+            out.push_u32_le(v.to_u32())
+        },
+        .Int64 { v } => {
+            out.push_byte(0x12u8)
+            out.push_str(key)
+            out.push_byte(0u8)
+            out.push_u64_le(v.to_u64())
+        },
+        .Double { v } => {
+            out.push_byte(0x01u8)
+            out.push_str(key)
+            out.push_byte(0u8)
+            out.push_u64_le(std.f64.to_bits(v))
+        },
+        .Str { v } => {
+            out.push_byte(0x02u8)
+            out.push_str(key)
+            out.push_byte(0u8)
+            out.push_u32_le((v.len() + 1).to_u32())
+            out.push_str(v)
+            out.push_byte(0u8)
+        },
+        .Doc { entries } => {
+            out.push_byte(0x03u8)
+            out.push_str(key)
+            out.push_byte(0u8)
+            let sub = encode_bson_doc(entries)
+            out.push_bytes(sub.view_of())
+        },
+        .Arr { items } => {
+            out.push_byte(0x04u8)
+            out.push_str(key)
+            out.push_byte(0u8)
+            let sub_body = std.bytes.Bytes.new()
+            let i = 0u64
+            for item in items {
+                encode_bson_elem(mut sub_body, "${i}", item)
+                i = i + 1
+            }
+            sub_body.push_byte(0u8)
+            let sub_doc = std.bytes.Bytes.with_capacity(4 + sub_body.len())
+            sub_doc.push_u32_le((4 + sub_body.len()).to_u32())
+            sub_doc.push_bytes(sub_body.view_of())
+            out.push_bytes(sub_doc.view_of())
+        },
+    }
+}
+
+fn encode_bson_doc(entries: Vec<BField>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for e in entries {
+        encode_bson_elem(mut body, e.key, e.val)
+    }
+    body.push_byte(0u8)
+    let doc = std.bytes.Bytes.with_capacity(4 + body.len())
+    doc.push_u32_le((4 + body.len()).to_u32())
+    doc.push_bytes(body.view_of())
+    doc
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4).to_u64()
+    lo | (hi << 32u64)
+}
+
+fn find_nul(buf: [u8], start: u64, limit: u64) -> u64 fails { VerifyError } {
+    let i = start
+    while i < limit {
+        if buf[i] == 0u8 {
+            return i
+        }
+        i = i + 1
+    }
+    fail VerifyError { msg: "Unterminated BSON cstring at offset ${start}" }
+}
+
+fn decode_bson_doc(buf: [u8], off: u64) -> (Vec<BField>, u64) fails { VerifyError } {
+    check_true(off + 4 <= buf.len, "Truncated BSON doc header")?
+    let total = read_u32_le(buf, off).to_u64()
+    check_true(total >= 5 && off + total <= buf.len, "Invalid BSON doc length ${total}")?
+    let end = off + total
+    let pos = off + 4
+    let fields: Vec<BField> = []
+    while pos < end - 1 {
+        let ty = buf[pos]
+        pos = pos + 1
+        let nul = find_nul(buf, pos, end)?
+        let key = try { std.text.from_utf8_slice(buf[pos..nul])? } catch {
+            std.Malformed { .. } => fail VerifyError { msg: "Invalid UTF-8 BSON key" },
+        }
+        pos = nul + 1
+        if ty == 0x01u8 {
+            check_true(pos + 8 <= end, "Truncated BSON double")?
+            let v = std.f64.from_bits(read_u64_le(buf, pos))
+            pos = pos + 8
+            fields.push(BField { key: key, val: .Double { v: v } })
+        } else if ty == 0x02u8 {
+            check_true(pos + 4 <= end, "Truncated BSON string len")?
+            let sln = read_u32_le(buf, pos).to_u64()
+            pos = pos + 4
+            check_true(sln >= 1 && pos + sln <= end, "Truncated BSON string body")?
+            let s = try { std.text.from_utf8_slice(buf[pos..pos + sln - 1])? } catch {
+                std.Malformed { .. } => fail VerifyError { msg: "Invalid UTF-8 BSON string" },
+            }
+            pos = pos + sln
+            fields.push(BField { key: key, val: .Str { v: s } })
+        } else if ty == 0x03u8 {
+            let (sub, nxt) = decode_bson_doc(buf, pos)?
+            pos = nxt
+            fields.push(BField { key: key, val: .Doc { entries: sub } })
+        } else if ty == 0x04u8 {
+            let (sub, nxt) = decode_bson_doc(buf, pos)?
+            pos = nxt
+            let items: Vec<BVal> = []
+            for sf in move sub {
+                items.push(move sf.val)
+            }
+            fields.push(BField { key: key, val: .Arr { items: items } })
+        } else if ty == 0x08u8 {
+            check_true(pos + 1 <= end, "Truncated BSON bool")?
+            let b = buf[pos] != 0u8
+            pos = pos + 1
+            fields.push(BField { key: key, val: .Bool { v: b } })
+        } else if ty == 0x0au8 {
+            fields.push(BField { key: key, val: .Null })
+        } else if ty == 0x10u8 {
+            check_true(pos + 4 <= end, "Truncated BSON int32")?
+            let v = read_u32_le(buf, pos).to_i32()
+            pos = pos + 4
+            fields.push(BField { key: key, val: .Int32 { v: v } })
+        } else if ty == 0x12u8 {
+            check_true(pos + 8 <= end, "Truncated BSON int64")?
+            let v = read_u64_le(buf, pos).to_i64()
+            pos = pos + 8
+            fields.push(BField { key: key, val: .Int64 { v: v } })
+        } else {
+            fail VerifyError { msg: "Unsupported BSON element type ${ty} for key '${key}'" }
+        }
+    }
+    (fields, end)
+}
+
+fn bson_find_index(fields: Vec<BField>, key: str) -> u64 fails { VerifyError } {
+    let i = 0u64
+    while i < fields.len() {
+        if fields[i].key == key {
+            return i
+        }
+        i = i + 1
+    }
+    fail VerifyError { msg: "Missing BSON field '${key}'" }
+}
+
+fn bson_get_f64(fields: Vec<BField>, key: str) -> f64 fails { VerifyError } {
+    let i = bson_find_index(fields, key)?
+    match fields[i].val {
+        .Double { v } => v,
+        .Int32 { v } => v.to_f64(),
+        .Int64 { v } => v.to_f64(),
+        _ => fail VerifyError { msg: "BSON field '${key}' is not numeric" },
+    }
+}
+
+fn bson_get_i64(fields: Vec<BField>, key: str) -> i64 fails { VerifyError } {
+    let i = bson_find_index(fields, key)?
+    match fields[i].val {
+        .Int32 { v } => v.to_i64(),
+        .Int64 { v } => v,
+        _ => fail VerifyError { msg: "BSON field '${key}' is not integer" },
+    }
+}
+
+fn bson_get_bool(fields: Vec<BField>, key: str) -> bool fails { VerifyError } {
+    let i = bson_find_index(fields, key)?
+    match fields[i].val {
+        .Bool { v } => v,
+        _ => fail VerifyError { msg: "BSON field '${key}' is not bool" },
+    }
+}
+
+fn bson_get_str(fields: Vec<BField>, key: str) -> str fails { VerifyError } {
+    let i = bson_find_index(fields, key)?
+    match fields[i].val {
+        .Str { v } => v.clone(),
+        _ => fail VerifyError { msg: "BSON field '${key}' is not string" },
+    }
+}
+
+fn recv_exact(fd: std.os.Fd, want: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { VerifyError, std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let rem = want - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, rem)?
+        if n == 0 {
+            fail VerifyError { msg: "TCP socket closed early (got ${buf.len()}/${want} bytes)" }
+        }
+    }
+    buf
+}
+
+fn make_op_query(req_id: u32, ns: str, query_fields: Vec<BField>) -> std.bytes.Bytes {
+    let qdoc = encode_bson_doc(query_fields)
+    let payload = std.bytes.Bytes.with_capacity(16 + ns.len() + qdoc.len())
+    payload.push_u32_le(0u32) // flags
+    payload.push_str(ns)
+    payload.push_byte(0u8)
+    payload.push_u32_le(0u32) // numberToSkip
+    payload.push_u32_le(0xffff_ffffu32) // numberToReturn (-1)
+    payload.push_bytes(qdoc.view_of())
+
+    let pkt = std.bytes.Bytes.with_capacity(16 + payload.len())
+    pkt.push_u32_le((16 + payload.len()).to_u32())
+    pkt.push_u32_le(req_id)
+    pkt.push_u32_le(0u32)
+    pkt.push_u32_le(2004u32)
+    pkt.push_bytes(payload.view_of())
+    pkt
+}
+
+fn make_op_msg(req_id: u32, body_fields: Vec<BField>) -> std.bytes.Bytes {
+    let bdoc = encode_bson_doc(body_fields)
+    let payload = std.bytes.Bytes.with_capacity(5 + bdoc.len())
+    payload.push_u32_le(0u32) // flagBits
+    payload.push_byte(0u8) // section kind 0
+    payload.push_bytes(bdoc.view_of())
+
+    let pkt = std.bytes.Bytes.with_capacity(16 + payload.len())
+    pkt.push_u32_le((16 + payload.len()).to_u32())
+    pkt.push_u32_le(req_id)
+    pkt.push_u32_le(0u32)
+    pkt.push_u32_le(2013u32)
+    pkt.push_bytes(payload.view_of())
+    pkt
+}
+
+fn mongo_send(fd: std.os.Fd, pkt: [u8]) -> (u32, std.bytes.Bytes) needs { std.sys.Net } fails { VerifyError, std.sys.IoError } {
+    std.sys.Net.send(fd, pkt)?
+    let hdr = recv_exact(fd, 16u64)?
+    let hv = hdr.view_of()
+    let msg_len = read_u32_le(hv, 0u64).to_u64()
+    let opcode = read_u32_le(hv, 12u64)
+    check_true(msg_len >= 16, "Invalid Mongo Wire reply msg_len ${msg_len}")?
+    let rest = recv_exact(fd, msg_len - 16)?
+    (opcode, rest)
+}
+
+fn gate6_wire_and_replication(
+    bin_path: str,
+    tmp_root: str,
+    cenv: Vec<str>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { VerifyError, std.sys.IoError } {
+    println_out("=== Gate 6/6: Live MongoDB Wire Protocol (--mongo-port) + Streaming Replication (--replica-of) ===")?
+    let prim_db = std.path.join(tmp_root, "prim_db")
+    let repl_db = std.path.join(tmp_root, "repl_db")
+    let prim_log = std.path.join(tmp_root, "prim.log")
+    let repl_log = std.path.join(tmp_root, "repl.log")
+
+    let prim_port = free_port()?
+    let repl_port = free_port()?
+    let mongo_port = free_port()?
+
+    let prim_srv = start_server(
+        bin_path,
+        ["serve", "--host", "127.0.0.1", "--port", "${prim_port}", "--mongo-port", "${mongo_port}", "--data", prim_db],
+        cenv,
+        prim_log,
+    )?
+    defer stop_server(move prim_srv)
+    wait_health(prim_port, prim_log)?
+
+    let repl_srv = start_server(
+        bin_path,
+        ["serve", "--host", "127.0.0.1", "--port", "${repl_port}", "--data", repl_db, "--replica-of", "http://127.0.0.1:${prim_port}"],
+        cenv,
+        repl_log,
+    )?
+    defer stop_server(move repl_srv)
+    wait_health(repl_port, repl_log)?
+
+    // 1. Raw TCP MongoDB Wire Protocol (OP_QUERY + OP_MSG)
+    {
+        let maddr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port: mongo_port,
+        }
+        let sock = std.sys.Net.connect(maddr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+        defer {
+            let _ = try { std.sys.Net.close(move sock)? } catch { std.sys.IoError { .. } => () }
+        }
+
+        // OP_QUERY hello
+        let q1 = make_op_query(1u32, "admin.$$cmd", [bf("hello", .Int32 { v: 1i32 })])
+        let (op1, rest1) = mongo_send(sock, q1.view_of())?
+        check_eq_u64(op1.to_u64(), 1u64, "OP_QUERY reply opcode")?
+        let (hello_doc, _) = decode_bson_doc(rest1.view_of(), 20u64)?
+        check_true(bson_get_f64(hello_doc, "ok")? == 1.0, "hello ok != 1.0")?
+        check_true(bson_get_bool(hello_doc, "ismaster")?, "hello ismaster != true")?
+        check_eq_i64(bson_get_i64(hello_doc, "maxWireVersion")?, 21i64, "hello maxWireVersion")?
+
+        // OP_MSG insert
+        let doc_m1: Vec<BField> = [
+            bf("_id", .Str { v: "m1" }),
+            bf("k", .Str { v: "wire" }),
+            bf("v", .Int32 { v: 42i32 }),
+        ]
+        let m2 = make_op_msg(2u32, [
+            bf("insert", .Str { v: "items" }),
+            bf("documents", .Arr { items: [.Doc { entries: doc_m1 }] }),
+        ])
+        let (op2, rest2) = mongo_send(sock, m2.view_of())?
+        check_eq_u64(op2.to_u64(), 2013u64, "OP_MSG insert reply opcode")?
+        let (ins_doc, _) = decode_bson_doc(rest2.view_of(), 5u64)?
+        check_true(bson_get_f64(ins_doc, "ok")? == 1.0, "wire insert ok != 1.0")?
+        check_eq_i64(bson_get_i64(ins_doc, "n")?, 1i64, "wire insert n")?
+
+        // OP_MSG find
+        let m3 = make_op_msg(3u32, [
+            bf("find", .Str { v: "items" }),
+            bf("filter", .Doc { entries: [bf("k", .Str { v: "wire" })] }),
+        ])
+        let (op3, rest3) = mongo_send(sock, m3.view_of())?
+        check_eq_u64(op3.to_u64(), 2013u64, "OP_MSG find reply opcode")?
+        let (f_doc, _) = decode_bson_doc(rest3.view_of(), 5u64)?
+        check_true(bson_get_f64(f_doc, "ok")? == 1.0, "wire find ok != 1.0")?
+        let cur_idx = bson_find_index(f_doc, "cursor")?
+        match f_doc[cur_idx].val {
+            .Doc { entries } => {
+                let fb_idx = bson_find_index(entries, "firstBatch")?
+                match entries[fb_idx].val {
+                    .Arr { items } => {
+                        check_eq_u64(items.len(), 1u64, "wire find firstBatch len")?
+                        match items[0] {
+                            .Doc { entries: doc_entries } => {
+                                check_eq_i64(bson_get_i64(doc_entries, "v")?, 42i64, "wire find firstBatch[0].v")?
+                            },
+                            _ => fail VerifyError { msg: "wire find firstBatch[0] not a doc" },
+                        }
+                    },
+                    _ => fail VerifyError { msg: "wire find firstBatch not an array" },
+                }
+            },
+            _ => fail VerifyError { msg: "wire find cursor not a doc" },
+        }
+
+        // OP_MSG aggregate
+        let stage_match = BVal.Doc { entries: [bf("$$match", .Doc { entries: [bf("v", .Int32 { v: 42i32 })] })] }
+        let stage_proj = BVal.Doc { entries: [bf("$$project", .Doc { entries: [bf("_id", .Int32 { v: 1i32 }), bf("v", .Int32 { v: 1i32 })] })] }
+        let m4 = make_op_msg(4u32, [
+            bf("aggregate", .Str { v: "items" }),
+            bf("pipeline", .Arr { items: [stage_match, stage_proj] }),
+        ])
+        let (op4, rest4) = mongo_send(sock, m4.view_of())?
+        check_eq_u64(op4.to_u64(), 2013u64, "OP_MSG aggregate reply opcode")?
+        let (a_doc, _) = decode_bson_doc(rest4.view_of(), 5u64)?
+        check_true(bson_get_f64(a_doc, "ok")? == 1.0, "wire aggregate ok != 1.0")?
+        let ac_idx = bson_find_index(a_doc, "cursor")?
+        match a_doc[ac_idx].val {
+            .Doc { entries } => {
+                let fb_idx = bson_find_index(entries, "firstBatch")?
+                match entries[fb_idx].val {
+                    .Arr { items } => {
+                        check_eq_u64(items.len(), 1u64, "wire aggregate firstBatch len")?
+                        match items[0] {
+                            .Doc { entries: doc_entries } => {
+                                check_eq_u64(doc_entries.len(), 2u64, "wire aggregate projected field count")?
+                                check_eq_str(bson_get_str(doc_entries, "_id")?, "m1", "wire aggregate _id")?
+                                check_eq_i64(bson_get_i64(doc_entries, "v")?, 42i64, "wire aggregate v")?
+                            },
+                            _ => fail VerifyError { msg: "wire aggregate firstBatch[0] not a doc" },
+                        }
+                    },
+                    _ => fail VerifyError { msg: "wire aggregate firstBatch not an array" },
+                }
+            },
+            _ => fail VerifyError { msg: "wire aggregate cursor not a doc" },
+        }
+    }
+
+    // 2. HTTP write on Primary -> streaming WAL sync to Replica -> read-only guard -> replPromote
+    let ins_p = http_post(prim_port, "/db/items/insert", "{\"document\":{\"_id\":\"m2\",\"k\":\"http\",\"v\":99}}", .None)?
+    check_eq_u16(ins_p.status, 200u16, "primary HTTP insert status")?
+    let pst = http_post(prim_port, "/api", "{\"action\":\"stats\"}", .None)?
+    let target_lsn = json_result_u64(pst.body, "lastLsn")?
+
+    let synced = false
+    let last_rst = ""
+    let attempt = 0u64
+    while attempt < 40 {
+        let rst = http_post(repl_port, "/api", "{\"action\":\"stats\"}", .None)?
+        last_rst = rst.body.clone()
+        if rst.status == 200u16
+            && json_result_u64(rst.body, "lastLsn")? == target_lsn
+            && json_result_u64(rst.body, "totalDocuments")? == 2u64
+        {
+            synced = true
+            break
+        }
+        sleep_ms(100i64)
+        attempt = attempt + 1
+    }
+    check_true(synced, "Replica failed to sync to primary LSN ${target_lsn}: ${last_rst}")?
+
+    let rcnt = http_post(repl_port, "/api", "{\"action\":\"count\",\"collection\":\"items\"}", .None)?
+    check_eq_u16(rcnt.status, 200u16, "replica count status")?
+    check_eq_u64(json_result_u64(rcnt.body, "count")?, 2u64, "replica count")?
+
+    // Replica rejects writes with 403 REPLICA_READ_ONLY
+    let rerr = http_post(repl_port, "/api", "{\"action\":\"insertOne\",\"collection\":\"items\",\"document\":{\"_id\":\"m3\"}}", .None)?
+    check_eq_u16(rerr.status, 403u16, "replica read-only guard status")?
+    check_eq_str(json_code(rerr.body)?, "REPLICA_READ_ONLY", "replica read-only guard code")?
+
+    // Promote replica -> writes now succeed
+    let pr = http_post(repl_port, "/api", "{\"action\":\"replPromote\"}", .None)?
+    check_eq_u16(pr.status, 200u16, "replPromote status")?
+    check_true(json_ok(pr.body)?, "replPromote ok")?
+
+    let ok_w = http_post(repl_port, "/api", "{\"action\":\"insertOne\",\"collection\":\"items\",\"document\":{\"_id\":\"m3\",\"promoted\":true}}", .None)?
+    check_eq_u16(ok_w.status, 200u16, "post-promote insertOne status")?
+    check_true(json_ok(ok_w.body)?, "post-promote insertOne ok")?
+
+    println_out("[OK] Gate 6 passed: Mongo wire OP_QUERY/OP_MSG + streaming replication (LSN=${target_lsn}) + 403 guard + replPromote verified.")?
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point
+// ---------------------------------------------------------------------------
+
+fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { VerifyError, std.sys.IoError } {
+    let repo_root = find_repo_root()?
+    let blood_bin = resolve_blood_bin()?
+    let tenv = tool_env()
+    let cenv = clean_env()
+
+    // Gate 1/6
+    println_out("=== Gate 1/6: blood check --all-errors & blood test (incl. 5-seed DST) ===")?
+    run_inherit(blood_bin, ["check", "--all-errors"], repo_root, tenv, "blood check --all-errors")?
+    run_inherit(blood_bin, ["test"], repo_root, tenv, "blood test")?
+
+    // Gate 2/6
+    println_out("=== Gate 2/6: Build dist/bloodb & dist/bloodb.cgi (v0.2.0) ===")?
+    run_inherit(blood_bin, ["run", std.path.join(repo_root, "scripts/build.blood")], repo_root, tenv, "scripts/build.blood")?
+    let bin_native = std.path.join(repo_root, "dist/bloodb")
+    let bin_cgi = std.path.join(repo_root, "dist/bloodb.cgi")
+    let v1 = run_capture(bin_native, ["--version"], cenv, "dist/bloodb --version")?.trim()
+    let v2 = run_capture(bin_cgi, ["--version"], cenv, "dist/bloodb.cgi --version")?.trim()
+    println_out(v1)?
+    println_out(v2)?
+    check_eq_str(v1, EXPECTED_VERSION, "dist/bloodb --version")?
+    check_eq_str(v2, EXPECTED_VERSION, "dist/bloodb.cgi --version")?
+
+    let tmp = std.r#test.TempDir.with_prefix("bloodb_verify_")?
+    defer tmp.close_quiet()
+    let tmp_root = tmp.path()
+
+    // Gate 3/6
+    gate3_cli_storage_backup_pitr(bin_native, tmp_root, cenv)?
+
+    // Gate 4/6
+    gate4_cgi_acid_torture(bin_native, bin_cgi, tmp_root, cenv)?
+
+    // Gate 5/6
+    gate5_http_and_tls13(bin_native, tmp_root, cenv)?
+
+    // Gate 6/6
+    gate6_wire_and_replication(bin_native, tmp_root, cenv)?
+
+    println_out("ALL 6 VERIFICATION GATES PASSED.")?
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            try {
+                run()?
+            } catch {
+                VerifyError { msg } => {
+                    std.sys.Stdio.eprintln("[VERIFY FAIL] ${msg}")
+                    std.sys.Process.exit(1u8)
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("[VERIFY FAIL] I/O error during verification")
+                    std.sys.Process.exit(1u8)
+                },
+            }
+        }
+    }
+}

@@ -56,8 +56,8 @@ Requires **[Blood `0.0.22`](https://github.com/anomalyco/blood)** (pinned in [`p
 ```bash
 blood check --all-errors
 blood test
-./scripts/build.sh   # outputs dist/bloodb (native) and dist/bloodb.cgi (portable generic CPU)
-./scripts/verify.sh  # runs 6-gate unit, DST, CLI, CGI, HTTP/TLS, Wire & replication suite
+blood run scripts/build.blood   # outputs dist/bloodb (native) and dist/bloodb.cgi (portable generic CPU)
+blood run scripts/verify.blood  # runs 6-gate unit, DST, CLI, CGI, HTTP/TLS, Wire & replication suite
 ```
 
 ### Run the Server
@@ -178,5 +178,5 @@ Native single-node benchmarks of BlooDB `v0.2.0` (`26cb708`, per-write WAL `fsyn
 
 ## Brand & License
 
-- Brand assets &amp; vector guidelines: [`assets/VI_GUIDELINES.md`](assets/VI_GUIDELINES.md) (regenerate logos via `python3 scripts/gen_logo.py` and benchmark charts via `python3 scripts/gen_bench_charts.py`)
+- Brand assets &amp; vector guidelines: [`assets/VI_GUIDELINES.md`](assets/VI_GUIDELINES.md) (regenerate logos via `blood run scripts/gen_logo.blood` and benchmark charts via `blood run scripts/gen_bench_charts.blood`)
 - Licensed under the [MIT License](LICENSE).

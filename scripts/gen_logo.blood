@@ -1,0 +1,515 @@
+/// BlooDB Parametric Visual Identity & SVG Asset Generator (Zero-Dependency Pure Blood)
+///
+/// Generates the complete 12-file BlooDB vector brand suite mathematically:
+///   - 1:1 Equal Visual Height (74.0px): Symbol outer height matches 'BLOODB' wordmark.
+///   - Symbol:   blood-lang bitangent viscous droplet (r_tip=3.4, r_base=25.8, 60 deg cone)
+///               sliced by 45-degree stepped BPAG slotted-page cuts (constant normal gap,
+///               zero <clipPath> dependency via analytical circle-chord intersections).
+///   - Wordmark: 100% Outlined (stroke-free closed polygons) 45-degree chamfered ALL-CAPS
+///               'BLOODB' ('BLOO' + 'DB' 2-tone split, or monochrome).
+///   - Filter:   Optional blood-lang.org '#bs-ink' fractalNoise + displacement stamp bleed.
+///
+/// Usage:
+///   blood run scripts/gen_logo.blood
+///   blood run scripts/gen_logo.blood -- --out-dir assets/svg
+///   blood run scripts/gen_logo.blood -- --print-studio
+namespace gen_logo;
+
+struct Palette {
+    bg: str,
+    ink: str,
+    crimson: str,
+}
+
+@derive(Copy)
+struct Pt {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy)
+enum Side {
+    Left,
+    Right,
+}
+
+struct CliConfig {
+    out_dir: str,
+    ink_scale: f64,
+    seed: i64,
+    print_studio: bool,
+}
+
+struct StudioSnippets {
+    inline_brand_svg: str,
+    favicon_tag: str,
+}
+
+struct OutputAsset {
+    filename: str,
+    content: str,
+}
+
+struct GenError {
+    msg: str,
+}
+
+fn dark_palette() -> Palette {
+    Palette { bg: "#090909", ink: "#e3e1dd", crimson: "#dc1f3a" }
+}
+
+fn light_palette() -> Palette {
+    Palette { bg: "#faf9f7", ink: "#090909", crimson: "#c81932" }
+}
+
+fn mono_white() -> Palette {
+    Palette { bg: "#090909", ink: "#ffffff", crimson: "#ffffff" }
+}
+
+fn mono_black() -> Palette {
+    Palette { bg: "#ffffff", ink: "#090909", crimson: "#090909" }
+}
+
+fn fmt(val: f64) -> str {
+    let scaled = std.f64.round_ties_even(val * 100.0)
+    let neg = scaled < 0.0
+    let abs_scaled = if neg { 0.0 - scaled } else { scaled }
+    let cents = abs_scaled.to_u64()
+    if cents == 0 {
+        return "0"
+    }
+    let whole = cents / 100
+    let frac = cents % 100
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 {
+        "${sign}${whole}"
+    } else if frac % 10 == 0 {
+        let d1 = frac / 10
+        "${sign}${whole}.${d1}"
+    } else if frac < 10 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+fn circle_x(cx: f64, cy: f64, r: f64, y: f64, side: Side) -> f64 fails { GenError } {
+    let dy = y - cy
+    let disc = r * r - dy * dy
+    if disc < 0.0 {
+        fail GenError { msg: "y=${y} lies outside circle (cy=${cy}, r=${r})" }
+    }
+    let dx = std.f64.sqrt(disc)
+    match side {
+        .Left => cx - dx,
+        .Right => cx + dx,
+    }
+}
+
+fn build_stepped_drop_paths(
+    cx: f64,
+    cy_b: f64,
+    r_base: f64,
+    r_tip: f64,
+    gap: f64,
+    half_angle_deg: f64,
+) -> Vec<str> fails { GenError } {
+    let theta = half_angle_deg * std.f64.PI / 180.0
+    let sin_t = std.f64.sin(theta)
+    let cos_t = std.f64.cos(theta)
+    let cy_t = cy_b - (r_base - r_tip) / sin_t
+
+    let tx_off = r_tip * cos_t
+    let ty = cy_t - r_tip * sin_t
+    let bx_off = r_base * cos_t
+    let by = cy_b - r_base * sin_t
+
+    let scale = r_base / 25.8
+    let delta = gap * (std.f64.sqrt(2.0) - 1.0)
+
+    let step1 = 5.0 * scale
+    let y1_l = cy_b - step1
+    let y1_r = cy_b
+    let x1 = cx - 0.8 * scale
+
+    let step2 = 5.0 * scale
+    let y2_l = cy_b + 8.6 * scale
+    let y2_r = y2_l + step2
+    let x2 = cx - 10.5 * scale
+
+    let x1_r_out = circle_x(cx, cy_b, r_base, y1_r, .Right)?
+    let x1_l_out = circle_x(cx, cy_b, r_base, y1_l, .Left)?
+    let p1 = "M${fmt(cx - tx_off)} ${fmt(ty)}"
+    p1.push("A${fmt(r_tip)} ${fmt(r_tip)} 0 0 1 ${fmt(cx + tx_off)} ${fmt(ty)}")
+    p1.push("L${fmt(cx + bx_off)} ${fmt(by)}")
+    p1.push("A${fmt(r_base)} ${fmt(r_base)} 0 0 1 ${fmt(x1_r_out)} ${fmt(y1_r)}")
+    p1.push("H${fmt(x1 + step1)}L${fmt(x1)} ${fmt(y1_l)}H${fmt(x1_l_out)}")
+    p1.push("A${fmt(r_base)} ${fmt(r_base)} 0 0 1 ${fmt(cx - bx_off)} ${fmt(by)}Z")
+
+    let y2_tl = y1_l + gap
+    let y2_tr = y1_r + gap
+    let x2_tl_out = circle_x(cx, cy_b, r_base, y2_tl, .Left)?
+    let x2_tr_out = circle_x(cx, cy_b, r_base, y2_tr, .Right)?
+    let x2_br_out = circle_x(cx, cy_b, r_base, y2_r, .Right)?
+    let x2_bl_out = circle_x(cx, cy_b, r_base, y2_l, .Left)?
+    let p2 = "M${fmt(x2_tl_out)} ${fmt(y2_tl)}"
+    p2.push("H${fmt(x1 - delta)}L${fmt(x1 + step1 - delta)} ${fmt(y2_tr)}H${fmt(x2_tr_out)}")
+    p2.push("A${fmt(r_base)} ${fmt(r_base)} 0 0 1 ${fmt(x2_br_out)} ${fmt(y2_r)}")
+    p2.push("H${fmt(x2 + step2)}L${fmt(x2)} ${fmt(y2_l)}H${fmt(x2_bl_out)}")
+    p2.push("A${fmt(r_base)} ${fmt(r_base)} 0 0 1 ${fmt(x2_tl_out)} ${fmt(y2_tl)}Z")
+
+    let y3_tl = y2_l + gap
+    let y3_tr = y2_r + gap
+    let x3_tl_out = circle_x(cx, cy_b, r_base, y3_tl, .Left)?
+    let x3_tr_out = circle_x(cx, cy_b, r_base, y3_tr, .Right)?
+    let p3 = "M${fmt(x3_tl_out)} ${fmt(y3_tl)}"
+    p3.push("H${fmt(x2 - delta)}L${fmt(x2 + step2 - delta)} ${fmt(y3_tr)}H${fmt(x3_tr_out)}")
+    p3.push("A${fmt(r_base)} ${fmt(r_base)} 0 0 1 ${fmt(x3_tl_out)} ${fmt(y3_tl)}Z")
+
+    [p1, p2, p3]
+}
+
+fn join_path_pts(pts: Vec<Pt>, reverse: bool) -> str {
+    let out = "M"
+    let n = pts.len()
+    let i = 0u64
+    while i < n {
+        if i > 0 {
+            out.push("L")
+        }
+        let idx = if reverse { n - 1 - i } else { i }
+        let p = pts[idx]
+        out.push("${fmt(p.x)} ${fmt(p.y)}")
+        i = i + 1
+    }
+    out.push("Z")
+    out
+}
+
+fn poly_to_svg_path(outer: Vec<Pt>, holes: Vec<Vec<Pt>>) -> str {
+    let out = join_path_pts(outer, false)
+    for hole in holes {
+        out.push(join_path_pts(hole, true))
+    }
+    out
+}
+
+fn glyph_b(x: f64, w: f64, yt: f64, ym: f64, yb: f64, c: f64, wn: f64, hw: f64, s: f64, r2: f64) -> str {
+    let xr = x + w
+    let outer: Vec<Pt> = [
+        Pt { x: x - hw, y: yt - hw },
+        Pt { x: xr - c + s, y: yt - hw },
+        Pt { x: xr + hw, y: yt + c - s },
+        Pt { x: xr + hw, y: ym - wn + s },
+        Pt { x: xr - wn + r2, y: ym },
+        Pt { x: xr + hw, y: ym + wn - s },
+        Pt { x: xr + hw, y: yb - c + s },
+        Pt { x: xr - c + s, y: yb + hw },
+        Pt { x: x - hw, y: yb + hw },
+    ]
+    let hole_top: Vec<Pt> = [
+        Pt { x: x + hw, y: yt + hw },
+        Pt { x: xr - c - s, y: yt + hw },
+        Pt { x: xr - hw, y: yt + c + s },
+        Pt { x: xr - hw, y: ym - wn - s },
+        Pt { x: xr - wn - s, y: ym - hw },
+        Pt { x: x + hw, y: ym - hw },
+    ]
+    let hole_bot: Vec<Pt> = [
+        Pt { x: x + hw, y: ym + hw },
+        Pt { x: xr - wn - s, y: ym + hw },
+        Pt { x: xr - hw, y: ym + wn + s },
+        Pt { x: xr - hw, y: yb - c - s },
+        Pt { x: xr - c - s, y: yb - hw },
+        Pt { x: x + hw, y: yb - hw },
+    ]
+    poly_to_svg_path(outer, [hole_top, hole_bot])
+}
+
+fn glyph_l(x: f64, w: f64, yt: f64, yb: f64, hw: f64) -> str {
+    let outer: Vec<Pt> = [
+        Pt { x: x - hw, y: yt - hw },
+        Pt { x: x + hw, y: yt - hw },
+        Pt { x: x + hw, y: yb - hw },
+        Pt { x: x + w + hw, y: yb - hw },
+        Pt { x: x + w + hw, y: yb + hw },
+        Pt { x: x - hw, y: yb + hw },
+    ]
+    let empty_holes: Vec<Vec<Pt>> = []
+    poly_to_svg_path(outer, empty_holes)
+}
+
+fn glyph_o(x: f64, w: f64, yt: f64, yb: f64, c: f64, hw: f64, s: f64) -> str {
+    let xr = x + w
+    let outer: Vec<Pt> = [
+        Pt { x: x + c - s, y: yt - hw },
+        Pt { x: xr - c + s, y: yt - hw },
+        Pt { x: xr + hw, y: yt + c - s },
+        Pt { x: xr + hw, y: yb - c + s },
+        Pt { x: xr - c + s, y: yb + hw },
+        Pt { x: x + c - s, y: yb + hw },
+        Pt { x: x - hw, y: yb - c + s },
+        Pt { x: x - hw, y: yt + c - s },
+    ]
+    let hole: Vec<Pt> = [
+        Pt { x: x + c + s, y: yt + hw },
+        Pt { x: xr - c - s, y: yt + hw },
+        Pt { x: xr - hw, y: yt + c + s },
+        Pt { x: xr - hw, y: yb - c - s },
+        Pt { x: xr - c - s, y: yb - hw },
+        Pt { x: x + c + s, y: yb - hw },
+        Pt { x: x + hw, y: yb - c - s },
+        Pt { x: x + hw, y: yt + c + s },
+    ]
+    poly_to_svg_path(outer, [hole])
+}
+
+fn glyph_d(x: f64, w: f64, yt: f64, yb: f64, cd: f64, hw: f64, s: f64) -> str {
+    let xr = x + w
+    let outer: Vec<Pt> = [
+        Pt { x: x - hw, y: yt - hw },
+        Pt { x: xr - cd + s, y: yt - hw },
+        Pt { x: xr + hw, y: yt + cd - s },
+        Pt { x: xr + hw, y: yb - cd + s },
+        Pt { x: xr - cd + s, y: yb + hw },
+        Pt { x: x - hw, y: yb + hw },
+    ]
+    let hole: Vec<Pt> = [
+        Pt { x: x + hw, y: yt + hw },
+        Pt { x: xr - cd - s, y: yt + hw },
+        Pt { x: xr - hw, y: yt + cd + s },
+        Pt { x: xr - hw, y: yb - cd - s },
+        Pt { x: xr - cd - s, y: yb - hw },
+        Pt { x: x + hw, y: yb - hw },
+    ]
+    poly_to_svg_path(outer, [hole])
+}
+
+fn build_outlined_wordmark_paths(x0: f64, cy: f64, cap_half: f64, hw: f64) -> (str, str) {
+    let yt = cy - cap_half
+    let ym = cy
+    let yb = cy + cap_half
+    let c = 10.0
+    let cd = 16.0
+    let wn = 8.0
+    let s = hw * (std.f64.sqrt(2.0) - 1.0)
+    let r2 = hw * std.f64.sqrt(2.0)
+
+    let b1_x = x0
+    let l_x = b1_x + 53.0
+    let o1_x = l_x + 48.0
+    let o2_x = o1_x + 54.0
+    let d_x = o2_x + 55.0
+    let b2_x = d_x + 55.0
+
+    let bloo_d = glyph_b(b1_x, 34.0, yt, ym, yb, c, wn, hw, s, r2)
+    bloo_d.push(glyph_l(l_x, 30.0, yt, yb, hw))
+    bloo_d.push(glyph_o(o1_x, 36.0, yt, yb, c, hw, s))
+    bloo_d.push(glyph_o(o2_x, 36.0, yt, yb, c, hw, s))
+
+    let db_d = glyph_d(d_x, 36.0, yt, yb, cd, hw, s)
+    db_d.push(glyph_b(b2_x, 34.0, yt, ym, yb, c, wn, hw, s, r2))
+    (bloo_d, db_d)
+}
+
+fn ink_filter_defs(filter_id: str, scale: f64, seed: i64) -> str {
+    let out = "  <defs>\n"
+    out.push("    <filter id=\"${filter_id}\" x=\"-8%\" y=\"-8%\" width=\"116%\" height=\"116%\">\n")
+    out.push("      <feTurbulence type=\"fractalNoise\" baseFrequency=\"0.025 0.0325\" numOctaves=\"2\" seed=\"${seed}\" result=\"noise\"/>\n")
+    out.push("      <feDisplacementMap in=\"SourceGraphic\" in2=\"noise\" scale=\"${fmt(scale)}\" xChannelSelector=\"R\" yChannelSelector=\"G\"/>\n")
+    out.push("    </filter>\n")
+    out.push("  </defs>")
+    out
+}
+
+fn render_lockup_svg(
+    palette: Palette,
+    with_bg: bool,
+    ink_bleed: bool,
+    ink_scale: f64,
+    seed: i64,
+) -> str fails { GenError } {
+    let w = 418u64
+    let h = 108u64
+    let drop_parts = build_stepped_drop_paths(44.0, 65.2, 25.8, 3.4, 3.8, 30.0)?
+    let drop_d = std.text.join(drop_parts, "")
+    let (bloo_d, db_d) = build_outlined_wordmark_paths(95.0, 54.0, 32.0, 5.0)
+
+    let lines: Vec<str> = [
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${w} ${h}\" width=\"${w}\" height=\"${h}\" role=\"img\" aria-label=\"BlooDB\">"
+    ]
+    if ink_bleed {
+        lines.push(ink_filter_defs("bs-ink", ink_scale, seed))
+    }
+    if with_bg {
+        lines.push("  <rect width=\"${w}\" height=\"${h}\" fill=\"${palette.bg}\"/>")
+    }
+    let filt = if ink_bleed { " filter=\"url(#bs-ink)\"" } else { "" }
+    lines.push("  <g${filt}>")
+    lines.push("    <path d=\"${drop_d}\" fill=\"${palette.crimson}\"/>")
+    if palette.ink == palette.crimson {
+        lines.push("    <path d=\"${bloo_d}${db_d}\" fill=\"${palette.ink}\"/>")
+    } else {
+        lines.push("    <path d=\"${bloo_d}\" fill=\"${palette.ink}\"/>")
+        lines.push("    <path d=\"${db_d}\" fill=\"${palette.crimson}\"/>")
+    }
+    lines.push("  </g>")
+    lines.push("</svg>\n")
+    std.text.join(lines, "\n")
+}
+
+fn render_icon_svg(palette: Palette, with_tile: bool, size: u64) -> str fails { GenError } {
+    let drop_parts = build_stepped_drop_paths(64.0, 79.2, 35.0, 4.6, 5.2, 30.0)?
+    let drop_d = std.text.join(drop_parts, "")
+    let lines: Vec<str> = [
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\" width=\"${size}\" height=\"${size}\" role=\"img\" aria-label=\"BlooDB Icon\">"
+    ]
+    if with_tile {
+        lines.push("  <rect width=\"128\" height=\"128\" fill=\"${palette.bg}\"/>")
+    }
+    lines.push("  <path d=\"${drop_d}\" fill=\"${palette.crimson}\"/>")
+    lines.push("</svg>\n")
+    std.text.join(lines, "\n")
+}
+
+fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 55u8 + nibble }
+}
+
+fn is_url_safe(b: u8) -> bool {
+    let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+    let is_digit = b >= 48u8 && b <= 57u8
+    // RFC 3986 unreserved + safe=",:/"
+    let is_unreserved = b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+    let is_extra_safe = b == 44u8 || b == 58u8 || b == 47u8
+    is_alpha || is_digit || is_unreserved || is_extra_safe
+}
+
+fn url_quote_svg(raw: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    let bytes = std.bytes.of_str(raw)
+    for b in bytes {
+        if is_url_safe(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_upper((b >> 4u8) & 15u8))
+            out.push_byte(hex_upper(b & 15u8))
+        }
+    }
+    out.to_str()?
+}
+
+fn build_studio_snippets(crimson: str) -> StudioSnippets fails { GenError, std.Malformed } {
+    let drop_parts = build_stepped_drop_paths(64.0, 79.2, 35.0, 4.6, 5.2, 30.0)?
+    let drop_d = std.text.join(drop_parts, "")
+    let inline_brand_svg = "<svg viewBox='26 12 76 104' width='15' height='20' fill='${crimson}' aria-hidden='true'><path d='${drop_d}'/></svg>"
+    let favicon_raw = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\"><rect width=\"128\" height=\"128\" fill=\"#090909\"/><path d=\"${drop_d}\" fill=\"${crimson}\"/></svg>"
+    let favicon_uri = "data:image/svg+xml,${url_quote_svg(favicon_raw)?}"
+    let favicon_tag = "<link rel='icon' type='image/svg+xml' href='${favicon_uri}'>"
+    StudioSnippets { inline_brand_svg: inline_brand_svg, favicon_tag: favicon_tag }
+}
+
+fn parse_args(args: Vec<str>) -> CliConfig fails { GenError } {
+    let out_dir = "assets/svg"
+    let ink_scale = 1.9
+    let seed = 3i64
+    let print_studio = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out-dir" {
+            if i + 1 >= args.len() {
+                fail GenError { msg: "--out-dir requires a value" }
+            }
+            out_dir = args[i + 1].clone()
+            i = i + 2
+        } else if a == "--ink-scale" {
+            if i + 1 >= args.len() {
+                fail GenError { msg: "--ink-scale requires a value" }
+            }
+            ink_scale = try { std.num.parse_f64(args[i + 1])? } catch { std.Malformed { .. } => fail GenError { msg: "invalid --ink-scale: ${args[i + 1]}" } }
+            i = i + 2
+        } else if a == "--seed" {
+            if i + 1 >= args.len() {
+                fail GenError { msg: "--seed requires a value" }
+            }
+            seed = try { std.num.parse_i64(args[i + 1])? } catch {
+                std.Malformed { .. } => fail GenError { msg: "invalid --seed: ${args[i + 1]}" },
+                std.Overflow { .. } => fail GenError { msg: "overflow --seed: ${args[i + 1]}" },
+            }
+            i = i + 2
+        } else if a == "--print-studio" {
+            print_studio = true
+            i = i + 1
+        } else if a == "-h" || a == "--help" {
+            fail GenError { msg: "Usage: blood run scripts/gen_logo.blood -- [--out-dir DIR] [--ink-scale F] [--seed N] [--print-studio]" }
+        } else {
+            fail GenError { msg: "Unknown argument: ${a}" }
+        }
+    }
+    CliConfig { out_dir: out_dir, ink_scale: ink_scale, seed: seed, print_studio: print_studio }
+}
+
+fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${s}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { GenError, std.sys.IoError, std.Malformed } {
+    let cfg = parse_args(std.os.args())?
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+
+    let dp = dark_palette()
+    let lp = light_palette()
+    let mw = mono_white()
+    let mb = mono_black()
+
+    let outputs: Vec<OutputAsset> = [
+        OutputAsset { filename: "logo-dark.svg", content: render_lockup_svg(dp, false, false, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "logo-light.svg", content: render_lockup_svg(lp, false, false, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "logo-dark-bg.svg", content: render_lockup_svg(dp, true, false, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "logo-light-bg.svg", content: render_lockup_svg(lp, true, false, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "logo-dark-ink.svg", content: render_lockup_svg(dp, true, true, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "logo-light-ink.svg", content: render_lockup_svg(lp, true, true, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "logo-mono-white.svg", content: render_lockup_svg(mw, false, false, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "logo-mono-black.svg", content: render_lockup_svg(mb, false, false, cfg.ink_scale, cfg.seed)? },
+        OutputAsset { filename: "icon.svg", content: render_icon_svg(dp, false, 128)? },
+        OutputAsset { filename: "icon-dark.svg", content: render_icon_svg(dp, true, 128)? },
+        OutputAsset { filename: "icon-light.svg", content: render_icon_svg(lp, true, 128)? },
+        OutputAsset { filename: "favicon.svg", content: render_icon_svg(dp, true, 32)? },
+    ]
+
+    for asset in outputs {
+        let dest = std.path.join(cfg.out_dir, asset.filename)
+        std.sys.write_text(dest, asset.content)?
+        println_out("wrote ${dest} (${asset.content.len()} bytes)")?
+    }
+
+    if cfg.print_studio {
+        let sn = build_studio_snippets(dp.crimson)?
+        println_out("\n--- studio.blood <head> favicon ---\n${sn.favicon_tag}")?
+        println_out("\n--- studio.blood .brand inline SVG ---\n${sn.inline_brand_svg}")?
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        try {
+            run()?
+        } catch {
+            GenError { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                std.sys.Process.exit(1u8)
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("I/O error writing SVG assets")
+                std.sys.Process.exit(1u8)
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("UTF-8 encoding error")
+                std.sys.Process.exit(1u8)
+            },
+        }
+    }
+}

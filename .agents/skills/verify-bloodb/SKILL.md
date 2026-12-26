@@ -19,10 +19,10 @@ Always verify toolchain and binary freshness before driving any live mode. If an
 export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 
 # Read-only health & staleness check (pass --build to auto-build if missing/stale):
-./.agents/skills/verify-bloodb/scripts/doctor.sh --build
+blood run .agents/skills/verify-bloodb/scripts/doctor.blood -- --build
 ```
 
-What [`scripts/doctor.sh`](./scripts/doctor.sh) verifies:
+What [`scripts/doctor.blood`](./scripts/doctor.blood) verifies:
 - `blood` toolchain is reachable on `PATH`.
 - `dist/bloodb` and `dist/bloodb.cgi` exist, are executable, are newer than all `*.blood` and `package.blood` files, and report `bloodb 0.2.0`.
 - An isolated temp-dir `insertOne` + `stats` smoke roundtrip succeeds with stripped environment variables.
@@ -34,7 +34,7 @@ What [`scripts/doctor.sh`](./scripts/doctor.sh) verifies:
 | Any `.blood` type/logic edit | `blood check --all-errors && blood test` | Compile-time ownership/capabilities, unit tests, regression tests, and 5-seed in-memory DST ([`dst_tests.blood`](../../../dst_tests.blood)). |
 | Specific subsystem / bug fix | `python3 scripts/e2e_review_suite.py dist/bloodb --filter <substr> --fail-fast` | Targeted opaque-box hermetic E2E tests (run `--list` to inspect all 135 tests across Tiers 1–4). |
 | Subsystem interaction / stress | `python3 scripts/e2e_review_suite.py dist/bloodb --tier 3` (or `--tier 4`) | Pairwise cross-feature interactions (T3) and multi-actor scenarios (T4). |
-| Cross-cutting / pre-PR gate | `./scripts/verify.sh` | All 6 gates: `blood check`/`test`, native+CGI builds, CLI+torn-WAL+SHA-256 backup+PITR, 8-process CGI ACID bank transfer torture, live HTTP+RBAC+BM25+Vector+SSE+`SIGTERM`+TLS 1.3, and Mongo Wire+Primary→Replica failover. |
+| Cross-cutting / pre-PR gate | `blood run scripts/verify.blood` | All 6 gates: `blood check`/`test`, native+CGI builds, CLI+torn-WAL+SHA-256 backup+PITR, 8-process CGI ACID bank transfer torture, live HTTP+RBAC+BM25+Vector+SSE+`SIGTERM`+TLS 1.3, and Mongo Wire+Primary→Replica failover. |
 
 ## 3. Hermetic Launch & Isolation Rules
 

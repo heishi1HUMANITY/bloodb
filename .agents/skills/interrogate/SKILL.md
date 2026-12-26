@@ -15,7 +15,7 @@ Spawn independent adversary subagents to break a diff or design. **A finding sur
 
 - Determine the scope: what the user named, or `git diff` / branch diff against `main`.
 - Restate the exact behavioral intent in plain language from the user's request, commit history, and `AGENTS.md` invariants. If intent is ambiguous, clarify via `ask_question` first.
-- Ensure fresh binaries exist once up front (`./.agents/skills/verify-bloodb/scripts/doctor.sh --build`) so adversaries can hammer `dist/bloodb` and `dist/bloodb.cgi` immediately without racing on builds.
+- Ensure fresh binaries exist once up front (`blood run .agents/skills/verify-bloodb/scripts/doctor.blood -- --build`) so adversaries can hammer `dist/bloodb` and `dist/bloodb.cgi` immediately without racing on builds.
 
 ## 2. Fan Out Adversaries (`invoke_subagent`)
 

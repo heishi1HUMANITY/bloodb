@@ -40,8 +40,8 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 Match verification depth to the change's risk (see `.agents/skills/verify-bloodb/SKILL.md` for full procedures):
 
 1. **Every `.blood` edit**: `blood check --all-errors && blood test` (runs unit, regression, and 5-seed DST suites).
-2. **Mode / RPC / storage / wire / RBAC changes**: `./scripts/build.sh && python3 scripts/e2e_review_suite.py dist/bloodb --filter <substr>` (or `--tier 1|2|3|4` across the 135 hermetic opaque-box tests).
-3. **Cross-cutting or release-ready changes**: `./scripts/verify.sh` (all 6 gates including `dist/bloodb.cgi` 8-worker ACID torture, TLS 1.3, Mongo Wire, and Primary→Replica failover).
+2. **Mode / RPC / storage / wire / RBAC changes**: `blood run scripts/build.blood && python3 scripts/e2e_review_suite.py dist/bloodb --filter <substr>` (or `--tier 1|2|3|4` across the 135 hermetic opaque-box tests).
+3. **Cross-cutting or release-ready changes**: `blood run scripts/verify.blood` (all 6 gates including `dist/bloodb.cgi` 8-worker ACID torture, TLS 1.3, Mongo Wire, and Primary→Replica failover).
 
  Specialized workflows live in `.agents/skills/`:
 - `verify-bloodb`: Drive any of BlooDB's 5 modes hermetically and capture behavioral proof.

@@ -12,4 +12,5 @@ Package {
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
+    unloaded: ["scripts"]
 }

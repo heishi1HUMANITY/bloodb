@@ -1,0 +1,356 @@
+/// BlooDB Minimalist Benchmark SVG Generator (blood-lang.org style, Pure Blood)
+///
+/// Generates 3 dark/light adaptive SVG benchmark bands (6 files total) in
+/// `assets/svg/` modeled after https://blood-lang.org/ and BlooDB VI tokens:
+///   - assets/svg/bench-footprint-{dark,light}.svg
+///   - assets/svg/bench-search-{dark,light}.svg
+///   - assets/svg/bench-limits-{dark,light}.svg
+///
+/// Zero external dependencies. No logos, card borders, gridlines, or footers.
+///
+/// Usage:
+///   blood run scripts/gen_bench_charts.blood
+///   blood run scripts/gen_bench_charts.blood -- --out-dir assets/svg
+namespace gen_bench_charts;
+
+const MONO_FONT: str = "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+
+struct Theme {
+    name: str,
+    bg: str,
+    hairline: str,
+    ink: str,
+    muted: str,
+    dim: str,
+    crimson: str,
+    grad0: str,
+    grad1: str,
+    grad2: str,
+    stripe_color: str,
+    stripe_opacity: str,
+    void_hatch: str,
+    loss_bg: str,
+    loss_hatch: str,
+    rival_bar: str,
+    stamp_win_ink: str,
+    stamp_loss_bg: str,
+    stamp_loss_ink: str,
+}
+
+struct Row {
+    metric: str,
+    peer: str,
+    bloodb_val: f64,
+    rival_val: f64,
+    delta: str,
+    bloodb_str: str,
+    rival_str: str,
+}
+
+struct Band {
+    stem: str,
+    title: str,
+    stamp: str,
+    caption0: str,
+    caption1: str,
+    caption2: str,
+    col1_header: str,
+    is_loss: bool,
+    rows: Vec<Row>,
+}
+
+struct GenError {
+    msg: str,
+}
+
+fn dark_theme() -> Theme {
+    Theme {
+        name: "dark",
+        bg: "#090909",
+        hairline: "#1b1c20",
+        ink: "#e6e4e0",
+        muted: "#8e8a84",
+        dim: "#6e6a64",
+        crimson: "#dc1f3a",
+        grad0: "#b8162e",
+        grad1: "#dc1f3a",
+        grad2: "#e8324c",
+        stripe_color: "#090909",
+        stripe_opacity: "0.22",
+        void_hatch: "#222328",
+        loss_bg: "#151518",
+        loss_hatch: "#45454b",
+        rival_bar: "#6e6b66",
+        stamp_win_ink: "#090909",
+        stamp_loss_bg: "#26262c",
+        stamp_loss_ink: "#e6e4e0",
+    }
+}
+
+fn light_theme() -> Theme {
+    Theme {
+        name: "light",
+        bg: "#faf9f7",
+        hairline: "#e4e0d8",
+        ink: "#090909",
+        muted: "#6e6a64",
+        dim: "#8c867e",
+        crimson: "#c81932",
+        grad0: "#a81228",
+        grad1: "#c81932",
+        grad2: "#dc1f3a",
+        stripe_color: "#090909",
+        stripe_opacity: "0.22",
+        void_hatch: "#dedad1",
+        loss_bg: "#ece8e0",
+        loss_hatch: "#b8b2a6",
+        rival_bar: "#8c867c",
+        stamp_win_ink: "#faf9f7",
+        stamp_loss_bg: "#e0dcd2",
+        stamp_loss_ink: "#090909",
+    }
+}
+
+fn build_bands() -> Vec<Band> {
+    [
+        Band {
+            stem: "bench-footprint",
+            title: "FOOTPRINT",
+            stamp: "5.7×",
+            caption0: "smaller binary",
+            caption1: "than PocketBase, with",
+            caption2: "9.9 ms cold recovery.",
+            col1_header: "resource",
+            is_loss: false,
+            rows: [
+                Row { metric: "2.5k restart", peer: "PocketBase", bloodb_val: 9.93, rival_val: 57.0, delta: "5.7× faster", bloodb_str: "9.9 ms", rival_str: "57.0 ms" },
+                Row { metric: "binary", peer: "PocketBase", bloodb_val: 5.64, rival_val: 32.0, delta: "5.7× smaller", bloodb_str: "5.64 MB", rival_str: "32.0 MB" },
+                Row { metric: "idle RAM", peer: "FerretDB", bloodb_val: 6.29, rival_val: 27.1, delta: "4.3× less", bloodb_str: "6.29 MB", rival_str: "27.1 MB" },
+                Row { metric: "CGI read", peer: "Py+SQLite", bloodb_val: 6.20, rival_val: 26.10, delta: "4.2× faster", bloodb_str: "6.2 ms", rival_str: "26.1 ms" },
+                Row { metric: "3 MB JSON", peer: "Postgres", bloodb_val: 408.0, rival_val: 664.0, delta: "1.6× smaller", bloodb_str: "408 KB", rival_str: "664 KB" },
+            ],
+        },
+        Band {
+            stem: "bench-search",
+            title: "SEARCH & READS",
+            stamp: "1.37×",
+            caption0: "faster JA BM25",
+            caption1: "than Meilisearch, with",
+            caption2: "#1 HTTP 8-proc reads.",
+            col1_header: "workload",
+            is_loss: false,
+            rows: [
+                Row { metric: "Wire lookup", peer: "FerretDB", bloodb_val: 0.146, rival_val: 5.87, delta: "39× faster", bloodb_str: "0.15 ms", rival_str: "5.87 ms" },
+                Row { metric: "JA BM25", peer: "Meilisearch", bloodb_val: 1.68, rival_val: 2.30, delta: "1.37× faster", bloodb_str: "1.68 ms", rival_str: "2.30 ms" },
+                Row { metric: "64d vec build", peer: "Surreal", bloodb_val: 211.0, rival_val: 274.0, delta: "1.30× faster", bloodb_str: "211 ms", rival_str: "274 ms" },
+                Row { metric: "8P 10k reads", peer: "PB", bloodb_val: 3.39, rival_val: 4.14, delta: "1.22× faster", bloodb_str: "3.39 s", rival_str: "4.14 s" },
+                Row { metric: "EN BM25", peer: "MongoDB", bloodb_val: 1.59, rival_val: 1.88, delta: "1.18× faster", bloodb_str: "1.59 ms", rival_str: "1.88 ms" },
+            ],
+        },
+        Band {
+            stem: "bench-limits",
+            title: "HONEST LIMITS",
+            stamp: "4.6×",
+            caption0: "more RAM at 50k",
+            caption1: "ingest, plus write-lock",
+            caption2: "& checkpoint limits.",
+            col1_header: "bottleneck",
+            is_loss: true,
+            rows: [
+                Row { metric: "5% write p95", peer: "Surreal", bloodb_val: 16.3, rival_val: 5.8, delta: "2.8× slower", bloodb_str: "16.3 ms", rival_str: "5.8 ms" },
+                Row { metric: "50k RSS", peer: "MongoDB", bloodb_val: 1019.5, rival_val: 220.6, delta: "4.6× RAM", bloodb_str: "1,020 MB", rival_str: "221 MB" },
+                Row { metric: "50% write p95", peer: "PB", bloodb_val: 61.4, rival_val: 4.4, delta: "14× slower", bloodb_str: "61.4 ms", rival_str: "4.4 ms" },
+                Row { metric: "50k IXSCAN", peer: "Postgres", bloodb_val: 10.1, rival_val: 0.27, delta: "37× slower", bloodb_str: "10.1 ms", rival_str: "0.27 ms" },
+                Row { metric: "50k checkpoint", peer: "10k", bloodb_val: 24.8, rival_val: 0.59, delta: "42× O(N²)", bloodb_str: "24.8 s", rival_str: "0.59 s" },
+            ],
+        },
+    ]
+}
+
+fn fmt(val: f64) -> str {
+    let scaled = std.f64.round_ties_even(val * 100.0)
+    let neg = scaled < 0.0
+    let abs_scaled = if neg { 0.0 - scaled } else { scaled }
+    let cents = abs_scaled.to_u64()
+    if cents == 0 {
+        return "0"
+    }
+    let whole = cents / 100
+    let frac = cents % 100
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 {
+        "${sign}${whole}"
+    } else if frac % 10 == 0 {
+        let d1 = frac / 10
+        "${sign}${whole}.${d1}"
+    } else if frac < 10 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+fn char_count(s: str) -> u64 {
+    let n = 0u64
+    for _c in s.chars() {
+        n = n + 1
+    }
+    n
+}
+
+fn esc(text: str) -> str {
+    let s = text.replace("&", "&amp;")
+    s = s.replace("<", "&lt;")
+    s = s.replace(">", "&gt;")
+    s = s.replace("\"", "&quot;")
+    s = s.replace("'", "&#x27;")
+    s
+}
+
+fn render_band(band: Band, t: Theme) -> str {
+    let w = 880u64
+    let h = 276u64
+    let bar_x = 446.0
+    let bar_w = 168.0
+    let bar_h = 15.0
+
+    let sw = char_count(band.stamp).to_f64() * 7.8 + 14.0
+    let stamp_bg = if band.is_loss { t.stamp_loss_bg } else { t.crimson }
+    let stamp_ink = if band.is_loss { t.stamp_loss_ink } else { t.stamp_win_ink }
+    let bar_left_fill = if band.is_loss { t.muted } else { t.crimson }
+    let bar_left_label = if band.is_loss { "rival" } else { "BlooDB" }
+    let bar_right_label = if band.is_loss { "BlooDB (100%)" } else { "rival (100%)" }
+    let aria_label = esc("BlooDB v0.2.0 ${band.title} benchmark")
+
+    let lines: Vec<str> = [
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${w} ${h}\" width=\"${w}\" height=\"${h}\" role=\"img\" aria-label=\"${aria_label}\">",
+        "  <defs>",
+        "    <filter id=\"bs-stamp-ink\" x=\"-8%\" y=\"-20%\" width=\"116%\" height=\"140%\">",
+        "      <feTurbulence type=\"fractalNoise\" baseFrequency=\"0.035 0.05\" numOctaves=\"2\" seed=\"3\" result=\"n\"/>",
+        "      <feDisplacementMap in=\"SourceGraphic\" in2=\"n\" scale=\"1.4\" xChannelSelector=\"R\" yChannelSelector=\"G\"/>",
+        "    </filter>",
+        "    <linearGradient id=\"crimson-grad\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"0%\">",
+        "      <stop offset=\"0%\" stop-color=\"${t.grad0}\"/>",
+        "      <stop offset=\"78%\" stop-color=\"${t.grad1}\"/>",
+        "      <stop offset=\"100%\" stop-color=\"${t.grad2}\"/>",
+        "    </linearGradient>",
+        "    <pattern id=\"crimson-stripe\" width=\"3.5\" height=\"3.5\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\">",
+        "      <line x1=\"0\" y1=\"0\" x2=\"0\" y2=\"3.5\" stroke=\"${t.stripe_color}\" stroke-width=\"1.1\" stroke-opacity=\"${t.stripe_opacity}\"/>",
+        "    </pattern>",
+        "    <pattern id=\"void-hatch\" width=\"5.5\" height=\"5.5\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\">",
+        "      <line x1=\"0\" y1=\"0\" x2=\"0\" y2=\"5.5\" stroke=\"${t.void_hatch}\" stroke-width=\"1.15\"/>",
+        "    </pattern>",
+        "    <pattern id=\"loss-hatch\" width=\"5\" height=\"5\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\">",
+        "      <rect width=\"5\" height=\"5\" fill=\"${t.loss_bg}\"/>",
+        "      <line x1=\"0\" y1=\"0\" x2=\"0\" y2=\"5\" stroke=\"${t.loss_hatch}\" stroke-width=\"1.8\"/>",
+        "    </pattern>",
+        "  </defs>",
+        "  <rect width=\"${w}\" height=\"${h}\" fill=\"${t.bg}\"/>",
+        "  <line x1=\"28\" y1=\"0.5\" x2=\"856\" y2=\"0.5\" stroke=\"${t.hairline}\" stroke-width=\"1\"/>",
+        "  <text x=\"28\" y=\"42\" font-family=\"${MONO_FONT}\" font-size=\"13.5\" font-weight=\"700\" letter-spacing=\"1.5\" fill=\"${t.ink}\">${esc(band.title)}</text>",
+        "  <rect x=\"28\" y=\"61\" width=\"${fmt(sw)}\" height=\"20\" rx=\"1.5\" fill=\"${stamp_bg}\" filter=\"url(#bs-stamp-ink)\"/>",
+        "  <text x=\"${fmt(28.0 + sw / 2.0)}\" y=\"75.5\" text-anchor=\"middle\" font-family=\"${MONO_FONT}\" font-size=\"12\" font-weight=\"700\" fill=\"${stamp_ink}\">${esc(band.stamp)}</text>",
+        "  <text x=\"${fmt(28.0 + sw + 8.0)}\" y=\"76\" font-family=\"${MONO_FONT}\" font-size=\"12\" fill=\"${t.muted}\">${esc(band.caption0)}</text>",
+        "  <text x=\"28\" y=\"98\" font-family=\"${MONO_FONT}\" font-size=\"12\" fill=\"${t.muted}\">${esc(band.caption1)}</text>",
+        "  <text x=\"28\" y=\"120\" font-family=\"${MONO_FONT}\" font-size=\"12\" fill=\"${t.muted}\">${esc(band.caption2)}</text>",
+        "  <text x=\"256\" y=\"42\" font-family=\"${MONO_FONT}\" font-size=\"11.5\" font-weight=\"500\" fill=\"${t.muted}\">${esc(band.col1_header)}</text>",
+        "  <text x=\"${fmt(bar_x)}\" y=\"42\" font-family=\"${MONO_FONT}\" font-size=\"11.5\" font-weight=\"500\" fill=\"${bar_left_fill}\">${bar_left_label}</text>",
+        "  <text x=\"${fmt(bar_x + bar_w)}\" y=\"42\" text-anchor=\"end\" font-family=\"${MONO_FONT}\" font-size=\"11.5\" font-weight=\"500\" fill=\"${t.muted}\">${bar_right_label}</text>",
+        "  <text x=\"788\" y=\"42\" text-anchor=\"end\" font-family=\"${MONO_FONT}\" font-size=\"11.5\" font-weight=\"500\" fill=\"${t.muted}\">BlooDB</text>",
+        "  <text x=\"856\" y=\"42\" text-anchor=\"end\" font-family=\"${MONO_FONT}\" font-size=\"11.5\" font-weight=\"500\" fill=\"${t.muted}\">rival</text>",
+    ]
+
+    let i = 0u64
+    for row in band.rows {
+        let cy = 78.0 + i.to_f64() * 42.0
+        let ty = cy + 4.0
+        let by = cy - bar_h / 2.0
+
+        lines.push("  <text x=\"256\" y=\"${fmt(ty)}\" font-family=\"${MONO_FONT}\" font-size=\"12\"><tspan fill=\"${t.ink}\">${esc(row.metric)}</tspan><tspan fill=\"${t.muted}\">, ${esc(row.peer)}</tspan></text>")
+
+        if band.is_loss {
+            let rw = std.f64.max(4.5, std.f64.min(bar_w, (row.rival_val / row.bloodb_val) * bar_w))
+            lines.push("  <rect x=\"${fmt(bar_x)}\" y=\"${fmt(by)}\" width=\"${fmt(rw)}\" height=\"${fmt(bar_h)}\" fill=\"${t.rival_bar}\"/>")
+            if bar_w - rw > 0.2 {
+                lines.push("  <rect x=\"${fmt(bar_x + rw)}\" y=\"${fmt(by)}\" width=\"${fmt(bar_w - rw)}\" height=\"${fmt(bar_h)}\" fill=\"url(#loss-hatch)\"/>")
+            }
+            lines.push("  <line x1=\"${fmt(bar_x + rw)}\" y1=\"${fmt(by)}\" x2=\"${fmt(bar_x + rw)}\" y2=\"${fmt(by + bar_h)}\" stroke=\"${t.ink}\" stroke-width=\"1.5\"/>")
+        } else {
+            let fw = std.f64.max(5.0, std.f64.min(bar_w, (row.bloodb_val / row.rival_val) * bar_w))
+            lines.push("  <rect x=\"${fmt(bar_x)}\" y=\"${fmt(by)}\" width=\"${fmt(fw)}\" height=\"${fmt(bar_h)}\" fill=\"url(#crimson-grad)\"/>")
+            lines.push("  <rect x=\"${fmt(bar_x)}\" y=\"${fmt(by)}\" width=\"${fmt(fw)}\" height=\"${fmt(bar_h)}\" fill=\"url(#crimson-stripe)\"/>")
+            if bar_w - fw > 0.2 {
+                lines.push("  <rect x=\"${fmt(bar_x + fw)}\" y=\"${fmt(by)}\" width=\"${fmt(bar_w - fw)}\" height=\"${fmt(bar_h)}\" fill=\"url(#void-hatch)\"/>")
+            }
+        }
+
+        let delta_weight = if band.is_loss { "500" } else { "600" }
+        let delta_fill = if band.is_loss { t.muted } else { t.crimson }
+        lines.push("  <text x=\"716\" y=\"${fmt(ty)}\" text-anchor=\"end\" font-family=\"${MONO_FONT}\" font-size=\"11.5\" font-weight=\"${delta_weight}\" fill=\"${delta_fill}\">${esc(row.delta)}</text>")
+        lines.push("  <text x=\"788\" y=\"${fmt(ty)}\" text-anchor=\"end\" font-family=\"${MONO_FONT}\" font-size=\"12\" fill=\"${t.ink}\">${esc(row.bloodb_str)}</text>")
+        lines.push("  <text x=\"856\" y=\"${fmt(ty)}\" text-anchor=\"end\" font-family=\"${MONO_FONT}\" font-size=\"12\" fill=\"${t.muted}\">${esc(row.rival_str)}</text>")
+
+        i = i + 1
+    }
+
+    lines.push("</svg>\n")
+    std.text.join(lines, "\n")
+}
+
+fn parse_out_dir(args: Vec<str>) -> str fails { GenError } {
+    let out_dir = "assets/svg"
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out-dir" {
+            if i + 1 >= args.len() {
+                fail GenError { msg: "--out-dir requires a value" }
+            }
+            out_dir = args[i + 1].clone()
+            i = i + 2
+        } else if a == "-h" || a == "--help" {
+            fail GenError { msg: "Usage: blood run scripts/gen_bench_charts.blood -- [--out-dir DIR]" }
+        } else {
+            fail GenError { msg: "Unknown argument: ${a}" }
+        }
+    }
+    out_dir
+}
+
+fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${s}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { GenError, std.sys.IoError } {
+    let out_dir = parse_out_dir(std.os.args())?
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let bands = build_bands()
+    let themes = [dark_theme(), light_theme()]
+    for band in bands {
+        for theme in themes {
+            let svg = render_band(band, theme)
+            let dest = std.path.join(out_dir, "${band.stem}-${theme.name}.svg")
+            std.sys.write_text(dest, svg)?
+            println_out("wrote ${dest} (${svg.len()} bytes)")?
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        try {
+            run()?
+        } catch {
+            GenError { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                std.sys.Process.exit(1u8)
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("I/O error writing benchmark SVGs")
+                std.sys.Process.exit(1u8)
+            },
+        }
+    }
+}
