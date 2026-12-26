@@ -1,6 +1,6 @@
 namespace bloodb
 
-/// Server launch configuration for BlooDB v0.1.2.
+/// Server launch configuration for BlooDB v0.2.0.
 pub struct ServeOpts {
     pub data_dir: str,
     pub host: str,
@@ -646,7 +646,7 @@ priv fn dispatch_worker_req(
     }
     if rid == 1u32 {
         let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
-        return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.1.2\",\"role\":\"${role}\"}}")
+        return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.0\",\"role\":\"${role}\"}}")
     }
     // 2: POST /api -> Unified JSON RPC (or NDJSON if Accept: application/x-ndjson)
     if rid == 2u32 {
@@ -683,7 +683,7 @@ priv fn dispatch_worker_req(
         }
         if !wants_ndjson && (action == "ping" || action == "health") {
             let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
-            return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.1.2\",\"role\":\"${role}\"}}")
+            return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.0\",\"role\":\"${role}\"}}")
         }
         // Fast off-lock auth rejection for non-login/non-setup/non-health commands before touching Engine mutex
         if action != "ping" && action != "health" && action != "login" && action != "setupAuth" {
@@ -985,7 +985,7 @@ pub layer BloodbExchange(
         }
         if rid == 1u32 {
             let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
-            return http.Outcome.Reply(json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.1.2\",\"role\":\"${role}\"}}"))
+            return http.Outcome.Reply(json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.0\",\"role\":\"${role}\"}}"))
         }
         http.Outcome.Reply(dispatch_worker_req(eng_shared, rt, req))
     }
@@ -1301,7 +1301,7 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
     defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
 
     let scheme = if use_tls { "https" } else { "http" }
-    let banner = "BlooDB 0.1.2 listening on ${scheme}://${opts.host}:${opts.port}/ (data: ${opts.data_dir})\n"
+    let banner = "BlooDB 0.2.0 listening on ${scheme}://${opts.host}:${opts.port}/ (data: ${opts.data_dir})\n"
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())
     if opts.mongo_port is .Some(mp) {
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str("BlooDB MongoDB wire gateway listening on tcp://${opts.host}:${mp}\n").view_of())

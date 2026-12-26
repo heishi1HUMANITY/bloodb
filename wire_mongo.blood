@@ -218,8 +218,8 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
     }
     if cname == "buildInfo" || cname == "buildinfo" {
         let o = wire_ok_doc()
-        set_field(mut o, "version", DocValue.Str("7.0.0-bloodb-0.1.2"))
-        set_field(mut o, "bloodbVersion", DocValue.Str("0.1.2"))
+        set_field(mut o, "version", DocValue.Str("7.0.0-bloodb-0.2.0"))
+        set_field(mut o, "bloodbVersion", DocValue.Str("0.2.0"))
         return o
     }
     if cname == "whatsmyuri" {

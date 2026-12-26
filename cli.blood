@@ -1,7 +1,7 @@
 namespace bloodb
 
 /// CLI usage banner.
-pub const CLI_HELP: str = "BlooDB 0.1.2 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR] [--api-key KEY]                          (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
+pub const CLI_HELP: str = "BlooDB 0.2.0 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR] [--api-key KEY]                          (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
 
 /// Write text line to stdout.
 priv fn println_out(s: str) needs { std.sys.Stdio } {
@@ -69,7 +69,7 @@ priv fn print_reply(reply: CommandReply, pretty: bool) -> u8 needs { std.sys.Std
 priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let eng = Engine.new(data_dir, .None)
     let active_tx: Option<str> = .None
-    println_out("BlooDB 0.1.2 interactive shell (data: ${data_dir}). Type 'help' or JSON command, 'exit' to quit.")
+    println_out("BlooDB 0.2.0 interactive shell (data: ${data_dir}). Type 'help' or JSON command, 'exit' to quit.")
     loop {
         let prompt = match active_tx {
             .Some(tx) => "bloodb [${tx}]> "
@@ -156,7 +156,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Cl
         return 0u8
     }
     if sub == "--version" || sub == "-V" || sub == "version" {
-        println_out("bloodb 0.1.2")
+        println_out("bloodb 0.2.0")
         return 0u8
     }
     if sub == "cgi" {

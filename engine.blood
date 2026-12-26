@@ -5583,7 +5583,7 @@ pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
     let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
     let (arch_segs, arch_bytes) = wal_archive_stats(eng.data_dir)
     let db_id = db_id_or_empty(eng.data_dir)
-    set_field(mut out, "engine", DocValue.Str("BlooDB 0.1.2"))
+    set_field(mut out, "engine", DocValue.Str("BlooDB 0.2.0"))
     set_field(mut out, "dataDir", DocValue.Str(eng.data_dir.clone()))
     if !db_id.is_empty() {
         set_field(mut out, "dbId", DocValue.Str(db_id))
