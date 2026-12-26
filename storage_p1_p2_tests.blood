@@ -1,0 +1,637 @@
+namespace bloodb
+
+priv fn sp_exec_ok(
+    mut eng: Engine,
+    body_json: str,
+    key: Option<str>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let rep = execute_json_command(mut eng, std.bytes.of_str(body_json).view_of(), key)
+    assert rep.status == 200u16
+    parse_doc(rep.body_json)?
+}
+
+priv fn sp_nest_obj(levels: u64, leaf: DocValue) -> DocValue {
+    let cur = leaf.clone()
+    let i: u64 = 0u64
+    while i < levels {
+        let wrap = doc_empty_obj()
+        set_field(mut wrap, "n", move cur)
+        cur = wrap
+        i = i + 1u64
+    }
+    cur
+}
+
+priv fn sp_repeat_str(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let chunk = std.bytes.Bytes.with_capacity(256u64)
+    let ci: u64 = 0u64
+    while ci < 256u64 {
+        chunk.push_byte(ch)
+        ci = ci + 1u64
+    }
+    let cv = chunk.view_of()
+    let rem = n
+    while rem >= 256u64 {
+        b.push_bytes(cv)
+        rem = rem - 256u64
+    }
+    if rem > 0u64 {
+        b.push_bytes(cv[0u64..rem])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn sp_fold_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn sp_fold_os(p: std.path.OsPath) -> std.path.OsPath {
+    std.path.OsPath.from_str(sp_fold_ascii_lower(p.display_safe()))
+}
+
+/// Fault-injecting Fs layer over `MemFs`: when `arm_marker` exists, fails `Fs.sync(..., Stable)`.
+/// When `fail_truncate == false`, disarms on first sync failure so rollback `truncate + sync` succeeds.
+/// When `fail_truncate == true`, keeps failing both `sync` and `truncate` to simulate indeterminate failure.
+priv layer SpFailWalSyncFs(arm_marker: str, fail_truncate: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(r#from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if how is std.os.SyncMode.Stable {
+            if (try std.sys.Fs.exists(arm_marker)) is .Ok(true) {
+                if !fail_truncate {
+                    let _ = try std.sys.Fs.remove(arm_marker)
+                }
+                fail std.sys.io_of(std.os.EIO, "injected wal fsync EIO")
+            }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if fail_truncate {
+            if (try std.sys.Fs.exists(arm_marker)) is .Ok(true) {
+                fail std.sys.io_of(std.os.EIO, "injected wal truncate EIO")
+            }
+        }
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(r#from, to)? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+/// Case-folding Fs layer over `MemFs` simulating macOS APFS/HFS+ and Windows NTFS case-insensitivity.
+priv layer SpCaseInsensitiveFs(): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(sp_fold_ascii_lower(path))? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(sp_fold_ascii_lower(path), mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(sp_fold_ascii_lower(path))? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(sp_fold_ascii_lower(path), bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(sp_fold_ascii_lower(dir))? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(sp_fold_ascii_lower(path))? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(sp_fold_ascii_lower(path))? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(sp_fold_ascii_lower(r#from), sp_fold_ascii_lower(to))? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(sp_fold_ascii_lower(path), mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(sp_fold_ascii_lower(path))? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(sp_fold_ascii_lower(path))? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(sp_fold_ascii_lower(path))? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(sp_fold_ascii_lower(path))? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(sp_fold_ascii_lower(path))? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(sp_fold_ascii_lower(path), how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(sp_fold_ascii_lower(r#from), sp_fold_ascii_lower(to), opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(sp_fold_os(path), how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(sp_fold_os(path), mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(sp_fold_os(path), bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(sp_fold_os(path))? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(sp_fold_os(path))? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(sp_fold_os(path))? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(sp_fold_os(path))? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(sp_fold_os(r#from), sp_fold_os(to))? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(sp_fold_os(r#from), sp_fold_os(to))? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(sp_fold_os(path), mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(sp_fold_os(dir))? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(sp_fold_os(path))? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+test "p1_5 wal fsync failure rollback prevents double apply and rollback failure halts writes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/sp_p1_5_db"
+        let eng = Engine.new(dir, .None)
+        let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"acct","document":{"_id":"a1","bal":100}}"#, .None)?
+        let wal_sz_1 = file_size_or_zero(eng.wal_path())
+        assert wal_sz_1 > 0u64
+
+        // 1. Single commit: fsync fails once -> WAL truncated back to prev_size; retry debits once (100 -> 90, NOT 80)
+        let arm = "/sp_p1_5_arm"
+        let one: std.Vec<u8> = [1u8]
+        std.sys.Fs.write(arm, one.clone())?
+        let r_fail = provide { SpFailWalSyncFs(arm, false) } {
+            execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-10}}}"#).view_of(), .None)
+        }
+        assert r_fail.status == 500u16 && r_fail.body_json.contains("IO_ERROR")
+        assert !eng.state.wal_write_halted
+        assert file_size_or_zero(eng.wal_path()) == wal_sz_1
+        // Fresh engine reopen sees original bal == 100 (failed frame was rolled back)
+        let re1 = Engine.new(dir, .None)
+        let f1 = sp_exec_ok(mut re1, r#"{"action":"findOne","collection":"acct","filter":{"_id":"a1"}}"#, .None)?
+        assert (((f1.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("bal") ?? DocValue.Null) == DocValue.Int(100i64)
+        // Client retries debit -> final bal == 90
+        let _ = sp_exec_ok(mut eng, r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-10}}}"#, .None)?
+        let f2 = sp_exec_ok(mut eng, r#"{"action":"findOne","collection":"acct","filter":{"_id":"a1"}}"#, .None)?
+        assert (((f2.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("bal") ?? DocValue.Null) == DocValue.Int(90i64)
+
+        // 2. groupCommit: fsync fails once -> entire batch rolled back; retry applies cleanly once (90 -> 80)
+        let wal_sz_2 = file_size_or_zero(eng.wal_path())
+        std.sys.Fs.write(arm, one.clone())?
+        let gc_body = r#"{"action":"groupCommit","batches":[{"ops":[{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-5}}}]},{"ops":[{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-5}}}]}]}"#
+        let r_gc_fail = provide { SpFailWalSyncFs(arm, false) } {
+            execute_json_command(mut eng, std.bytes.of_str(gc_body).view_of(), .None)
+        }
+        assert r_gc_fail.status == 500u16 && r_gc_fail.body_json.contains("IO_ERROR")
+        assert file_size_or_zero(eng.wal_path()) == wal_sz_2
+        let _ = sp_exec_ok(mut eng, gc_body, .None)?
+        let f3 = sp_exec_ok(mut eng, r#"{"action":"findOne","collection":"acct","filter":{"_id":"a1"}}"#, .None)?
+        assert (((f3.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()).get("bal") ?? DocValue.Null) == DocValue.Int(80i64)
+
+        // 3. Indeterminate failure: both fsync and rollback truncate fail -> WRITE_INDETERMINATE & halts further writes
+        let arm_ind = "/sp_p1_5_arm_ind"
+        std.sys.Fs.write(arm_ind, one)?
+        let r_ind = provide { SpFailWalSyncFs(arm_ind, true) } {
+            execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-10}}}"#).view_of(), .None)
+        }
+        assert r_ind.status == 500u16 && r_ind.body_json.contains("WRITE_INDETERMINATE")
+        assert eng.state.wal_write_halted
+        let _ = try std.sys.Fs.remove(arm_ind)
+        // stats still succeeds read-only and exposes walWriteHalted: true
+        let st = sp_exec_ok(mut eng, r#"{"action":"stats"}"#, .None)?
+        let st_res = st.get("result") ?? doc_empty_obj()
+        assert (st_res.get("walWriteHalted") ?? DocValue.Bool(false)) == DocValue.Bool(true)
+        assert (st_res.get("walHaltReason") ?? DocValue.Null) is .Str(_)
+        // Subsequent writes remain rejected until restart
+        let r_after = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"a2","bal":1}}"#).view_of(), .None)
+        assert r_after.status == 500u16 && r_after.body_json.contains("WRITE_INDETERMINATE")
+    }
+}
+
+test "p1_6 replication dbId lineage replica marker raw WAL infinity depth61 unknown lag and chunking" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let p_a = "/sp_p1_6_prim_a"
+        let p_b = "/sp_p1_6_prim_b"
+        let r_dir = "/sp_p1_6_repl"
+
+        let ea = Engine.new(p_a, .None)
+        let eb = Engine.new(p_b, .None)
+        let _ = sp_exec_ok(mut ea, r#"{"action":"insertOne","collection":"c","document":{"_id":"a1","v":1}}"#, .None)?
+        let _ = sp_exec_ok(mut eb, r#"{"action":"insertOne","collection":"c","document":{"_id":"b1","v":2}}"#, .None)?
+        let id_a = ensure_db_id_fs(p_a)?
+        let id_b = ensure_db_id_fs(p_b)?
+        assert id_a != id_b
+
+        // 1. Replica syncs from Primary A, adopts dbId A, records sync timestamp
+        let er = Engine.new(r_dir, .None)
+        er.state.is_replica = true
+        write_replica_marker(r_dir, "http://primary-a")?
+        let pull_a1 = repl_pull_doc(p_a, 0u64, 100u64)?
+        let (app1, more1) = repl_apply_pull_doc_at(mut er, pull_a1, 1700000001000i64)?
+        assert app1 == 1u64 && !more1
+        assert er.state.replica_lag_lsn is .Some(0u64)
+        assert er.state.last_successful_sync_ms is .Some(1700000001000i64)
+        assert read_db_id_opt(r_dir)? is .Some(rid) && rid == id_a
+
+        // 2. Divergent Primary B rejected by BOTH repl_pull_doc_opts and repl_apply_pull_doc_at; lag becomes unknown (.None) while preserving last_successful_sync_ms
+        assert (try { repl_pull_doc_opts(p_b, 1u64, 100u64, 4_194_304u64, .Some(id_a.clone()), .None)? }) is .Err(DbError.Corrupt { .. })
+        let pull_b = repl_pull_doc(p_b, 0u64, 100u64)?
+        assert (try { repl_apply_pull_doc_at(mut er, pull_b, 1700000002000i64)? }) is .Err(DbError.Corrupt { .. })
+        assert er.state.replica_lag_lsn is .None
+        assert er.state.last_successful_sync_ms is .Some(1700000001000i64)
+        let st_err = sp_exec_ok(mut er, r#"{"action":"stats"}"#, .None)?
+        let st_err_r = st_err.get("result") ?? doc_empty_obj()
+        assert (st_err_r.get("replicaLagLsn") ?? DocValue.Int(99i64)) is .Null
+        assert (st_err_r.get("replicaLagKnown") ?? DocValue.Bool(true)) == DocValue.Bool(false)
+        assert (st_err_r.get("lastSuccessfulSyncMs") ?? DocValue.Null) == DocValue.Int(1700000001000i64)
+
+        // Mismatched lastDigest at same LSN rejected by Primary A
+        assert (try { repl_pull_doc_opts(p_a, 1u64, 100u64, 4_194_304u64, .Some(id_a.clone()), .Some("0000deadbeef"))? }) is .Err(DbError.Corrupt { .. })
+
+        // 3. Persistent replica.json blocks fresh Engine (CLI) write with 403 REPLICA_READ_ONLY
+        let cli_eng = Engine.new(r_dir, .None)
+        let r_cli_w = execute_json_command(mut cli_eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"c","document":{"_id":"rogue","v":9}}"#).view_of(), .None)
+        assert r_cli_w.status == 403u16 && r_cli_w.body_json.contains("REPLICA_READ_ONLY")
+        let cli_st = sp_exec_ok(mut cli_eng, r#"{"action":"stats"}"#, .None)?
+        assert ((cli_st.get("result") ?? doc_empty_obj()).get("lastLsn") ?? DocValue.Null) == DocValue.Int(1i64)
+        let cli_cnt = sp_exec_ok(mut cli_eng, r#"{"action":"count","collection":"c"}"#, .None)?
+        assert ((cli_cnt.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(1i64)
+
+        // 4. Raw WAL transfer preserves $mul Infinity, depth-61 nested doc, and chunks by maxBytes
+        let _ = sp_exec_ok(mut ea, r#"{"action":"insertOne","collection":"c","document":{"_id":"inf","x":1.0e308}}"#, .None)?
+        let _ = sp_exec_ok(mut ea, r#"{"action":"updateOne","collection":"c","filter":{"_id":"inf"},"update":{"$mul":{"x":10.0}}}"#, .None)?
+        let deep61 = sp_nest_obj(61u64, doc_empty_obj())
+        set_field(mut deep61, "_id", DocValue.Str("d61"))
+        let req_d61 = doc_empty_obj()
+        set_field(mut req_d61, "action", DocValue.Str("insertOne"))
+        set_field(mut req_d61, "collection", DocValue.Str("c"))
+        set_field(mut req_d61, "document", deep61)
+        assert execute_command(mut ea, req_d61, .None).status == 200u16
+        let payload_10k = sp_repeat_str(120u8, 10_000u64)
+        let k: u64 = 0u64
+        while k < 12u64 {
+            let d = doc_empty_obj()
+            set_field(mut d, "_id", DocValue.Str("pad_${k}"))
+            set_field(mut d, "blob", DocValue.Str(payload_10k.clone()))
+            let rq = doc_empty_obj()
+            set_field(mut rq, "action", DocValue.Str("insertOne"))
+            set_field(mut rq, "collection", DocValue.Str("c"))
+            set_field(mut rq, "document", d)
+            assert execute_command(mut ea, rq, .None).status == 200u16
+            k = k + 1u64
+        }
+        // Pull in small byte chunks (max_bytes = 400 forces multi-chunk sync even with Zstd compression)
+        let chunks: u64 = 0u64
+        while er.state.last_lsn < ea.state.last_lsn {
+            let ldig = match wal_frame_digest_at_lsn(r_dir, er.state.last_lsn)? {
+                .Some(d) => Option<str>.Some(hex_encode(d.view_of()))
+                .None => Option<str>.None
+            }
+            let pdoc = repl_pull_doc_opts(p_a, er.state.last_lsn, 50u64, 400u64, .Some(id_a.clone()), ldig)?
+            let (app, more) = repl_apply_pull_doc_at(mut er, pdoc, 1700000005000i64)?
+            assert app >= 1u64
+            chunks = chunks + 1u64
+            if !more { break }
+            assert chunks < 50u64
+        }
+        assert chunks >= 2u64
+        assert er.state.last_lsn == ea.state.last_lsn
+        assert er.state.replica_lag_lsn is .Some(0u64)
+        // Verify +Inf preserved in replica storage (not coerced to Null!)
+        let rcol = er.state.cols.lookup("c") ?? Collection.new("c")
+        let inf_doc = col_get_doc(mut rcol, r_dir, "\"inf\"")? ?? doc_empty_obj()
+        match inf_doc.get("x") {
+            .Some(.Float(fv)) => assert std.f64.is_infinite(fv) && fv > 0.0
+            _ => assert false
+        }
+        let d61_doc = col_get_doc(mut rcol, r_dir, "\"d61\"")?
+        assert d61_doc.is_some()
+
+        // 5. replPromote durably removes replica.json so fresh Engine can write
+        let _ = sp_exec_ok(mut er, r#"{"action":"replPromote"}"#, .None)?
+        assert !is_replica_marker_present(r_dir)?
+        let post_cli = Engine.new(r_dir, .None)
+        let _ = sp_exec_ok(mut post_cli, r#"{"action":"insertOne","collection":"c","document":{"_id":"after_promote","v":7}}"#, .None)?
+    }
+    }
+}
+
+test "p1_7 trailing wal corruption fails open allows bounded pitr and recovers via repair_wal_locked" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Case A: frame 3 has trailing 40 bytes zeroed; Case B: 512 zero bytes appended after frame 2
+        let mode: u64 = 0u64
+        while mode < 2u64 {
+            let dir = "/sp_p1_7_case_${mode}"
+            let eng = Engine.new(dir, .None)
+            let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"d1","v":1}}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"d2","v":2}}"#, .None)?
+            let valid_len = file_size_or_zero(eng.wal_path())
+            if mode == 0u64 {
+                let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"d3","v":3,"pad":"abcdefghijklmnopqrstuvwxyz0123456789"}}"#, .None)?
+                let raw = std.sys.Fs.read(eng.wal_path())?
+                let cor = std.bytes.Bytes.with_capacity(raw.len())
+                let keep_n = if raw.len() > 40u64 { raw.len() - 40u64 } else { 0u64 }
+                cor.push_bytes(raw.view_of()[0u64..keep_n])
+                let zi: u64 = 0u64
+                while zi < 40u64 {
+                    cor.push_byte(0u8)
+                    zi = zi + 1u64
+                }
+                std.sys.Fs.write_durable(eng.wal_path(), cor.view_of(), std.os.SyncMode.Stable)?
+            } else {
+                let raw = std.sys.Fs.read(eng.wal_path())?
+                let cor = std.bytes.Bytes.with_capacity(raw.len() + 512u64)
+                cor.push_bytes(raw.view_of())
+                let zi: u64 = 0u64
+                while zi < 512u64 {
+                    cor.push_byte(0u8)
+                    zi = zi + 1u64
+                }
+                std.sys.Fs.write_durable(eng.wal_path(), cor.view_of(), std.os.SyncMode.Stable)?
+            }
+            let orig_cor_bytes = std.sys.Fs.read(eng.wal_path())?
+            let orig_cor_sha = sha256_hex(orig_cor_bytes.view_of())
+
+            // 1. Normal open fails closed CORRUPT_STORAGE
+            let e_open = Engine.new(dir, .None)
+            let r_open = execute_json_command(mut e_open, std.bytes.of_str(r#"{"action":"count","collection":"items"}"#).view_of(), .None)
+            assert r_open.status == 500u16 && r_open.body_json.contains("CORRUPT_STORAGE")
+
+            // 2. Bounded PITR to LSN 2 stops before corrupt frame/zeros and succeeds
+            let pitr_dst = "/sp_p1_7_pitr_${mode}"
+            let pitr_res = restore_pitr(dir, pitr_dst, .Some(2u64), .None)?
+            assert (pitr_res.get("restoredLsn") ?? DocValue.Null) == DocValue.Int(2i64)
+            let ep = Engine.new(pitr_dst, .None)
+            let pc = sp_exec_ok(mut ep, r#"{"action":"count","collection":"items"}"#, .None)?
+            assert ((pc.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(2i64)
+
+            // 3. repair_wal_locked dry-run reports exact LSN & bytes without mutating wal.log
+            let dry = repair_wal_locked(dir, 1700000000000i64, true, false)?
+            assert dry.plan.needs_repair && !dry.repaired
+            assert dry.plan.last_valid_lsn == 2u64
+            assert dry.plan.valid_bytes == valid_len
+            assert dry.plan.truncated_bytes == orig_cor_bytes.len() - valid_len
+            if mode == 0u64 {
+                assert dry.plan.discarded_lsn is .Some(3u64)
+            }
+            assert file_size_or_zero(eng.wal_path()) == orig_cor_bytes.len()
+
+            // 4. repair_wal_locked execute backs up original WAL with matching SHA-256, truncates, and DB reopens cleanly
+            let rep = repair_wal_locked(dir, 1700000000000i64, false, false)?
+            assert rep.repaired
+            let bak_p = rep.backup_path ?? ""
+            assert !bak_p.is_empty() && path_exists(bak_p)
+            let bak_bytes = std.sys.Fs.read(bak_p)?
+            assert sha256_hex(bak_bytes.view_of()) == orig_cor_sha
+            assert file_size_or_zero(eng.wal_path()) == valid_len
+            let e_fixed = Engine.new(dir, .None)
+            let fc = sp_exec_ok(mut e_fixed, r#"{"action":"count","collection":"items"}"#, .None)?
+            assert ((fc.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(2i64)
+            mode = mode + 1u64
+        }
+    }
+}
+
+test "p1_8 mvcc and changefeed byte caps bound memory on large doc updates and expose stats" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Direct whole-LSN byte budget check on mvcc_prune_with_budget and record_change_event_with_budget
+        let blob100k = sp_repeat_str(97u8, 100_000u64)
+        let log: Vec<MvccEntry> = []
+        let mbytes: u64 = 0u64
+        let ring: Vec<ChangeEvent> = []
+        let cbytes: u64 = 0u64
+        let cfloor: u64 = 0u64
+        let i: u64 = 1u64
+        while i <= 10u64 {
+            let d = doc_empty_obj()
+            set_field(mut d, "_id", DocValue.Str("k"))
+            set_field(mut d, "v", DocValue.Int(i.to_i64()))
+            set_field(mut d, "p", DocValue.Str(blob100k.clone()))
+            mvcc_push_raw_entry_tracked(mut log, mut mbytes, MvccEntry { lsn: i, col: "c", id_key: "\"k\"", prev_doc: .Some(d.clone()) })
+            let _ = mvcc_prune_with_budget(mut log, mut mbytes, MAX_MVCC_ENTRIES, 350_000u64)
+            record_change_event_with_budget(mut ring, mut cbytes, mut cfloor, ChangeEvent {
+                lsn: i,
+                op_index: 0u64,
+                timestamp_ms: 1000i64,
+                op_type: "upsert",
+                collection: "c",
+                document_key: "\"k\"",
+                full_document: .Some(d),
+            }, MAX_CHANGE_EVENTS, 350_000u64)
+            i = i + 1u64
+        }
+        assert mbytes <= 350_000u64 && log.len() <= 3u64
+        assert cbytes <= 350_000u64 && ring.len() <= 3u64 && cfloor >= 7u64
+
+        // 2. End-to-end Engine test exceeding production MAX_MVCC_BYTES (32 MiB) & MAX_CHANGE_RING_BYTES (16 MiB)
+        let dir = "/sp_p1_8_db"
+        let eng = Engine.new(dir, .None)
+        ensure_data_dir(eng)?
+        let blob1m = sp_repeat_str(98u8, 1_048_576u64)
+        let init_d = doc_empty_obj()
+        set_field(mut init_d, "_id", DocValue.Str("big"))
+        set_field(mut init_d, "n", DocValue.Int(0i64))
+        set_field(mut init_d, "pad", DocValue.Str(blob1m.clone()))
+        let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"big\"", lsn: 0u64, doc: init_d }], 1000i64)?
+        let step: u64 = 1u64
+        while step <= 36u64 {
+            let ud = doc_empty_obj()
+            set_field(mut ud, "_id", DocValue.Str("big"))
+            set_field(mut ud, "n", DocValue.Int(step.to_i64()))
+            set_field(mut ud, "pad", DocValue.Str(blob1m.clone()))
+            let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"big\"", lsn: 0u64, doc: ud }], 1000i64 + step.to_i64())?
+            step = step + 1u64
+        }
+        assert eng.state.mvcc_bytes <= MAX_MVCC_BYTES
+        assert eng.state.change_ring_bytes <= MAX_CHANGE_RING_BYTES
+        assert eng.state.mvcc_dropped_lsn > 0u64
+        assert eng.state.change_ring_floor_lsn > 0u64
+
+        // stats and RuntimeMetricsSnapshot expose byte usage
+        let st = build_stats_doc(eng)
+        assert ((st.get("mvccBytes") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64) == eng.state.mvcc_bytes.to_i64()
+        assert ((st.get("changeRingBytes") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64) == eng.state.change_ring_bytes.to_i64()
+        assert ((st.get("mvccMaxBytes") ?? DocValue.Int(0i64)).as_i64() ?? 0i64) == MAX_MVCC_BYTES.to_i64()
+        assert ((st.get("changeRingMaxBytes") ?? DocValue.Int(0i64)).as_i64() ?? 0i64) == MAX_CHANGE_RING_BYTES.to_i64()
+        let snap = build_runtime_metrics_snapshot(eng)
+        assert snap.mvcc_bytes == eng.state.mvcc_bytes && snap.change_ring_bytes == eng.state.change_ring_bytes
+
+        // Watch from LSN 0 falls back seamlessly to WAL when ring evicted early events
+        let evs = load_change_events_hot(eng.state, dir, 0u64, .None, .None, 100u64)?
+        assert evs.len() == 37u64
+    }
+}
+
+test "p2_18 case insensitive fs preserves distinct Users and users collections across pages and index sidecars" {
+    assert encode_col_fs_name("users") == "users"
+    assert encode_col_fs_name("Users") == "~users"
+    assert encode_col_fs_name("USERS") == "~u~s~e~r~s"
+    assert decode_col_fs_name("~users") is .Some(d1) && d1 == "Users"
+    assert decode_col_fs_name("users") is .Some(d2) && d2 == "users"
+    assert decode_col_fs_name("Users") is .None
+    assert index_sidecar_filename("Users", 1u64, "b", 0u64) == "~users.000000000001.b0.idx"
+    assert index_sidecar_filename("users", 1u64, "b", 0u64) == "users.000000000001.b0.idx"
+
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { SpCaseInsensitiveFs() } {
+            // Confirm our test layer genuinely folds case
+            std.sys.Fs.make_dir_all("/ci_probe")?
+            let a_b: std.Vec<u8> = [65u8]
+            let b_b: std.Vec<u8> = [66u8]
+            std.sys.Fs.write("/ci_probe/Foo", a_b)?
+            std.sys.Fs.write("/ci_probe/foo", b_b)?
+            let got = std.sys.Fs.read("/ci_probe/Foo")?
+            assert got.len() == 1u64 && got[0] == 66u8
+
+            let dir = "/sp_p2_18_db"
+            let eng = Engine.new(dir, .None)
+            let _ = sp_exec_ok(mut eng, r#"{"action":"createIndex","collection":"Users","key":{"email":1},"unique":true}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"createIndex","collection":"users","key":{"email":1},"unique":true}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"Users","key":{"bio":"text"}}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"users","key":{"bio":"text"}}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"Users","document":{"_id":"u1","email":"upper@x.com","bio":"alpha upper","kind":"UPPER"}}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"users","document":{"_id":"u1","email":"lower@x.com","bio":"beta lower","kind":"LOWER"}}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+            assert path_exists(col_pages_path_for_gen(dir, "Users", 1u64))
+            assert path_exists(col_pages_path_for_gen(dir, "users", 1u64))
+            assert path_exists(index_sidecar_path(dir, index_sidecar_filename("Users", 1u64, "b", 0u64)))
+            assert path_exists(index_sidecar_path(dir, index_sidecar_filename("users", 1u64, "b", 0u64)))
+
+            // Second generation update + checkpoint + orphan GC must keep both intact
+            let _ = sp_exec_ok(mut eng, r#"{"action":"updateOne","collection":"Users","filter":{"_id":"u1"},"update":{"$set":{"tag":"v2"}}}"#, .None)?
+            let _ = sp_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+            assert path_exists(col_pages_path_for_gen(dir, "Users", 2u64))
+            assert !path_exists(col_pages_path_for_gen(dir, "Users", 1u64))
+            assert path_exists(col_pages_path_for_gen(dir, "users", 1u64))
+
+            // Cold reopen under case-insensitive FS reads both distinct collections and sidecars cleanly
+            let re = Engine.new(dir, .None)
+            let ru = sp_exec_ok(mut re, r#"{"action":"findOne","collection":"Users","filter":{"email":"upper@x.com"}}"#, .None)?
+            let rl = sp_exec_ok(mut re, r#"{"action":"findOne","collection":"users","filter":{"email":"lower@x.com"}}"#, .None)?
+            let du = (ru.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()
+            let dl = (rl.get("result") ?? doc_empty_obj()).get("document") ?? doc_empty_obj()
+            assert (du.get("kind") ?? DocValue.Null) == DocValue.Str("UPPER")
+            assert (du.get("tag") ?? DocValue.Null) == DocValue.Str("v2")
+            assert (dl.get("kind") ?? DocValue.Null) == DocValue.Str("LOWER")
+            let tu = sp_exec_ok(mut re, r#"{"action":"find","collection":"Users","filter":{"$text":{"$search":"alpha"}}}"#, .None)?
+            let tl = sp_exec_ok(mut re, r#"{"action":"find","collection":"users","filter":{"$text":{"$search":"beta"}}}"#, .None)?
+            let tu_docs = match (tu.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(a)) => a, _ => [] }
+            let tl_docs = match (tl.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(a)) => a, _ => [] }
+            assert tu_docs.len() == 1u64 && (tu_docs[0].get("kind") ?? DocValue.Null) == DocValue.Str("UPPER")
+            assert tl_docs.len() == 1u64 && (tl_docs[0].get("kind") ?? DocValue.Null) == DocValue.Str("LOWER")
+            assert re.state.metrics.index_rebuilds_total == 0u64
+        }
+    }
+}
+
+test "p2_19 wal archive pruning preserves verified pitr_base and restores base mid and latest while failing closed on earlier or tampered" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/sp_p2_19_db"
+        let eng = Engine.new(dir, .None)
+        let _ = sp_exec_ok(mut eng, r#"{"action":"createIndex","collection":"items","key":{"k":1},"unique":true}"#, .None)?
+        let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"1","k":"a","v":1}}"#, .None)?
+        let _ = sp_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"2","k":"b","v":2}}"#, .None)?
+        let _ = sp_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        let base_lsn = eng.state.last_lsn
+        assert base_lsn == 3u64
+
+        // Prune all archive segments up through base_lsn via RPC action
+        let pr = sp_exec_ok(mut eng, r#"{"action":"pruneWalArchive","keepSegments":0}"#, .None)?
+        let pr_r = pr.get("result") ?? doc_empty_obj()
+        assert (pr_r.get("baseLsn") ?? DocValue.Null) == DocValue.Int(3i64)
+        assert ((pr_r.get("prunedSegments") ?? DocValue.Int(0i64)).as_i64() ?? 0i64) >= 2i64
+        assert (pr_r.get("remainingSegments") ?? DocValue.Null) == DocValue.Int(0i64)
+
+        // Subsequent writes across another checkpoint + active WAL
+        let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"3","k":"c","v":3}}"#, .None)?
+        let _ = sp_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        let _ = sp_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"4","k":"d","v":4}}"#, .None)?
+        assert eng.state.last_lsn == 5u64
+
+        // 1. PITR to base_lsn (3) succeeds with 2 docs
+        let dst3 = "/sp_p2_19_dst3"
+        let r3 = restore_pitr(dir, dst3, .Some(3u64), .None)?
+        assert (r3.get("baseSnapshotLsn") ?? DocValue.Null) == DocValue.Int(3i64)
+        assert (r3.get("restoredLsn") ?? DocValue.Null) == DocValue.Int(3i64)
+        let e3 = Engine.new(dst3, .None)
+        let c3 = sp_exec_ok(mut e3, r#"{"action":"count","collection":"items"}"#, .None)?
+        assert ((c3.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(2i64)
+
+        // 2. PITR to mid LSN (4) succeeds with 3 docs
+        let dst4 = "/sp_p2_19_dst4"
+        let r4 = restore_pitr(dir, dst4, .Some(4u64), .None)?
+        assert (r4.get("restoredLsn") ?? DocValue.Null) == DocValue.Int(4i64)
+        let e4 = Engine.new(dst4, .None)
+        let c4 = sp_exec_ok(mut e4, r#"{"action":"count","collection":"items"}"#, .None)?
+        assert ((c4.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(3i64)
+
+        // 3. PITR to latest (.None -> LSN 5) succeeds with 4 docs and unique index intact
+        let dst5 = "/sp_p2_19_dst5"
+        let r5 = restore_pitr(dir, dst5, .None, .None)?
+        assert (r5.get("restoredLsn") ?? DocValue.Null) == DocValue.Int(5i64)
+        let e5 = Engine.new(dst5, .None)
+        let c5 = sp_exec_ok(mut e5, r#"{"action":"count","collection":"items"}"#, .None)?
+        assert ((c5.get("result") ?? doc_empty_obj()).get("count") ?? DocValue.Null) == DocValue.Int(4i64)
+        let dup5 = execute_json_command(mut e5, std.bytes.of_str(r#"{"action":"insertOne","collection":"items","document":{"_id":"dup","k":"a"}}"#).view_of(), .None)
+        assert dup5.status == 409u16 && dup5.body_json.contains("DUPLICATE_KEY")
+
+        // 4. PITR to targetLsn < base_lsn (2) fails closed
+        assert (try { restore_pitr(dir, "/sp_p2_19_too_old", .Some(2u64), .None)? }) is .Err(DbError.Corrupt { .. })
+
+        // 5. Hot backup preserves pitr_base and supports PITR restore to latest
+        let bk = "/sp_p2_19_bk"
+        let _ = sp_exec_ok(mut eng, "{\"action\":\"backup\",\"destDir\":\"${bk}\"}", .None)?
+        let dst_bk = "/sp_p2_19_bk_pitr"
+        let r_bk = restore_pitr(bk, dst_bk, .None, .None)?
+        assert (r_bk.get("restoredLsn") ?? DocValue.Null) == DocValue.Int(5i64)
+
+        // 6. Tampering pitr_base/gen_.../snapshot.bdb fails PITR closed
+        let binfo = read_pitr_base_info(dir)?
+        assert binfo.is_some()
+        if binfo is .Some(bi) {
+            let bsnap = std.path.join(bi.gen_dir, "snapshot.bdb")
+            let raw = std.sys.Fs.read(bsnap)?
+            let tampered = std.bytes.Bytes.with_capacity(raw.len())
+            tampered.push_bytes(raw.view_of()[0u64..raw.len() - 1u64])
+            tampered.push_byte(raw[raw.len() - 1u64] ^ 0xFFu8)
+            std.sys.Fs.write_durable(bsnap, tampered.view_of(), std.os.SyncMode.Stable)?
+            assert (try { restore_pitr(dir, "/sp_p2_19_tampered", .None, .None)? }) is .Err(DbError.Corrupt { .. })
+        }
+
+        // 7. Unpruned DB without pitr_base still fails closed when seg_1 is missing
+        let unp = "/sp_p2_19_unpruned"
+        let eu = Engine.new(unp, .None)
+        let _ = sp_exec_ok(mut eu, r#"{"action":"insertOne","collection":"c","document":{"_id":"1"}}"#, .None)?
+        let _ = sp_exec_ok(mut eu, r#"{"action":"checkpoint"}"#, .None)?
+        let _ = sp_exec_ok(mut eu, r#"{"action":"insertOne","collection":"c","document":{"_id":"2"}}"#, .None)?
+        let _ = sp_exec_ok(mut eu, r#"{"action":"checkpoint"}"#, .None)?
+        std.sys.Fs.remove(std.path.join(wal_archive_dir(unp), "seg_000000000001_000000000001.wal"))?
+        assert (try { restore_pitr(unp, "/sp_p2_19_unp_out", .None, .None)? }) is .Err(DbError.Corrupt { .. })
+    }
+}

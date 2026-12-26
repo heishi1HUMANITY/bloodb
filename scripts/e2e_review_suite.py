@@ -1773,13 +1773,22 @@ def t1_pitr_unreached_target_lsn_and_ts_fails_closed(ctx: TestContext) -> None:
 
 # --- Area 8: Replication LSN Gap Rejection & Hardening (Feature #6) ---
 
-def _capture_primary_frames(ctx: TestContext, docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _capture_primary_pull(
+    ctx: TestContext, docs: List[Dict[str, Any]]
+) -> Tuple[str, List[Dict[str, Any]], Dict[int, Optional[str]]]:
     pdb = ctx.root / "prim_src"
     for d in docs:
         ctx.q("insertOne", document=d, db=pdb)
     pulled = ctx.q("replPull", col=None, db=pdb, fromLsn=0, limit=100)
-    ctx.assert_eq(len(pulled["frames"]), len(docs))
-    return pulled["frames"]
+    frames = pulled["frames"]
+    ctx.assert_eq(len(frames), len(docs))
+    db_id = pulled["dbId"]
+    base_digests: Dict[int, Optional[str]] = {0: None}
+    for fr in frames:
+        flsn = int(fr["lsn"])
+        p_at = ctx.q("replPull", col=None, db=pdb, fromLsn=flsn, limit=1)
+        base_digests[flsn] = p_at.get("baseDigest")
+    return db_id, frames, base_digests
 
 
 @register(1, "replication_hardening", [6], "Live primary->replica streaming sync, 403 read-only guard, and replPromote")
@@ -1809,31 +1818,43 @@ def t1_repl_normal_sync_and_readonly_and_promote(ctx: TestContext) -> None:
 
 @register(1, "replication_hardening", [6], "Replica rejects LSN gap without advancing lastLsn and recovers when gap filled")
 def t1_repl_rejects_lsn_gap(ctx: TestContext) -> None:
-    frames = _capture_primary_frames(ctx, [{"_id": "f1"}, {"_id": "f2"}, {"_id": "f3"}])
+    db_id, frames, base_digests = _capture_primary_pull(ctx, [{"_id": "f1"}, {"_id": "f2"}, {"_id": "f3"}])
+    lsn0 = frames[0]["lsn"]
     with MockPrimaryServer() as mock:
-        mock.set_pull_response({"fromLsn": 0, "lastLsn": frames[0]["lsn"], "batchLastLsn": frames[0]["lsn"], "frames": [frames[0]]})
+        mock.set_pull_response({
+            "dbId": db_id, "baseDigest": None,
+            "fromLsn": 0, "lastLsn": lsn0, "batchLastLsn": lsn0, "hasMore": False, "frames": [frames[0]],
+        })
         with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_gap") as repl:
             deadline = time.monotonic() + 6.0
             while time.monotonic() < deadline:
-                if repl.api({"action": "stats"})[1]["result"]["lastLsn"] == frames[0]["lsn"]:
+                if repl.api({"action": "stats"})[1]["result"]["lastLsn"] == lsn0:
                     break
                 time.sleep(0.15)
             else:
                 raise AssertionFailure("Replica did not apply valid frame 1")
             before_reqs = mock.request_count()
             # Serve gapped frame 3 (skipping frame 2).
-            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[2]["lsn"], "batchLastLsn": frames[2]["lsn"], "frames": [frames[2]]})
+            mock.set_pull_response({
+                "dbId": db_id, "baseDigest": base_digests[lsn0],
+                "fromLsn": lsn0, "lastLsn": frames[2]["lsn"], "batchLastLsn": frames[2]["lsn"], "hasMore": False,
+                "frames": [frames[2]],
+            })
             mock.wait_for_requests(before_reqs + 2, timeout=6.0)
             time.sleep(0.3)
             st_after = repl.api({"action": "stats"})[1]["result"]
-            ctx.assert_eq(st_after["lastLsn"], frames[0]["lsn"], f"replica advanced across LSN gap: {st_after}")
+            ctx.assert_eq(st_after["lastLsn"], lsn0, f"replica advanced across LSN gap: {st_after}")
             ctx.assert_eq(st_after["totalDocuments"], 1)
             met = repl.api({"action": "metrics"})[1]["result"]
             re_cnt = metric_value(met, "replErrorsTotal", "repl_errors_total")
             if re_cnt is not None:
                 ctx.assert_true(re_cnt >= 1, f"expected replErrorsTotal >= 1 after gap rejection: {met}")
             # Now fill the gap with [frame2, frame3] and ensure replica converges.
-            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[2]["lsn"], "batchLastLsn": frames[2]["lsn"], "frames": frames[1:]})
+            mock.set_pull_response({
+                "dbId": db_id, "baseDigest": base_digests[lsn0],
+                "fromLsn": lsn0, "lastLsn": frames[2]["lsn"], "batchLastLsn": frames[2]["lsn"], "hasMore": False,
+                "frames": frames[1:],
+            })
             deadline = time.monotonic() + 6.0
             while time.monotonic() < deadline:
                 cur = repl.api({"action": "stats"})[1]["result"]
@@ -1845,10 +1866,14 @@ def t1_repl_rejects_lsn_gap(ctx: TestContext) -> None:
 
 @register(1, "replication_hardening", [6], "Replica rejects frame missing sha256 field")
 def t1_repl_rejects_omitted_sha256(ctx: TestContext) -> None:
-    frames = _capture_primary_frames(ctx, [{"_id": "f1"}])
+    db_id, frames, _ = _capture_primary_pull(ctx, [{"_id": "f1"}])
     no_sha = {k: v for k, v in frames[0].items() if k != "sha256"}
     with MockPrimaryServer() as mock:
-        mock.set_pull_response({"fromLsn": 0, "lastLsn": no_sha["lsn"], "batchLastLsn": no_sha["lsn"], "frames": [no_sha]})
+        mock.set_pull_response({
+            "dbId": db_id, "baseDigest": None,
+            "fromLsn": 0, "lastLsn": no_sha["lsn"], "batchLastLsn": no_sha["lsn"], "hasMore": False,
+            "frames": [no_sha],
+        })
         with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_nosha") as repl:
             mock.wait_for_requests(2, timeout=6.0)
             time.sleep(0.3)
@@ -1859,12 +1884,16 @@ def t1_repl_rejects_omitted_sha256(ctx: TestContext) -> None:
 
 @register(1, "replication_hardening", [6], "Replica rejects frame with mismatched sha256 digest")
 def t1_repl_rejects_bad_sha256(ctx: TestContext) -> None:
-    frames = _capture_primary_frames(ctx, [{"_id": "f1"}])
+    db_id, frames, _ = _capture_primary_pull(ctx, [{"_id": "f1"}])
     bad = dict(frames[0])
     s = bad["sha256"]
     bad["sha256"] = ("0" if s[0] != "0" else "1") + s[1:]
     with MockPrimaryServer() as mock:
-        mock.set_pull_response({"fromLsn": 0, "lastLsn": bad["lsn"], "batchLastLsn": bad["lsn"], "frames": [bad]})
+        mock.set_pull_response({
+            "dbId": db_id, "baseDigest": None,
+            "fromLsn": 0, "lastLsn": bad["lsn"], "batchLastLsn": bad["lsn"], "hasMore": False,
+            "frames": [bad],
+        })
         with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_badsha") as repl:
             mock.wait_for_requests(2, timeout=6.0)
             time.sleep(0.3)
@@ -1873,41 +1902,53 @@ def t1_repl_rejects_bad_sha256(ctx: TestContext) -> None:
             ctx.assert_eq(st_doc["totalDocuments"], 0)
 
 
-@register(1, "replication_hardening", [6], "Replica rejects invalid op frame without wedging subsequent valid sync")
+@register(1, "replication_hardening", [6], "Replica rejects corrupt raw WAL frame without wedging subsequent valid sync")
 def t1_repl_invalid_op_does_not_wedge(ctx: TestContext) -> None:
-    frames = _capture_primary_frames(ctx, [{"_id": "f1"}, {"_id": "f2"}])
-    bogus_ops = [{"op": "bogusOp", "col": "items"}]
+    db_id, frames, base_digests = _capture_primary_pull(ctx, [{"_id": "f1"}, {"_id": "f2"}])
+    lsn0 = frames[0]["lsn"]
+    corrupt_raw = b"BAD!corrupt_wal_frame_payload"
     bogus_frame = {
         "lsn": frames[1]["lsn"],
         "txId": frames[1]["txId"],
         "timestampMs": frames[1]["timestampMs"],
-        "ops": bogus_ops,
-        "sha256": compact_json_sha256(bogus_ops),
+        "rawFrameB64": base64.b64encode(corrupt_raw).decode("ascii"),
+        "sha256": hashlib.sha256(corrupt_raw).hexdigest(),
     }
     with MockPrimaryServer() as mock:
-        mock.set_pull_response({"fromLsn": 0, "lastLsn": frames[0]["lsn"], "batchLastLsn": frames[0]["lsn"], "frames": [frames[0]]})
+        mock.set_pull_response({
+            "dbId": db_id, "baseDigest": None,
+            "fromLsn": 0, "lastLsn": lsn0, "batchLastLsn": lsn0, "hasMore": False, "frames": [frames[0]],
+        })
         with ctx.server(db=ctx.root / "repl", replica_of=mock.url, name="repl_bogus") as repl:
             deadline = time.monotonic() + 6.0
             while time.monotonic() < deadline:
-                if repl.api({"action": "stats"})[1]["result"]["lastLsn"] == frames[0]["lsn"]:
+                if repl.api({"action": "stats"})[1]["result"]["lastLsn"] == lsn0:
                     break
                 time.sleep(0.15)
             else:
                 raise AssertionFailure("Replica did not apply frame 1")
             reqs = mock.request_count()
-            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[1]["lsn"], "batchLastLsn": frames[1]["lsn"], "frames": [bogus_frame]})
+            mock.set_pull_response({
+                "dbId": db_id, "baseDigest": base_digests[lsn0],
+                "fromLsn": lsn0, "lastLsn": frames[1]["lsn"], "batchLastLsn": frames[1]["lsn"], "hasMore": False,
+                "frames": [bogus_frame],
+            })
             mock.wait_for_requests(reqs + 2, timeout=6.0)
             time.sleep(0.3)
-            ctx.assert_eq(repl.api({"action": "stats"})[1]["result"]["lastLsn"], frames[0]["lsn"])
+            ctx.assert_eq(repl.api({"action": "stats"})[1]["result"]["lastLsn"], lsn0)
             # Restore valid frame 2 -> replica must advance cleanly (not wedged).
-            mock.set_pull_response({"fromLsn": frames[0]["lsn"], "lastLsn": frames[1]["lsn"], "batchLastLsn": frames[1]["lsn"], "frames": [frames[1]]})
+            mock.set_pull_response({
+                "dbId": db_id, "baseDigest": base_digests[lsn0],
+                "fromLsn": lsn0, "lastLsn": frames[1]["lsn"], "batchLastLsn": frames[1]["lsn"], "hasMore": False,
+                "frames": [frames[1]],
+            })
             deadline = time.monotonic() + 6.0
             while time.monotonic() < deadline:
                 cur = repl.api({"action": "stats"})[1]["result"]
                 if cur["lastLsn"] == frames[1]["lsn"] and cur["totalDocuments"] == 2:
                     return
                 time.sleep(0.15)
-            raise AssertionFailure(f"Replica stayed wedged after invalid op: {cur}")
+            raise AssertionFailure(f"Replica stayed wedged after corrupt frame: {cur}")
 
 
 # --- Area 9: Change Stream resumeToken (Feature #16) ---
@@ -2429,17 +2470,24 @@ def t1_cursor_auth_enforced_on_getmore_and_kill(ctx: TestContext) -> None:
         ctx.assert_eq((st, len(rest["result"]["documents"])), (200, 3))
 
 
-@register(1, "cold_start_and_cli_cgi_sanity", [20], "CGI GET Studio HTML, POST insert/find, and PUT 405")
+@register(1, "cold_start_and_cli_cgi_sanity", [20], "CGI GET Studio HTML, unauth 403 refusals, CLI auth bootstrap, POST insert/find, and PUT 405")
 def t1_cgi_get_studio_and_post_roundtrip(ctx: TestContext) -> None:
     st, hdrs, body = ctx.cgi_call(method="GET", accept="text/html")
     ctx.assert_eq(st, 200)
     ctx.assert_in("BlooDB Studio", body.decode("utf-8"))
     ctx.assert_in("text/html", hdrs.get("content-type", ""))
-    st, _, body = ctx.cgi_call(method="POST", payload=op("insertOne", document={"_id": "g1", "ok": True}))
+    # P1 #12: unauthenticated CGI writes and CGI setupAuth are forbidden
+    st_w, _, _ = ctx.cgi_call(method="POST", payload=op("insertOne", document={"_id": "g0"}))
+    ctx.assert_eq(st_w, 403)
+    st_sa, _, _ = ctx.cgi_call(method="POST", payload={"action": "setupAuth", "username": "admin", "password": "strongpassword"})
+    ctx.assert_eq(st_sa, 403)
+    # Bootstrap auth via CLI, then authenticated CGI roundtrip succeeds
+    tok = ctx.q("setupAuth", col=None, username="admin", password="strongpassword")["token"]
+    st, _, body = ctx.cgi_call(method="POST", payload=op("insertOne", document={"_id": "g1", "ok": True}), api_key=tok)
     ctx.assert_eq((st, json.loads(body)["ok"]), (200, True))
-    st, _, body = ctx.cgi_call(method="POST", payload=op("findOne", filter={"_id": "g1"}))
+    st, _, body = ctx.cgi_call(method="POST", payload=op("findOne", filter={"_id": "g1"}), api_key=tok)
     ctx.assert_eq((st, json.loads(body)["result"]["document"]["ok"]), (200, True))
-    st, _, _ = ctx.cgi_call(method="PUT", payload={})
+    st, _, _ = ctx.cgi_call(method="PUT", payload={}, api_key=tok)
     ctx.assert_eq(st, 405)
 
 
@@ -3262,9 +3310,12 @@ def t4_cgi_multiprocess_concurrent_workflow(ctx: TestContext) -> None:
     st, _, html = ctx.cgi_call(method="GET", accept="text/html")
     ctx.assert_eq(st, 200)
     ctx.assert_in("BlooDB Studio", html.decode("utf-8"))
-    st, _, raw = ctx.cgi_call(payload={"action": "setupAuth", "username": "admin", "password": "strongpassword"})
-    ctx.assert_eq(st, 200)
-    tok = json.loads(raw)["result"]["token"]
+    # P1 #12: CGI refuses setupAuth and unauth writes; initialize auth via CLI first
+    st_sa, _, _ = ctx.cgi_call(payload={"action": "setupAuth", "username": "admin", "password": "strongpassword"})
+    ctx.assert_eq(st_sa, 403)
+    st_uw, _, _ = ctx.cgi_call(payload=op("insertOne", col="wallets", document={"_id": "anon"}))
+    ctx.assert_eq(st_uw, 403)
+    tok = ctx.q("setupAuth", col=None, username="admin", password="strongpassword")["token"]
     st, _, _ = ctx.cgi_call(
         payload=op("insertMany", col="wallets", documents=[{"_id": f"w{i}", "bal": 500} for i in range(4)]),
         api_key=tok,
@@ -3863,16 +3914,23 @@ def t2_p0_2b_wire_db_isolation(ctx: TestContext) -> None:
             ctx.assert_eq([d["_id"] for d in rf["cursor"]["firstBatch"]], [1, 2])
 
 
+def _e2e_nest_schema(wrappers: int, leaf: Any) -> Dict[str, Any]:
+    cur: Any = leaf
+    for _ in range(wrappers):
+        cur = {"items": cur}
+    return cur
+
+
 @register(2, "p1_1_depth", [1, 2], "P1-1: Deep schema (>60) and partial index (>59) rejected; boundary depths checkpoint and PITR cleanly")
 def t2_p1_1_metadata_depth_checkpoint_pitr(ctx: TestContext) -> None:
     db = ctx.root / "p11_db"
     with ctx.server(db=db) as srv:
-        st, body = srv.api({"action": "createCollection", "collection": "sc_ok", "validator": _e2e_nest_obj(60, {})})
+        st, body = srv.api({"action": "createCollection", "collection": "sc_ok", "validator": _e2e_nest_schema(60, {})})
         ctx.assert_eq((st, body["ok"]), (200, True))
-        st, body = srv.api({"action": "setSchema", "collection": "sc_ok_arr", "schema": _e2e_nest_obj(60, [])})
+        st, body = srv.api({"action": "setSchema", "collection": "sc_ok_arr", "schema": _e2e_nest_schema(59, {"enum": []})})
         ctx.assert_eq((st, body["ok"]), (200, True))
         for action, field in (("createCollection", "validator"), ("setSchema", "schema")):
-            st, body = srv.api({"action": action, "collection": "sc_bad", field: _e2e_nest_obj(61, {})})
+            st, body = srv.api({"action": action, "collection": "sc_bad", field: _e2e_nest_schema(61, {})})
             ctx.assert_eq((st, body.get("code")), (400, "VALIDATION_FAILED"))
 
         pf59 = {"a": _e2e_nest_obj(58, {})}
@@ -3964,6 +4022,884 @@ def t2_p0_wire_collation_rejected(ctx: TestContext) -> None:
         ])
 
 
+# ---------------------------------------------------------------------------
+# Comprehensive live E2E tests for all 20 review remediation items
+# (User Item 4 + P1 #5..#17 + P2 #18..#23)
+# ---------------------------------------------------------------------------
+
+class _BsonRawVal:
+    def __init__(self, btype: int, payload: bytes) -> None:
+        self.btype = btype
+        self.payload = payload
+
+
+def _e2e_bson_encode_ext_val(k: str, v: Any) -> bytes:
+    kb = k.encode("utf-8") + b"\x00"
+    if isinstance(v, _BsonRawVal):
+        return bytes([v.btype]) + kb + v.payload
+    if isinstance(v, bool):
+        return b"\x08" + kb + (b"\x01" if v else b"\x00")
+    if isinstance(v, int):
+        if -2147483648 <= v <= 2147483647:
+            return b"\x10" + kb + struct.pack("<i", v)
+        return b"\x12" + kb + struct.pack("<q", v)
+    if isinstance(v, float):
+        return b"\x01" + kb + struct.pack("<d", v)
+    if isinstance(v, str):
+        sb = v.encode("utf-8") + b"\x00"
+        return b"\x02" + kb + struct.pack("<i", len(sb)) + sb
+    if v is None:
+        return b"\x0a" + kb
+    if isinstance(v, dict):
+        return b"\x03" + kb + _e2e_bson_encode_ext(v)
+    if isinstance(v, list):
+        return b"\x04" + kb + _e2e_bson_encode_ext({str(i): x for i, x in enumerate(v)})
+    raise TypeError(f"Unsupported BSON value: {type(v)}")
+
+
+def _e2e_bson_encode_ext(doc: Dict[str, Any]) -> bytes:
+    body = b"".join(_e2e_bson_encode_ext_val(k, v) for k, v in doc.items()) + b"\x00"
+    return struct.pack("<i", len(body) + 4) + body
+
+
+def _e2e_bson_decode_ext(buf: bytes, off: int = 0) -> Tuple[Dict[str, Any], int]:
+    total = struct.unpack_from("<i", buf, off)[0]
+    end = off + total
+    pos = off + 4
+    out: Dict[str, Any] = {}
+    while pos < end - 1:
+        t = buf[pos]
+        pos += 1
+        nul = buf.index(b"\x00", pos)
+        key = buf[pos:nul].decode("utf-8")
+        pos = nul + 1
+        if t == 0x01:
+            out[key] = struct.unpack_from("<d", buf, pos)[0]
+            pos += 8
+        elif t == 0x02:
+            slen = struct.unpack_from("<i", buf, pos)[0]
+            pos += 4
+            out[key] = buf[pos:pos + slen - 1].decode("utf-8")
+            pos += slen
+        elif t == 0x03:
+            val, pos = _e2e_bson_decode_ext(buf, pos)
+            out[key] = val
+        elif t == 0x04:
+            val, pos = _e2e_bson_decode_ext(buf, pos)
+            out[key] = [val[k] for k in sorted(val, key=int)]
+        elif t == 0x08:
+            out[key] = buf[pos] != 0
+            pos += 1
+        elif t == 0x0a:
+            out[key] = None
+        elif t == 0x10:
+            out[key] = struct.unpack_from("<i", buf, pos)[0]
+            pos += 4
+        elif t == 0x12:
+            out[key] = struct.unpack_from("<q", buf, pos)[0]
+            pos += 8
+        elif t == 0x13:
+            out[key] = ("dec128", bytes(buf[pos:pos + 16]))
+            pos += 16
+        else:
+            raise ValueError(f"Unsupported BSON type {t:#x}")
+    return out, end
+
+
+def _e2e_op_msg_send_ext(
+    sock: socket.socket, req_id: int, bson_body: bytes, flags: int = 0, expect_reply: bool = True
+) -> Optional[Dict[str, Any]]:
+    payload = struct.pack("<I", flags) + b"\x00" + bson_body
+    pkt = struct.pack("<iiii", 16 + len(payload), req_id, 0, 2013) + payload
+    sock.sendall(pkt)
+    if not expect_reply:
+        return None
+
+    def recv_exact(n: int) -> bytes:
+        chunks: List[bytes] = []
+        got = 0
+        while got < n:
+            c = sock.recv(n - got)
+            if not c:
+                raise EOFError("Wire socket closed early")
+            chunks.append(c)
+            got += len(c)
+        return b"".join(chunks)
+
+    hdr = recv_exact(16)
+    msg_len, _rid, _rto, opcode = struct.unpack("<iiii", hdr)
+    rest = recv_exact(msg_len - 16)
+    if opcode != 2013:
+        raise AssertionFailure(f"Expected OP_MSG reply 2013, got {opcode}")
+    doc, _ = _e2e_bson_decode_ext(rest, 5)
+    return doc
+
+
+@register(2, "review_wire_decimal128", [15], "User Item 4: Mongo Wire IEEE 754-2008 BID Decimal128 round-trip, persistence, and rejection")
+def t2_review_wire_decimal128_bid(ctx: TestContext) -> None:
+    db = ctx.root / "dec128_db"
+    bid_pos = b"\xd2\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3c\x30"      # 12.34 (PyMongo 4.10.1)
+    bid_neg = b"\xd2\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3c\xb0"      # -12.34
+    bid_zero = struct.pack("<QQ", 0, (6176 << 49))                                      # 0
+    bid_tiny = struct.pack("<QQ", 1, ((6176 - 38) << 49))                               # 1e-38
+    bid_inf = struct.pack("<QQ", 0, 0x7800_0000_0000_0000)                              # +Infinity
+    bid_nan = struct.pack("<QQ", 0, 0x7C00_0000_0000_0000)                              # NaN
+    bid_e100 = struct.pack("<QQ", 1, ((6176 + 100) << 49))                              # 1e100
+    bid_em39 = struct.pack("<QQ", 1, ((6176 - 39) << 49))                               # 1e-39
+
+    with _MongoServerHandle(ctx, db) as srv:
+        with socket.create_connection(("127.0.0.1", srv.mongo_port), timeout=5.0) as sock:
+            r_ins = _e2e_op_msg_send_ext(sock, 1, _e2e_bson_encode_ext({
+                "insert": "dec",
+                "$db": "bloodb",
+                "documents": [
+                    {"_id": "pos", "v": _BsonRawVal(0x13, bid_pos)},
+                    {"_id": "neg", "v": _BsonRawVal(0x13, bid_neg)},
+                    {"_id": "zero", "v": _BsonRawVal(0x13, bid_zero)},
+                    {"_id": "tiny", "v": _BsonRawVal(0x13, bid_tiny)},
+                ],
+            }))
+            ctx.assert_eq((r_ins["ok"], r_ins["n"]), (1.0, 4))
+
+            r_find = _e2e_op_msg_send_ext(sock, 2, _e2e_bson_encode_ext({
+                "find": "dec", "$db": "bloodb", "filter": {}, "sort": {"_id": 1},
+            }))
+            by_id = {d["_id"]: d["v"] for d in r_find["cursor"]["firstBatch"]}
+            ctx.assert_eq(by_id["pos"], ("dec128", bid_pos))
+            ctx.assert_eq(by_id["neg"], ("dec128", bid_neg))
+            ctx.assert_eq(by_id["zero"], ("dec128", bid_zero))
+            ctx.assert_eq(by_id["tiny"], ("dec128", bid_tiny))
+
+            # Reject unconvertible BID values without closing TCP socket and leaving 0 docs
+            for rid, bad_bid in enumerate((bid_inf, bid_nan, bid_e100, bid_em39), start=10):
+                r_bad = _e2e_op_msg_send_ext(sock, rid, _e2e_bson_encode_ext({
+                    "insert": "bad_dec",
+                    "$db": "bloodb",
+                    "documents": [{"_id": f"b{rid}", "v": _BsonRawVal(0x13, bad_bid)}],
+                }))
+                ctx.assert_eq(r_bad["ok"], 0.0, f"expected rejection for rid={rid}: {r_bad}")
+            # Socket still alive after all 4 rejections
+            r_ping = _e2e_op_msg_send_ext(sock, 20, _e2e_bson_encode_ext({"ping": 1, "$db": "bloodb"}))
+            ctx.assert_eq(r_ping["ok"], 1.0)
+
+        st, h_res = srv.api({"action": "find", "collection": "dec", "filter": {}, "sort": {"_id": 1}})
+        ctx.assert_eq(st, 200)
+        h_by_id = {d["_id"]: d["v"] for d in h_res["result"]["documents"]}
+        ctx.assert_eq(h_by_id["pos"], {"$numberDecimal": "12.34"})
+        ctx.assert_eq(h_by_id["neg"], {"$numberDecimal": "-12.34"})
+        ctx.assert_eq(h_by_id["zero"], {"$numberDecimal": "0"})
+        ctx.assert_eq(h_by_id["tiny"], {"$numberDecimal": "0." + "0" * 37 + "1"})
+        st, bc = srv.api({"action": "count", "collection": "bad_dec"})
+        ctx.assert_eq((st, bc["result"]["count"]), (200, 0))
+        ctx.assert_eq(srv.api({"action": "checkpoint"})[0], 200)
+
+    # Survives checkpoint + restart
+    with _MongoServerHandle(ctx, db) as srv2:
+        with socket.create_connection(("127.0.0.1", srv2.mongo_port), timeout=5.0) as sock:
+            r_find2 = _e2e_op_msg_send_ext(sock, 30, _e2e_bson_encode_ext({
+                "find": "dec", "$db": "bloodb", "filter": {"_id": "pos"},
+            }))
+            ctx.assert_eq(r_find2["cursor"]["firstBatch"][0]["v"], ("dec128", bid_pos))
+
+
+@register(2, "review_wire_p1_17", [15], "P1 #17: Wire tx rejection, OP_MSG moreToCome, BSON 0x0B regex & 0x0F error, ordered/unordered insert")
+def t2_review_wire_p1_17_tx_moretocome_regex_ordered(ctx: TestContext) -> None:
+    db = ctx.root / "wire17_db"
+    with _MongoServerHandle(ctx, db) as srv:
+        with socket.create_connection(("127.0.0.1", srv.mongo_port), timeout=5.0) as sock:
+            # 17a: transaction fields rejected with code 20 and 0 writes
+            r_tx = _e2e_op_msg_send_ext(sock, 1, _e2e_bson_encode_ext({
+                "insert": "txc", "$db": "bloodb",
+                "documents": [{"_id": "t1"}],
+                "startTransaction": True, "autocommit": False, "txnNumber": 1,
+            }))
+            ctx.assert_eq((r_tx["ok"], r_tx.get("code")), (0.0, 20))
+            r_cnt = _e2e_op_msg_send_ext(sock, 2, _e2e_bson_encode_ext({"count": "txc", "$db": "bloodb"}))
+            ctx.assert_eq(r_cnt.get("n"), 0)
+
+            # 17b: OP_MSG moreToCome (0x02) produces no reply, so immediate find gets find's own reply
+            _e2e_op_msg_send_ext(
+                sock, 3,
+                _e2e_bson_encode_ext({"insert": "mtc", "$db": "bloodb", "documents": [{"_id": "m1", "name": "Alpha"}, {"_id": "m2", "name": "Beta"}]}),
+                flags=0x02, expect_reply=False,
+            )
+            r_find = _e2e_op_msg_send_ext(sock, 4, _e2e_bson_encode_ext({"find": "mtc", "$db": "bloodb", "filter": {}, "sort": {"_id": 1}}))
+            ctx.assert_eq(r_find["ok"], 1.0)
+            ctx.assert_eq([d["_id"] for d in r_find["cursor"]["firstBatch"]], ["m1", "m2"])
+
+            # 17c: BSON 0x0B Regex matches; unsupported BSON 0x0F returns error without closing socket
+            r_rx = _e2e_op_msg_send_ext(sock, 5, _e2e_bson_encode_ext({
+                "find": "mtc", "$db": "bloodb",
+                "filter": {"name": _BsonRawVal(0x0B, b"^alp\x00i\x00")},
+            }))
+            ctx.assert_eq([d["_id"] for d in r_rx["cursor"]["firstBatch"]], ["m1"])
+
+            # Craft unsupported BSON 0x0F (JavaScriptWithScope): int32 total_len + string + empty doc
+            js_code = b"return 1;\x00"
+            js_scope = b"\x05\x00\x00\x00\x00"
+            js_inner = struct.pack("<i", len(js_code)) + js_code + js_scope
+            js_payload = struct.pack("<i", 4 + len(js_inner)) + js_inner
+            r_0f = _e2e_op_msg_send_ext(sock, 6, _e2e_bson_encode_ext({
+                "insert": "mtc", "$db": "bloodb", "documents": [{"_id": "bad0f", "fn": _BsonRawVal(0x0F, js_payload)}],
+            }))
+            ctx.assert_eq(r_0f["ok"], 0.0)
+            r_alive = _e2e_op_msg_send_ext(sock, 7, _e2e_bson_encode_ext({"ping": 1, "$db": "bloodb"}))
+            ctx.assert_eq(r_alive["ok"], 1.0)
+
+            # 17d: ordered=True stops on first dup; ordered=False inserts remaining docs + returns writeErrors
+            r_ord = _e2e_op_msg_send_ext(sock, 8, _e2e_bson_encode_ext({
+                "insert": "ord", "$db": "bloodb", "ordered": True,
+                "documents": [{"_id": "o1"}, {"_id": "o1"}, {"_id": "o2"}],
+            }))
+            ctx.assert_eq((r_ord["ok"], r_ord["n"], len(r_ord.get("writeErrors", []))), (1.0, 1, 1))
+            ctx.assert_eq(r_ord["writeErrors"][0]["index"], 1)
+            r_of = _e2e_op_msg_send_ext(sock, 9, _e2e_bson_encode_ext({"find": "ord", "$db": "bloodb", "filter": {}, "sort": {"_id": 1}}))
+            ctx.assert_eq([d["_id"] for d in r_of["cursor"]["firstBatch"]], ["o1"])
+
+            r_unord = _e2e_op_msg_send_ext(sock, 10, _e2e_bson_encode_ext({
+                "insert": "unord", "$db": "bloodb", "ordered": False,
+                "documents": [{"_id": "u1"}, {"_id": "u1"}, {"_id": "u2"}],
+            }))
+            ctx.assert_eq((r_unord["ok"], r_unord["n"], len(r_unord.get("writeErrors", []))), (1.0, 2, 1))
+            ctx.assert_eq(r_unord["writeErrors"][0]["index"], 1)
+            r_uf = _e2e_op_msg_send_ext(sock, 11, _e2e_bson_encode_ext({"find": "unord", "$db": "bloodb", "filter": {}, "sort": {"_id": 1}}))
+            ctx.assert_eq([d["_id"] for d in r_uf["cursor"]["firstBatch"]], ["u1", "u2"])
+
+
+@register(2, "review_p1_5_fsync", [4], "P1 #5: Failed WAL fsync rolls back frame so retry applies exactly once (requires strace/ptrace)")
+def t2_review_p1_5_fsync_eio_rollback(ctx: TestContext) -> None:
+    strace = shutil.which("strace")
+    if not strace:
+        raise SkipTest("strace unavailable; deterministic Fs fault-injection covered by storage_p1_p2_tests.blood")
+    probe = subprocess.run([strace, "-e", "trace=none", str(ctx.binary), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if probe.returncode != 0:
+        raise SkipTest("strace/ptrace not permitted in sandbox; deterministic Fs fault-injection covered by storage_p1_p2_tests.blood")
+    db = ctx.root / "fsync_db"
+    ctx.q("insertOne", col="acct", document={"_id": "a1", "bal": 100}, db=db)
+    dec_cmd = json.dumps({"action": "updateOne", "collection": "acct", "filter": {"_id": "a1"}, "update": {"$inc": {"bal": -10}}})
+    p = subprocess.run(
+        [strace, "-e", "inject=fsync,fdatasync:error=EIO:when=1", str(ctx.binary), "query", "--data", str(db), dec_cmd],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ctx.env, timeout=ctx.timeout,
+    )
+    ctx.assert_true(p.returncode != 0, f"expected fsync EIO failure, got rc=0 stdout={p.stdout!r}")
+    ctx.assert_eq(ctx.q("findOne", col="acct", filter={"_id": "a1"}, db=db)["document"]["bal"], 100)
+    ctx.q("updateOne", col="acct", filter={"_id": "a1"}, update={"$inc": {"bal": -10}}, db=db)
+    ctx.assert_eq(ctx.q("findOne", col="acct", filter={"_id": "a1"}, db=db)["document"]["bal"], 90)
+
+
+@register(2, "review_p1_6_repl", [6], "P1 #6: Replication dbId mismatch, CLI replica lock, Infinity & 59-level doc, unknown lag, 4000-doc sync")
+def t2_review_p1_6_replication_lineage_types_lag_4000docs(ctx: TestContext) -> None:
+    pdb_a = ctx.root / "prim_a"
+    pdb_b = ctx.root / "prim_b"
+    rdb = ctx.root / "repl_a"
+
+    # Build 59-level nested doc
+    deep59: Any = {"leaf": "ok59"}
+    for _ in range(58):
+        deep59 = {"n": deep59}
+
+    pa_cm = ctx.server(db=pdb_a, name="prim_a")
+    pa = pa_cm.__enter__()
+    pa_closed = False
+    try:
+        ctx.assert_eq(pa.api(op("insertOne", document={"_id": "inf1", "v": 1e308}))[0], 200)
+        ctx.assert_eq(pa.api(op("updateOne", filter={"_id": "inf1"}, update={"$mul": {"v": 10.0}}))[0], 200)
+        ctx.assert_eq(pa.api(op("insertOne", document={"_id": "deep59", "tree": deep59}))[0], 200)
+        target_lsn = pa.api({"action": "stats"})[1]["result"]["lastLsn"]
+
+        with ctx.server(db=rdb, replica_of=pa.base_url, name="repl_a") as ra:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                rst = ra.api({"action": "stats"})[1]["result"]
+                if rst["lastLsn"] == target_lsn and rst["totalDocuments"] == 2:
+                    break
+                time.sleep(0.15)
+            else:
+                raise AssertionFailure(f"Replica failed to sync Infinity+59-level docs: {rst}")
+            ctx.assert_eq(rst["replicaLagLsn"], 0)
+            ctx.assert_eq(rst["replicaLagKnown"], True)
+            prev_sync_ms = rst.get("lastSuccessfulSyncMs")
+            ctx.assert_true(isinstance(prev_sync_ms, int) and prev_sync_ms > 0)
+
+            # Verify Infinity did NOT turn into null and 59-level doc arrived intact
+            inf_doc = ra.api(op("findOne", filter={"_id": "inf1"}))[1]["result"]["document"]
+            ctx.assert_eq(inf_doc["v"], {"$numberDouble": "Infinity"})
+            d59 = ra.api(op("findOne", filter={"_id": "deep59"}))[1]["result"]["document"]
+            ctx.assert_eq(d59["tree"], deep59)
+
+            # 6b: CLI write directly to replica data dir MUST fail REPLICA_READ_ONLY
+            cli_w = ctx.raw(op("insertOne", document={"_id": "cli_bad"}), db=rdb)
+            ctx.assert_eq((cli_w["ok"], cli_w.get("code")), (False, "REPLICA_READ_ONLY"))
+
+            # Stop primary A while replica stays live -> replicaLagLsn clears to None while preserving lastSuccessfulSyncMs
+            pa_cm.__exit__(None, None, None)
+            pa_closed = True
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                rst_down = ra.api({"action": "stats"})[1]["result"]
+                met_down = ra.api({"action": "metrics"})[1]["result"]
+                if (
+                    rst_down["replicaLagLsn"] is None
+                    and rst_down["replicaLagKnown"] is False
+                    and metric_value(met_down, "replErrorsTotal", "repl_errors_total") >= 1
+                ):
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionFailure(f"Replica did not mark lag unknown when primary went down: {rst_down}")
+            ctx.assert_eq(rst_down.get("lastSuccessfulSyncMs"), prev_sync_ms)
+    finally:
+        if not pa_closed:
+            pa_cm.__exit__(None, None, None)
+
+    # 6a: Point synced replica A at independent primary B -> dbId mismatch rejected
+    with ctx.server(db=pdb_b, name="prim_b") as pb:
+        for i in range(5):
+            ctx.assert_eq(pb.api(op("insertOne", document={"_id": f"b{i}"}))[0], 200)
+        with ctx.server(db=rdb, replica_of=pb.base_url, name="repl_div") as ra_div:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                met = ra_div.api({"action": "metrics"})[1]["result"]
+                if metric_value(met, "replErrorsTotal", "repl_errors_total") >= 1:
+                    break
+                time.sleep(0.2)
+            rst_div = ra_div.api({"action": "stats"})[1]["result"]
+            ctx.assert_eq(rst_div["lastLsn"], target_lsn)
+            ctx.assert_eq(rst_div["replicaLagLsn"], None)
+            ctx.assert_eq(rst_div["replicaLagKnown"], False)
+            # Promote removes replica.json so CLI writes succeed
+            ctx.assert_eq(ra_div.api({"action": "replPromote"})[0], 200)
+        ctx.q("insertOne", document={"_id": "after_promote"}, db=rdb)
+
+    # 6e: 4,000-doc initial sync completes cleanly via chunked transfer + fast catch-up
+    pdb_4k = ctx.root / "prim_4k"
+    rdb_4k = ctx.root / "repl_4k"
+    with ctx.server(db=pdb_4k, name="prim_4k") as p4k:
+        for b in range(40):
+            docs = [{"_id": f"d{b*100 + j}", "b": b, "j": j} for j in range(100)]
+            ctx.assert_eq(p4k.api(op("insertMany", documents=docs))[0], 200)
+        lsn_4k = p4k.api({"action": "stats"})[1]["result"]["lastLsn"]
+        with ctx.server(db=rdb_4k, replica_of=p4k.base_url, name="repl_4k") as r4k:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                st4k = r4k.api({"action": "stats"})[1]["result"]
+                if st4k["lastLsn"] == lsn_4k and st4k["totalDocuments"] == 4000:
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionFailure(f"4,000-doc replica initial sync did not converge: {st4k}")
+
+
+@register(2, "review_p1_7_repair_wal", [4], "P1 #7: Trailing WAL corruption fails open, bounded PITR succeeds, repair-wal --dry-run and repair restore DB")
+def t2_review_p1_7_wal_repair_and_bounded_pitr(ctx: TestContext) -> None:
+    for mode in ("zero512", "zero40_tail"):
+        db = ctx.root / f"wal_{mode}"
+        l1 = ctx.q("insertOne", document={"_id": "r1"}, db=db)["lsn"]
+        l2 = ctx.q("insertOne", document={"_id": "r2"}, db=db)["lsn"]
+        ctx.q("insertOne", document={"_id": "r3"}, db=db)
+        wal_path = db / "wal.log"
+        orig_bytes = wal_path.read_bytes()
+        if mode == "zero512":
+            wal_path.write_bytes(orig_bytes + b"\x00" * 512)
+            expected_after_repair = ["r1", "r2", "r3"]
+        else:
+            wal_path.write_bytes(orig_bytes[:-40] + b"\x00" * 40)
+            expected_after_repair = ["r1", "r2"]
+
+        # Normal open fails closed
+        bad_st = ctx.raw({"action": "stats"}, db=db)
+        ctx.assert_eq((bad_st["ok"], bad_st.get("code")), (False, "CORRUPT_STORAGE"))
+
+        # Bounded PITR to earlier LSN succeeds without choking on trailing corruption
+        pitr_dest = ctx.root / f"pitr_{mode}"
+        ctx.run_cli("pitr", "--data", db, "--dest", pitr_dest, "--lsn", str(l2), allow_codes=(0,))
+        ctx.assert_eq([d["_id"] for d in ctx.q("find", sort={"_id": 1}, db=pitr_dest)["documents"]], ["r1", "r2"])
+
+        # repair-wal --dry-run prints summary to stderr and leaves wal.log untouched
+        corrupt_size = wal_path.stat().st_size
+        dr = ctx.run_cli("repair-wal", "--data", db, "--dry-run", allow_codes=(0,))
+        ctx.assert_in("truncate", dr.stderr.lower())
+        ctx.assert_eq(wal_path.stat().st_size, corrupt_size)
+        dr_doc = json.loads(dr.stdout)["result"]
+        ctx.assert_eq(dr_doc["repaired"], False)
+        ctx.assert_true(dr_doc["truncatedBytes"] > 0)
+
+        # repair-wal creates .bak, truncates, and DB reopens cleanly
+        rp = ctx.run_cli("repair-wal", "--data", db, allow_codes=(0,))
+        ctx.assert_in("truncate", rp.stderr.lower())
+        rp_doc = json.loads(rp.stdout)["result"]
+        ctx.assert_eq(rp_doc["repaired"], True)
+        ctx.assert_true(Path(rp_doc["backupPath"]).is_file(), f"missing backup: {rp_doc}")
+        ctx.assert_eq([d["_id"] for d in ctx.q("find", sort={"_id": 1}, db=db)["documents"]], expected_after_repair)
+
+
+@register(2, "review_p1_8_mem_caps", [16, 17], "P1 #8: MVCC and change-ring byte budgets cap memory and are reported in stats")
+def t2_review_p1_8_mvcc_changefeed_byte_caps(ctx: TestContext) -> None:
+    db = ctx.root / "memcap_db"
+    pad = "x" * 100_000
+    with ctx.server(db=db) as srv:
+        ctx.assert_eq(srv.api(op("insertOne", document={"_id": "big", "n": 0, "pad": pad}))[0], 200)
+        for i in range(1, 360):
+            st, _ = srv.api(op("updateOne", filter={"_id": "big"}, update={"$set": {"n": i, "pad": pad}}))
+            ctx.assert_eq(st, 200)
+        st_doc = srv.api({"action": "stats"})[1]["result"]
+        ctx.assert_eq(st_doc["mvccMaxBytes"], 33_554_432)
+        ctx.assert_eq(st_doc["changeRingMaxBytes"], 16_777_216)
+        ctx.assert_true(0 < st_doc["mvccBytes"] <= 33_554_432, f"mvccBytes out of cap: {st_doc}")
+        ctx.assert_true(0 < st_doc["changeRingBytes"] <= 16_777_216, f"changeRingBytes out of cap: {st_doc}")
+
+
+@register(2, "review_p1_9_dos_login", [9, 19], "P1 #9: Pre-auth 40k-key JSON rejected fast without stalling /health; concurrent logins & 429 rate limit")
+def t2_review_p1_9_preauth_dos_and_login_concurrency_ratelimit(ctx: TestContext) -> None:
+    db = ctx.root / "dos_db"
+    with ctx.server(db=db, api_key="rootkey") as srv:
+        st, sa = srv.api({"action": "setupAuth", "username": "admin", "password": "strongpassword"}, key="rootkey")
+        ctx.assert_eq(st, 200)
+        admin_tok = sa["result"]["token"]
+        ctx.assert_eq(srv.api({
+            "action": "createUser", "username": "brute", "password": "brutepassword", "roles": ["read"],
+        }, key=admin_tok)[0], 200)
+        ctx.assert_eq(srv.api(op("insertOne", document={"_id": "k1"}), key=admin_tok)[0], 200)
+
+        # Build ~418 KB 40,000-key JSON payload
+        big_payload = ("{" + ",".join(f'"k{i}":{i}' for i in range(40_000)) + "}").encode("utf-8")
+
+        # Unauthenticated 40k-key payload -> rejected 401 fast BEFORE JSON parsing
+        t0 = time.monotonic()
+        req = urllib.request.Request(
+            f"{srv.base_url}/api", data=big_payload,
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            urllib.request.urlopen(req, timeout=5.0)
+            raise AssertionFailure("expected 401 for unauth 40k-key payload")
+        except urllib.error.HTTPError as e:
+            ctx.assert_eq(e.code, 401)
+        dt_unauth = time.monotonic() - t0
+        ctx.assert_true(dt_unauth < 1.5, f"unauth 40k-key payload took {dt_unauth:.2f}s")
+
+        # Authenticated 40k-key payload -> rejected 400 INVALID_JSON fast (O(1) map + MAX_OBJECT_KEYS)
+        t1 = time.monotonic()
+        req_auth = urllib.request.Request(
+            f"{srv.base_url}/api", data=big_payload,
+            headers={"Content-Type": "application/json", "X-API-Key": admin_tok}, method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_auth, timeout=5.0)
+            raise AssertionFailure("expected 400 for 40k-key payload")
+        except urllib.error.HTTPError as e:
+            ctx.assert_eq(e.code, 400)
+        dt_auth = time.monotonic() - t1
+        ctx.assert_true(dt_auth < 2.0, f"authenticated 40k-key rejection took {dt_auth:.2f}s")
+
+        # Lock-free /health stays fast under concurrent logins; authenticated ops stay responsive
+        stop_ev = threading.Event()
+        login_ok = [0]
+
+        def login_hammer() -> None:
+            while not stop_ev.is_set():
+                s, _ = srv.api({"action": "login", "username": "admin", "password": "strongpassword"})
+                if s == 200:
+                    login_ok[0] += 1
+
+        threads = [threading.Thread(target=login_hammer, daemon=True) for _ in range(8)]
+        for t in threads:
+            t.start()
+        time.sleep(0.1)
+        latencies: List[float] = []
+        health_latencies: List[float] = []
+        try:
+            for _ in range(15):
+                th0 = time.monotonic()
+                hs, _ = srv.get("/health")
+                health_latencies.append((time.monotonic() - th0) * 1000.0)
+                ctx.assert_eq(hs, 200)
+                tc0 = time.monotonic()
+                cs, cr = srv.api(op("count"), key=admin_tok)
+                latencies.append((time.monotonic() - tc0) * 1000.0)
+                ctx.assert_eq((cs, cr["result"]["count"]), (200, 1))
+        finally:
+            stop_ev.set()
+            for t in threads:
+                t.join(timeout=5.0)
+        latencies.sort()
+        health_latencies.sort()
+        med_ms = latencies[len(latencies) // 2]
+        med_health = health_latencies[len(health_latencies) // 2]
+        ctx.assert_true(med_health < 100.0, f"/health median latency too high under 8 concurrent logins: {med_health:.1f}ms")
+        ctx.assert_true(med_ms < 200.0, f"auth count median latency too high under 8 concurrent logins: {med_ms:.1f}ms")
+
+        # Brute-force bad password hits 429 RATE_LIMITED with Retry-After header
+        bad_body = json.dumps({"action": "login", "username": "brute", "password": "wrong"}).encode("utf-8")
+        got_429 = False
+        for _ in range(15):
+            r = urllib.request.Request(f"{srv.base_url}/api", data=bad_body, headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                urllib.request.urlopen(r, timeout=5.0)
+                raise AssertionFailure("wrong password should not succeed")
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    got_429 = True
+                    ctx.assert_true(e.headers.get("Retry-After") is not None, "missing Retry-After on 429")
+                    body_429 = json.loads(e.read().decode("utf-8"))
+                    ctx.assert_eq(body_429.get("code"), "RATE_LIMITED")
+                    break
+                ctx.assert_eq(e.code, 401)
+        ctx.assert_true(got_429, "expected 429 RATE_LIMITED after repeated failed logins")
+
+
+@register(2, "review_p1_10_rbac", [9], "P1 #10: Scoped root rejected, session invalidation, ttlMs bound, API key rotate/revoke, listCollections scoped")
+def t2_review_p1_10_rbac_sessions_ttl_apikeys_listcol(ctx: TestContext) -> None:
+    db = ctx.root / "rbac10_db"
+    with ctx.server(db=db) as srv:
+        st, sa = srv.api({"action": "setupAuth", "username": "admin", "password": "strongpassword"})
+        ctx.assert_eq(st, 200)
+        root_tok = sa["result"]["token"]
+
+        # 10a: collection-scoped root rejected
+        st, err = srv.api({
+            "action": "createUser", "username": "badroot", "password": "password1",
+            "roles": [{"role": "root", "collection": "orders"}],
+        }, key=root_tok)
+        ctx.assert_eq((st, err.get("code")), (400, "VALIDATION_FAILED"))
+
+        # 10c: unbounded ttlMs rejected
+        for bad_ttl in (9_000_000_000_000_000_000, 0, -5):
+            st, err = srv.api({"action": "login", "username": "admin", "password": "strongpassword", "ttlMs": bad_ttl})
+            ctx.assert_eq((st, err.get("code")), (400, "VALIDATION_FAILED"), f"ttlMs={bad_ttl}")
+
+        # 10b & 10c: create alice, verify session & API key invalidation across password/role/drop+recreate
+        st, cu = srv.api({
+            "action": "createUser", "username": "alice", "password": "password1",
+            "roles": [{"role": "readWrite", "collection": "docs"}],
+        }, key=root_tok)
+        ctx.assert_eq(st, 200)
+        ak1 = cu["result"]["apiKey"]
+        tok1 = srv.api({"action": "login", "username": "alice", "password": "password1"})[1]["result"]["token"]
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=tok1)[0], 200)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=ak1)[0], 200)
+
+        # Password change invalidates old token AND rotates API key
+        st, upd = srv.api({"action": "updateUser", "username": "alice", "password": "password2"}, key=root_tok)
+        ctx.assert_eq(st, 200)
+        ak2 = upd["result"]["apiKey"]
+        ctx.assert_true(ak2 != ak1)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=tok1)[0], 401)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=ak1)[0], 401)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=ak2)[0], 200)
+
+        # Role change invalidates session token
+        tok2 = srv.api({"action": "login", "username": "alice", "password": "password2"})[1]["result"]["token"]
+        ctx.assert_eq(srv.api({
+            "action": "updateUser", "username": "alice", "roles": [{"role": "read", "collection": "docs"}],
+        }, key=root_tok)[0], 200)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=tok2)[0], 401)
+
+        # rotateApiKey & revokeApiKey
+        tok3 = srv.api({"action": "login", "username": "alice", "password": "password2"})[1]["result"]["token"]
+        st, rot = srv.api({"action": "rotateApiKey"}, key=tok3)
+        ctx.assert_eq(st, 200)
+        ak3 = rot["result"]["apiKey"]
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=ak2)[0], 401)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=ak3)[0], 200)
+        ctx.assert_eq(srv.api({"action": "revokeApiKey"}, key=tok3)[0], 200)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=ak3)[0], 401)
+
+        # dropUser + recreate same username must NOT revive old token
+        ctx.assert_eq(srv.api({"action": "dropUser", "username": "alice"}, key=root_tok)[0], 200)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=tok3)[0], 401)
+        ctx.assert_eq(srv.api({
+            "action": "createUser", "username": "alice", "password": "password3", "roles": ["root"],
+        }, key=root_tok)[0], 200)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=tok3)[0], 401)
+
+        # 10d: listCollections filtered to readable collections only
+        ctx.assert_eq(srv.api(op("insertOne", col="docs", document={"_id": "d1"}), key=root_tok)[0], 200)
+        ctx.assert_eq(srv.api(op("insertOne", col="secret", document={"_id": "s1"}), key=root_tok)[0], 200)
+        ctx.assert_eq(srv.api({
+            "action": "createUser", "username": "scoped_ro", "password": "password1",
+            "roles": [{"role": "read", "collection": "docs"}],
+        }, key=root_tok)[0], 200)
+        ro_tok = srv.api({"action": "login", "username": "scoped_ro", "password": "password1"})[1]["result"]["token"]
+        st, lc = srv.api({"action": "listCollections"}, key=ro_tok)
+        ctx.assert_eq((st, lc["result"]["collections"]), (200, ["docs"]))
+
+
+@register(2, "review_p1_11_cli", [20], "P1 #11: CLI --api-key passes client credential on open & RBAC DBs; unknown - flags exit 2")
+def t2_review_p1_11_cli_apikey_and_unknown_flags(ctx: TestContext) -> None:
+    # Unknown dash flags & missing option values exit 2 with usage on stderr
+    for bad_args in (
+        ("serve", "--apikey", "secret"),
+        ("serve", "--api-key"),
+        ("query", "--unknown-flag"),
+        ("stats", "--nope"),
+        ("cgi", "--bogus"),
+    ):
+        p = ctx.run_cli(*bad_args, allow_codes=(2,))
+        ctx.assert_in("Usage:", p.stderr)
+
+    # Open DB: --api-key must not fail 401
+    db = ctx.root / "cli11_db"
+    ctx.run_cli("query", "--data", db, "--api-key", "unused", json.dumps(op("insertOne", document={"_id": "c1", "v": 1})), allow_codes=(0,))
+    ctx.run_cli("stats", "--data", db, "--api-key", "unused", allow_codes=(0,))
+
+    # RBAC DB: --api-key authenticates query, stats, checkpoint, backup, import, export
+    sa = ctx.q("setupAuth", col=None, username="admin", password="strongpassword", db=db)
+    ak = sa["apiKey"]
+    ctx.run_cli("stats", "--data", db, allow_codes=(1,))
+    ctx.run_cli("stats", "--data", db, "--api-key", ak, allow_codes=(0,))
+    ctx.run_cli("checkpoint", "--data", db, "--api-key", ak, allow_codes=(0,))
+    imp_file = ctx.root / "imp.ndjson"
+    imp_file.write_text('{"_id":"c2","v":2}\n', encoding="utf-8")
+    ctx.run_cli("import", "--data", db, "--api-key", ak, "--collection", "items", imp_file, allow_codes=(0,))
+    exp = ctx.run_cli("export", "--data", db, "--api-key", ak, "--collection", "items", allow_codes=(0,))
+    ctx.assert_eq(len(exp.stdout.strip().splitlines()), 2)
+    bk = ctx.root / "cli11_bk"
+    ctx.run_cli("backup", "--data", db, "--api-key", ak, "--dest", bk, allow_codes=(0,))
+    ctx.assert_true((bk / "backup_manifest.json").is_file())
+
+
+@register(2, "review_p1_12_cgi", [20], "P1 #12 & P2 #23e: *.cgi symlink auto-detect, webroot & symlink data-dir rejection, CLI auth requirement")
+def t2_review_p1_12_and_p2_23e_cgi_security_and_symlink_autodetect(ctx: TestContext) -> None:
+    www = ctx.root / "www"
+    cgibin = www / "cgi-bin"
+    outside = ctx.root / "private_db"
+    cgibin.mkdir(parents=True)
+    outside.mkdir(parents=True)
+    cgi_link = cgibin / "bloodb.cgi"
+    os.symlink(ctx.binary, cgi_link)
+    escape_link = ctx.root / "escape_to_www"
+    os.symlink(www, escape_link)
+
+    def run_cgi_bin(extra_env: Dict[str, str], body: bytes = b"") -> Tuple[int, bytes]:
+        env = dict(ctx.env)
+        env.update(extra_env)
+        p = subprocess.run([str(cgi_link)], input=body, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=ctx.timeout)
+        ctx.assert_eq(p.returncode, 0, f"CGI exited {p.returncode}: stderr={p.stderr!r}")
+        hdrs, out = p.stdout.split(b"\r\n\r\n", 1)
+        st_line = [l for l in hdrs.decode().split("\r\n") if l.lower().startswith("status:")][0]
+        return int(st_line.split()[1]), out
+
+    # P2 #23e: *.cgi symlink auto-detects CGI WITHOUT GATEWAY_INTERFACE or SCRIPT_FILENAME
+    st_auto, out_auto = run_cgi_bin({"BLOODB_DATA_DIR": str(outside), "REQUEST_METHOD": "GET"})
+    ctx.assert_eq(st_auto, 200)
+    ctx.assert_eq(json.loads(out_auto)["result"]["mode"], "cgi")
+    # --version without CGI env vars still works (preserves scripts/verify.sh)
+    vp = subprocess.run([str(cgi_link), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ctx.env, timeout=ctx.timeout)
+    ctx.assert_eq(vp.returncode, 0)
+    ctx.assert_in("bloodb ", vp.stdout.decode())
+
+    # P1 #12: missing BLOODB_DATA_DIR, webroot, SCRIPT_FILENAME dir, SCRIPT_NAME webroot, symlink-into-webroot all refused 403
+    ctx.assert_eq(run_cgi_bin({"REQUEST_METHOD": "GET"})[0], 403)
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(www / "db"), "DOCUMENT_ROOT": str(www), "REQUEST_METHOD": "GET"})[0], 403)
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(cgibin / "db"), "SCRIPT_FILENAME": str(cgi_link), "REQUEST_METHOD": "GET"})[0], 403)
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(www / "sub"), "SCRIPT_NAME": "/cgi-bin/bloodb.cgi", "REQUEST_METHOD": "GET"})[0], 403)
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(escape_link / "db"), "DOCUMENT_ROOT": str(www), "REQUEST_METHOD": "GET"})[0], 403)
+
+    # P1 #12: unauth write and setupAuth refused 403; CLI setupAuth enables authenticated CGI writes
+    ins_body = json.dumps(op("insertOne", document={"_id": "x1"})).encode("utf-8")
+    sa_body = json.dumps({"action": "setupAuth", "username": "admin", "password": "strongpassword"}).encode("utf-8")
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(outside), "REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(len(ins_body))}, ins_body)[0], 403)
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(outside), "REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(len(sa_body))}, sa_body)[0], 403)
+    tok = ctx.q("setupAuth", col=None, username="admin", password="strongpassword", db=outside)["token"]
+    st_ok, out_ok = run_cgi_bin({
+        "BLOODB_DATA_DIR": str(outside), "REQUEST_METHOD": "POST",
+        "CONTENT_LENGTH": str(len(ins_body)), "HTTP_X_API_KEY": tok,
+    }, ins_body)
+    ctx.assert_eq((st_ok, json.loads(out_ok)["ok"]), (200, True))
+
+
+@register(2, "review_p1_13_to_16", [1, 10, 12], "P1 #13-#16: Array projection/$unset, $jsonSchema/Unicode maxLength, Decimal agg/$$ROOT/$slice, sort & findOneAndUpdate")
+def t2_review_p1_13_to_16_projection_schema_agg_sort_findoneandupdate(ctx: TestContext) -> None:
+    db = ctx.root / "q1316_db"
+    with ctx.server(db=db) as srv:
+        # P1 #13: array projection & $unset
+        ctx.assert_eq(srv.api(op("insertOne", col="teams", document={
+            "_id": "t1", "users": [{"name": "a", "password": "p1"}, {"name": "b", "password": "p2"}],
+        }))[0], 200)
+        p_exc = srv.api(op("find", col="teams", filter={}, projection={"users.password": 0}))[1]["result"]["documents"][0]
+        ctx.assert_eq(p_exc["users"], [{"name": "a"}, {"name": "b"}])
+        p_inc = srv.api(op("find", col="teams", filter={}, projection={"users.name": 1}))[1]["result"]["documents"][0]
+        ctx.assert_eq(p_inc["users"], [{"name": "a"}, {"name": "b"}])
+        st_u, r_u = srv.api(op("updateOne", col="teams", filter={"_id": "t1"}, update={"$unset": {"users.0.password": ""}}))
+        ctx.assert_eq((st_u, r_u["result"]["modifiedCount"]), (200, 1))
+        after_u = srv.api(op("findOne", col="teams", filter={"_id": "t1"}))[1]["result"]["document"]
+        ctx.assert_eq(after_u["users"], [{"name": "a"}, {"name": "b", "password": "p2"}])
+
+        # P1 #14: $jsonSchema, unsupported keyword rejection, Unicode char maxLength
+        ctx.assert_eq(srv.api({
+            "action": "createCollection", "collection": "sc_bad",
+            "validator": {"properties": {"x": {"exclusiveMaximum": 10}}},
+        })[0], 400)
+        ctx.assert_eq(srv.api({
+            "action": "createCollection", "collection": "sc_jp",
+            "validator": {"$jsonSchema": {"required": ["name"], "properties": {"name": {"type": "string", "maxLength": 5}}}},
+            "validationLevel": "strict",
+        })[0], 200)
+        ctx.assert_eq(srv.api(op("insertOne", col="sc_jp", document={"_id": "m1"}))[0], 400)
+        ctx.assert_eq(srv.api(op("insertOne", col="sc_jp", document={"_id": "j3", "name": "あいう"}))[0], 200)
+        ctx.assert_eq(srv.api(op("insertOne", col="sc_jp", document={"_id": "j6", "name": "あいうえおか"}))[0], 400)
+
+        # P1 #15: agg Decimal, unknown op on empty col, $$ROOT, $items.q, find $slice
+        ctx.assert_eq(srv.api(op("insertMany", col="dec_agg", documents=[
+            {"_id": "1", "amt": {"$numberDecimal": "0.10"}, "items": [{"q": 1}, {"q": 2}], "arr": [10, 20, 30]},
+            {"_id": "2", "amt": {"$numberDecimal": "0.20"}, "items": [{"q": 3}], "arr": [40, 50]},
+        ]))[0], 200)
+        g_res = srv.api(op("aggregate", col="dec_agg", pipeline=[
+            {"$group": {"_id": None, "s": {"$sum": "$amt"}, "a": {"$avg": "$amt"}}},
+        ]))[1]["result"]["documents"][0]
+        ctx.assert_eq(g_res["s"], {"$numberDecimal": "0.3"})
+        ctx.assert_eq(g_res["a"], {"$numberDecimal": "0.15"})
+        p_res = srv.api(op("aggregate", col="dec_agg", pipeline=[
+            {"$match": {"_id": "1"}},
+            {"$project": {"m": {"$multiply": ["$amt", 3]}, "ad": {"$add": ["$amt", 1]}, "qs": "$items.q", "rootId": "$$ROOT._id"}},
+        ]))[1]["result"]["documents"][0]
+        ctx.assert_eq(p_res["m"], {"$numberDecimal": "0.3"})
+        ctx.assert_eq(p_res["ad"], {"$numberDecimal": "1.1"})
+        ctx.assert_eq(p_res["qs"], [1, 2])
+        ctx.assert_eq(p_res["rootId"], "1")
+        ctx.assert_eq(srv.api(op("aggregate", col="empty_col", pipeline=[{"$project": {"u": {"$toUpper": "$name"}}}]))[0], 400)
+        sl_doc = srv.api(op("find", col="dec_agg", filter={"_id": "1"}, projection={"arr": {"$slice": 1}}))[1]["result"]["documents"][0]
+        ctx.assert_eq(sl_doc["arr"], [10])
+        ctx.assert_eq(srv.api(op("find", col="empty_col", filter={}, projection={"a": {"$bogusProj": 1}}))[0], 400)
+
+        # P1 #16: sort -1.0 / "desc", createIndex -1.0 / "desc", findOneAndUpdate sort+projection
+        ctx.assert_eq(srv.api(op("insertMany", col="jobs", documents=[
+            {"_id": "j1", "prio": 1, "secret": "s1"},
+            {"_id": "j2", "prio": 9, "secret": "s9"},
+            {"_id": "j3", "prio": 5, "secret": "s5"},
+        ]))[0], 200)
+        ctx.assert_eq(srv.api(op("find", col="jobs", filter={}, sort={"prio": "desc"}))[0], 400)
+        desc_docs = srv.api(op("find", col="jobs", filter={}, sort={"prio": -1.0}))[1]["result"]["documents"]
+        ctx.assert_eq([d["_id"] for d in desc_docs], ["j2", "j3", "j1"])
+        ctx.assert_eq(srv.api(op("createIndex", col="jobs", key={"prio": "desc"}))[0], 400)
+        st_ix, r_ix = srv.api(op("createIndex", col="jobs", key={"prio": -1.0}))
+        ctx.assert_eq((st_ix, r_ix["result"]["created"]), (200, "prio_-1"))
+        st_fau, r_fau = srv.api({
+            "action": "findOneAndUpdate", "collection": "jobs",
+            "filter": {}, "sort": {"prio": -1}, "projection": {"_id": 0, "prio": 1},
+            "update": {"$set": {"claimed": True}}, "returnDocument": "after",
+        })
+        ctx.assert_eq((st_fau, r_fau["result"]["document"]), (200, {"prio": 9}))
+        full_j2 = srv.api(op("findOne", col="jobs", filter={"_id": "j2"}))[1]["result"]["document"]
+        ctx.assert_eq((full_j2["secret"], full_j2["claimed"]), ("s9", True))
+
+
+@register(2, "review_p2_18_to_23", [1, 4, 8, 12, 20], "P2 #18-#23: Case-safe pages, prune-wal+PITR, JP FTS/NFKC, _id/$in IXSCAN, Studio >2^53 Node.js, index compat, Infinity")
+def t2_review_p2_18_to_23_pitr_prune_jp_fts_idx_studio_compat(ctx: TestContext) -> None:
+    db = ctx.root / "p2_db"
+    with ctx.server(db=db) as srv:
+        # P2 #18: Users vs users distinct encoded page files
+        ctx.assert_eq(srv.api(op("insertOne", col="Users", document={"_id": "U1", "k": "upper"}))[0], 200)
+        ctx.assert_eq(srv.api(op("insertOne", col="users", document={"_id": "u1", "k": "lower"}))[0], 200)
+        ctx.assert_eq(srv.api({"action": "checkpoint"})[0], 200)
+        page_names = sorted(p.name for p in (db / "pages").glob("*.pages"))
+        ctx.assert_true(any(n.startswith("~users.") for n in page_names), f"missing ~users.*.pages: {page_names}")
+        ctx.assert_true(any(n.startswith("users.") for n in page_names), f"missing users.*.pages: {page_names}")
+
+        # P2 #20: Japanese single-char kanji & NFKC fullwidth/halfwidth FTS
+        ctx.assert_eq(srv.api(op("createIndex", col="jp", key={"body": "text"}))[0], 200)
+        ctx.assert_eq(srv.api(op("insertMany", col="jp", documents=[
+            {"_id": "cat", "body": "黒猫が東京都に住む"},
+            {"_id": "db", "body": "高速なドキュメントデータベース"},
+            {"_id": "curry", "body": "今日はカレーを作ります"},
+            {"_id": "fw", "body": "ＡＢＣとｶﾀｶﾅとｶﾞﾗｽ"},
+        ]))[0], 200)
+        ctx.assert_eq([d["_id"] for d in srv.api(op("find", col="jp", filter={"$text": {"$search": "猫"}}))[1]["result"]["documents"]], ["cat"])
+        ctx.assert_eq([d["_id"] for d in srv.api(op("find", col="jp", filter={"$text": {"$search": "データベース"}}))[1]["result"]["documents"]], ["db"])
+        ctx.assert_eq([d["_id"] for d in srv.api(op("find", col="jp", filter={"$text": {"$search": "ABC"}}))[1]["result"]["documents"]], ["fw"])
+        ctx.assert_eq([d["_id"] for d in srv.api(op("find", col="jp", filter={"$text": {"$search": "カタカナ"}}))[1]["result"]["documents"]], ["fw"])
+        ctx.assert_eq([d["_id"] for d in srv.api(op("find", col="jp", filter={"$text": {"$search": "ガラス"}}))[1]["result"]["documents"]], ["fw"])
+
+        # P2 #21: _id $in, _id range, _id $and, secondary $in all use IXSCAN/ID_LOOKUP
+        ctx.assert_eq(srv.api(op("createIndex", col="idx21", key={"cat": 1}))[0], 200)
+        ctx.assert_eq(srv.api(op("insertMany", col="idx21", documents=[{"_id": i, "cat": f"c{i % 20}"} for i in range(200)]))[0], 200)
+        for flt in (
+            {"_id": {"$in": [5, 10, 15]}},
+            {"_id": {"$gte": 10, "$lte": 15}},
+            {"$and": [{"_id": {"$gte": 20}}, {"_id": {"$lte": 25}}]},
+            {"cat": {"$in": ["c1", "c2"]}},
+        ):
+            ex = srv.api(op("explain", col="idx21", filter=flt))[1]["result"]
+            ctx.assert_true(ex["plan"].startswith("IXSCAN") or ex["plan"] == "ID_LOOKUP", f"expected IXSCAN for {flt}: {ex}")
+            ctx.assert_true(ex["docsExamined"] < 50, f"too many docsExamined for {flt}: {ex}")
+
+        # P2 #22: Studio/Node.js > 2^53 integer ID delete via $numberLong
+        ctx.assert_eq(srv.api(op("insertMany", col="bigid", documents=[
+            {"_id": {"$numberLong": "9007199254740992"}, "label": "keep"},
+            {"_id": {"$numberLong": "9007199254740993"}, "label": "delete_me"},
+        ]))[0], 200)
+        node_bin = shutil.which("node")
+        ctx.assert_true(node_bin is not None, "node binary required on PATH for P2 #22 Studio test")
+        node_script = """
+const base = process.argv[1];
+async function run() {
+  const html = await (await fetch(base + "/")).text();
+  if (!html.includes("parseSafeJson") || !html.includes("$numberLong")) throw new Error("Studio missing safe int helpers");
+  const r = await (await fetch(base + "/api", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "find", collection: "bigid", filter: {}, sort: {_id: 1}})
+  })).json();
+  const docs = r.result.documents;
+  const target = docs.find(d => d.label === "delete_me");
+  if (!target || !target._id || target._id.$numberLong !== "9007199254740993") {
+    throw new Error("Expected $numberLong 9007199254740993, got " + JSON.stringify(target));
+  }
+  const del = await (await fetch(base + "/api", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "deleteOne", collection: "bigid", filter: {_id: target._id}})
+  })).json();
+  if (!del.ok || del.result.deletedCount !== 1) throw new Error("deleteOne failed: " + JSON.stringify(del));
+}
+run().catch(e => { console.error(e); process.exit(1); });
+"""
+        np = subprocess.run([node_bin, "-e", node_script, srv.base_url], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10.0)
+        ctx.assert_eq(np.returncode, 0, f"Node Studio test failed: {np.stderr.decode()}")
+        rem = srv.api(op("find", col="bigid", filter={}))[1]["result"]["documents"]
+        ctx.assert_eq(len(rem), 1)
+        ctx.assert_eq(rem[0]["_id"], {"$numberLong": "9007199254740992"})
+        ctx.assert_eq(rem[0]["label"], "keep")
+
+        # P2 #23a: compound same-array index items.a + items.b
+        ctx.assert_eq(srv.api(op("createIndex", col="ord_arr", key={"items.a": 1, "items.b": 1}))[0], 200)
+        ctx.assert_eq(srv.api(op("insertOne", col="ord_arr", document={"_id": "oa1", "items": [{"a": 1, "b": 2}, {"a": 3, "b": 4}]}))[0], 200)
+        ctx.assert_eq(len(srv.api(op("find", col="ord_arr", filter={"items.a": 1, "items.b": 4}))[1]["result"]["documents"]), 1)
+
+        # P2 #23b & #23c: 2dsphere rejected & nonexistent dropIndex returns 404 without LSN bump
+        lsn_before = srv.api({"action": "stats"})[1]["result"]["lastLsn"]
+        ctx.assert_eq(srv.api(op("createIndex", col="ord_arr", key={"loc": "2dsphere"}))[0], 400)
+        st_di, r_di = srv.api({"action": "dropIndex", "collection": "ord_arr", "name": "no_such_idx"})
+        ctx.assert_eq((st_di, r_di.get("code")), (404, "NOT_FOUND"))
+        ctx.assert_eq(srv.api({"action": "stats"})[1]["result"]["lastLsn"], lsn_before)
+
+        # P2 #23d: raw JSON 1e999 rejected; $numberDouble Infinity/-Infinity/NaN coexist with null
+        raw_1e999 = b'{"action":"insertOne","collection":"inf23d","document":{"_id":1e999}}'
+        req_999 = urllib.request.Request(f"{srv.base_url}/api", data=raw_1e999, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            urllib.request.urlopen(req_999, timeout=5.0)
+            raise AssertionFailure("expected 400 for raw JSON 1e999")
+        except urllib.error.HTTPError as e:
+            ctx.assert_eq(e.code, 400)
+        for doc in (
+            {"_id": {"$numberDouble": "Infinity"}, "tag": "pinf"},
+            {"_id": {"$numberDouble": "-Infinity"}, "tag": "ninf"},
+            {"_id": {"$numberDouble": "NaN"}, "tag": "nan"},
+            {"_id": None, "tag": "null"},
+        ):
+            ctx.assert_eq(srv.api(op("insertOne", col="inf23d", document=doc))[0], 200)
+        ctx.assert_eq(srv.api(op("count", col="inf23d"))[1]["result"]["count"], 4)
+
+    # Verify P2 #18 survives restart + P2 #19 prune-wal & pitr from pitr_base
+    with ctx.server(db=db) as srv2:
+        ctx.assert_eq(srv2.api(op("findOne", col="Users", filter={"_id": "U1"}))[1]["result"]["document"]["k"], "upper")
+        ctx.assert_eq(srv2.api(op("findOne", col="users", filter={"_id": "u1"}))[1]["result"]["document"]["k"], "lower")
+        ctx.assert_eq(srv2.api({"action": "checkpoint"})[0], 200)
+    ctx.run_cli("prune-wal", "--data", db, "--keep-segments", "0", allow_codes=(0,))
+    ctx.q("insertOne", col="users", document={"_id": "u_after_prune", "k": "post"}, db=db)
+    pitr_dest = ctx.root / "p2_pitr_after_prune"
+    ctx.run_cli("pitr", "--data", db, "--dest", pitr_dest, allow_codes=(0,))
+    ctx.assert_eq(ctx.q("findOne", col="users", filter={"_id": "u_after_prune"}, db=pitr_dest)["document"]["k"], "post")
+    ctx.assert_eq(ctx.q("findOne", col="Users", filter={"_id": "U1"}, db=pitr_dest)["document"]["k"], "upper")
 
 
 # ---------------------------------------------------------------------------

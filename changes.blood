@@ -2,6 +2,8 @@ namespace bloodb
 
 /// Maximum Change Stream events retained in the hot in-memory ring buffer.
 pub const MAX_CHANGE_EVENTS: u64 = 4096u64
+/// Maximum Change Stream memory footprint retained in the hot ring buffer (16 MiB).
+pub const MAX_CHANGE_RING_BYTES: u64 = 16_777_216u64
 
 /// One committed change event emitted on `PutDoc`, `DelDoc`, or `DropCol`.
 pub struct ChangeEvent {
@@ -12,6 +14,28 @@ pub struct ChangeEvent {
     pub collection: str,
     pub document_key: str,
     pub full_document: Option<DocValue>,
+    pub approx_bytes: u64 = 0u64,
+}
+
+/// Estimate in-memory footprint of one `ChangeEvent` in bytes.
+pub fn estimate_change_event_bytes(ev: ChangeEvent) -> u64 {
+    let base = 96u64 + ev.op_type.len() + ev.collection.len() + ev.document_key.len()
+    match ev.full_document {
+        .Some(d) => base + estimate_doc_bytes(d)
+        .None => base
+    }
+}
+
+/// Compute total estimated bytes across a change event ring buffer.
+pub fn change_ring_total_bytes(ring: Vec<ChangeEvent>) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ring.len() {
+        let eb = if ring[i].approx_bytes > 0u64 { ring[i].approx_bytes } else { estimate_change_event_bytes(ring[i]) }
+        total = total + eb
+        i = i + 1u64
+    }
+    total
 }
 
 /// Format a change stream resume token as `"<lsn>:<opIndex>"` when mid-frame, or `"<lsn>"` at end-of-frame.
@@ -85,32 +109,61 @@ pub fn ChangeEvent.to_doc(ev: ChangeEvent) -> DocValue {
     o
 }
 
-/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries on whole-LSN boundaries.
-pub fn record_change_event_with_floor(mut ring: Vec<ChangeEvent>, mut floor_lsn: u64, move ev: ChangeEvent) {
-    let ev_lsn = ev.lsn
+/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries on whole-LSN boundaries
+/// when either `max_events` (+ hysteresis) or `max_bytes` is exceeded.
+pub fn record_change_event_with_budget(
+    mut ring: Vec<ChangeEvent>,
+    mut total_bytes: u64,
+    mut floor_lsn: u64,
+    move ev: ChangeEvent,
+    max_events: u64,
+    max_bytes: u64,
+) {
+    let e = ev
+    let ev_lsn = e.lsn
     if ev_lsn <= floor_lsn && floor_lsn > 0u64 {
         return
     }
-    ring.push(ev)
-    if ring.len() > MAX_CHANGE_EVENTS + 256u64 {
-        let target_drop = ring.len() - MAX_CHANGE_EVENTS
-        let drop_lsn = ring[target_drop - 1u64].lsn
-        let drop_n = target_drop
-        while drop_n < ring.len() && ring[drop_n].lsn == drop_lsn {
+    let eb = if e.approx_bytes > 0u64 { e.approx_bytes } else { estimate_change_event_bytes(e) }
+    e.approx_bytes = eb
+    total_bytes = total_bytes + eb
+    ring.push(move e)
+    if ring.len() > max_events + 256u64 || total_bytes > max_bytes {
+        let drop_n: u64 = 0u64
+        let rem_bytes = total_bytes
+        while drop_n < ring.len() && ((ring.len() - drop_n > max_events) || (rem_bytes > max_bytes)) {
+            let item_b = if ring[drop_n].approx_bytes > 0u64 { ring[drop_n].approx_bytes } else { estimate_change_event_bytes(ring[drop_n]) }
+            rem_bytes = if rem_bytes > item_b { rem_bytes - item_b } else { 0u64 }
             drop_n = drop_n + 1u64
         }
-        if drop_n >= ring.len() {
-            ring.clear()
-        } else {
-            ring = ring.slice(drop_n, ring.len())
-        }
-        if drop_lsn > floor_lsn {
-            floor_lsn = drop_lsn
+        if drop_n > 0u64 {
+            let drop_lsn = ring[drop_n - 1u64].lsn
+            while drop_n < ring.len() && ring[drop_n].lsn <= drop_lsn {
+                let item_b = if ring[drop_n].approx_bytes > 0u64 { ring[drop_n].approx_bytes } else { estimate_change_event_bytes(ring[drop_n]) }
+                rem_bytes = if rem_bytes > item_b { rem_bytes - item_b } else { 0u64 }
+                drop_n = drop_n + 1u64
+            }
+            if drop_n >= ring.len() {
+                ring.clear()
+                total_bytes = 0u64
+            } else {
+                ring = ring.slice(drop_n, ring.len())
+                total_bytes = rem_bytes
+            }
+            if drop_lsn > floor_lsn {
+                floor_lsn = drop_lsn
+            }
         }
     }
 }
 
-/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries past `MAX_CHANGE_EVENTS`.
+/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries on whole-LSN boundaries.
+pub fn record_change_event_with_floor(mut ring: Vec<ChangeEvent>, mut floor_lsn: u64, move ev: ChangeEvent) {
+    let total = change_ring_total_bytes(ring)
+    record_change_event_with_budget(mut ring, mut total, mut floor_lsn, move ev, MAX_CHANGE_EVENTS, MAX_CHANGE_RING_BYTES)
+}
+
+/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries past count/byte budgets.
 pub fn record_change_event(mut ring: Vec<ChangeEvent>, move ev: ChangeEvent) {
     let ignored_floor: u64 = 0u64
     record_change_event_with_floor(mut ring, mut ignored_floor, move ev)

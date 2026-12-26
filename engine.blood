@@ -18,6 +18,8 @@ pub struct Collection {
     pub vector_indexes: Vec<VectorIndex>,
     pub schema: Option<SchemaConfig>,
     pub indexes_ready: bool,
+    pub id_tree: std.BTreeMap<IdIndexKey, str>,
+    pub id_tree_ready: bool = false,
     pub pages_gen: u64,
     pub pages_dirty: bool,
     pub max_doc_lsn: u64,
@@ -42,11 +44,84 @@ pub fn Collection.new(name: str) -> Collection {
         vector_indexes: [],
         schema: .None,
         indexes_ready: true,
+        id_tree: std.BTreeMap.new<IdIndexKey, str>(),
+        id_tree_ready: false,
         pages_gen: 0u64,
         pages_dirty: false,
         max_doc_lsn: 0u64,
         snap_gen: 0u64,
         snap_last_lsn: 0u64,
+    }
+}
+
+/// Lazily build `col.id_tree` purely in RAM from `col.docs` and `col.doc_locs` (zero disk I/O).
+pub fn ensure_id_tree_loaded(mut col: Collection) {
+    if col.id_tree_ready { return }
+    col.id_tree.clear()
+    let dkeys = col.docs.keys_view()
+    let di: u64 = 0u64
+    while di < dkeys.len() {
+        let dk = dkeys[di].clone()
+        if col.docs.get_view(dk) is .Some(d) {
+            let id_v = d.get("_id") ?? DocValue.Null
+            col.id_tree.insert(IdIndexKey { val: KeyAtom.Val(id_v), doc_id_key: dk.clone() }, dk)
+        }
+        di = di + 1u64
+    }
+    let lkeys = col.doc_locs.keys_view()
+    let li: u64 = 0u64
+    while li < lkeys.len() {
+        let lk = lkeys[li].clone()
+        if !col.docs.contains(lk) {
+            let id_v = try { parse_doc(lk)? } catch { _ => DocValue.Null }
+            col.id_tree.insert(IdIndexKey { val: KeyAtom.Val(id_v), doc_id_key: lk.clone() }, lk)
+        }
+        li = li + 1u64
+    }
+    col.id_tree_ready = true
+}
+
+priv fn build_local_id_tree_from_docs(docs: std.Map<str, DocValue>) -> std.BTreeMap<IdIndexKey, str> {
+    let out: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
+    let dkeys = docs.keys_view()
+    let di: u64 = 0u64
+    while di < dkeys.len() {
+        let dk = dkeys[di].clone()
+        if docs.get_view(dk) is .Some(d) {
+            let id_v = d.get("_id") ?? DocValue.Null
+            out.insert(IdIndexKey { val: KeyAtom.Val(id_v), doc_id_key: dk.clone() }, dk)
+        }
+        di = di + 1u64
+    }
+    out
+}
+
+priv fn id_tree_put_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>, new_doc: DocValue) {
+    if !col.id_tree_ready { return }
+    if old_opt is .Some(old_doc) {
+        let old_id = old_doc.get("_id") ?? DocValue.Null
+        let _ = col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id), doc_id_key: id_key.clone() })
+    }
+    let new_id = new_doc.get("_id") ?? DocValue.Null
+    col.id_tree.insert(IdIndexKey { val: KeyAtom.Val(new_id), doc_id_key: id_key.clone() }, id_key.clone())
+}
+
+priv fn id_tree_del_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>) {
+    if !col.id_tree_ready { return }
+    let old_id = match old_opt {
+        .Some(old_doc) => old_doc.get("_id") ?? DocValue.Null
+        .None => try { parse_doc(id_key)? } catch { _ => DocValue.Null }
+    }
+    let _ = col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id), doc_id_key: id_key.clone() })
+}
+
+priv fn id_val_needs_id_tree(v: DocValue) -> bool {
+    match v {
+        .Int(_) => true
+        .Float(_) => true
+        .Decimal(_) => true
+        .Obj(_) => true
+        _ => false
     }
 }
 
@@ -238,7 +313,7 @@ priv fn text_idx_remove_doc_fast(mut idx: TextIndex, old_doc: DocValue, id_key: 
             }
             let ti: u64 = 0u64
             while ti < texts.len() {
-                let toks = tokenize_text(texts[ti])
+                let toks = tokenize_text_index(texts[ti])
                 let k: u64 = 0u64
                 while k < toks.len() {
                     let term = toks[k]
@@ -896,7 +971,8 @@ pub fn col_put_doc(mut col: Collection, id_key: str, lsn: u64, move doc: DocValu
     // 1. Validate all secondary indexes and vector dimensions before mutating anything
     col_validate_put_doc_in_mem(col, doc, id_key)?
     // 2. Remove old document keys if overwriting
-    if col.docs.lookup(id_key) is .Some(old_doc) {
+    let old_opt = col.docs.lookup(id_key)
+    if old_opt is .Some(old_doc) {
         let j: u64 = 0u64
         while j < col.indexes.len() {
             btree_idx_remove_doc_at(mut col, j, old_doc, id_key)
@@ -919,6 +995,7 @@ pub fn col_put_doc(mut col: Collection, id_key: str, lsn: u64, move doc: DocValu
         vec_idx_insert_doc_at(mut col, vk, doc, id_key)?
         vk = vk + 1u64
     }
+    id_tree_put_doc(mut col, id_key, old_opt, doc)
     col.docs.insert(id_key.clone(), doc)
     let _ = col.doc_locs.remove(id_key)
     col.doc_lsns.insert(id_key.clone(), lsn)
@@ -1057,6 +1134,7 @@ priv fn col_put_doc_paged_counted_known_defer(
             vk = vk + 1u64
         }
     }
+    id_tree_put_doc(mut col, id_key, old_opt, doc)
     col.docs.insert(id_key.clone(), doc)
     let _ = col.doc_locs.remove(id_key)
     col.doc_lsns.insert(id_key.clone(), lsn)
@@ -1119,7 +1197,8 @@ pub fn col_put_doc_paged(
 /// Pure in-memory `DelDoc`.
 pub fn col_del_doc(mut col: Collection, id_key: str, lsn: u64) {
     let had_hot = false
-    if col.docs.remove(id_key) is .Some(old_doc) {
+    let old_hot_opt = col.docs.remove(id_key)
+    if old_hot_opt is .Some(old_doc) {
         had_hot = true
         let j: u64 = 0u64
         while j < col.indexes.len() {
@@ -1143,6 +1222,7 @@ pub fn col_del_doc(mut col: Collection, id_key: str, lsn: u64) {
         vec_idx_remove_doc_at(mut col, vj, id_key)
         vj = vj + 1u64
     }
+    id_tree_del_doc(mut col, id_key, old_hot_opt)
     let had_loc = col.doc_locs.remove(id_key) is .Some(_)
     let _ = col.doc_lsns.remove(id_key)
     if had_hot || had_loc {
@@ -1199,6 +1279,7 @@ priv fn col_del_doc_paged_counted_known_defer(
         }
         vj = vj + 1u64
     }
+    id_tree_del_doc(mut col, id_key, old_opt)
     let _ = col.doc_lsns.remove(id_key)
     if had_hot || had_loc {
         col.pages_dirty = true
@@ -1363,6 +1444,26 @@ pub fn col_create_vector_index_paged(mut col: Collection, data_dir: str, move vi
     if lsn > col.max_lsn { col.max_lsn = lsn }
 }
 
+/// Return true if `col` has a secondary B-Tree, text, or vector index named `name` (metadata-only, zero sidecar loads).
+pub fn col_has_index_name(col: view Collection, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < col.indexes.len() {
+        if col.indexes[i].def.name == name { return true }
+        i = i + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < col.text_indexes.len() {
+        if col.text_indexes[ti].name == name { return true }
+        ti = ti + 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < col.vector_indexes.len() {
+        if col.vector_indexes[vi].name == name { return true }
+        vi = vi + 1u64
+    }
+    false
+}
+
 /// Drop a secondary, text, or vector index from `col`.
 pub fn col_drop_index(mut col: Collection, name: str, lsn: u64) -> bool {
     let i: u64 = 0u64
@@ -1439,24 +1540,29 @@ pub struct DbState {
     pub cursor_seq: u64,
     pub recovered_torn_bytes: u64,
     pub mvcc_log: Vec<MvccEntry>,
+    pub mvcc_bytes: u64 = 0u64,
     pub mvcc_dropped_lsn: u64,
     pub col_ddl_lsns: std.Map<str, u64>,
     pub snap_active_gens: std.Map<str, u64>,
     pub snap_active_sidecars: std.Set<str>,
     pub snap_last_lsn: u64,
     pub change_ring: Vec<ChangeEvent>,
+    pub change_ring_bytes: u64 = 0u64,
     pub change_ring_floor_lsn: u64,
     pub metrics: Metrics,
     pub auth: AuthStore,
     pub is_replica: bool,
     pub primary_url: Option<str>,
-    pub replica_lag_lsn: u64,
+    pub replica_lag_lsn: Option<u64> = Option<u64>.None,
+    pub last_successful_sync_ms: Option<i64> = Option<i64>.None,
     pub last_checkpoint_error: Option<str>,
     pub last_repl_error: Option<str>,
     pub has_cp_fail: bool,
     pub last_cp_fail_wal_frames: u64,
     pub last_cp_fail_wal_bytes: u64,
     pub ever_had_snapshot: bool,
+    pub wal_write_halted: bool = false,
+    pub wal_halt_reason: Option<str> = Option<str>.None,
 }
 
 /// Create an empty database state.
@@ -1472,24 +1578,29 @@ pub fn DbState.new() -> DbState {
         cursor_seq: 1u64,
         recovered_torn_bytes: 0u64,
         mvcc_log: [],
+        mvcc_bytes: 0u64,
         mvcc_dropped_lsn: 0u64,
         col_ddl_lsns: std.Map.new<str, u64>(),
         snap_active_gens: std.Map.new<str, u64>(),
         snap_active_sidecars: std.Set.new<str>(),
         snap_last_lsn: 0u64,
         change_ring: [],
+        change_ring_bytes: 0u64,
         change_ring_floor_lsn: 0u64,
         metrics: Metrics.new(),
         auth: AuthStore.empty(),
         is_replica: false,
         primary_url: .None,
-        replica_lag_lsn: 0u64,
+        replica_lag_lsn: .None,
+        last_successful_sync_ms: .None,
         last_checkpoint_error: .None,
         last_repl_error: .None,
         has_cp_fail: false,
         last_cp_fail_wal_frames: 0u64,
         last_cp_fail_wal_bytes: 0u64,
         ever_had_snapshot: false,
+        wal_write_halted: false,
+        wal_halt_reason: .None,
     }
 }
 
@@ -2198,18 +2309,23 @@ pub fn QueryStats.to_doc(st: QueryStats) -> DocValue {
     o
 }
 
+priv fn is_text_score_meta(v: DocValue) -> bool {
+    if v is .Obj(sub) {
+        if sub.len() == 1u64 && sub[0].key == r"$meta" {
+            if sub[0].val is .Str(m) {
+                return m == "textScore"
+            }
+        }
+    }
+    false
+}
+
 priv fn proj_has_text_score(projection: DocValue) -> Option<str> {
     if projection is .Obj(fields) {
         let i: u64 = 0u64
         while i < fields.len() {
-            if fields[i].val is .Obj(sub) {
-                if sub.len() == 1u64 && sub[0].key == r"$meta" {
-                    if sub[0].val is .Str(m) {
-                        if m == "textScore" {
-                            return .Some(fields[i].key.clone())
-                        }
-                    }
-                }
+            if is_text_score_meta(fields[i].val) {
+                return .Some(fields[i].key.clone())
             }
             i = i + 1u64
         }
@@ -2217,24 +2333,20 @@ priv fn proj_has_text_score(projection: DocValue) -> Option<str> {
     .None
 }
 
-priv fn strip_text_meta_proj(projection: DocValue) -> DocValue {
-    match projection {
+priv fn strip_text_meta_fields(spec: DocValue) -> DocValue {
+    match spec {
         .Obj(fields) => {
             let clean: Vec<DocField> = []
             let i: u64 = 0u64
             while i < fields.len() {
-                let is_meta = match fields[i].val {
-                    .Obj(sub) => sub.len() == 1u64 && sub[0].key == r"$meta"
-                    _ => false
-                }
-                if !is_meta {
+                if !is_text_score_meta(fields[i].val) {
                     clean.push(fields[i].clone())
                 }
                 i = i + 1u64
             }
             if clean.is_empty() { DocValue.Null } else { DocValue.Obj(clean) }
         }
-        _ => projection
+        _ => spec.clone()
     }
 }
 
@@ -2266,14 +2378,8 @@ priv fn sort_has_text_score(sort_spec: DocValue) -> Option<str> {
     if sort_spec is .Obj(fields) {
         let i: u64 = 0u64
         while i < fields.len() {
-            if fields[i].val is .Obj(sub) {
-                if sub.len() == 1u64 && sub[0].key == r"$meta" {
-                    if sub[0].val is .Str(m) {
-                        if m == "textScore" {
-                            return .Some(fields[i].key.clone())
-                        }
-                    }
-                }
+            if is_text_score_meta(fields[i].val) {
+                return .Some(fields[i].key.clone())
             }
             i = i + 1u64
         }
@@ -2291,16 +2397,19 @@ pub fn query_collection(
     limit: Option<u64>,
 ) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock } fails { DbError } {
     validate_query_filter_syntax(filter, true)?
+    let (text_q_opt, rem_filter) = strip_text_clause(filter)
+    let score_proj_field: Option<str> = if text_q_opt is .Some(_) { proj_has_text_score(projection) } else { .None }
+    let score_sort_field: Option<str> = if text_q_opt is .Some(_) { sort_has_text_score(sort_spec) } else { .None }
+    let effective_proj = if text_q_opt is .Some(_) { strip_text_meta_fields(projection) } else { projection.clone() }
+    let effective_sort = if text_q_opt is .Some(_) { strip_text_meta_fields(sort_spec) } else { sort_spec.clone() }
+    validate_projection(effective_proj, false)?
+    let _ = parse_sort_spec(effective_sort)?
     let regex_cache = RegexCache.new()
     let top_k_opt: Option<u64> = match limit {
         .Some(lim) => if skip <= 18446744073709551615u64 - lim { .Some(skip + lim) } else { .None }
         .None => .None
     }
     let t0 = std.sys.Clock.now()
-    let (text_q_opt, rem_filter) = strip_text_clause(filter)
-    let score_proj_field = proj_has_text_score(projection)
-    let score_sort_field = sort_has_text_score(sort_spec)
-    let effective_proj = strip_text_meta_proj(projection)
     if text_q_opt is .Some(tq) {
         if col.text_indexes.is_empty() {
             fail DbError.InvalidQuery { msg: "No text index defined on collection '${col.name}'" }
@@ -2365,7 +2474,21 @@ pub fn query_collection(
             index_rebuilds: 0u64,
         })
     }
-    let plan = plan_query_with_opts(filter, sort_spec, projection, col.indexes)
+    let want_id_tree = filter_has_id_range(filter) || filter_or_needs_id_tree(filter)
+    let local_id_tree: std.BTreeMap<IdIndexKey, str> = if want_id_tree && !col.id_tree_ready {
+        build_local_id_tree_from_docs(col.docs)
+    } else {
+        std.BTreeMap.new<IdIndexKey, str>()
+    }
+    let plan = if want_id_tree {
+        if col.id_tree_ready {
+            plan_query_with_id_and_opts(filter, sort_spec, projection, col.indexes, col.id_tree, true)
+        } else {
+            plan_query_with_id_and_opts(filter, sort_spec, projection, col.indexes, local_id_tree, true)
+        }
+    } else {
+        plan_query_with_id_and_opts(filter, sort_spec, projection, col.indexes, local_id_tree, false)
+    }
     let matched: Vec<DocValue> = []
     let keys_examined: u64 = 0u64
     let docs_examined: u64 = 0u64
@@ -2383,6 +2506,95 @@ pub fn query_collection(
                 if matches_filter_cached(d, filter, mut regex_cache)? {
                     matched.push(d.to_owned())
                 }
+            } else if id_val_needs_id_tree(id_val) {
+                let alt_ks = if col.id_tree_ready {
+                    id_tree_lookup_exact(col.id_tree, id_val)
+                } else {
+                    let lt = build_local_id_tree_from_docs(col.docs)
+                    id_tree_lookup_exact(lt, id_val)
+                }
+                let ai: u64 = 0u64
+                while ai < alt_ks.len() {
+                    let ak = alt_ks[ai].clone()
+                    if ak != idk {
+                        touched_keys.push(ak.clone())
+                        if col.docs.get_view(ak) is .Some(d) {
+                            docs_examined = docs_examined + 1u64
+                            if matches_filter_cached(d, filter, mut regex_cache)? {
+                                matched.push(d.to_owned())
+                            }
+                        }
+                    }
+                    ai = ai + 1u64
+                }
+            }
+        }
+        .IdInLookup { id_vals } => {
+            let any_needs_tree = false
+            let ci0: u64 = 0u64
+            while ci0 < id_vals.len() {
+                if id_val_needs_id_tree(id_vals[ci0]) { any_needs_tree = true; break }
+                ci0 = ci0 + 1u64
+            }
+            let local_in_tree: std.BTreeMap<IdIndexKey, str> = if any_needs_tree && !col.id_tree_ready {
+                build_local_id_tree_from_docs(col.docs)
+            } else {
+                std.BTreeMap.new<IdIndexKey, str>()
+            }
+            let seen_cand: std.Set<str> = std.Set.new<str>()
+            let vi: u64 = 0u64
+            while vi < id_vals.len() {
+                let iv = id_vals[vi]
+                if id_val_needs_id_tree(iv) {
+                    let ks = if col.id_tree_ready {
+                        id_tree_lookup_exact(col.id_tree, iv)
+                    } else {
+                        id_tree_lookup_exact(local_in_tree, iv)
+                    }
+                    if ks.is_empty() {
+                        let idk = id_to_key(iv)
+                        keys_examined = keys_examined + 1u64
+                        touched_keys.push(idk)
+                    } else {
+                        let ki: u64 = 0u64
+                        while ki < ks.len() {
+                            let idk = ks[ki].clone()
+                            if seen_cand.insert(idk.clone()) {
+                                keys_examined = keys_examined + 1u64
+                                touched_keys.push(idk.clone())
+                                if col.docs.get_view(idk) is .Some(d) {
+                                    docs_examined = docs_examined + 1u64
+                                    if docs_examined > MAX_QUERY_SCAN_DOCS {
+                                        fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                                    }
+                                    if matches_filter_cached(d, filter, mut regex_cache)? {
+                                        matched.push(d.to_owned())
+                                    }
+                                }
+                            }
+                            ki = ki + 1u64
+                        }
+                    }
+                } else {
+                    let idk = id_to_key(iv)
+                    if seen_cand.insert(idk.clone()) {
+                        keys_examined = keys_examined + 1u64
+                        touched_keys.push(idk.clone())
+                        if col.docs.get_view(idk) is .Some(d) {
+                            docs_examined = docs_examined + 1u64
+                            if docs_examined > MAX_QUERY_SCAN_DOCS {
+                                fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                            }
+                            if matches_filter_cached(d, filter, mut regex_cache)? {
+                                matched.push(d.to_owned())
+                            }
+                        }
+                    }
+                }
+                vi = vi + 1u64
+            }
+            if matched.is_empty() && any_needs_tree {
+                did_full_scan = true
             }
         }
         .IxScan { candidate_ids, keys_examined: ke, sort_pushdown, covered, covered_docs, .. } => {
@@ -2497,8 +2709,8 @@ pub fn query_collection(
     (projected, stats)
 }
 
-/// Paged query runner lazily reading `<col>.pages` through `col.page_cache` (with `ID_LOOKUP` fast-path
-/// before secondary index loading, `IXSCAN_COVERED`, `IXSCAN_SORT_LIMIT`, `OR_INDEX_MERGE`, and BM25 `$text`).
+/// Paged query runner lazily reading `<col>.pages` through `col.page_cache` (with `ID_LOOKUP` & `_id` `$in` fast-paths
+/// before secondary index loading, `_id_` B-Tree ranges, `IXSCAN_COVERED`, `IXSCAN_SORT_LIMIT`, `OR_INDEX_MERGE`, and BM25 `$text`).
 pub fn query_collection_paged(
     mut col: Collection,
     data_dir: str,
@@ -2509,16 +2721,19 @@ pub fn query_collection_paged(
     limit: Option<u64>,
 ) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     validate_query_filter_syntax(filter, true)?
+    let (text_q_opt, rem_filter) = strip_text_clause(filter)
+    let score_proj_field: Option<str> = if text_q_opt is .Some(_) { proj_has_text_score(projection) } else { .None }
+    let score_sort_field: Option<str> = if text_q_opt is .Some(_) { sort_has_text_score(sort_spec) } else { .None }
+    let effective_proj = if text_q_opt is .Some(_) { strip_text_meta_fields(projection) } else { projection.clone() }
+    let effective_sort = if text_q_opt is .Some(_) { strip_text_meta_fields(sort_spec) } else { sort_spec.clone() }
+    validate_projection(effective_proj, false)?
+    let _ = parse_sort_spec(effective_sort)?
     let regex_cache = RegexCache.new()
     let top_k_opt: Option<u64> = match limit {
         .Some(lim) => if skip <= 18446744073709551615u64 - lim { .Some(skip + lim) } else { .None }
         .None => .None
     }
     let t0 = std.sys.Clock.now()
-    let (text_q_opt, rem_filter) = strip_text_clause(filter)
-    let score_proj_field = proj_has_text_score(projection)
-    let score_sort_field = sort_has_text_score(sort_spec)
-    let effective_proj = strip_text_meta_proj(projection)
     let index_rebuilds: u64 = 0u64
     if text_q_opt is .Some(tq) {
         if col.text_indexes.is_empty() {
@@ -2594,15 +2809,22 @@ pub fn query_collection_paged(
             index_rebuilds,
         })
     }
-    // Fast-path point _id lookups BEFORE loading any secondary index sidecars.
+    // Fast-path point `_id` and `_id: {$in: [...]}` lookups BEFORE loading any secondary index sidecars.
     let plan = if filter is .Obj(_) {
         match extract_id_lookup(filter) {
             .Some(id_val) => QueryPlan.IdLookup { id_val }
-            .None => {
-                if !col.indexes.is_empty() {
-                    index_rebuilds = ensure_btree_indexes_loaded(mut col, data_dir)?
+            .None => match extract_id_in_lookup(filter) {
+                .Some(id_vals) => QueryPlan.IdInLookup { id_vals }
+                .None => {
+                    let want_id_tree = filter_has_id_range(filter) || filter_or_needs_id_tree(filter)
+                    if want_id_tree {
+                        ensure_id_tree_loaded(mut col)
+                    }
+                    if !col.indexes.is_empty() {
+                        index_rebuilds = ensure_btree_indexes_loaded(mut col, data_dir)?
+                    }
+                    plan_query_with_id_and_opts(filter, sort_spec, projection, col.indexes, col.id_tree, want_id_tree)
                 }
-                plan_query_with_opts(filter, sort_spec, projection, col.indexes)
             }
         }
     } else {
@@ -2625,6 +2847,85 @@ pub fn query_collection_paged(
                 if matches_filter_cached(d, filter, mut regex_cache)? {
                     matched.push(d)
                 }
+            } else if id_val_needs_id_tree(id_val) {
+                ensure_id_tree_loaded(mut col)
+                let alt_ks = id_tree_lookup_exact(col.id_tree, id_val)
+                let ai: u64 = 0u64
+                while ai < alt_ks.len() {
+                    let ak = alt_ks[ai].clone()
+                    if ak != idk {
+                        touched_keys.push(ak.clone())
+                        if col_get_doc(mut col, data_dir, ak)? is .Some(d) {
+                            docs_examined = docs_examined + 1u64
+                            if matches_filter_cached(d, filter, mut regex_cache)? {
+                                matched.push(d)
+                            }
+                        }
+                    }
+                    ai = ai + 1u64
+                }
+            }
+        }
+        .IdInLookup { id_vals } => {
+            let any_needs_tree = false
+            let ci0: u64 = 0u64
+            while ci0 < id_vals.len() {
+                if id_val_needs_id_tree(id_vals[ci0]) { any_needs_tree = true; break }
+                ci0 = ci0 + 1u64
+            }
+            if any_needs_tree {
+                ensure_id_tree_loaded(mut col)
+            }
+            let seen_cand: std.Set<str> = std.Set.new<str>()
+            let vi: u64 = 0u64
+            while vi < id_vals.len() {
+                let iv = id_vals[vi]
+                if id_val_needs_id_tree(iv) {
+                    let ks = id_tree_lookup_exact(col.id_tree, iv)
+                    if ks.is_empty() {
+                        let idk = id_to_key(iv)
+                        keys_examined = keys_examined + 1u64
+                        touched_keys.push(idk)
+                    } else {
+                        let ki: u64 = 0u64
+                        while ki < ks.len() {
+                            let idk = ks[ki].clone()
+                            if seen_cand.insert(idk.clone()) {
+                                keys_examined = keys_examined + 1u64
+                                touched_keys.push(idk.clone())
+                                if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
+                                    docs_examined = docs_examined + 1u64
+                                    if docs_examined > MAX_QUERY_SCAN_DOCS {
+                                        fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                                    }
+                                    if matches_filter_cached(d, filter, mut regex_cache)? {
+                                        matched.push(d)
+                                    }
+                                }
+                            }
+                            ki = ki + 1u64
+                        }
+                    }
+                } else {
+                    let idk = id_to_key(iv)
+                    if seen_cand.insert(idk.clone()) {
+                        keys_examined = keys_examined + 1u64
+                        touched_keys.push(idk.clone())
+                        if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
+                            docs_examined = docs_examined + 1u64
+                            if docs_examined > MAX_QUERY_SCAN_DOCS {
+                                fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+                            }
+                            if matches_filter_cached(d, filter, mut regex_cache)? {
+                                matched.push(d)
+                            }
+                        }
+                    }
+                }
+                vi = vi + 1u64
+            }
+            if matched.is_empty() && any_needs_tree {
+                did_full_scan = true
             }
         }
         .IxScan { candidate_ids, keys_examined: ke, sort_pushdown, covered, covered_docs, .. } => {
@@ -2860,6 +3161,7 @@ pub struct Engine {
     pub checkpoint_bytes: u64,
     pub checkpoint_frames: u64,
     pub state: DbState,
+    pub cgi_mode: bool = false,
 }
 
 /// Construct a new `Engine` bound to `data_dir`.
@@ -2870,12 +3172,171 @@ pub fn Engine.new(data_dir: str, api_key: Option<str>) -> Engine {
         checkpoint_bytes: AUTO_CHECKPOINT_BYTES,
         checkpoint_frames: AUTO_CHECKPOINT_FRAMES,
         state: DbState.new(),
+        cgi_mode: false,
     }
 }
 
 pub fn Engine.lock_path(eng: Engine) -> str { std.path.join(eng.data_dir, "bloodb.lock") }
 pub fn Engine.snap_path(eng: Engine) -> str { std.path.join(eng.data_dir, "snapshot.bdb") }
 pub fn Engine.wal_path(eng: Engine) -> str { std.path.join(eng.data_dir, "wal.log") }
+
+/// Path to persistent database identity file `<data_dir>/db_meta.json`.
+pub fn db_meta_path(data_dir: str) -> str { std.path.join(data_dir, "db_meta.json") }
+
+/// Path to persistent replica role marker `<data_dir>/replica.json`.
+pub fn replica_marker_path(data_dir: str) -> str { std.path.join(data_dir, "replica.json") }
+
+priv fn is_valid_db_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Read persisted database ID from `<data_dir>/db_meta.json` (`.None` if absent; fails closed on I/O or corruption).
+pub fn read_db_id_opt(data_dir: str) -> Option<str> needs { std.sys.Fs } fails { DbError } {
+    let p = db_meta_path(data_dir)
+    let raw = match (try { std.sys.Fs.read(p)? }) {
+        .Ok(r) => r
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail io_err("read db_meta.json", e)
+        }
+    }
+    let doc = try { parse_doc_bytes(raw.view_of())? } catch {
+        e => fail DbError.Corrupt { msg: "Corrupt db_meta.json: ${e.message()}" }
+    }
+    match doc.get("dbId") {
+        .Some(.Str(id)) => {
+            if !is_valid_db_id(id) {
+                fail DbError.Corrupt { msg: "Invalid dbId in db_meta.json" }
+            }
+            .Some(id)
+        }
+        _ => fail DbError.Corrupt { msg: "db_meta.json missing string 'dbId'" }
+    }
+}
+
+/// Durably write `db_id` to `<data_dir>/db_meta.json`.
+pub fn write_db_id_durable(data_dir: str, db_id: str) needs { std.sys.Fs } fails { DbError } {
+    if !is_valid_db_id(db_id) {
+        fail DbError.ValidationFailed { msg: "Invalid dbId '${db_id}'" }
+    }
+    try { std.sys.Fs.make_dir_all(data_dir)? } catch {
+        e => fail io_err("create data_dir for db_meta.json", e)
+    }
+    let d = doc_empty_obj()
+    set_field(mut d, "version", DocValue.Int(1i64))
+    set_field(mut d, "dbId", DocValue.Str(db_id.clone()))
+    let body = std.bytes.of_str(encode_doc(d))
+    try { std.sys.Fs.write_durable(db_meta_path(data_dir), body.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write db_meta.json", e)
+    }
+}
+
+/// Ensure `<data_dir>/db_meta.json` holds a cryptographically random 128-bit `dbId`, returning it.
+pub fn ensure_db_id_random(data_dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { DbError } {
+    if read_db_id_opt(data_dir)? is .Some(existing) {
+        return existing
+    }
+    let rnd = try { std.sys.Random.bytes(16u64)? } catch {
+        _ => fail DbError.Io { msg: "Failed to generate random dbId" }
+    }
+    let id = hex_encode(rnd.view_of())
+    write_db_id_durable(data_dir, id)?
+    id
+}
+
+/// Ensure `<data_dir>/db_meta.json` holds a persistent `dbId` using Fs-only entropy (`temp_seed` + path + LSN 1 digest).
+pub fn ensure_db_id_fs(data_dir: str) -> str needs { std.sys.Fs } fails { DbError } {
+    if read_db_id_opt(data_dir)? is .Some(existing) {
+        return existing
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("dbid")
+    let seed = std.bytes.Bytes.new()
+    seed.push_str("bloodb-dbid-v1:")
+    seed.push_u32_le(pid.to_u32())
+    seed.push_u64_le(nonce)
+    seed.push_str(":")
+    seed.push_str(data_dir)
+    if wal_frame_digest_at_lsn(data_dir, 1u64)? is .Some(d1) {
+        seed.push_bytes(d1.view_of())
+    }
+    let digest = std.crypto.sha256(seed.view_of())
+    let id = hex_encode(digest[0u64..16u64])
+    write_db_id_durable(data_dir, id)?
+    id
+}
+
+/// Display-only helper returning persisted `dbId` or `""` if absent/unreadable.
+pub fn db_id_or_empty(data_dir: str) -> str needs { std.sys.Fs } {
+    match (try { read_db_id_opt(data_dir)? }) {
+        .Ok(.Some(id)) => id
+        _ => ""
+    }
+}
+
+/// Durably persist the read-only replica role marker `<data_dir>/replica.json`.
+pub fn write_replica_marker(data_dir: str, primary_url: str) needs { std.sys.Fs } fails { DbError } {
+    try { std.sys.Fs.make_dir_all(data_dir)? } catch {
+        e => fail io_err("create data_dir for replica.json", e)
+    }
+    let d = doc_empty_obj()
+    set_field(mut d, "version", DocValue.Int(1i64))
+    set_field(mut d, "isReplica", DocValue.Bool(true))
+    set_field(mut d, "primaryUrl", DocValue.Str(primary_url.clone()))
+    let body = std.bytes.of_str(encode_doc(d))
+    try { std.sys.Fs.write_durable(replica_marker_path(data_dir), body.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write replica.json", e)
+    }
+}
+
+/// Durably remove `<data_dir>/replica.json` (on `replPromote`) and sync the parent directory.
+pub fn remove_replica_marker(data_dir: str) needs { std.sys.Fs } fails { DbError } {
+    let p = replica_marker_path(data_dir)
+    let removed = match (try { std.sys.Fs.remove(p)? }) {
+        .Ok(_) => true
+        .Err(e) => {
+            if e.kind is .NotFound { false } else { fail io_err("remove replica.json", e) }
+        }
+    }
+    if removed {
+        sync_parent_dir(p)?
+    }
+}
+
+/// Read `<data_dir>/replica.json`; returns `.Some(primary_url)` if replica role is active, `.None` if absent.
+pub fn read_replica_marker(data_dir: str) -> Option<str> needs { std.sys.Fs } fails { DbError } {
+    let p = replica_marker_path(data_dir)
+    let raw = match (try { std.sys.Fs.read(p)? }) {
+        .Ok(r) => r
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail io_err("read replica.json", e)
+        }
+    }
+    let doc = try { parse_doc_bytes(raw.view_of())? } catch {
+        e => fail DbError.Corrupt { msg: "Corrupt replica.json: ${e.message()}" }
+    }
+    match doc.get("isReplica") {
+        .Some(.Bool(true)) => {
+            let purl = (doc.get("primaryUrl") ?? DocValue.Str("")).as_str() ?? ""
+            .Some(purl)
+        }
+        .Some(.Bool(false)) => .None
+        _ => fail DbError.Corrupt { msg: "replica.json missing boolean 'isReplica'" }
+    }
+}
+
+/// Return true if `<data_dir>/replica.json` marks this data directory as a read-only replica.
+pub fn is_replica_marker_present(data_dir: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    read_replica_marker(data_dir)?.is_some()
+}
 
 /// Ensure `data_dir` and `data_dir/.htaccess` exist (`Require all denied`).
 pub fn ensure_data_dir(eng: Engine) needs { std.sys.Fs } fails { DbError } {
@@ -2902,8 +3363,10 @@ priv fn reset_sync_cache(mut state: DbState) {
     state.wal_valid_bytes = 0u64
     state.wal_frames = 0u64
     state.mvcc_log = []
+    state.mvcc_bytes = 0u64
     state.mvcc_dropped_lsn = 0u64
     state.change_ring = []
+    state.change_ring_bytes = 0u64
     state.change_ring_floor_lsn = 0u64
     state.has_cp_fail = false
     state.last_cp_fail_wal_frames = 0u64
@@ -3028,8 +3491,10 @@ priv fn parse_gen1_sidecar_entry(ename: str) -> Option<(str, str, u16)> {
     let col_part = col_and_gen[0u64..dot1]
     let gen_part = col_and_gen[dot1 + 1u64..col_and_gen.len()]
     if gen_part != "000000000001" { return .None }
-    if !((try { validate_col_name(col_part)? }) is .Ok(_)) { return .None }
-    .Some((col_part.clone(), kind_ch.clone(), kind_u16))
+    match decode_col_fs_name(col_part) {
+        .Some(col_name) => .Some((col_name, kind_ch.clone(), kind_u16))
+        .None => .None
+    }
 }
 
 priv fn parse_gen1_page_col(ename: str) -> Option<str> {
@@ -3042,13 +3507,16 @@ priv fn parse_gen1_page_col(ename: str) -> Option<str> {
     let col_part = stem[0u64..dot]
     let gen_part = stem[dot + 1u64..stem.len()]
     if gen_part != "000000000001" { return .None }
-    if !((try { validate_col_name(col_part)? }) is .Ok(_)) { return .None }
-    .Some(col_part.clone())
+    decode_col_fs_name(col_part)
 }
 
 /// When `snapshot.bdb` is absent, distinguish a brand-new DB or genuine uncommitted first checkpoint (`0 -> 1`)
 /// with 100% WAL coverage from a deleted/missing snapshot over existing persistent data.
 priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fails { DbError } {
+    let corrupt_msg = "Missing snapshot.bdb while persistent storage files exist; refusing access and GC to prevent data loss (recover committed WAL history to a new directory with 'bloodb pitr --data <dir> --dest <new_dir>')"
+    if read_pitr_base_info(data_dir)?.is_some() {
+        fail DbError.Corrupt { msg: corrupt_msg }
+    }
     let pdir = pages_dir(data_dir)
     let arch_dir = wal_archive_dir(data_dir)
     let page_entries = list_dir_if_exists(pdir, "list pages dir")?
@@ -3056,7 +3524,6 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
     if page_entries.is_empty() && arch_entries.is_empty() {
         return
     }
-    let corrupt_msg = "Missing snapshot.bdb while persistent storage files exist; refusing access and GC to prevent data loss (recover committed WAL history to a new directory with 'bloodb pitr --data <dir> --dest <new_dir>')"
     let gen1_page_files: Vec<(str, str)> = []
     let gen1_idx_files: Vec<(str, str, str, u16)> = []
     let referenced_cols: Vec<str> = []
@@ -3215,8 +3682,21 @@ priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fail
     }
 }
 
-/// Synchronize in-memory `Engine.state` with on-disk `snapshot.bdb`, `wal.log`, and `auth.bdb` while caller holds `flock`.
+/// Synchronize in-memory `Engine.state` with on-disk `snapshot.bdb`, `wal.log`, `replica.json`, and `auth.bdb` while caller holds `flock`.
 pub fn sync_state_locked(mut eng: Engine, is_writer: bool) needs { std.sys.Fs } fails { DbError } {
+    if read_replica_marker(eng.data_dir)? is .Some(purl) {
+        eng.state.is_replica = true
+        if eng.state.primary_url is .None && !purl.is_empty() {
+            eng.state.primary_url = .Some(purl)
+        }
+    }
+    if eng.state.wal_write_halted {
+        if is_writer {
+            check_wal_not_halted(eng.state)?
+        }
+        eng.state.auth = load_auth_store(eng.data_dir)?
+        return
+    }
     let sp = eng.snap_path()
     let wp = eng.wal_path()
     let snap_hdr_opt = read_snapshot_header(sp)?
@@ -3241,8 +3721,10 @@ pub fn sync_state_locked(mut eng: Engine, is_writer: bool) needs { std.sys.Fs } 
             eng.state.wal_valid_bytes = 0u64
             eng.state.wal_frames = 0u64
             eng.state.mvcc_log = []
+            eng.state.mvcc_bytes = 0u64
             eng.state.mvcc_dropped_lsn = 0u64
             eng.state.change_ring = []
+            eng.state.change_ring_bytes = 0u64
             eng.state.change_ring_floor_lsn = last_lsn
             eng.state.has_cp_fail = false
             eng.state.last_cp_fail_wal_frames = 0u64
@@ -3449,6 +3931,7 @@ priv fn col_needs_sidecar_stage(data_dir: str, col: view Collection) -> bool nee
 /// without mutating live state, archive active WAL strictly after staging succeeds and before switching `snapshot.bdb`,
 /// apply staged metadata + invalidate page caches, reset `wal.log`, and GC orphans.
 pub fn checkpoint_locked(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
     if eng.state.checkpoint_gen == 18446744073709551615u64 {
         fail DbError.Corrupt { msg: "Snapshot checkpoint generation overflow (u64::MAX)" }
     }
@@ -3797,13 +4280,29 @@ pub fn ops_touched_cols(ops: Vec<TxOp>) -> Vec<str> {
     out
 }
 
+/// Reject writes if this engine instance has been halted after an indeterminate WAL write/rollback failure.
+pub fn check_wal_not_halted(state: DbState) fails { DbError } {
+    if state.wal_write_halted {
+        let reason = state.wal_halt_reason ?? "indeterminate WAL durability failure; restart required"
+        fail DbError.WriteIndeterminate { msg: "Writes halted: ${reason}" }
+    }
+}
+
+/// Mark this engine instance halted when WAL append fails with `DbError.WriteIndeterminate`.
+pub fn record_wal_halt_if_indeterminate(mut state: DbState, e: DbError) {
+    if e is DbError.WriteIndeterminate { msg } {
+        state.wal_write_halted = true
+        state.wal_halt_reason = .Some(msg.clone())
+    }
+}
+
 /// Earliest LSN safely readable given retained MVCC entries and any whole-LSN truncation floor.
 pub fn mvcc_effective_min_lsn(state: DbState) -> u64 {
     let m = mvcc_min_lsn(state.mvcc_log, state.last_lsn)
     if state.mvcc_dropped_lsn > m { state.mvcc_dropped_lsn } else { m }
 }
 
-/// Append all MVCC pre-images for one frame and prune on whole-LSN boundaries once per frame.
+/// Append all MVCC pre-images for one frame and prune on whole-LSN boundaries once per frame using both count and byte caps.
 pub fn flush_mvcc_frame(
     mut state: DbState,
     frame_lsn: u64,
@@ -3811,22 +4310,29 @@ pub fn flush_mvcc_frame(
 ) {
     if entries.is_empty() || frame_lsn <= state.mvcc_dropped_lsn { return }
     for entry in move entries {
-        mvcc_push_raw_entry(mut state.mvcc_log, move entry)
+        mvcc_push_raw_entry_tracked(mut state.mvcc_log, mut state.mvcc_bytes, move entry)
     }
-    if mvcc_prune(mut state.mvcc_log) is .Some(dropped_lsn) {
+    if mvcc_prune_with_budget(mut state.mvcc_log, mut state.mvcc_bytes, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES) is .Some(dropped_lsn) {
         if dropped_lsn > state.mvcc_dropped_lsn {
             state.mvcc_dropped_lsn = dropped_lsn
         }
     }
 }
 
-/// Append committed change events into the bounded ring buffer while maintaining `change_ring_floor_lsn`.
+/// Append committed change events into the bounded ring buffer while maintaining `change_ring_bytes` and `change_ring_floor_lsn`.
 pub fn flush_change_events(
     mut state: DbState,
     move events: Vec<ChangeEvent>,
 ) {
     for ev in move events {
-        record_change_event_with_floor(mut state.change_ring, mut state.change_ring_floor_lsn, move ev)
+        record_change_event_with_budget(
+            mut state.change_ring,
+            mut state.change_ring_bytes,
+            mut state.change_ring_floor_lsn,
+            move ev,
+            MAX_CHANGE_EVENTS,
+            MAX_CHANGE_RING_BYTES,
+        )
     }
 }
 
@@ -4005,6 +4511,7 @@ pub fn commit_ops_locked_ts_with_vecs(
     now_ms: i64,
     mut prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
 ) -> u64 needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
     if ops.is_empty() {
         return eng.state.last_lsn
     }
@@ -4050,7 +4557,12 @@ pub fn commit_ops_locked_ts_with_vecs(
     }
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rebuilds
     // Durable BSON+Zstd WAL append BEFORE mutating live memory, MVCC, or DDL tombstones
-    let appended = append_wal_frame(eng.wal_path(), new_lsn, new_tx_num, now_ms, stamped_ops)?
+    let appended = try { append_wal_frame(eng.wal_path(), new_lsn, new_tx_num, now_ms, stamped_ops)? } catch {
+        e => {
+            record_wal_halt_if_indeterminate(mut eng.state, e)
+            fail e
+        }
+    }
     flush_mvcc_frame(mut eng.state, new_lsn, move pending_mvcc)
     flush_change_events(mut eng.state, move pending_changes)
     let u: u64 = 0u64
@@ -4096,6 +4608,7 @@ pub fn commit_ops_group_locked_with_vecs(
     now_ms: i64,
     mut prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
 ) -> Vec<u64> needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
     if batches.is_empty() { return [] }
     let shadow: std.Map<str, Collection> = std.Map.new<str, Collection>()
     let shadow_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
@@ -4166,7 +4679,12 @@ pub fn commit_ops_group_locked_with_vecs(
     }
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rebuilds
     if frames.is_empty() { return [] }
-    let appended = append_wal_frames_batch(eng.wal_path(), frames)?
+    let appended = try { append_wal_frames_batch(eng.wal_path(), frames)? } catch {
+        e => {
+            record_wal_halt_if_indeterminate(mut eng.state, e)
+            fail e
+        }
+    }
     for (flsn, f_mvcc) in move pending_mvcc_frames {
         flush_mvcc_frame(mut eng.state, flsn, move f_mvcc)
     }
@@ -4222,6 +4740,7 @@ pub fn has_any_ttl_index(state: DbState) -> bool {
 /// Sweep all TTL indexes using B-Tree range scans (`expired_ttl_ids`) with checked cutoff math
 /// and `doc_matches_partial` enforcement, WAL-deleting expired matching documents.
 pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
     if eng.state.is_replica { return 0u64 }
     let ttl_cols: Vec<str> = []
     let cnames_v = eng.state.cols.keys_view()
@@ -4288,8 +4807,147 @@ pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std
     count
 }
 
-/// Point-in-Time Recovery: replay `wal_archive/*.wal` + `wal.log` from `source_dir` up to `target_lsn` and/or `target_ts_ms`
-/// into a fresh database directory `dest_dir`.
+/// Inspect or repair trailing `wal.log` corruption under exclusive `flock`, preserving the original WAL as a verified `.bak`.
+pub fn repair_wal_locked(
+    data_dir: str,
+    backup_ts_ms: i64,
+    dry_run: bool,
+    allow_interior: bool,
+) -> WalRepairOutcome needs { std.sys.Fs } fails { DbError } {
+    let st = match (try { std.sys.Fs.lstat(data_dir)? }) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail DbError.NotFound { msg: "Data directory '${data_dir}' does not exist" }
+            }
+            fail io_err("stat data_dir for repair-wal", e)
+        }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "Data path '${data_dir}' is not a directory" }
+    }
+    let eng = Engine.new(data_dir, .None)
+    let lock_fd = acquire_lock(eng, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    repair_wal_file(data_dir, backup_ts_ms, dry_run, allow_interior)?
+}
+
+priv fn collect_active_page_filenames(active_gens: std.Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let gkeys = active_gens.keys_view()
+    let i: u64 = 0u64
+    while i < gkeys.len() {
+        let cn = gkeys[i]
+        if active_gens.lookup(cn) is .Some(cg) {
+            out.push(col_pages_filename_for_gen(cn, cg))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Checkpoint, durably save an immutable verified `pitr_base/` snapshot, and prune superseded `wal_archive/*.wal`
+/// segments (`last_lsn <= base_lsn`, retaining newest `keep_segments`). Caller holds `LOCK_EX`.
+pub fn prune_wal_archive_locked(
+    mut eng: Engine,
+    keep_segments: u64,
+    now_ms: i64,
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    let _ = checkpoint_locked(mut eng)?
+    let active_pages = collect_active_page_filenames(eng.state.snap_active_gens)
+    let base_info = write_pitr_base_snapshot(
+        eng.data_dir,
+        eng.state.checkpoint_gen,
+        eng.state.last_lsn,
+        active_pages,
+        now_ms,
+    )?
+    let pruned = prune_wal_archive_segments(eng.data_dir, base_info.base_lsn, keep_segments)?
+    let out = doc_empty_obj()
+    set_field(mut out, "baseLsn", DocValue.Int(base_info.base_lsn.to_i64()))
+    set_field(mut out, "checkpointGen", DocValue.Int(base_info.checkpoint_gen.to_i64()))
+    set_field(mut out, "prunedSegments", DocValue.Int(pruned.pruned_segments.to_i64()))
+    set_field(mut out, "prunedBytes", DocValue.Int(pruned.pruned_bytes.to_i64()))
+    set_field(mut out, "remainingSegments", DocValue.Int(pruned.remaining_segments.to_i64()))
+    set_field(mut out, "remainingBytes", DocValue.Int(pruned.remaining_bytes.to_i64()))
+    out
+}
+
+priv fn materialize_pitr_base_cols(
+    base_gen_dir: str,
+    mut base_cols: std.Map<str, Collection>,
+) -> std.Map<str, Collection> needs { std.sys.Fs } fails { DbError } {
+    let out: std.Map<str, Collection> = std.Map.new<str, Collection>()
+    let cnames_v = base_cols.keys_view()
+    let cnames: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cnames_v.len() {
+        cnames.push(cnames_v[i].clone())
+        i = i + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < cnames.len() {
+        let cn = cnames[ci].clone()
+        if base_cols.remove(cn) is .Some(col) {
+            let entries = col_all_docs_entries(mut col, base_gen_dir)?
+            col.docs.clear()
+            col.doc_locs.clear()
+            col.page_spans.clear()
+            col.doc_lsns.clear()
+            col.id_tree.clear()
+            col.id_tree_ready = false
+            col.pages_gen = 0u64
+            col.pages_dirty = true
+            col.page_cache.invalidate(0u64)
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let (ek, elsn, edoc) = entries[ei]
+                col.docs.insert(ek.clone(), edoc.clone())
+                col.doc_lsns.insert(ek.clone(), elsn)
+                ei = ei + 1u64
+            }
+            let bi: u64 = 0u64
+            while bi < col.indexes.len() {
+                col.indexes[bi].sidecar_file = .None
+                col.indexes[bi].sidecar_gen = 0u64
+                col.indexes[bi].sidecar_lsn = 0u64
+                col.indexes[bi].sidecar_dirty = true
+                col.indexes[bi].loaded = false
+                bi = bi + 1u64
+            }
+            let ti: u64 = 0u64
+            while ti < col.text_indexes.len() {
+                col.text_indexes[ti].sidecar_file = .None
+                col.text_indexes[ti].sidecar_gen = 0u64
+                col.text_indexes[ti].sidecar_lsn = 0u64
+                col.text_indexes[ti].sidecar_dirty = true
+                col.text_indexes[ti].loaded = false
+                ti = ti + 1u64
+            }
+            let vi: u64 = 0u64
+            while vi < col.vector_indexes.len() {
+                col.vector_indexes[vi].sidecar_file = .None
+                col.vector_indexes[vi].sidecar_gen = 0u64
+                col.vector_indexes[vi].sidecar_lsn = 0u64
+                col.vector_indexes[vi].sidecar_dirty = true
+                col.vector_indexes[vi].loaded = false
+                vi = vi + 1u64
+            }
+            let _ = ensure_btree_indexes_loaded(mut col, base_gen_dir)?
+            let _ = ensure_text_indexes_loaded(mut col, base_gen_dir)?
+            let _ = ensure_vector_indexes_loaded(mut col, base_gen_dir)?
+            sync_col_indexes_ready(mut col)
+            out.insert(cn, move col)
+        }
+        ci = ci + 1u64
+    }
+    out
+}
+
+/// Point-in-Time Recovery: replay from LSN 0 (or verified `pitr_base/` snapshot after WAL archive pruning)
+/// through `wal_archive/*.wal` + `wal.log` up to `target_lsn` and/or `target_ts_ms` into a fresh `dest_dir`,
+/// stopping immediately once the target is reached without scanning corrupt trailing bytes past it.
 pub fn restore_pitr(
     source_dir: str,
     dest_dir: str,
@@ -4301,26 +4959,100 @@ pub fn restore_pitr(
         .Some((_, l, _)) => l
         .None => 0u64
     }
-    let frames = read_all_wal_frames_since_opts(source_dir, 0u64, .None, true)?
-    let wants_nonzero = match target_lsn {
-        .Some(tl) => tl > 0u64
-        .None => true
+    let pitr_base_opt = verify_pitr_base_snapshot(source_dir)?
+    let use_base = false
+    let base_gen_dir = ""
+    let base_lsn: u64 = 0u64
+    let base_created_ms: i64 = 0i64
+    if pitr_base_opt is .Some(base) {
+        let wants_before_base = match target_lsn {
+            .Some(tl) => tl < base.base_lsn
+            .None => false
+        }
+        if wants_before_base {
+            use_base = false
+        } else if target_ts_ms is .Some(_) && target_lsn is .None {
+            // If full WAL history from LSN 1 still exists, prefer LSN 0 so pre-base timestamps can still be targeted.
+            let has_lsn1 = (try { read_wal_frames_for_pitr(source_dir, 0u64, .Some(1u64), .None)? }) is .Ok(r) && !r.frames.is_empty()
+            if !has_lsn1 {
+                use_base = true
+                base_gen_dir = base.gen_dir.clone()
+                base_lsn = base.base_lsn
+                base_created_ms = base.created_at_ms
+            }
+        } else {
+            use_base = true
+            base_gen_dir = base.gen_dir.clone()
+            base_lsn = base.base_lsn
+            base_created_ms = base.created_at_ms
+        }
     }
-    let src_has_pages = !list_dir_if_exists(pages_dir(source_dir), "list source pages dir")?.is_empty()
-    if (src_snap_lsn > 0u64 || src_has_pages) && frames.is_empty() && wants_nonzero {
-        fail DbError.Corrupt { msg: "PITR WAL history missing: source snapshot/pages exist (LSN=${src_snap_lsn}) but no WAL frames were found" }
+
+    let dest_eng = Engine.new("", .None)
+    let frames: Vec<WalFrame> = []
+    let stopped_by_ts = false
+    if use_base {
+        let (bg, blsn, bpayload) = match read_snapshot_full(std.path.join(base_gen_dir, "snapshot.bdb"))? {
+            .Some(s) => s
+            .None => fail DbError.Corrupt { msg: "PITR base snapshot.bdb missing in '${base_gen_dir}'" }
+        }
+        let (base_cols, base_ddl) = deserialize_state_snapshot_full(bpayload)?
+        validate_loaded_snapshot(base_gen_dir, bg, blsn, base_cols, base_ddl)?
+        dest_eng.state.cols = materialize_pitr_base_cols(base_gen_dir, mut base_cols)?
+        dest_eng.state.col_ddl_lsns = base_ddl
+        dest_eng.state.last_lsn = base_lsn
+        let pitr_wal = read_wal_frames_for_pitr(source_dir, base_lsn, target_lsn, target_ts_ms)?
+        frames = pitr_wal.frames
+        stopped_by_ts = pitr_wal.stopped_by_ts
+    } else {
+        let pitr_res = try { read_wal_frames_for_pitr(source_dir, 0u64, target_lsn, target_ts_ms)? }
+        match pitr_res {
+            .Ok(pw) => {
+                frames = pw.frames
+                stopped_by_ts = pw.stopped_by_ts
+            }
+            .Err(e) => {
+                if pitr_base_opt is .Some(base) {
+                    if target_lsn is .Some(tl) {
+                        if tl < base.base_lsn {
+                            fail DbError.Corrupt { msg: "PITR targetLsn=${tl} precedes retained base snapshot LSN=${base.base_lsn} and early WAL segments were pruned" }
+                        }
+                    }
+                }
+                fail e
+            }
+        }
+        let wants_nonzero = match target_lsn {
+            .Some(tl) => tl > 0u64
+            .None => true
+        }
+        let src_has_pages = !list_dir_if_exists(pages_dir(source_dir), "list source pages dir")?.is_empty()
+        if (src_snap_lsn > 0u64 || src_has_pages) && frames.is_empty() && wants_nonzero {
+            fail DbError.Corrupt { msg: "PITR WAL history missing: source snapshot/pages exist (LSN=${src_snap_lsn}) but no WAL frames were found" }
+        }
     }
+
     // Read source auth.bdb upfront so any read error aborts before creating or modifying dest_dir
     let src_auth_opt: Option<Vec<u8>> = match (try { std.sys.Fs.read(auth_store_path(source_dir))? }) {
         .Ok(ab) => .Some(ab)
         .Err(e) => {
-            if e.kind is .NotFound { .None } else { fail io_err("read source auth.bdb", e) }
+            if e.kind is .NotFound {
+                if use_base {
+                    match (try { std.sys.Fs.read(auth_store_path(base_gen_dir))? }) {
+                        .Ok(bab) => .Some(bab)
+                        .Err(be) => if be.kind is .NotFound { .None } else { fail io_err("read pitr_base auth.bdb", be) }
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                fail io_err("read source auth.bdb", e)
+            }
         }
     }
+
     // Replay strictly in memory before creating dest_dir or writing any persistent files
-    let dest_eng = Engine.new("", .None)
     let replayed: u64 = 0u64
-    let stopped_by_ts = false
     let i: u64 = 0u64
     while i < frames.len() {
         let f = frames[i]
@@ -4395,11 +5127,22 @@ pub fn restore_pitr(
     }
     // Persist clean checkpointed state into validated_dest
     let _ = checkpoint_locked(mut dest_eng)?
-    // Copy auth.bdb if present in source_dir
+    // Copy auth.bdb if present in source_dir / pitr_base
     if src_auth_opt is .Some(ab) {
         try { std.sys.Fs.write_durable(auth_store_path(validated_dest), ab.view_of(), std.os.SyncMode.Stable)? } catch {
             e => fail io_err("write dest auth.bdb", e)
         }
+    }
+    // If restored from a pruned base snapshot, seed a verified pitr_base in dest_dir so dest_dir remains PITR-capable.
+    if use_base && dest_eng.state.checkpoint_gen > 0u64 {
+        let dest_pages = collect_active_page_filenames(dest_eng.state.snap_active_gens)
+        let _ = write_pitr_base_snapshot(
+            validated_dest,
+            dest_eng.state.checkpoint_gen,
+            dest_eng.state.last_lsn,
+            dest_pages,
+            base_created_ms,
+        )?
     }
     let total_docs: u64 = 0u64
     let cnames = dest_eng.state.cols.keys_view()
@@ -4413,6 +5156,7 @@ pub fn restore_pitr(
     let out = doc_empty_obj()
     set_field(mut out, "sourceDir", DocValue.Str(source_dir.clone()))
     set_field(mut out, "destDir", DocValue.Str(validated_dest))
+    set_field(mut out, "baseSnapshotLsn", DocValue.Int(base_lsn.to_i64()))
     set_field(mut out, "restoredLsn", DocValue.Int(dest_eng.state.last_lsn.to_i64()))
     set_field(mut out, "replayedFrames", DocValue.Int(replayed.to_i64()))
     set_field(mut out, "totalCollections", DocValue.Int(cnames.len().to_i64()))
@@ -4792,6 +5536,25 @@ pub fn aggregate_page_cache_stats(state: DbState) -> (u64, u64, u64) {
     (hits, misses, evictions)
 }
 
+/// Build a `RuntimeMetricsSnapshot` for Prometheus and JSON `/metrics` exposition.
+pub fn build_runtime_metrics_snapshot(eng: Engine) -> RuntimeMetricsSnapshot needs { std.sys.Fs } {
+    let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
+    RuntimeMetricsSnapshot {
+        last_lsn: eng.state.last_lsn,
+        wal_bytes: file_size_or_zero(eng.wal_path()),
+        page_hits: ph,
+        page_misses: pm,
+        page_evictions: pe,
+        is_replica: eng.state.is_replica,
+        replica_lag_lsn: eng.state.replica_lag_lsn,
+        last_successful_sync_ms: eng.state.last_successful_sync_ms,
+        mvcc_entries: eng.state.mvcc_log.len(),
+        mvcc_bytes: eng.state.mvcc_bytes,
+        change_ring_events: eng.state.change_ring.len(),
+        change_ring_bytes: eng.state.change_ring_bytes,
+    }
+}
+
 /// Build JSON database statistics document.
 pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
     let out = doc_empty_obj()
@@ -4818,12 +5581,26 @@ pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
         i = i + 1u64
     }
     let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
+    let (arch_segs, arch_bytes) = wal_archive_stats(eng.data_dir)
+    let db_id = db_id_or_empty(eng.data_dir)
     set_field(mut out, "engine", DocValue.Str("BlooDB 0.1.2"))
     set_field(mut out, "dataDir", DocValue.Str(eng.data_dir.clone()))
+    if !db_id.is_empty() {
+        set_field(mut out, "dbId", DocValue.Str(db_id))
+    } else {
+        set_field(mut out, "dbId", DocValue.Null)
+    }
     set_field(mut out, "lastLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
     set_field(mut out, "checkpointGen", DocValue.Int(eng.state.checkpoint_gen.to_i64()))
     set_field(mut out, "walBytes", DocValue.Int(file_size_or_zero(eng.wal_path()).to_i64()))
     set_field(mut out, "walFrames", DocValue.Int(eng.state.wal_frames.to_i64()))
+    set_field(mut out, "walArchiveSegments", DocValue.Int(arch_segs.to_i64()))
+    set_field(mut out, "walArchiveBytes", DocValue.Int(arch_bytes.to_i64()))
+    set_field(mut out, "pitrBaseLsn", DocValue.Int(pitr_base_lsn_or_zero(eng.data_dir).to_i64()))
+    set_field(mut out, "walWriteHalted", DocValue.Bool(eng.state.wal_write_halted))
+    if eng.state.wal_halt_reason is .Some(hr) {
+        set_field(mut out, "walHaltReason", DocValue.Str(hr.clone()))
+    }
     set_field(mut out, "recoveredTornBytes", DocValue.Int(eng.state.recovered_torn_bytes.to_i64()))
     set_field(mut out, "checkpointErrorsTotal", DocValue.Int(eng.state.metrics.checkpoint_errors_total.to_i64()))
     set_field(mut out, "replErrorsTotal", DocValue.Int(eng.state.metrics.repl_errors_total.to_i64()))
@@ -4834,6 +5611,14 @@ pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
     if eng.state.last_repl_error is .Some(re) {
         set_field(mut out, "lastReplError", DocValue.Str(re.clone()))
     }
+    set_field(mut out, "mvccEntries", DocValue.Int(eng.state.mvcc_log.len().to_i64()))
+    set_field(mut out, "mvccBytes", DocValue.Int(eng.state.mvcc_bytes.to_i64()))
+    set_field(mut out, "mvccMaxEntries", DocValue.Int(MAX_MVCC_ENTRIES.to_i64()))
+    set_field(mut out, "mvccMaxBytes", DocValue.Int(MAX_MVCC_BYTES.to_i64()))
+    set_field(mut out, "changeRingEvents", DocValue.Int(eng.state.change_ring.len().to_i64()))
+    set_field(mut out, "changeRingBytes", DocValue.Int(eng.state.change_ring_bytes.to_i64()))
+    set_field(mut out, "changeRingMaxEvents", DocValue.Int(MAX_CHANGE_EVENTS.to_i64()))
+    set_field(mut out, "changeRingMaxBytes", DocValue.Int(MAX_CHANGE_RING_BYTES.to_i64()))
     set_field(mut out, "totalCollections", DocValue.Int(cnames.len().to_i64()))
     set_field(mut out, "totalDocuments", DocValue.Int(total_docs.to_i64()))
     set_field(mut out, "pageCacheHits", DocValue.Int(ph.to_i64()))
@@ -4841,7 +5626,25 @@ pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
     set_field(mut out, "pageCacheEvictions", DocValue.Int(pe.to_i64()))
     set_field(mut out, "authInitialized", DocValue.Bool(eng.state.auth.initialized))
     set_field(mut out, "role", DocValue.Str(if eng.state.is_replica { "replica" } else { "primary" }))
-    set_field(mut out, "replicaLagLsn", DocValue.Int(eng.state.replica_lag_lsn.to_i64()))
+    if !eng.state.is_replica {
+        set_field(mut out, "replicaLagLsn", DocValue.Int(0i64))
+        set_field(mut out, "replicaLagKnown", DocValue.Bool(true))
+    } else {
+        match eng.state.replica_lag_lsn {
+            .Some(lag) => {
+                set_field(mut out, "replicaLagLsn", DocValue.Int(lag.to_i64()))
+                set_field(mut out, "replicaLagKnown", DocValue.Bool(true))
+            }
+            .None => {
+                set_field(mut out, "replicaLagLsn", DocValue.Null)
+                set_field(mut out, "replicaLagKnown", DocValue.Bool(false))
+            }
+        }
+    }
+    match eng.state.last_successful_sync_ms {
+        .Some(ms) => set_field(mut out, "lastSuccessfulSyncMs", DocValue.Int(ms))
+        .None => set_field(mut out, "lastSuccessfulSyncMs", DocValue.Null)
+    }
     set_field(mut out, "collections", DocValue.Arr(col_list))
     out
 }

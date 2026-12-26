@@ -6,6 +6,16 @@ pub struct SchemaConfig {
     pub level: str,
 }
 
+/// Check whether `t` is a recognized JSON Schema / BSON type alias.
+priv fn is_valid_schema_type_name(t: str) -> bool {
+    t == "any" || t == "null" || t == "bool" || t == "boolean"
+        || t == "int" || t == "integer" || t == "long"
+        || t == "double" || t == "number"
+        || t == "decimal" || t == "decimal128"
+        || t == "string" || t == "array" || t == "object"
+        || t == "date" || t == "binData" || t == "binary"
+}
+
 /// Check whether `val` matches a schema type string (`string`, `int`, `number`, `bool`, `array`, `object`, `null`, `date`, `binData`, `decimal`).
 priv fn schema_matches_type(val: DocValue, t: str) -> bool {
     if t == "any" { return true }
@@ -19,13 +29,182 @@ priv fn schema_matches_type(val: DocValue, t: str) -> bool {
     val.type_name() == t
 }
 
+priv fn validate_schema_type_spec(ts: DocValue, path: str) fails { DbError } {
+    match ts {
+        .Str(t) => {
+            if !is_valid_schema_type_name(t) {
+                fail DbError.ValidationFailed { msg: "Unsupported schema type '${t}' at '${path}'" }
+            }
+        }
+        .Arr(types) => {
+            if types.is_empty() {
+                fail DbError.ValidationFailed { msg: "Schema type array cannot be empty at '${path}'" }
+            }
+            let i: u64 = 0u64
+            while i < types.len() {
+                match types[i] {
+                    .Str(t) => {
+                        if !is_valid_schema_type_name(t) {
+                            fail DbError.ValidationFailed { msg: "Unsupported schema type '${t}' at '${path}'" }
+                        }
+                    }
+                    _ => fail DbError.ValidationFailed { msg: "Schema type array elements must be strings at '${path}'" }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => fail DbError.ValidationFailed { msg: "Schema type/bsonType must be a string or array of strings at '${path}'" }
+    }
+}
+
+priv fn validate_schema_nonneg_int(v: DocValue, kw: str, path: str) fails { DbError } {
+    match v {
+        .Int(n) => {
+            if n < 0i64 {
+                fail DbError.ValidationFailed { msg: "Schema keyword '${kw}' must be a non-negative integer at '${path}'" }
+            }
+        }
+        _ => fail DbError.ValidationFailed { msg: "Schema keyword '${kw}' must be a non-negative integer at '${path}'" }
+    }
+}
+
+priv fn validate_schema_obj(schema: DocValue, path: str) fails { DbError } {
+    match schema {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let k = fields[i].key
+                let v = fields[i].val
+                if k == "type" || k == "bsonType" {
+                    validate_schema_type_spec(v, path)?
+                } else if k == "enum" {
+                    if !(v is .Arr(_)) {
+                        fail DbError.ValidationFailed { msg: "Schema keyword 'enum' must be an array at '${path}'" }
+                    }
+                } else if k == "minimum" || k == "maximum" {
+                    match v {
+                        .Int(_) => {}
+                        .Decimal(_) => {}
+                        .Float(f) => {
+                            if !std.f64.is_finite(f) {
+                                fail DbError.ValidationFailed { msg: "Schema keyword '${k}' must be a finite number at '${path}'" }
+                            }
+                        }
+                        _ => fail DbError.ValidationFailed { msg: "Schema keyword '${k}' must be a number at '${path}'" }
+                    }
+                } else if k == "minLength" || k == "maxLength" || k == "minItems" || k == "maxItems" {
+                    validate_schema_nonneg_int(v, k, path)?
+                } else if k == "pattern" {
+                    match v {
+                        .Str(pat) => {
+                            let co = regex.CompileOptions {}
+                            let m_res = try { regex.Matcher.compile(pat, co)? }
+                            if m_res is .Err(_) {
+                                fail DbError.ValidationFailed { msg: "Invalid schema regex pattern '${pat}' at '${path}'" }
+                            }
+                        }
+                        _ => fail DbError.ValidationFailed { msg: "Schema keyword 'pattern' must be a string at '${path}'" }
+                    }
+                } else if k == "items" {
+                    if !(v is .Obj(_)) {
+                        fail DbError.ValidationFailed { msg: "Schema keyword 'items' must be a schema object at '${path}'" }
+                    }
+                    validate_schema_obj(v, "${path}.items")?
+                } else if k == "required" {
+                    match v {
+                        .Arr(req) => {
+                            let ri: u64 = 0u64
+                            while ri < req.len() {
+                                if !(req[ri] is .Str(_)) {
+                                    fail DbError.ValidationFailed { msg: "Schema keyword 'required' entries must be strings at '${path}'" }
+                                }
+                                ri = ri + 1u64
+                            }
+                        }
+                        _ => fail DbError.ValidationFailed { msg: "Schema keyword 'required' must be an array of strings at '${path}'" }
+                    }
+                } else if k == "properties" {
+                    match v {
+                        .Obj(pfields) => {
+                            let pi: u64 = 0u64
+                            while pi < pfields.len() {
+                                let pk = pfields[pi].key
+                                validate_schema_obj(pfields[pi].val, "${path}.properties.${pk}")?
+                                pi = pi + 1u64
+                            }
+                        }
+                        _ => fail DbError.ValidationFailed { msg: "Schema keyword 'properties' must be an object at '${path}'" }
+                    }
+                } else if k == "additionalProperties" {
+                    match v {
+                        .Bool(_) => {}
+                        .Obj(_) => validate_schema_obj(v, "${path}.additionalProperties")?
+                        _ => fail DbError.ValidationFailed { msg: "Schema keyword 'additionalProperties' must be a boolean or schema object at '${path}'" }
+                    }
+                } else if k == "title" || k == "description" {
+                    if !(v is .Str(_)) {
+                        fail DbError.ValidationFailed { msg: "Schema keyword '${k}' must be a string at '${path}'" }
+                    }
+                } else {
+                    fail DbError.ValidationFailed { msg: "Unsupported JSON Schema keyword '${k}' at '${path}'" }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => fail DbError.ValidationFailed { msg: "Schema definition at '${path}' must be a JSON object" }
+    }
+}
+
+/// Normalize and strictly validate a collection JSON Schema definition.
+/// Accepts `Null` (clears schema), unwraps a sole `{"$jsonSchema": {...}}` wrapper,
+/// and rejects unsupported or malformed schema keywords recursively.
+pub fn normalize_and_validate_schema(raw: DocValue) -> DocValue fails { DbError } {
+    if raw is .Null { return DocValue.Null }
+    match raw {
+        .Obj(fields) => {
+            let has_wrapper = false
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == r"$jsonSchema" {
+                    has_wrapper = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if has_wrapper {
+                if fields.len() != 1u64 {
+                    fail DbError.ValidationFailed { msg: r"$jsonSchema wrapper cannot contain additional top-level keys" }
+                }
+                let inner = fields[0].val
+                if !(inner is .Obj(_)) {
+                    fail DbError.ValidationFailed { msg: r"$jsonSchema value must be a JSON object" }
+                }
+                validate_schema_obj(inner, "$")?
+                return inner.clone()
+            }
+            validate_schema_obj(raw, "$")?
+            raw.clone()
+        }
+        _ => fail DbError.ValidationFailed { msg: "Schema must be a JSON object or null" }
+    }
+}
+
 /// Validate `val` recursively against `schema`, returning `Option.Some(error_msg)` on violation.
 pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Option<str> {
-    if !(schema is .Obj(_)) { return .None }
+    if schema is .Obj(sfields) {
+        if sfields.len() == 1u64 && sfields[0].key == r"$jsonSchema" {
+            return validate_against_schema_inner(val, sfields[0].val, path)
+        }
+    }
+    validate_against_schema_inner(val, schema, path)
+}
+
+priv fn validate_against_schema_inner(val: DocValue, eff: DocValue, path: str) -> Option<str> {
+    if !(eff is .Obj(_)) { return .None }
     // type / bsonType
-    let type_spec: Option<DocValue> = match schema.get("bsonType") {
+    let type_spec: Option<DocValue> = match eff.get("bsonType") {
         .Some(v) => Option.Some(v)
-        .None => schema.get("type")
+        .None => eff.get("type")
     }
     if type_spec is .Some(ts) {
         match ts {
@@ -51,7 +230,7 @@ pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Op
         }
     }
     // enum
-    if schema.get("enum") is .Some(.Arr(allowed)) {
+    if eff.get("enum") is .Some(.Arr(allowed)) {
         let hit = false
         let i: u64 = 0u64
         while i < allowed.len() {
@@ -64,34 +243,35 @@ pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Op
     }
     // Numeric bounds
     if val.is_number() {
-        if schema.get("minimum") is .Some(mn) {
+        if eff.get("minimum") is .Some(mn) {
             if mn.is_number() && (bson_cmp(val, mn) is .Less) {
                 return .Some("Field '${path}' is below minimum ${encode_doc(mn)}")
             }
         }
-        if schema.get("maximum") is .Some(mx) {
+        if eff.get("maximum") is .Some(mx) {
             if mx.is_number() && (bson_cmp(val, mx) is .Greater) {
                 return .Some("Field '${path}' exceeds maximum ${encode_doc(mx)}")
             }
         }
     }
-    // String length & regex pattern
+    // String length (Unicode scalar count) & regex pattern
     if val is .Str(s) {
-        if schema.get("minLength") is .Some(ml) {
+        let char_len = std.text.char_count(s).to_i64()
+        if eff.get("minLength") is .Some(ml) {
             if ml.as_i64() is .Some(n) {
-                if s.len().to_i64() < n {
+                if char_len < n {
                     return .Some("Field '${path}' shorter than minLength ${n}")
                 }
             }
         }
-        if schema.get("maxLength") is .Some(ml) {
+        if eff.get("maxLength") is .Some(ml) {
             if ml.as_i64() is .Some(n) {
-                if s.len().to_i64() > n {
+                if char_len > n {
                     return .Some("Field '${path}' longer than maxLength ${n}")
                 }
             }
         }
-        if schema.get("pattern") is .Some(.Str(pat)) {
+        if eff.get("pattern") is .Some(.Str(pat)) {
             let co = regex.CompileOptions {}
             let m_res = try { regex.Matcher.compile(pat, co)? }
             match m_res {
@@ -106,21 +286,21 @@ pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Op
     }
     // Array constraints
     if val is .Arr(items) {
-        if schema.get("minItems") is .Some(mi) {
+        if eff.get("minItems") is .Some(mi) {
             if mi.as_i64() is .Some(n) {
                 if items.len().to_i64() < n {
                     return .Some("Field '${path}' has fewer than minItems ${n}")
                 }
             }
         }
-        if schema.get("maxItems") is .Some(mx) {
+        if eff.get("maxItems") is .Some(mx) {
             if mx.as_i64() is .Some(n) {
                 if items.len().to_i64() > n {
                     return .Some("Field '${path}' exceeds maxItems ${n}")
                 }
             }
         }
-        if schema.get("items") is .Some(item_schema) {
+        if eff.get("items") is .Some(item_schema) {
             let i: u64 = 0u64
             while i < items.len() {
                 let child_path = "${path}[${i}]"
@@ -133,7 +313,7 @@ pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Op
     }
     // Object constraints
     if val is .Obj(fields) {
-        if schema.get("required") is .Some(.Arr(req)) {
+        if eff.get("required") is .Some(.Arr(req)) {
             let i: u64 = 0u64
             while i < req.len() {
                 if req[i] is .Str(rname) {
@@ -144,7 +324,7 @@ pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Op
                 i = i + 1u64
             }
         }
-        let props = schema.get("properties")
+        let props = eff.get("properties")
         if props is .Some(.Obj(pfields)) {
             let i: u64 = 0u64
             while i < pfields.len() {
@@ -158,21 +338,45 @@ pub fn validate_against_schema(val: DocValue, schema: DocValue, path: str) -> Op
                 i = i + 1u64
             }
         }
-        if schema.get("additionalProperties") is .Some(.Bool(false)) {
-            let i: u64 = 0u64
-            while i < fields.len() {
-                let fk = fields[i].key
-                if fk != "_id" {
-                    let allowed = match props {
-                        .Some(pobj) => pobj.has_field(fk)
-                        .None => false
+        match eff.get("additionalProperties") {
+            .Some(.Bool(false)) => {
+                let i: u64 = 0u64
+                while i < fields.len() {
+                    let fk = fields[i].key
+                    if fk != "_id" {
+                        let allowed = match props {
+                            .Some(pobj) => pobj.has_field(fk)
+                            .None => false
+                        }
+                        if !allowed {
+                            return .Some("Unexpected field '${fk}' (additionalProperties=false) at '${path}'")
+                        }
                     }
-                    if !allowed {
-                        return .Some("Unexpected field '${fk}' (additionalProperties=false) at '${path}'")
+                    i = i + 1u64
+                }
+            }
+            .Some(ap_schema) => {
+                if ap_schema is .Obj(_) {
+                    let i: u64 = 0u64
+                    while i < fields.len() {
+                        let fk = fields[i].key
+                        if fk != "_id" {
+                            let in_props = match props {
+                                .Some(pobj) => pobj.has_field(fk)
+                                .None => false
+                            }
+                            if !in_props {
+                                let cp = if path == "$" { fk.clone() } else { "${path}.${fk}" }
+                                if validate_against_schema(fields[i].val, ap_schema, cp) is .Some(err) {
+                                    return .Some(err)
+                                }
+                            }
+                        }
+                        i = i + 1u64
                     }
                 }
-                i = i + 1u64
             }
+            .None => {}
         }
     }
     .None

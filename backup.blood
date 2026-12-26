@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn is_reserved_db_subpath(base: str, candidate: str) -> bool {
-    let names: Vec<str> = ["pages", "wal_archive", "tx_staging", "cursor_staging"]
+    let names: Vec<str> = ["pages", "wal_archive", "pitr_base", "tx_staging", "cursor_staging"]
     let i: u64 = 0u64
     while i < names.len() {
         let r = std.path.join(base, names[i])
@@ -376,7 +376,46 @@ priv fn backup_copy_subdir(
     }
 }
 
-/// Execute an online hot backup copying `snapshot.bdb`, `pages/`, `wal_archive/`, `wal.log`, and `auth.bdb`
+/// Recursively copy a subdirectory tree (bounded depth) for `pitr_base/`.
+priv fn backup_copy_tree(
+    src_dir: str,
+    dest_dir: str,
+    rel_prefix: str,
+    depth: u64,
+    mut manifest_files: Vec<DocValue>,
+) needs { std.sys.Fs } fails { DbError } {
+    if depth > 4u64 { return }
+    let ssub = std.path.join(src_dir, rel_prefix)
+    let entries = match (try { std.sys.Fs.list(ssub)? }) {
+        .Ok(es) => es
+        .Err(e) => {
+            if e.kind is .NotFound { return }
+            fail io_err("list ${rel_prefix}", e)
+        }
+    }
+    let dsub = std.path.join(dest_dir, rel_prefix)
+    try { std.sys.Fs.make_dir_all(dsub)? } catch {
+        e => fail io_err("create backup dir ${rel_prefix}", e)
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        let child_rel = "${rel_prefix}/${name}"
+        if entries[i].kind is .Dir {
+            backup_copy_tree(src_dir, dest_dir, child_rel, depth + 1u64, mut manifest_files)?
+        } else {
+            backup_copy_file(
+                std.path.join(ssub, name),
+                std.path.join(dsub, name),
+                child_rel,
+                mut manifest_files,
+            )?
+        }
+        i = i + 1u64
+    }
+}
+
+/// Execute an online hot backup copying `snapshot.bdb`, `pages/`, `wal_archive/`, `pitr_base/`, `wal.log`, `db_meta.json`, and `auth.bdb`
 /// with a SHA-256 verified `backup_manifest.json` into a validated fresh or empty `dest_dir`.
 pub fn perform_hot_backup(
     data_dir: str,
@@ -392,8 +431,10 @@ pub fn perform_hot_backup(
     backup_copy_file(std.path.join(data_dir, "snapshot.bdb"), std.path.join(validated_dest, "snapshot.bdb"), "snapshot.bdb", mut files)?
     backup_copy_file(std.path.join(data_dir, "wal.log"), std.path.join(validated_dest, "wal.log"), "wal.log", mut files)?
     backup_copy_file(std.path.join(data_dir, "auth.bdb"), std.path.join(validated_dest, "auth.bdb"), "auth.bdb", mut files)?
+    backup_copy_file(std.path.join(data_dir, "db_meta.json"), std.path.join(validated_dest, "db_meta.json"), "db_meta.json", mut files)?
     backup_copy_subdir(data_dir, validated_dest, "pages", mut files)?
     backup_copy_subdir(data_dir, validated_dest, "wal_archive", mut files)?
+    backup_copy_tree(data_dir, validated_dest, "pitr_base", 0u64, mut files)?
     let manifest = doc_empty_obj()
     set_field(mut manifest, "version", DocValue.Str("BlooDB-Backup-1"))
     set_field(mut manifest, "destDir", DocValue.Str(validated_dest.clone()))
@@ -406,4 +447,306 @@ pub fn perform_hot_backup(
         e => fail io_err("write backup_manifest.json", e)
     }
     manifest
+}
+
+/// Directory storing immutable PITR base snapshots (`pitr_base/current.json` + `pitr_base/gen_<pad12(gen)>/`).
+pub fn pitr_base_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "pitr_base")
+}
+
+/// Metadata identifying the active retained PITR base snapshot under `<data_dir>/pitr_base/`.
+pub struct PitrBaseInfo {
+    pub checkpoint_gen: u64,
+    pub base_lsn: u64,
+    pub gen_dir: str,
+    pub created_at_ms: i64,
+}
+
+priv fn is_safe_pitr_gen_dir_name(name: str) -> bool {
+    if !name.starts_with("gen_") || name.len() <= 4u64 { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+    is_ascii_digits(name[4u64..name.len()])
+}
+
+priv fn is_safe_pitr_manifest_rel(rel: str) -> bool {
+    if rel.is_empty() || rel.contains("\\") || rel.contains("..") || rel.starts_with("/") {
+        return false
+    }
+    if rel == "snapshot.bdb" || rel == "auth.bdb" {
+        return true
+    }
+    if rel.starts_with("pages/") && rel.len() > 6u64 {
+        let leaf = rel[6u64..rel.len()]
+        return !leaf.contains("/") && leaf.ends_with(".pages")
+    }
+    false
+}
+
+priv fn pitr_copy_required_file(
+    src_path: str,
+    dest_path: str,
+    rel_name: str,
+    mut manifest_files: Vec<DocValue>,
+) needs { std.sys.Fs } fails { DbError } {
+    let data = try { std.sys.Fs.read(src_path)? } catch {
+        e => fail io_err("read pitr base source ${rel_name}", e)
+    }
+    let digest = std.crypto.sha256(data.view_of())
+    try { std.sys.Fs.write_durable(dest_path, data.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write pitr base file ${rel_name}", e)
+    }
+    let fe = doc_empty_obj()
+    set_field(mut fe, "path", DocValue.Str(rel_name.clone()))
+    set_field(mut fe, "bytes", DocValue.Int(data.len().to_i64()))
+    set_field(mut fe, "sha256", DocValue.Str(hex_encode(digest)))
+    manifest_files.push(move fe)
+}
+
+/// Read `pitr_base/current.json` (returns `.None` if absent; fails closed on I/O or corrupt metadata).
+pub fn read_pitr_base_info(data_dir: str) -> Option<PitrBaseInfo> needs { std.sys.Fs } fails { DbError } {
+    let base_root = pitr_base_dir(data_dir)
+    let cur_path = std.path.join(base_root, "current.json")
+    let raw = match (try { std.sys.Fs.read(cur_path)? }) {
+        .Ok(r) => r
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail io_err("read pitr_base/current.json", e)
+        }
+    }
+    let doc = try { parse_doc_bytes(raw.view_of())? } catch {
+        e => fail DbError.Corrupt { msg: "Corrupt pitr_base/current.json: ${e.message()}" }
+    }
+    let dir_name = match doc.get("dir") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.Corrupt { msg: "pitr_base/current.json missing string 'dir'" }
+    }
+    if !is_safe_pitr_gen_dir_name(dir_name) {
+        fail DbError.Corrupt { msg: "Invalid pitr_base generation directory '${dir_name}'" }
+    }
+    let gen_i = match doc.get("checkpointGen") {
+        .Some(.Int(n)) => n
+        _ => fail DbError.Corrupt { msg: "pitr_base/current.json missing integer 'checkpointGen'" }
+    }
+    let lsn_i = match doc.get("baseLsn") {
+        .Some(.Int(n)) => n
+        _ => fail DbError.Corrupt { msg: "pitr_base/current.json missing integer 'baseLsn'" }
+    }
+    if gen_i < 1i64 || lsn_i < 0i64 {
+        fail DbError.Corrupt { msg: "Invalid pitr_base checkpointGen=${gen_i} or baseLsn=${lsn_i}" }
+    }
+    let created_ms = match doc.get("createdAtMs") {
+        .Some(.Int(n)) => n
+        _ => 0i64
+    }
+    .Some(PitrBaseInfo {
+        checkpoint_gen: gen_i.to_u64(),
+        base_lsn: lsn_i.to_u64(),
+        gen_dir: std.path.join(base_root, dir_name),
+        created_at_ms: created_ms,
+    })
+}
+
+/// Display-only helper returning retained PITR base snapshot LSN, or `0` if absent/unreadable.
+pub fn pitr_base_lsn_or_zero(data_dir: str) -> u64 needs { std.sys.Fs } {
+    match (try { read_pitr_base_info(data_dir)? }) {
+        .Ok(.Some(info)) => info.base_lsn
+        _ => 0u64
+    }
+}
+
+/// Atomically persist a self-contained verified PITR base snapshot (`snapshot.bdb`, active `.pages`, optional `auth.bdb`)
+/// under `pitr_base/gen_<pad12(checkpoint_gen)>/` and switch `pitr_base/current.json`, then GC obsolete generations.
+pub fn write_pitr_base_snapshot(
+    data_dir: str,
+    checkpoint_gen: u64,
+    base_lsn: u64,
+    active_page_files: Vec<str>,
+    now_ms: i64,
+) -> PitrBaseInfo needs { std.sys.Fs } fails { DbError } {
+    if checkpoint_gen == 0u64 {
+        fail DbError.ValidationFailed { msg: "Cannot create PITR base snapshot without a committed checkpoint" }
+    }
+    let base_root = pitr_base_dir(data_dir)
+    let root_existed = path_exists_checked(base_root, "stat pitr_base dir")?
+    try { std.sys.Fs.make_dir_all(base_root)? } catch {
+        e => fail io_err("create pitr_base dir", e)
+    }
+    if !root_existed {
+        sync_parent_dir(base_root)?
+    }
+    let dir_name = "gen_${pad_lsn(checkpoint_gen)}"
+    let gen_dir = std.path.join(base_root, dir_name)
+    try { std.sys.Fs.make_dir_all(gen_dir)? } catch {
+        e => fail io_err("create pitr_base generation dir", e)
+    }
+    let files: Vec<DocValue> = []
+    pitr_copy_required_file(
+        std.path.join(data_dir, "snapshot.bdb"),
+        std.path.join(gen_dir, "snapshot.bdb"),
+        "snapshot.bdb",
+        mut files,
+    )?
+    backup_copy_file(
+        std.path.join(data_dir, "auth.bdb"),
+        std.path.join(gen_dir, "auth.bdb"),
+        "auth.bdb",
+        mut files,
+    )?
+    if !active_page_files.is_empty() {
+        let gpdir = std.path.join(gen_dir, "pages")
+        try { std.sys.Fs.make_dir_all(gpdir)? } catch {
+            e => fail io_err("create pitr_base pages dir", e)
+        }
+        let pi: u64 = 0u64
+        while pi < active_page_files.len() {
+            let pf = active_page_files[pi]
+            pitr_copy_required_file(
+                std.path.join(pages_dir(data_dir), pf),
+                std.path.join(gpdir, pf),
+                "pages/${pf}",
+                mut files,
+            )?
+            pi = pi + 1u64
+        }
+        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(gpdir))? } catch {
+            e => fail io_err("sync pitr_base pages dir", e)
+        }
+    }
+    let manifest = doc_empty_obj()
+    set_field(mut manifest, "version", DocValue.Str("BlooDB-PitrBase-1"))
+    set_field(mut manifest, "checkpointGen", DocValue.Int(checkpoint_gen.to_i64()))
+    set_field(mut manifest, "baseLsn", DocValue.Int(base_lsn.to_i64()))
+    set_field(mut manifest, "createdAtMs", DocValue.Int(now_ms))
+    set_field(mut manifest, "files", DocValue.Arr(files))
+    let mbytes = std.bytes.of_str(encode_doc_pretty(manifest))
+    try { std.sys.Fs.write_durable(std.path.join(gen_dir, "manifest.json"), mbytes.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write pitr_base manifest.json", e)
+    }
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(gen_dir))? } catch {
+        e => fail io_err("sync pitr_base generation dir", e)
+    }
+    let cur = doc_empty_obj()
+    set_field(mut cur, "version", DocValue.Int(1i64))
+    set_field(mut cur, "checkpointGen", DocValue.Int(checkpoint_gen.to_i64()))
+    set_field(mut cur, "baseLsn", DocValue.Int(base_lsn.to_i64()))
+    set_field(mut cur, "createdAtMs", DocValue.Int(now_ms))
+    set_field(mut cur, "dir", DocValue.Str(dir_name.clone()))
+    let cur_bytes = std.bytes.of_str(encode_doc_pretty(cur))
+    try { std.sys.Fs.write_durable(std.path.join(base_root, "current.json"), cur_bytes.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_err("write pitr_base/current.json", e)
+    }
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(base_root))? } catch {
+        e => fail io_err("sync pitr_base dir", e)
+    }
+    // Best-effort GC of superseded pitr_base/gen_* directories after current.json is durable.
+    if (try std.sys.Fs.list(base_root)) is .Ok(entries) {
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let ename = entries[ei].name
+            if entries[ei].kind is .Dir && ename.starts_with("gen_") && ename != dir_name {
+                let _ = try std.sys.Fs.remove_tree(std.path.join(base_root, ename))
+            }
+            ei = ei + 1u64
+        }
+    }
+    PitrBaseInfo {
+        checkpoint_gen,
+        base_lsn,
+        gen_dir,
+        created_at_ms: now_ms,
+    }
+}
+
+/// Verify `pitr_base/current.json`, `manifest.json`, and every referenced file's regular kind, byte length, and SHA-256.
+/// Returns `.None` if no `pitr_base/current.json` exists; fails closed (`DbError.Corrupt` / `DbError.Io`) on tampering or missing files.
+pub fn verify_pitr_base_snapshot(data_dir: str) -> Option<PitrBaseInfo> needs { std.sys.Fs } fails { DbError } {
+    let info = match read_pitr_base_info(data_dir)? {
+        .Some(i) => i
+        .None => return .None
+    }
+    let mpath = std.path.join(info.gen_dir, "manifest.json")
+    let mraw = match (try { std.sys.Fs.read(mpath)? }) {
+        .Ok(r) => r
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail DbError.Corrupt { msg: "Missing pitr_base manifest.json in '${info.gen_dir}'" }
+            }
+            fail io_err("read pitr_base manifest.json", e)
+        }
+    }
+    let mdoc = try { parse_doc_bytes(mraw.view_of())? } catch {
+        e => fail DbError.Corrupt { msg: "Corrupt pitr_base manifest.json: ${e.message()}" }
+    }
+    let ver = (mdoc.get("version") ?? DocValue.Str("")).as_str() ?? ""
+    if ver != "BlooDB-PitrBase-1" {
+        fail DbError.Corrupt { msg: "Unsupported pitr_base manifest version '${ver}'" }
+    }
+    let mgen = (mdoc.get("checkpointGen") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64
+    let mlsn = (mdoc.get("baseLsn") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64
+    if mgen != info.checkpoint_gen.to_i64() || mlsn != info.base_lsn.to_i64() {
+        fail DbError.Corrupt { msg: "pitr_base manifest gen/lsn mismatch against current.json" }
+    }
+    let files = match mdoc.get("files") {
+        .Some(.Arr(arr)) => arr
+        _ => fail DbError.Corrupt { msg: "pitr_base manifest missing 'files' array" }
+    }
+    let saw_snap = false
+    let i: u64 = 0u64
+    while i < files.len() {
+        let fe = files[i]
+        let rel = match fe.get("path") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing 'path'" }
+        }
+        if !is_safe_pitr_manifest_rel(rel) {
+            fail DbError.Corrupt { msg: "Unsafe path '${rel}' in pitr_base manifest" }
+        }
+        let want_bytes = match fe.get("bytes") {
+            .Some(.Int(n)) => if n < 0i64 { fail DbError.Corrupt { msg: "Negative bytes in pitr_base manifest" } } else { n.to_u64() }
+            _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing integer 'bytes'" }
+        }
+        let want_sha = match fe.get("sha256") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing 'sha256'" }
+        }
+        let fpath = std.path.join(info.gen_dir, rel)
+        let st = match (try { std.sys.Fs.lstat(fpath)? }) {
+            .Ok(s) => s
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    fail DbError.Corrupt { msg: "Missing pitr_base file '${rel}'" }
+                }
+                fail io_err("stat pitr_base file ${rel}", e)
+            }
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail DbError.Corrupt { msg: "Non-regular pitr_base file '${rel}'" }
+        }
+        let raw = try { std.sys.Fs.read(fpath)? } catch {
+            e => fail io_err("read pitr_base file ${rel}", e)
+        }
+        if raw.len() != want_bytes {
+            fail DbError.Corrupt { msg: "pitr_base file '${rel}' length mismatch (got ${raw.len()}, want ${want_bytes})" }
+        }
+        let got_sha = hex_encode(std.crypto.sha256(raw.view_of()))
+        if !std.crypto.ct_eq(std.bytes.of_str(got_sha).view_of(), std.bytes.of_str(want_sha).view_of()) {
+            fail DbError.Corrupt { msg: "pitr_base file '${rel}' SHA-256 mismatch" }
+        }
+        if rel == "snapshot.bdb" {
+            saw_snap = true
+        }
+        i = i + 1u64
+    }
+    if !saw_snap {
+        fail DbError.Corrupt { msg: "pitr_base manifest missing required 'snapshot.bdb'" }
+    }
+    match read_snapshot_header(std.path.join(info.gen_dir, "snapshot.bdb"))? {
+        .Some((sg, sl)) => {
+            if sg != info.checkpoint_gen || sl != info.base_lsn {
+                fail DbError.Corrupt { msg: "pitr_base snapshot.bdb header (${sg}, ${sl}) mismatches metadata (${info.checkpoint_gen}, ${info.base_lsn})" }
+            }
+        }
+        .None => fail DbError.Corrupt { msg: "pitr_base snapshot.bdb unreadable" }
+    }
+    .Some(info)
 }

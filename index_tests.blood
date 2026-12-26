@@ -1452,3 +1452,308 @@ test "m4 iter5 vector sidecar dup adj17 validate before remove and even delete p
     assert pwcomp >= 145u64
 }
 
+test "p2_20 japanese single-char kanji nfkc normalization and bigram precision" {
+    // 1. NFKC normalization covers fullwidth ASCII, halfwidth katakana, dakuten/handakuten, and NFD kana
+    assert normalize_nfkc("ＡＢＣ１２３") == "ABC123"
+    assert normalize_nfkc("ｶﾀｶﾅ") == "カタカナ"
+    assert normalize_nfkc("ｶﾞｷﾞｸﾞｹﾞｺﾞ") == "ガギグゲゴ"
+    assert normalize_nfkc("ﾊﾟﾋﾟﾌﾟﾍﾟﾎﾟ") == "パピプペポ"
+    assert normalize_nfkc("ｳﾞ") == "ヴ"
+    assert normalize_nfkc("か\u{3099}") == "が"
+    assert normalize_nfkc("は\u{309A}") == "ぱ"
+    assert normalize_nfkc("東京　大阪") == "東京 大阪"
+
+    // 2. BM25 text search: single-char kanji + NFKC + multi-char bigram precision
+    let tidx = text_index_from_def_doc(parse_doc(r#"{"name":"txt","key":{"body":"text"}}"#)?)?
+    tidx.insert_doc(parse_doc(r#"{"_id":"d1","body":"黒猫が東京都に住む"}"#)?, "\"d1\"")
+    tidx.insert_doc(parse_doc(r#"{"_id":"d2","body":"高速なドキュメントデータベース"}"#)?, "\"d2\"")
+    tidx.insert_doc(parse_doc(r#"{"_id":"d3","body":"今日はカレーを作ります"}"#)?, "\"d3\"")
+    tidx.insert_doc(parse_doc(r#"{"_id":"d4","body":"ＡＢＣ ｶﾀｶﾅ ｶﾞﾗｽ ﾊﾟﾝ"}"#)?, "\"d4\"")
+    tidx.insert_doc(parse_doc(r#"{"_id":"d5","body":"ABC カタカナ ガラス パン"}"#)?, "\"d5\"")
+
+    // Single-char kanji matches inside multi-char Japanese sentence
+    let cat_hits = tidx.bm25_search("猫")
+    assert cat_hits.len() == 1u64 && cat_hits[0].0 == "\"d1\""
+    let black_hits = tidx.bm25_search("黒")
+    assert black_hits.len() == 1u64 && black_hits[0].0 == "\"d1\""
+    assert tidx.bm25_search("犬").is_empty()
+
+    // Multi-char bigram queries still match precisely without false unigram matches on shared 'ー'
+    let db_hits = tidx.bm25_search("データベース")
+    assert db_hits.len() == 1u64 && db_hits[0].0 == "\"d2\""
+    let hw_db_hits = tidx.bm25_search("ﾃﾞｰﾀﾍﾞｰｽ")
+    assert hw_db_hits.len() == 1u64 && hw_db_hits[0].0 == "\"d2\""
+    let hw_curry = tidx.bm25_search("ｶﾚｰ")
+    assert hw_curry.len() == 1u64 && hw_curry[0].0 == "\"d3\""
+    let tokyo_hits = tidx.bm25_search("東京")
+    assert tokyo_hits.len() == 1u64 && tokyo_hits[0].0 == "\"d1\""
+
+    // Fullwidth ASCII & halfwidth katakana (incl. voiced/semi-voiced) match identically in both directions
+    assert tidx.bm25_search("ABC").len() == 2u64
+    assert tidx.bm25_search("ＡＢＣ").len() == 2u64
+    assert tidx.bm25_search("カタカナ").len() == 2u64
+    assert tidx.bm25_search("ｶﾀｶﾅ").len() == 2u64
+    assert tidx.bm25_search("ガラス").len() == 2u64
+    assert tidx.bm25_search("ｶﾞﾗｽ").len() == 2u64
+    assert tidx.bm25_search("ｶﾞ").len() == 2u64
+    assert tidx.bm25_search("パン").len() == 2u64
+    assert tidx.bm25_search("ﾊﾟﾝ").len() == 2u64
+
+    // Removal cleans all unigram & bigram postings
+    tidx.remove_doc("\"d1\"")
+    tidx.remove_doc("\"d2\"")
+    tidx.remove_doc("\"d3\"")
+    tidx.remove_doc("\"d4\"")
+    tidx.remove_doc("\"d5\"")
+    assert tidx.doc_lens.is_empty() && tidx.postings.is_empty()
+}
+
+test "p2_23a compound index on same array fields vs parallel arrays and query parity" {
+    provide { std.sys.Clock.Fixed } {
+        // 1. Two fields inside the SAME array of objects succeed and produce paired tuples
+        let same_def = index_def_from_doc(parse_doc(r#"{"key":{"items.a":1,"items.b":1}}"#)?)?
+        let ks1 = extract_index_keys(same_def, parse_doc(r#"{"_id":"1","items":[{"a":1,"b":2},{"a":3,"b":4}]}"#)?, "\"1\"")?
+        assert ks1.len() == 2u64
+        // Nested single array inside array element succeeds
+        let ks2 = extract_index_keys(same_def, parse_doc(r#"{"_id":"2","items":[{"a":[1,2],"b":10}]}"#)?, "\"2\"")?
+        assert ks2.len() == 2u64
+        // Duplicate element tuples deduplicated
+        let ks3 = extract_index_keys(same_def, parse_doc(r#"{"_id":"3","items":[{"a":1,"b":2},{"a":1,"b":2}]}"#)?, "\"3\"")?
+        assert ks3.len() == 1u64
+        // Empty array yields single (null, null) tuple (and [] when sparse)
+        let ks4 = extract_index_keys(same_def, parse_doc(r#"{"_id":"4","items":[]}"#)?, "\"4\"")?
+        assert ks4.len() == 1u64
+        let sparse_same = index_def_from_doc(parse_doc(r#"{"key":{"items.a":1,"items.b":1},"sparse":true}"#)?)?
+        assert extract_index_keys(sparse_same, parse_doc(r#"{"_id":"4","items":[]}"#)?, "\"4\"")?.is_empty()
+        // Nested parallel arrays INSIDE an array element are still rejected
+        let bad_nested = try { extract_index_keys(same_def, parse_doc(r#"{"_id":"b1","items":[{"a":[1,2],"b":[3,4]}]}"#)?, "\"b1\"")? }
+        assert bad_nested is .Err(DbError.ValidationFailed { .. })
+
+        // 2. Scalar + same-array compound succeeds; independent array + same-array fails
+        let tri_def = index_def_from_doc(parse_doc(r#"{"key":{"cat":1,"items.a":1,"items.b":1}}"#)?)?
+        let ks_tri = extract_index_keys(tri_def, parse_doc(r#"{"_id":"t1","cat":"books","items":[{"a":1,"b":2},{"a":3,"b":4}]}"#)?, "\"t1\"")?
+        assert ks_tri.len() == 2u64
+        let bad_par = try { extract_index_keys(tri_def, parse_doc(r#"{"_id":"b2","cat":["books"],"items":[{"a":1,"b":2}]}"#)?, "\"b2\"")? }
+        assert bad_par is .Err(DbError.ValidationFailed { .. })
+
+        // 3. Differential query parity: cross-element match {"items.a": 1, "items.b": 4} must NOT be missed by compound index
+        let idx_col = Collection.new("arr_idx")
+        let scan_col = Collection.new("arr_scan")
+        col_create_index(mut idx_col, same_def, 1u64)?
+        let docs: Vec<DocValue> = [
+            parse_doc(r#"{"_id":"d1","items":[{"a":1,"b":2},{"a":3,"b":4}]}"#)?,
+            parse_doc(r#"{"_id":"d2","items":[{"a":1,"b":5}]}"#)?,
+            parse_doc(r#"{"_id":"d3","items":[{"a":2,"b":4}]}"#)?,
+        ]
+        let i: u64 = 0u64
+        while i < docs.len() {
+            let idk = id_to_key(docs[i].get("_id") ?? DocValue.Null)
+            col_put_doc(mut idx_col, idk.clone(), i + 1u64, docs[i].clone())?
+            col_put_doc(mut scan_col, idk, i + 1u64, docs[i].clone())?
+            i = i + 1u64
+        }
+        let cross_f = parse_doc(r#"{"items.a":1,"items.b":4}"#)?
+        let (ix_cross, ix_st) = query_collection(idx_col, cross_f.clone(), DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (cs_cross, _) = query_collection(scan_col, cross_f, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert ix_st.plan.starts_with("IXSCAN")
+        assert ix_cross.len() == 1u64
+        assert_id_sets_equal(ix_cross, cs_cross)
+
+        let in_f = parse_doc(r#"{"items.a":{"$in":[1,2]}}"#)?
+        let (ix_in, ix_in_st) = query_collection(idx_col, in_f.clone(), DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (cs_in, _) = query_collection(scan_col, in_f, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert ix_in_st.plan.starts_with("IXSCAN")
+        assert_id_sets_equal(ix_in, cs_in)
+    }
+}
+
+test "p2_23b and p1_16 strict index direction and unsupported index types" {
+    // Valid index directions: 1, -1, 1.0, -1.0
+    let ok1 = index_def_from_doc(parse_doc(r#"{"key":{"a":1,"b":-1}}"#)?)?
+    assert ok1.keys[0].dir == 1i32 && ok1.keys[1].dir == -1i32 && ok1.name == "a_1_b_-1"
+    let ok2 = index_def_from_doc(parse_doc(r#"{"key":{"a":1.0,"b":-1.0}}"#)?)?
+    assert ok2.keys[0].dir == 1i32 && ok2.keys[1].dir == -1i32 && ok2.name == "a_1_b_-1"
+
+    // Unsupported index types & invalid directions rejected with InvalidQuery
+    let bad_specs: Vec<str> = [
+        r#"{"key":{"loc":"2dsphere"}}"#,
+        r#"{"key":{"loc":"2d"}}"#,
+        r#"{"key":{"loc":"geoHaystack"}}"#,
+        r#"{"key":{"k":"hashed"}}"#,
+        r#"{"key":{"v":"desc"}}"#,
+        r#"{"key":{"v":"asc"}}"#,
+        r#"{"key":{"v":0}}"#,
+        r#"{"key":{"v":2}}"#,
+        r#"{"key":{"v":-2}}"#,
+        r#"{"key":{"v":1.5}}"#,
+        r#"{"key":{"v":true}}"#,
+        r#"{"key":{"v":null}}"#,
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_specs.len() {
+        let r = try { index_def_from_doc(parse_doc(bad_specs[bi])?)? }
+        assert r is .Err(DbError.InvalidQuery { .. })
+        bi = bi + 1u64
+    }
+
+    // Text index rejects mixed non-"text" keys and collation
+    assert (try { text_index_from_def_doc(parse_doc(r#"{"key":{"title":"text","loc":"2dsphere"}}"#)?)? }) is .Err(DbError.InvalidQuery { .. })
+    assert (try { text_index_from_def_doc(parse_doc(r#"{"key":{"title":"text","age":1}}"#)?)? }) is .Err(DbError.InvalidQuery { .. })
+    assert (try { text_index_from_def_doc(parse_doc(r#"{"key":{"title":"text"},"collation":{"locale":"en"}}"#)?)? }) is .Err(DbError.InvalidQuery { .. })
+    // Vector index rejects collation
+    assert (try { vector_index_from_def_doc(parse_doc(r#"{"path":"emb","dimensions":2,"collation":{"locale":"en"}}"#)?)? }) is .Err(DbError.InvalidQuery { .. })
+}
+
+test "p2_21 id in range and and secondary in query planning" {
+    provide { std.sys.Clock.Fixed } {
+        // 1. Primary _id extraction across top-level and $and
+        assert extract_id_lookup(parse_doc(r#"{"$and":[{"_id":"u1"},{"active":true}]}"#)?) == .Some(DocValue.Str("u1"))
+        let in_dup = extract_id_in_lookup(parse_doc(r#"{"_id":{"$in":["a","b","a"]}}"#)?)
+        assert in_dup is .Some(v) && v.len() == 2u64
+        let in_and = extract_id_in_lookup(parse_doc(r#"{"$and":[{"_id":{"$in":[1,2]}},{"x":1}]}"#)?)
+        assert in_and is .Some(v) && v.len() == 2u64
+        let in_empty = extract_id_in_lookup(parse_doc(r#"{"_id":{"$in":[]}}"#)?)
+        assert in_empty is .Some(v) && v.is_empty()
+
+        // 2. Primary _id B-Tree range, $and range, sort pushdown, and sort-only guard
+        let id_tree: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
+        let n: i64 = 1i64
+        while n <= 20i64 {
+            let iv = DocValue.Int(n)
+            let ik = id_to_key(iv)
+            id_tree.insert(IdIndexKey { val: KeyAtom.Val(iv), doc_id_key: ik.clone() }, ik)
+            n = n + 1i64
+        }
+        let sids: Vec<str> = ["a", "b", "c", "d"]
+        let si: u64 = 0u64
+        while si < sids.len() {
+            let sv = DocValue.Str(sids[si].clone())
+            let ik = id_to_key(sv)
+            id_tree.insert(IdIndexKey { val: KeyAtom.Val(sv), doc_id_key: ik.clone() }, ik)
+            si = si + 1u64
+        }
+        let no_ix: Vec<MemIndex> = []
+
+        let p_in = plan_query_with_id_and_opts(parse_doc(r#"{"_id":{"$in":[2,4]}}"#)?, DocValue.Null, DocValue.Null, no_ix, id_tree, true)
+        assert p_in.label() == "IXSCAN(_id_)"
+
+        let p_rng = plan_query_with_id_and_opts(parse_doc(r#"{"_id":{"$gte":5,"$lte":8}}"#)?, DocValue.Null, DocValue.Null, no_ix, id_tree, true)
+        assert p_rng.label() == "IXSCAN(_id_)"
+        match p_rng {
+            .IxScan { candidate_ids, keys_examined, .. } => {
+                assert candidate_ids.len() == 4u64 && keys_examined == 4u64
+            }
+            _ => assert false
+        }
+
+        let p_excl = plan_query_with_id_and_opts(parse_doc(r#"{"_id":{"$gt":5,"$lt":8}}"#)?, DocValue.Null, DocValue.Null, no_ix, id_tree, true)
+        match p_excl {
+            .IxScan { candidate_ids, .. } => assert candidate_ids.len() == 2u64
+            _ => assert false
+        }
+
+        let p_and_rng = plan_query_with_id_and_opts(parse_doc(r#"{"$and":[{"_id":{"$gte":10}},{"_id":{"$lte":12}}]}"#)?, DocValue.Null, DocValue.Null, no_ix, id_tree, true)
+        assert p_and_rng.label() == "IXSCAN(_id_)"
+        match p_and_rng {
+            .IxScan { candidate_ids, .. } => assert candidate_ids.len() == 3u64
+            _ => assert false
+        }
+
+        // One-sided numeric range must NOT scan string _id entries
+        let p_gt18 = plan_query_with_id_and_opts(parse_doc(r#"{"_id":{"$gt":18}}"#)?, DocValue.Null, DocValue.Null, no_ix, id_tree, true)
+        match p_gt18 {
+            .IxScan { candidate_ids, keys_examined, .. } => {
+                assert candidate_ids.len() == 2u64 && keys_examined <= 3u64
+            }
+            _ => assert false
+        }
+
+        // Reverse sort pushdown on _id range
+        let p_rev = plan_query_with_id_and_opts(parse_doc(r#"{"_id":{"$gte":"b","$lte":"c"}}"#)?, parse_doc(r#"{"_id":-1}"#)?, DocValue.Null, no_ix, id_tree, true)
+        assert p_rev.label() == "IXSCAN_SORT_LIMIT(_id_)"
+        match p_rev {
+            .IxScan { candidate_ids, reverse_scan, .. } => {
+                assert reverse_scan && candidate_ids.len() == 2u64 && candidate_ids[0] == "\"c\"" && candidate_ids[1] == "\"b\""
+            }
+            _ => assert false
+        }
+
+        // Sort-only query without an _id filter predicate must remain COLLSCAN
+        let p_sort_only = plan_query_with_id_and_opts(parse_doc(r#"{"score":10}"#)?, parse_doc(r#"{"_id":1}"#)?, DocValue.Null, no_ix, id_tree, true)
+        assert p_sort_only.label() == "COLLSCAN"
+
+        // Type-conflicting _id range yields empty IXSCAN
+        let p_conflict = plan_query_with_id_and_opts(parse_doc(r#"{"$and":[{"_id":{"$gt":5}},{"_id":{"$lt":"z"}}]}"#)?, DocValue.Null, DocValue.Null, no_ix, id_tree, true)
+        match p_conflict {
+            .IxScan { index_name, candidate_ids, keys_examined, .. } => {
+                assert index_name == "_id_" && candidate_ids.is_empty() && keys_examined == 0u64
+            }
+            _ => assert false
+        }
+
+        // 3. Secondary index $in, $and, partial+$and+$in, and multikey range soundness
+        let col = Collection.new("sec_in")
+        let raw = Collection.new("sec_raw")
+        col_create_index(mut col, index_def_from_doc(parse_doc(r#"{"key":{"city":1}}"#)?)?, 1u64)?
+        col_create_index(mut col, index_def_from_doc(parse_doc(r#"{"key":{"age":1},"partialFilterExpression":{"active":true,"age":{"$gte":18}}}"#)?)?, 1u64)?
+        col_create_index(mut col, index_def_from_doc(parse_doc(r#"{"key":{"nums":1}}"#)?)?, 1u64)?
+        let sdocs: Vec<DocValue> = [
+            parse_doc(r#"{"_id":"1","city":"Tokyo","age":25,"active":true,"nums":[5,25]}"#)?,
+            parse_doc(r#"{"_id":"2","city":"Osaka","age":30,"active":true,"nums":[12]}"#)?,
+            parse_doc(r#"{"_id":"3","city":"Kyoto","age":20,"active":false,"nums":[1,2]}"#)?,
+            parse_doc(r#"{"_id":"4","city":"Nagoya","age":40,"active":true,"nums":[30]}"#)?,
+        ]
+        let di: u64 = 0u64
+        while di < sdocs.len() {
+            let idk = id_to_key(sdocs[di].get("_id") ?? DocValue.Null)
+            col_put_doc(mut col, idk.clone(), di + 1u64, sdocs[di].clone())?
+            col_put_doc(mut raw, idk, di + 1u64, sdocs[di].clone())?
+            di = di + 1u64
+        }
+
+        // Secondary $in without sort uses IXSCAN and examines only matching docs
+        let (in_docs, in_st) = query_collection(col, parse_doc(r#"{"city":{"$in":["Tokyo","Osaka"]}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert in_st.plan == "IXSCAN(city_1)"
+        assert in_st.docs_examined == 2u64 && in_docs.len() == 2u64
+
+        // Empty secondary $in uses IXSCAN with 0 keys examined
+        let (empty_docs, empty_st) = query_collection(col, parse_doc(r#"{"city":{"$in":[]}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert empty_st.plan == "IXSCAN(city_1)"
+        assert empty_st.keys_examined == 0u64 && empty_docs.is_empty()
+
+        // Partial index matches $and + $in
+        let p_f = parse_doc(r#"{"$and":[{"active":true},{"age":{"$in":[25,30]}}]}"#)?
+        let (pa_ix, pa_st) = query_collection(col, p_f.clone(), DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (pa_cs, _) = query_collection(raw, p_f, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert pa_st.plan == "IXSCAN(age_1)"
+        assert_id_sets_equal(pa_ix, pa_cs)
+
+        // Multikey non-$elemMatch range soundness: nums:[5,25] must match {$gt:10,$lt:20} and $and equivalent
+        let mk_f1 = parse_doc(r#"{"nums":{"$gt":10,"$lt":20}}"#)?
+        let (mk1_ix, mk1_st) = query_collection(col, mk_f1.clone(), DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (mk1_cs, _) = query_collection(raw, mk_f1, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert mk1_st.plan == "IXSCAN(nums_1)"
+        assert mk1_ix.len() == 2u64
+        assert_id_sets_equal(mk1_ix, mk1_cs)
+
+        let mk_f2 = parse_doc(r#"{"$and":[{"nums":{"$gt":10}},{"nums":{"$lt":20}}]}"#)?
+        let (mk2_ix, mk2_st) = query_collection(col, mk_f2.clone(), DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (mk2_cs, _) = query_collection(raw, mk_f2, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert mk2_st.plan == "IXSCAN(nums_1)"
+        assert mk2_ix.len() == 2u64
+        assert_id_sets_equal(mk2_ix, mk2_cs)
+
+        // $or combining _id $in and secondary $in -> OR_INDEX_MERGE
+        let or_plan = plan_query_with_id_and_opts(
+            parse_doc(r#"{"$or":[{"_id":{"$in":["1","3"]}},{"city":{"$in":["Osaka"]}}]}"#)?,
+            DocValue.Null,
+            DocValue.Null,
+            col.indexes,
+            id_tree,
+            true,
+        )
+        assert or_plan.label() == "OR_INDEX_MERGE"
+    }
+}
+
+

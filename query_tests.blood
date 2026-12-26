@@ -419,3 +419,173 @@ test "p0-2a standalone options empty logical arrays empty not and empty all" {
     assert !matches_filter(doc_missing, all_empty)?
 }
 
+test "p1-13 array projection inclusion exclusion nested objects and $unset" {
+    let doc = parse_doc(r#"{"_id":1,"users":[{"name":"ada","age":36,"password":"s1"},{"name":"lin","password":"s2"},{"password":"s3"}],"arr":[10,20,30]}"#)?
+
+    // Exclusion traverses arrays of objects
+    let ex = apply_projection(doc, parse_doc(r#"{"users.password":0}"#)?)?
+    assert doc_eq(ex, parse_doc(r#"{"_id":1,"users":[{"name":"ada","age":36},{"name":"lin"},{}],"arr":[10,20,30]}"#)?)
+
+    // Inclusion traverses arrays of objects and preserves {} for elements lacking projected keys
+    let inc1 = apply_projection(doc, parse_doc(r#"{"users.name":1}"#)?)?
+    assert doc_eq(inc1, parse_doc(r#"{"_id":1,"users":[{"name":"ada"},{"name":"lin"},{}]}"#)?)
+
+    // Multi-field inclusion inside same array combines without clobbering
+    let inc2 = apply_projection(doc, parse_doc(r#"{"users.name":1,"users.age":1}"#)?)?
+    assert doc_eq(inc2, parse_doc(r#"{"_id":1,"users":[{"name":"ada","age":36},{"name":"lin"},{}]}"#)?)
+
+    // Nested object projection syntax in find
+    let inc_nested = apply_projection(doc, parse_doc(r#"{"users":{"name":1}}"#)?)?
+    assert doc_eq(inc_nested, inc1)
+    let ex_nested = apply_projection(doc, parse_doc(r#"{"users":{"password":0}}"#)?)?
+    assert doc_eq(ex_nested, ex)
+
+    // _id-only inclusion returns only _id; {_id: 1, arr: 0} excludes arr and keeps _id
+    let only_id = apply_projection(doc, parse_doc(r#"{"_id":1}"#)?)?
+    assert doc_eq(only_id, parse_doc(r#"{"_id":1}"#)?)
+    let keep_id_exc = apply_projection(doc, parse_doc(r#"{"_id":1,"arr":0,"users.password":0}"#)?)?
+    assert doc_eq(keep_id_exc, parse_doc(r#"{"_id":1,"users":[{"name":"ada","age":36},{"name":"lin"},{}]}"#)?)
+
+    // $unset with numeric array index
+    let udoc = doc.clone()
+    assert apply_update(mut udoc, parse_doc(r#"{"$unset":{"users.0.password":""}}"#)?, false, 0i64)?
+    assert get_path(udoc, "users.0.password") is .None
+    assert (get_path(udoc, "users.1.password") ?? DocValue.Null) == DocValue.Str("s2")
+    assert apply_update(mut udoc, parse_doc(r#"{"$unset":{"arr.1":""}}"#)?, false, 0i64)?
+    assert doc_eq(udoc.get("arr") ?? DocValue.Null, parse_doc(r#"[10,null,30]"#)?)
+}
+
+test "p1-15 projection $slice and strict operator validation" {
+    let doc = parse_doc(r#"{"_id":1,"name":"ada","tags":["a","b","c","d"]}"#)?
+    assert doc_eq(apply_projection(doc, parse_doc(r#"{"tags":{"$slice":1}}"#)?)?, parse_doc(r#"{"_id":1,"name":"ada","tags":["a"]}"#)?)
+    assert doc_eq(apply_projection(doc, parse_doc(r#"{"tags":{"$slice":-2}}"#)?)?, parse_doc(r#"{"_id":1,"name":"ada","tags":["c","d"]}"#)?)
+    assert doc_eq(apply_projection(doc, parse_doc(r#"{"tags":{"$slice":0}}"#)?)?, parse_doc(r#"{"_id":1,"name":"ada","tags":[]}"#)?)
+    assert doc_eq(apply_projection(doc, parse_doc(r#"{"tags":{"$slice":[1,2]}}"#)?)?, parse_doc(r#"{"_id":1,"name":"ada","tags":["b","c"]}"#)?)
+    assert doc_eq(apply_projection(doc, parse_doc(r#"{"tags":{"$slice":[-3,2]}}"#)?)?, parse_doc(r#"{"_id":1,"name":"ada","tags":["b","c"]}"#)?)
+    assert doc_eq(apply_projection(doc, parse_doc(r#"{"name":1,"tags":{"$slice":2}}"#)?)?, parse_doc(r#"{"_id":1,"name":"ada","tags":["a","b"]}"#)?)
+
+    let bad_projs: Vec<str> = [
+        r#"{"tags":{"$elemMatch":{"x":1}}}"#,
+        r#"{"tags":{"$toUpper":"$name"}}"#,
+        r#"{"tags":{"$slice":"1"}}"#,
+        r#"{"tags":{"$slice":[1,-1]}}"#,
+        r#"{"tags":{"$slice":[1,2,3]}}"#,
+        r#"{"name":"literal"}"#,
+        r#"{"name":1,"tags":0}"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_projs.len() {
+        assert (try { validate_projection(parse_doc(bad_projs[i])?, false)? }) is .Err(DbError.InvalidQuery { .. })
+        i = i + 1u64
+    }
+}
+
+test "p1-15 eval_expr exact Decimal $$ROOT and array paths" {
+    let doc = parse_doc(r#"{"_id":1,"name":"ada","p":{"$numberDecimal":"0.10"},"items":[{"q":1},{"q":2}]}"#)?
+
+    let add_r = eval_expr(doc, parse_doc(r#"{"$add":["$p",1]}"#)?)?
+    match add_r {
+        .Decimal(d) => assert d.to_str() == "1.1"
+        _ => assert false
+    }
+    let mul_r = eval_expr(doc, parse_doc(r#"{"$multiply":["$p",3]}"#)?)?
+    match mul_r {
+        .Decimal(d) => assert d.to_str() == "0.3"
+        _ => assert false
+    }
+    let mul_n = eval_expr(doc, parse_doc(r#"{"$multiply":["$p",2,3]}"#)?)?
+    match mul_n {
+        .Decimal(d) => assert d.to_str() == "0.6"
+        _ => assert false
+    }
+    let sub_r = eval_expr(doc, parse_doc(r#"{"$subtract":[1,"$p"]}"#)?)?
+    match sub_r {
+        .Decimal(d) => assert d.to_str() == "0.9"
+        _ => assert false
+    }
+    let div_r = eval_expr(doc, parse_doc(r#"{"$divide":[{"$numberDecimal":"0.30"},2]}"#)?)?
+    match div_r {
+        .Decimal(d) => assert d.to_str() == "0.15"
+        _ => assert false
+    }
+
+    assert doc_eq(eval_expr(doc, DocValue.Str(r"$$ROOT"))?, doc)
+    assert eval_expr(doc, DocValue.Str(r"$$ROOT.name"))? == DocValue.Str("ada")
+    assert doc_eq(eval_expr(doc, DocValue.Str(r"$items.q"))?, parse_doc(r#"[1,2]"#)?)
+    assert doc_eq(eval_expr(doc, DocValue.Str(r"$$CURRENT.items.q"))?, parse_doc(r#"[1,2]"#)?)
+
+    assert (try { eval_expr(doc, DocValue.Str(r"$$UNKNOWN"))? }) is .Err(DbError.InvalidQuery { .. })
+    assert (try { validate_expr_syntax(DocValue.Str(r"$$UNKNOWN"), false)? }) is .Err(DbError.InvalidQuery { .. })
+    assert (try { validate_expr_syntax(DocValue.Str(r"$$"), false)? }) is .Err(DbError.InvalidQuery { .. })
+    assert (try { eval_expr(doc, parse_doc(r#"{"$toUpper":"$name"}"#)?)? }) is .Err(DbError.InvalidQuery { .. })
+}
+
+test "p1-16 strict sort direction parsing and $push $sort" {
+    assert parse_sort_dir(DocValue.Int(1i64))? == 1i32
+    assert parse_sort_dir(DocValue.Int(-1i64))? == -1i32
+    assert parse_sort_dir(DocValue.Float(1.0))? == 1i32
+    assert parse_sort_dir(DocValue.Float(-1.0))? == -1i32
+    assert parse_sort_dir(DocValue.Decimal(parse_decimal("-1.0")?))? == -1i32
+
+    let bad_dirs: Vec<DocValue> = [
+        DocValue.Int(0i64),
+        DocValue.Int(2i64),
+        DocValue.Int(-2i64),
+        DocValue.Float(1.5),
+        DocValue.Float(0.0),
+        DocValue.Str("desc"),
+        DocValue.Str("asc"),
+        DocValue.Bool(true),
+        DocValue.Null,
+    ]
+    let i: u64 = 0u64
+    while i < bad_dirs.len() {
+        assert (try { parse_sort_dir(bad_dirs[i])? }) is .Err(DbError.InvalidQuery { .. })
+        i = i + 1u64
+    }
+
+    let docs: Vec<DocValue> = [parse_doc(r#"{"v":1}"#)?, parse_doc(r#"{"v":3}"#)?, parse_doc(r#"{"v":2}"#)?]
+    sort_docs(mut docs, parse_doc(r#"{"v":-1.0}"#)?)?
+    assert (docs[0].get("v") ?? DocValue.Null) == DocValue.Int(3i64)
+    assert (docs[2].get("v") ?? DocValue.Null) == DocValue.Int(1i64)
+
+    let empty_docs: Vec<DocValue> = []
+    assert (try { sort_docs(mut empty_docs, parse_doc(r#"{"v":"desc"}"#)?)? }) is .Err(DbError.InvalidQuery { .. })
+
+    let pdoc = parse_doc(r#"{"_id":1,"nums":[2]}"#)?
+    assert apply_update(mut pdoc, parse_doc(r#"{"$push":{"nums":{"$each":[1,3],"$sort":-1.0}}}"#)?, false, 0i64)?
+    assert doc_eq(pdoc.get("nums") ?? DocValue.Null, parse_doc(r#"[3,2,1]"#)?)
+    assert (try { apply_update(mut pdoc, parse_doc(r#"{"$push":{"nums":{"$each":[4],"$sort":"desc"}}}"#)?, false, 0i64)? }) is .Err(DbError.InvalidQuery { .. })
+}
+
+test "p1-14 schema $jsonSchema unwrap keyword rejection and unicode length" {
+    let wrapped = parse_doc(r#"{"$jsonSchema":{"bsonType":"object","required":["name"],"properties":{"name":{"bsonType":"string","minLength":2,"maxLength":5}},"additionalProperties":{"type":"int"}}}"#)?
+    let norm = normalize_and_validate_schema(wrapped)?
+    assert norm.get(r"$jsonSchema") is .None
+    assert validate_against_schema(parse_doc(r#"{"_id":1,"name":"あいう","extra":7}"#)?, norm, "$") is .None
+    assert validate_against_schema(parse_doc(r#"{"_id":1,"name":"🚀👍"}"#)?, norm, "$") is .None
+    assert validate_against_schema(parse_doc(r#"{"_id":1,"name":"あいうえおか"}"#)?, norm, "$") is .Some(_)
+    assert validate_against_schema(parse_doc(r#"{"_id":1,"name":"あ"}"#)?, norm, "$") is .Some(_)
+    assert validate_against_schema(parse_doc(r#"{"_id":1,"name":"ada","extra":"nope"}"#)?, norm, "$") is .Some(_)
+    assert validate_against_schema(parse_doc(r#"{"_id":1}"#)?, norm, "$") is .Some(_)
+
+    let bad_schemas: Vec<str> = [
+        r#"123"#,
+        r#"{"$jsonSchema":{"type":"object"},"stray":1}"#,
+        r#"{"$jsonSchema":"not_obj"}"#,
+        r#"{"type":"object","exclusiveMaximum":10}"#,
+        r#"{"type":"object","properties":{"n":{"type":"number","multipleOf":2}}}"#,
+        r#"{"type":"object","not":{"type":"null"}}"#,
+        r#"{"type":"object","anyOf":[{"type":"string"}]}"#,
+        r#"{"type":"strng"}"#,
+        r#"{"type":"string","maxLength":-1}"#,
+        r#"{"type":"string","pattern":"(unclosed"}"#,
+        r#"{"items":{"bogus":true}}"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_schemas.len() {
+        assert (try { normalize_and_validate_schema(parse_doc(bad_schemas[i])?)? }) is .Err(DbError.ValidationFailed { .. })
+        i = i + 1u64
+    }
+}
+

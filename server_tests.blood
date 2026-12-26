@@ -32,3 +32,253 @@ test "http app serves studio health api and rest routes" {
         }
     }
 }
+
+test "p1_9 login rate limiter per-user per-ip global windows and success reset" {
+    let rl = LoginRateLimiter.new()
+    let t0: i64 = 1_000_000i64
+    // Per-user limit (10 failures within 60s)
+    let i: u64 = 0u64
+    while i < LOGIN_MAX_FAILS_PER_USER {
+        assert rl.check("alice", .Some("10.0.0.1"), t0 + i.to_i64()) is .None
+        rl.record_failure("alice", .Some("10.0.0.1"), t0 + i.to_i64())
+        i = i + 1u64
+    }
+    assert rl.check("alice", .Some("10.0.0.2"), t0 + 100i64) is .Some(_)
+    assert (try { rl.check_or_fail("alice", .None, t0 + 100i64)? }) is .Err(DbError.RateLimited { .. })
+    // Different user on different IP is not blocked yet
+    assert rl.check("bob", .Some("10.0.0.2"), t0 + 100i64) is .None
+    // Success resets per-user failure streak
+    rl.record_success("alice")
+    assert rl.check("alice", .Some("10.0.0.2"), t0 + 100i64) is .None
+    // Per-IP limit (20 failures from same IP across random usernames)
+    let j: u64 = 0u64
+    while j < LOGIN_MAX_FAILS_PER_IP {
+        rl.record_failure("spray_${j}", .Some("10.0.0.9"), t0 + 200i64)
+        j = j + 1u64
+    }
+    assert rl.check("fresh_user", .Some("10.0.0.9"), t0 + 300i64) is .Some(_)
+    // After window expires (60s), rate limit clears
+    assert rl.check("fresh_user", .Some("10.0.0.9"), t0 + 200i64 + LOGIN_RATE_WINDOW_MS + 1i64) is .None
+}
+
+test "p1_9 auth cache reloads on auth.bdb mutation and tracks auth required" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/srv_test_auth_cache"
+        let cache = AuthCache.new(dir, .None)
+        cache.refresh_if_needed()?
+        assert !cache.is_auth_required()
+        let (_, st) = auth_setup_root(dir, "admin", "strongpass", 1000i64)?
+        cache.invalidate()
+        cache.refresh_if_needed()?
+        assert cache.is_auth_required()
+        assert cache.store.initialized
+        assert cache.store.users.contains("admin")
+        cache.update(st)
+        assert cache.is_auth_required()
+    }
+}
+
+test "p1_12 and p2_23e cgi path validation command policy and *.cgi detection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_cgi_val_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let root = tmp.path()
+        let docroot = std.path.join(root, "www")
+        let cgibin = std.path.join(docroot, "cgi-bin")
+        let outside = std.path.join(root, "private_data")
+        std.sys.Fs.make_dir_all(cgibin)?
+        std.sys.Fs.make_dir_all(outside)?
+        let script_path = std.path.join(cgibin, "bloodb.cgi")
+        std.sys.Fs.write(script_path, [])?
+
+        // Missing BLOODB_DATA_DIR fails closed
+        assert (try { cgi_validate_data_dir(.None, .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())? }) is .Err(DbError.Forbidden { .. })
+        // Root "/" fails closed
+        assert (try { cgi_validate_data_dir(.Some("/"), .None, .None, .None, .None, "")? }) is .Err(DbError.Forbidden { .. })
+        // Inside DOCUMENT_ROOT fails closed
+        assert (try { cgi_validate_data_dir(.Some(std.path.join(docroot, "bloodb_data")), .Some(docroot.clone()), .None, .None, .None, "")? }) is .Err(DbError.Forbidden { .. })
+        // Inside SCRIPT_FILENAME dir fails closed
+        assert (try { cgi_validate_data_dir(.Some(std.path.join(cgibin, "db")), .None, .None, .Some(script_path.clone()), .None, "")? }) is .Err(DbError.Forbidden { .. })
+        // Inside SCRIPT_NAME-derived webroot (even when DOCUMENT_ROOT and SCRIPT_FILENAME are unset, e.g. Python http.server --cgi)
+        assert (try { cgi_validate_data_dir(.Some(std.path.join(docroot, "sub")), .None, .None, .None, .Some("/cgi-bin/bloodb.cgi"), script_path.clone())? }) is .Err(DbError.Forbidden { .. })
+        // Outside webroot succeeds and returns canonical resolved path
+        let ok_dir = cgi_validate_data_dir(.Some(outside.clone()), .Some(docroot), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path)?
+        assert !ok_dir.is_empty()
+
+        // CGI command policy: always refuses setupAuth, refuses writes when unauthenticated
+        let setup_req = parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpass"}"#)?
+        let write_req = parse_doc(r#"{"action":"insertOne","collection":"c","document":{"_id":"1"}}"#)?
+        let read_req = parse_doc(r#"{"action":"count","collection":"c"}"#)?
+        assert (try { cgi_check_command_policy(ok_dir.clone(), .None, setup_req.clone())? }) is .Err(DbError.Forbidden { .. })
+        assert (try { cgi_check_command_policy(ok_dir.clone(), .Some("envkey"), setup_req)? }) is .Err(DbError.Forbidden { .. })
+        assert (try { cgi_check_command_policy(ok_dir.clone(), .None, write_req.clone())? }) is .Err(DbError.Forbidden { .. })
+        // Read-only allowed before auth; writes allowed once BLOODB_API_KEY or auth.bdb is configured
+        cgi_check_command_policy(ok_dir.clone(), .None, read_req)?
+        cgi_check_command_policy(ok_dir.clone(), .Some("envkey"), write_req.clone())?
+        let _ = auth_setup_root(ok_dir.clone(), "admin", "strongpass", 1000i64)?
+        cgi_check_command_policy(ok_dir, .None, write_req)?
+    }
+    // *.cgi auto-detection via Env.Fixed
+    let empty_env = std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move empty_env) } {
+        assert is_cgi_invocation("/var/www/cgi-bin/bloodb.cgi")
+        assert !is_cgi_invocation("/usr/local/bin/bloodb")
+    }
+    let gi_env = std.sys.EnvMap.from([("GATEWAY_INTERFACE", "CGI/1.1")])?
+    provide { std.sys.Env.Fixed(move gi_env) } {
+        assert is_cgi_invocation("/usr/local/bin/bloodb")
+    }
+}
+
+test "p1_11 cli --api-key passes client credential and rejects unknown dash flags with exit code 2" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert run_cli(["serve", "--apikey", "secret"]) == 2u8
+        assert run_cli(["serve", "--api-key"]) == 2u8
+        assert run_cli(["query", "--unknown-flag"]) == 2u8
+        assert run_cli(["cgi", "--bad-flag"]) == 2u8
+        assert run_cli(["stats", "--data"]) == 2u8
+
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_cli_key_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let dir = tmp.path()
+        // Open DB: passing --api-key must NOT enable server key requirement and fail 401
+        assert run_cli(["query", "--data", dir.clone(), "--api-key", "anykey", r#"{"action":"insertOne","collection":"c","document":{"_id":"1"}}"#]) == 0u8
+        assert run_cli(["stats", "--data", dir.clone(), "--api-key", "anykey"]) == 0u8
+        // RBAC DB: without --api-key fails (exit 1), with valid user apiKey succeeds (exit 0)
+        let (sa_doc, _) = auth_setup_root(dir.clone(), "admin", "strongpass", wall_now_ms())?
+        let admin_ak = (sa_doc.get("apiKey") ?? DocValue.Str("")).as_str() ?? ""
+        assert !admin_ak.is_empty()
+        assert run_cli(["stats", "--data", dir.clone()]) == 1u8
+        assert run_cli(["stats", "--data", dir.clone(), "--api-key", admin_ak.clone()]) == 0u8
+        assert run_cli(["query", "--data", dir.clone(), "--api-key", admin_ak.clone(), r#"{"action":"count","collection":"c"}"#]) == 0u8
+        assert run_cli(["checkpoint", "--data", dir.clone(), "--api-key", admin_ak]) == 0u8
+    }
+}
+
+priv fn srv_test_http_call(port: u16, raw_req: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(raw_req).view_of())?
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 16_384u64 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 16_384u64 - buf.len())?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(buf.view_of())?
+}
+
+test "p1_9 BloodbExchange + WorkerPool serves lock-free health pre-auth fast reject and login rate limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if http.WorkerPool.max_workers() < 2u64 { return }
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_wp_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let dir = tmp.path()
+        let eng = Engine.new(dir, .Some("rootkey"))
+        ensure_data_dir(eng)?
+        let _ = auth_setup_root(dir, "admin", "strongpass", wall_now_ms())?
+        let rt_shared = bloodb_server_state_new(dir, .Some("rootkey"), false, 2u64)
+        defer bloodb_server_state_release(move rt_shared)
+        let eng_shared: std.sync.Shared<std.sync.Mutex<Engine>> = std.sync.Shared.new_mutex<Engine>(move eng)
+        defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
+
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: Option.Some(1u64) },
+            workers: 2u64,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        })?
+        defer pool.release()
+
+        let (bound_srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            addr: parse_bind_addr("127.0.0.1")?,
+            port: 0u16,
+            config: http.Config { max_body: 16_777_216u64 },
+            max_conns: 32u64,
+            tick_ms: .None,
+            drain_ms: 1_000u64,
+        })?
+        defer handle.release()
+        let port = bound_srv.port()
+        let h_cli = bound_srv.handle()
+        defer h_cli.release()
+
+        provide { http.SseHub.None, BloodbWorkerHandler(eng_shared, rt_shared) } {
+            scope {
+                let t_pool = fork {
+                    let p_run = pool.share()
+                    defer p_run.release()
+                    p_run.run()
+                }
+                defer {
+                    bloodb_server_state_close_permits(rt_shared)
+                    pool.close()
+                }
+                let t_cli = fork {
+                    let sh = h_cli.share()
+                    defer sh.release()
+                    defer sh.shutdown()
+                    let ok: bool = try {
+                        // 1. Lock-free GET /health responds 200 without touching Engine mutex
+                        let r_h = srv_test_http_call(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                        let ok1 = r_h.contains("200 OK") && r_h.contains("\"role\":\"primary\"")
+
+                        // 2. Unauthenticated large malformed JSON (> 64 KiB) rejected 401 BEFORE JSON parsing
+                        let big = std.bytes.Bytes.with_capacity(70_000u64)
+                        let bi: u64 = 0u64
+                        while bi < 70_000u64 {
+                            big.push_byte(120u8)
+                            bi = bi + 1u64
+                        }
+                        let big_str = big.to_str()?
+                        let r_big = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${big_str.len()}\r\nConnection: close\r\n\r\n${big_str}")?
+                        let ok2 = r_big.contains("401 Unauthorized")
+
+                        // 3. Valid off-lock login succeeds
+                        let lg_body = r#"{"action":"login","username":"admin","password":"strongpass"}"#
+                        let r_lg = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${lg_body.len()}\r\nConnection: close\r\n\r\n${lg_body}")?
+                        let ok3 = r_lg.contains("200 OK") && r_lg.contains("bdb_tok_")
+
+                        // 4. Repeated bad logins hit 429 Too Many Requests + Retry-After
+                        let bad_body = r#"{"action":"login","username":"admin","password":"wrongpass"}"#
+                        let bad_req = "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bad_body.len()}\r\nConnection: close\r\n\r\n${bad_body}"
+                        let ok4 = true
+                        let fi: u64 = 0u64
+                        while fi < LOGIN_MAX_FAILS_PER_USER {
+                            let rb = srv_test_http_call(port, bad_req.clone())?
+                            if !rb.contains("401 Unauthorized") { ok4 = false }
+                            fi = fi + 1u64
+                        }
+                        let r_429 = srv_test_http_call(port, bad_req)?
+                        let ok5 = r_429.contains("429 ") && r_429.contains("RATE_LIMITED") && r_429.contains("Retry-After:")
+                        ok1 && ok2 && ok3 && ok4 && ok5
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    ok
+                }
+                let srv_ok: bool = provide {
+                    BloodbExchange(eng_shared, rt_shared),
+                    BloodbTicker(eng_shared),
+                    http.WorkerLane.FromPool(pool),
+                    http.PipeLane.None,
+                } {
+                    try {
+                        http.BoundServer.run(move bound_srv)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        _ => false
+                    }
+                }
+                h_cli.shutdown()
+                let cli_ok = t_cli.join_ok()
+                bloodb_server_state_close_permits(rt_shared)
+                pool.close()
+                t_pool.join_ok()
+                assert srv_ok
+                assert cli_ok
+            }
+        }
+    }
+}
+

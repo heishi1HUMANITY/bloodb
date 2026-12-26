@@ -22,9 +22,12 @@ priv const MAX_U32_LEN: u64 = 4_294_967_295u64
 /// Cumulative decompressed byte cap across chunks in a single sidecar (512 MiB).
 priv const MAX_BIDX_DECOMPRESSED_BYTES: u64 = 536_870_912u64
 
-/// Build flat generational sidecar filename: `<col>.<pad12(gen)>.<kind_ch><slot>.idx`.
+/// Tokenizer version persisted in text BIDX sidecars (v2 = NFKC + CJK unigrams & bigrams).
+pub const BIDX_TEXT_TOK_VERSION: i64 = 2i64
+
+/// Build flat generational sidecar filename: `<fs_col>.<pad12(gen)>.<kind_ch><slot>.idx`.
 pub fn index_sidecar_filename(col_name: str, gen: u64, kind_ch: str, slot: u64) -> str {
-    "${col_name}.${pad_lsn(gen)}.${kind_ch}${slot}.idx"
+    "${encode_col_fs_name(col_name)}.${pad_lsn(gen)}.${kind_ch}${slot}.idx"
 }
 
 /// Full path to a sidecar file inside `<data_dir>/pages/`.
@@ -47,7 +50,7 @@ priv fn bidx_validate_filename(filename: str, col_name: str, kind_ch: str) -> bo
     if filename.is_empty() || filename.contains("/") || filename.contains("\\") || filename.contains("..") {
         return false
     }
-    let prefix = "${col_name}."
+    let prefix = "${encode_col_fs_name(col_name)}."
     if !filename.starts_with(prefix) || !filename.ends_with(".idx") {
         return false
     }
@@ -577,6 +580,7 @@ pub fn save_text_index_sidecar(
     set_field(mut meta, "totalLen", DocValue.Float(idx.total_len))
     set_field(mut meta, "docCount", DocValue.Int(idx.doc_lens.len().to_i64()))
     set_field(mut meta, "termCount", DocValue.Int(idx.postings.len().to_i64()))
+    set_field(mut meta, "tokVersion", DocValue.Int(BIDX_TEXT_TOK_VERSION))
 
     let payload = std.bytes.Bytes.new()
     bidx_write_meta(mut payload, meta)?
@@ -708,6 +712,13 @@ pub fn load_text_index_sidecar(
     let data = raw.view_of()
     let pos: u64 = 0u64
     let meta = bidx_read_meta(data, mut pos, col_name, expected_idx.to_def_doc())?
+    let tok_ver = match meta.get("tokVersion") {
+        .Some(v) => v.as_i64() ?? 0i64
+        .None => 0i64
+    }
+    if tok_ver != BIDX_TEXT_TOK_VERSION {
+        fail DbError.Corrupt { msg: "Unsupported text BIDX tokenizer version ${tok_ver} (expected ${BIDX_TEXT_TOK_VERSION})" }
+    }
     bidx_check_text_field_order(meta, expected_idx)?
     let total_len = match meta.get("totalLen") {
         .Some(v) => match v.as_f64() {

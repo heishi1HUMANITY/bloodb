@@ -60,3 +60,191 @@ test "ndjson and array parser" {
     assert arr_docs.len() == 2u64
     assert (arr_docs[1].get("x") ?? DocValue.Null) == DocValue.Int(20i64)
 }
+
+test "p1-9 object key cap and 10k key hash dedup" {
+    // 10,000 unique keys parses cleanly and quickly
+    let b = std.bytes.Bytes.with_capacity(140_000u64)
+    b.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < 10_000u64 {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("\"k")
+        b.push_u64(i)
+        b.push_str("\":")
+        b.push_u64(i)
+        i = i + 1u64
+    }
+    b.push_byte(125u8)
+    let d = parse_doc_bytes(b.view_of())?
+    match d {
+        .Obj(fields) => {
+            assert fields.len() == 10_000u64
+            assert fields[0].key == "k0" && fields[0].val == DocValue.Int(0i64)
+            assert fields[9999].key == "k9999" && fields[9999].val == DocValue.Int(9999i64)
+        }
+        _ => assert false
+    }
+
+    // Duplicate key above threshold (>= 16) updates in place preserving key order
+    let dup_b = std.bytes.Bytes.with_capacity(512u64)
+    dup_b.push_byte(123u8)
+    let j: u64 = 0u64
+    while j < 20u64 {
+        if j > 0u64 { dup_b.push_byte(44u8) }
+        dup_b.push_str("\"k")
+        dup_b.push_u64(j)
+        dup_b.push_str("\":")
+        dup_b.push_u64(j)
+        j = j + 1u64
+    }
+    dup_b.push_str(",\"k0\":999,\"k19\":888}")
+    let dup_d = parse_doc_bytes(dup_b.view_of())?
+    match dup_d {
+        .Obj(fields) => {
+            assert fields.len() == 20u64
+            assert fields[0].key == "k0" && fields[0].val == DocValue.Int(999i64)
+            assert fields[19].key == "k19" && fields[19].val == DocValue.Int(888i64)
+        }
+        _ => assert false
+    }
+
+    // 10,001 unique keys rejected
+    let over = std.bytes.Bytes.with_capacity(140_000u64)
+    over.push_byte(123u8)
+    let u: u64 = 0u64
+    while u < 10_001u64 {
+        if u > 0u64 { over.push_byte(44u8) }
+        over.push_str("\"k")
+        over.push_u64(u)
+        over.push_str("\":1")
+        u = u + 1u64
+    }
+    over.push_byte(125u8)
+    assert (try { parse_doc_bytes(over.view_of())? }) is .Err(DbError.InvalidJson { .. })
+
+    // 10,001 duplicate-key flood also rejected
+    let flood = std.bytes.Bytes.with_capacity(80_000u64)
+    flood.push_byte(123u8)
+    let f: u64 = 0u64
+    while f < 10_001u64 {
+        if f > 0u64 { flood.push_byte(44u8) }
+        flood.push_str("\"a\":1")
+        f = f + 1u64
+    }
+    flood.push_byte(125u8)
+    assert (try { parse_doc_bytes(flood.view_of())? }) is .Err(DbError.InvalidJson { .. })
+}
+
+test "p2-22 safe_int64 numberLong encoding and roundtrip" {
+    let safe_max = DocValue.Int(JS_MAX_SAFE_INT)
+    let safe_min = DocValue.Int(JS_MIN_SAFE_INT)
+    assert encode_doc_checked(safe_max, 1024u64)? == "9007199254740991"
+    assert encode_doc_checked(safe_min, 1024u64)? == "-9007199254740991"
+
+    let unsafe_vals: Vec<i64> = [
+        9_007_199_254_740_992i64,
+        9_007_199_254_740_993i64,
+        -9_007_199_254_740_992i64,
+        9_223_372_036_854_775_807i64,
+        -9_223_372_036_854_775_808i64,
+    ]
+    let i: u64 = 0u64
+    while i < unsafe_vals.len() {
+        let v = DocValue.Int(unsafe_vals[i])
+        let s = encode_doc_checked(v, 1024u64)?
+        assert s.contains(r"$numberLong")
+        let back = parse_doc(s)?
+        assert back == DocValue.Int(unsafe_vals[i])
+        let bare = encode_doc(v)
+        assert !bare.contains(r"$numberLong")
+        let bare_opts = encode_doc_checked_opts(v, 1024u64, false)?
+        assert !bare_opts.contains(r"$numberLong")
+        i = i + 1u64
+    }
+}
+
+test "p2-23d strict non-finite json rejection and numberDouble roundtrip" {
+    assert (try { parse_doc(r#"{"_id":1e999}"#)? }) is .Err(DbError.InvalidJson { .. })
+    assert (try { parse_doc(r#"{"v":-1e999}"#)? }) is .Err(DbError.InvalidJson { .. })
+    assert (try { parse_doc(r#"{"v":{"$numberDouble":"not_a_float"}}"#)? }) is .Err(DbError.InvalidJson { .. })
+
+    let d = parse_doc(r#"{"a":{"$numberDouble":"Infinity"},"b":{"$numberDouble":"-Infinity"},"c":{"$numberDouble":"NaN"},"d":{"$numberDouble":"1.25"}}"#)?
+    match d.get("a") {
+        .Some(.Float(f)) => assert std.f64.is_infinite(f) && f > 0.0
+        _ => assert false
+    }
+    match d.get("b") {
+        .Some(.Float(f)) => assert std.f64.is_infinite(f) && f < 0.0
+        _ => assert false
+    }
+    match d.get("c") {
+        .Some(.Float(f)) => assert std.f64.is_nan(f)
+        _ => assert false
+    }
+    assert (d.get("d") ?? DocValue.Null) == DocValue.Float(1.25)
+
+    // Non-finite floats serialize as $numberDouble (never null) and never collide with null keys
+    assert encode_doc(DocValue.Float(1.0 / 0.0)) == r#"{"$numberDouble":"Infinity"}"#
+    assert encode_doc(DocValue.Float(-1.0 / 0.0)) == r#"{"$numberDouble":"-Infinity"}"#
+    assert encode_doc(DocValue.Float(0.0 / 0.0)) == r#"{"$numberDouble":"NaN"}"#
+    assert encode_doc(DocValue.Float(1.0 / 0.0)) != encode_doc(DocValue.Null)
+    assert encode_doc_checked(DocValue.Float(1.0 / 0.0), 1024u64)? == r#"{"$numberDouble":"Infinity"}"#
+
+    let reparsed = parse_doc(encode_doc(d))?
+    assert doc_strict_eq(d, reparsed)
+}
+
+test "p1-15 exact decimal128 add sub mul div and from_f64" {
+    let d01 = parse_decimal("0.10")?
+    let d02 = parse_decimal("0.20")?
+    let sum = decimal_add(d01, d02)?
+    assert sum.to_str() == "0.3"
+
+    // Zero short-circuit handles wide scale difference (0 + 1e-25)
+    let tiny = Decimal128 { unscaled: 1i64, scale: 25i32 }
+    let z = Decimal128 { unscaled: 0i64, scale: 0i32 }
+    assert decimal_add(z, tiny)?.scale == 25i32
+    assert decimal_add(tiny, z)?.scale == 25i32
+
+    assert decimal_sub(parse_decimal("1.00")?, d01)?.to_str() == "0.9"
+    assert decimal_mul(d01, decimal_from_i64(3i64))?.to_str() == "0.3"
+    assert decimal_div(parse_decimal("0.30")?, decimal_from_i64(2i64))?.to_str() == "0.15"
+    assert decimal_div(d01, d02)?.to_str() == "0.5"
+    assert decimal_div(decimal_from_i64(10i64), parse_decimal("0.01")?)?.to_str() == "1000"
+    assert decimal_div(parse_decimal("-0.30")?, decimal_from_i64(2i64))?.to_str() == "-0.15"
+    assert decimal_div(decimal_from_i64(1i64), decimal_from_i64(3i64))?.to_str() == "0.3333333333333333333"
+    assert decimal_div(decimal_from_i64(2i64), decimal_from_i64(3i64))?.to_str() == "0.6666666666666666667"
+    assert (try { decimal_div(d01, z)? }) is .Err(DbError.InvalidQuery { .. })
+
+    match decimal_from_f64(0.25) {
+        .Some(df) => assert df.to_str() == "0.25"
+        .None => assert false
+    }
+    match decimal_from_f64(1e-10) {
+        .Some(df) => assert df.to_str() == "0.0000000001"
+        .None => assert false
+    }
+    assert decimal_from_f64(1.0 / 0.0) is .None
+    assert decimal_from_f64(0.0 / 0.0) is .None
+}
+
+test "p1-13 unset_path numeric indices exclude_path and get_expr_path" {
+    let d = parse_doc(r#"{"users":[{"name":"a","password":"p1"},{"name":"b","password":"p2"}],"arr":[10,20,30]}"#)?
+    assert unset_path(mut d, "users.0.password")
+    assert !unset_path(mut d, "users.0.password")
+    assert get_path(d, "users.0.password") is .None
+    assert (get_path(d, "users.1.password") ?? DocValue.Null) == DocValue.Str("p2")
+
+    assert unset_path(mut d, "arr.1")
+    assert !unset_path(mut d, "arr.1")
+    assert doc_eq(d.get("arr") ?? DocValue.Null, parse_doc(r#"[10,null,30]"#)?)
+
+    let d2 = parse_doc(r#"{"users":[{"name":"a","password":"p1"},{"name":"b","password":"p2"}]}"#)?
+    assert exclude_path(mut d2, "users.password")
+    assert doc_eq(d2, parse_doc(r#"{"users":[{"name":"a"},{"name":"b"}]}"#)?)
+
+    let d3 = parse_doc(r#"{"items":[{"q":1},{"other":9},{"q":null},{"q":2}],"nested":[{"a":[{"b":1},{"b":2}]},{"a":[{"b":3}]}],"empty":[]}"#)?
+    assert doc_eq(get_expr_path(d3, "items.q") ?? DocValue.Null, parse_doc(r#"[1,null,2]"#)?)
+    assert doc_eq(get_expr_path(d3, "nested.a.b") ?? DocValue.Null, parse_doc(r#"[[1,2],[3]]"#)?)
+    assert doc_eq(get_expr_path(d3, "empty.q") ?? DocValue.Null, parse_doc(r#"[]"#)?)
+}

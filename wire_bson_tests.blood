@@ -1,0 +1,552 @@
+namespace bloodb
+
+priv fn wbt_make_single_dec128_bson(field_name: str, lo: u64, hi: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x13u8)
+    body.push_bytes(std.bytes.of_str(field_name).view_of())
+    body.push_byte(0u8)
+    body.push_u64_le(lo)
+    body.push_u64_le(hi)
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_le((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wbt_make_single_regex_bson(field_name: str, pat: str, opts: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x0Bu8)
+    body.push_bytes(std.bytes.of_str(field_name).view_of())
+    body.push_byte(0u8)
+    body.push_bytes(std.bytes.of_str(pat).view_of())
+    body.push_byte(0u8)
+    body.push_bytes(std.bytes.of_str(opts).view_of())
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_le((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wbt_wrap_op_msg_flags(req_id: i32, flags: u32, bson_body: [u8]) -> Vec<u8> {
+    let total_len: u32 = (16u64 + 4u64 + 1u64 + bson_body.len).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(flags)
+    out.push_byte(0u8)
+    out.push_bytes(bson_body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wbt_wrap_op_query_raw(req_id: i32, ns: str, bson_body: [u8]) -> Vec<u8> {
+    let ns_bytes = std.bytes.of_str(ns)
+    let total_len: u32 = (16u64 + 4u64 + ns_bytes.len() + 1u64 + 8u64 + bson_body.len).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(OP_QUERY.to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(ns_bytes.view_of())
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_u32_le(100u32)
+    out.push_bytes(bson_body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build an OP_MSG insert command document with one document containing `(_id, field_name: Decimal128(lo, hi))`.
+priv fn wbt_make_insert_dec128_cmd_bson(col: str, id_val: str, field_name: str, lo: u64, hi: u64) -> Vec<u8> {
+    let doc_body = std.bytes.Bytes.new()
+    // "_id": Str(id_val)
+    let id_b = std.bytes.of_str(id_val)
+    doc_body.push_byte(0x02u8)
+    doc_body.push_bytes(std.bytes.of_str("_id").view_of())
+    doc_body.push_byte(0u8)
+    doc_body.push_u32_le((id_b.len() + 1u64).to_u32())
+    doc_body.push_bytes(id_b.view_of())
+    doc_body.push_byte(0u8)
+    // field_name: Decimal128(lo, hi)
+    doc_body.push_byte(0x13u8)
+    doc_body.push_bytes(std.bytes.of_str(field_name).view_of())
+    doc_body.push_byte(0u8)
+    doc_body.push_u64_le(lo)
+    doc_body.push_u64_le(hi)
+    doc_body.push_byte(0u8)
+    let doc_bytes = std.bytes.Bytes.with_capacity(4u64 + doc_body.len())
+    doc_bytes.push_u32_le((4u64 + doc_body.len()).to_u32())
+    doc_bytes.push_bytes(doc_body.view_of())
+
+    // documents array: {"0": doc_bytes}
+    let arr_body = std.bytes.Bytes.new()
+    arr_body.push_byte(0x03u8)
+    arr_body.push_byte(48u8) // '0'
+    arr_body.push_byte(0u8)
+    arr_body.push_bytes(doc_bytes.view_of())
+    arr_body.push_byte(0u8)
+    let arr_bytes = std.bytes.Bytes.with_capacity(4u64 + arr_body.len())
+    arr_bytes.push_u32_le((4u64 + arr_body.len()).to_u32())
+    arr_bytes.push_bytes(arr_body.view_of())
+
+    // outer cmd: {"insert": col, "$db": "bloodb", "documents": [doc]}
+    let col_b = std.bytes.of_str(col)
+    let db_b = std.bytes.of_str("bloodb")
+    let cmd_body = std.bytes.Bytes.new()
+    cmd_body.push_byte(0x02u8)
+    cmd_body.push_bytes(std.bytes.of_str("insert").view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_u32_le((col_b.len() + 1u64).to_u32())
+    cmd_body.push_bytes(col_b.view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_byte(0x02u8)
+    cmd_body.push_bytes(std.bytes.of_str(r"$db").view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_u32_le((db_b.len() + 1u64).to_u32())
+    cmd_body.push_bytes(db_b.view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_byte(0x04u8)
+    cmd_body.push_bytes(std.bytes.of_str("documents").view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_bytes(arr_bytes.view_of())
+    cmd_body.push_byte(0u8)
+
+    let out = std.bytes.Bytes.with_capacity(4u64 + cmd_body.len())
+    out.push_u32_le((4u64 + cmd_body.len()).to_u32())
+    out.push_bytes(cmd_body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build an OP_MSG find command document with a raw BSON filter subdocument.
+priv fn wbt_make_find_raw_filter_bson(col: str, filter_bson: [u8]) -> Vec<u8> {
+    let col_b = std.bytes.of_str(col)
+    let db_b = std.bytes.of_str("bloodb")
+    let cmd_body = std.bytes.Bytes.new()
+    cmd_body.push_byte(0x02u8)
+    cmd_body.push_bytes(std.bytes.of_str("find").view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_u32_le((col_b.len() + 1u64).to_u32())
+    cmd_body.push_bytes(col_b.view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_byte(0x02u8)
+    cmd_body.push_bytes(std.bytes.of_str(r"$db").view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_u32_le((db_b.len() + 1u64).to_u32())
+    cmd_body.push_bytes(db_b.view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_byte(0x03u8)
+    cmd_body.push_bytes(std.bytes.of_str("filter").view_of())
+    cmd_body.push_byte(0u8)
+    cmd_body.push_bytes(filter_bson)
+    cmd_body.push_byte(0u8)
+
+    let out = std.bytes.Bytes.with_capacity(4u64 + cmd_body.len())
+    out.push_u32_le((4u64 + cmd_body.len()).to_u32())
+    out.push_bytes(cmd_body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "wire bson IEEE 754-2008 BID Decimal128 encode decode vectors and limits" {
+    // Exact PyMongo 4.10.1 IEEE 754-2008 BID byte vectors
+    let (lo_1234, hi_1234) = encode_bid_decimal128(parse_decimal("12.34")?)?
+    assert lo_1234 == 0x0000_0000_0000_04D2u64
+    assert hi_1234 == 0x303C_0000_0000_0000u64
+    let d_1234 = decode_bid_decimal128(lo_1234, hi_1234)?
+    assert d_1234.unscaled == 1234i64 && d_1234.scale == 2i32 && d_1234.to_str() == "12.34"
+
+    let (lo_neg, hi_neg) = encode_bid_decimal128(parse_decimal("-12.34")?)?
+    assert lo_neg == 0x0000_0000_0000_04D2u64
+    assert hi_neg == 0xB03C_0000_0000_0000u64
+    let d_neg = decode_bid_decimal128(lo_neg, hi_neg)?
+    assert d_neg.unscaled == -1234i64 && d_neg.scale == 2i32 && d_neg.to_str() == "-12.34"
+
+    // Zero, -0, 0.00, trailing fractional zero 12.340, positive exponent 1.2E+5, min scale 1E-38
+    let (lo_z, hi_z) = encode_bid_decimal128(Decimal128 { unscaled: 0i64, scale: 0i32 })?
+    assert lo_z == 0u64 && hi_z == 0x3040_0000_0000_0000u64
+    assert decode_bid_decimal128(0u64, 0x3040_0000_0000_0000u64)?.unscaled == 0i64
+    assert decode_bid_decimal128(0u64, 0xB040_0000_0000_0000u64)?.unscaled == 0i64 // -0
+    assert decode_bid_decimal128(0u64, 0x303C_0000_0000_0000u64)?.unscaled == 0i64 // 0.00
+
+    let d_12340 = decode_bid_decimal128(0x0000_0000_0000_3034u64, 0x303A_0000_0000_0000u64)?
+    assert d_12340.unscaled == 1234i64 && d_12340.scale == 2i32
+
+    let d_pos_exp = decode_bid_decimal128(0x0000_0000_0000_000Cu64, 0x3048_0000_0000_0000u64)?
+    assert d_pos_exp.unscaled == 120_000i64 && d_pos_exp.scale == 0i32
+
+    let (lo_e38, hi_e38) = encode_bid_decimal128(Decimal128 { unscaled: 1i64, scale: 38i32 })?
+    assert lo_e38 == 1u64 && hi_e38 == 0x2FF4_0000_0000_0000u64
+    let d_e38 = decode_bid_decimal128(lo_e38, hi_e38)?
+    assert d_e38.unscaled == 1i64 && d_e38.scale == 38i32
+
+    // i64::MAX, -i64::MAX, and trap-free encode of i64::MIN
+    let (lo_max, hi_max) = encode_bid_decimal128(Decimal128 { unscaled: 9_223_372_036_854_775_807i64, scale: 0i32 })?
+    assert lo_max == 0x7FFF_FFFF_FFFF_FFFFu64 && hi_max == 0x3040_0000_0000_0000u64
+    assert decode_bid_decimal128(lo_max, hi_max)?.unscaled == 9_223_372_036_854_775_807i64
+
+    let (lo_nmax, hi_nmax) = encode_bid_decimal128(Decimal128 { unscaled: -9_223_372_036_854_775_807i64, scale: 0i32 })?
+    assert lo_nmax == 0x7FFF_FFFF_FFFF_FFFFu64 && hi_nmax == 0xB040_0000_0000_0000u64
+    assert decode_bid_decimal128(lo_nmax, hi_nmax)?.unscaled == -9_223_372_036_854_775_807i64
+
+    let (lo_imin, hi_imin) = encode_bid_decimal128(Decimal128 { unscaled: -9_223_372_036_854_775_808i64, scale: 0i32 })?
+    assert lo_imin == 0x8000_0000_0000_0000u64 && hi_imin == 0xB040_0000_0000_0000u64
+
+    // Out-of-range scales rejected on encode
+    assert (try { encode_bid_decimal128(Decimal128 { unscaled: 1i64, scale: -1i32 })? }) is .Err(DbError.ValidationFailed { .. })
+    assert (try { encode_bid_decimal128(Decimal128 { unscaled: 1i64, scale: 39i32 })? }) is .Err(DbError.ValidationFailed { .. })
+
+    // 34-digit trailing-zero canonical BID values that fit in i64 + scale <= 38 after stripping zeros
+    let d_34_1234 = decode_bid_decimal128(0x9FA2_D328_8000_0000u64, 0x3000_3CD7_450B_E3F3u64)?
+    assert d_34_1234.unscaled == 1234i64 && d_34_1234.scale == 2i32
+    let d_34_e38 = decode_bid_decimal128(0x38C1_5B0A_0000_0000u64, 0xAFB2_314D_C644_8D93u64)?
+    assert d_34_e38.unscaled == -1i64 && d_34_e38.scale == 38i32
+
+    // Non-canonical BID (sig = 10^34 and G0..G1 = 11 finite form) decode to 0 per IEEE 754-2008 §3.5.2
+    let d_nc1 = decode_bid_decimal128(0x378D_8E64_0000_0000u64, 0x0001_ED09_BEAD_87C0u64)?
+    assert d_nc1.unscaled == 0i64 && d_nc1.scale == 0i32
+    let d_nc2 = decode_bid_decimal128(0u64, 0x6000_0000_0000_0000u64)?
+    assert d_nc2.unscaled == 0i64 && d_nc2.scale == 0i32
+
+    // Unconvertible BID values rejected (ValidationFailed in wire mode, Corrupt in storage mode)
+    let bad_bids: Vec<(u64, u64)> = [
+        (0u64, 0x7800_0000_0000_0000u64), // +Infinity
+        (0u64, 0xF800_0000_0000_0000u64), // -Infinity
+        (0u64, 0x7C00_0000_0000_0000u64), // qNaN
+        (0u64, 0xFC00_0000_0000_0000u64), // -qNaN
+        (0u64, 0x7E00_0000_0000_0000u64), // sNaN
+        (0u64, 0xFE00_0000_0000_0000u64), // -sNaN
+        (1u64, 0x2FF2_0000_0000_0000u64), // 1E-39 (scale > 38)
+        (0x38C1_5B0A_0000_0000u64, 0x2FB0_314D_C644_8D93u64), // 10^33 * 10^-72 = 1E-39
+        (0xAB54_A98C_EB1F_0AD3u64, 0x3040_0000_0000_0000u64), // 20-digit integer > i64::MAX
+        (0x8000_0000_0000_0000u64, 0x3040_0000_0000_0000u64), // i64::MAX + 1
+        (1u64, 0x3066_0000_0000_0000u64), // 1E+19 (exp > 18)
+        (0x0CCC_CCCC_CCCC_CCCDu64, 0x3042_0000_0000_0000u64), // 922337203685477581 * 10 overflows i64
+        (0x04D2u64, 0xBDB1_0001_0000_0002u64), // legacy BSON_DEC_TAG bytes
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_bids.len() {
+        let (blo, bhi) = bad_bids[bi]
+        assert (try { decode_bid_decimal128(blo, bhi)? }) is .Err(DbError.ValidationFailed { .. })
+        let raw_b = wbt_make_single_dec128_bson("v", blo, bhi)
+        assert (try { decode_wire_bson(raw_b.view_of())? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { decode_bson(raw_b.view_of())? }) is .Err(DbError.Corrupt { .. })
+        bi = bi + 1u64
+    }
+
+    // Wire & Storage BSON roundtrip produces identical BID bytes
+    let src = parse_doc(r#"{"p":{"$numberDecimal":"12.34"},"n":{"$numberDecimal":"-12.34"}}"#)?
+    let wire_b = encode_wire_bson(src.clone())?
+    let stor_b = encode_bson(src.clone())?
+    assert wire_b.len() == stor_b.len()
+    let dec_w = decode_wire_bson(wire_b.view_of())?
+    let dec_s = decode_bson(stor_b.view_of())?
+    assert doc_eq(src, dec_w) && doc_eq(src, dec_s)
+
+    // BSON Regex (0x0B): Wire decodes to $regex/$options and unwraps explicit $regex key; Storage rejects 0x0B
+    let re_i = wbt_make_single_regex_bson("name", "^ada", "i")
+    assert (try { decode_bson(re_i.view_of())? }) is .Err(DbError.Corrupt { .. })
+    let re_doc = decode_wire_bson(re_i.view_of())?
+    let re_obj = re_doc.get("name") ?? doc_empty_obj()
+    assert (re_obj.get(r"$regex") ?? DocValue.Null) == DocValue.Str("^ada")
+    assert (re_obj.get(r"$options") ?? DocValue.Null) == DocValue.Str("i")
+
+    let re_no_opts = decode_wire_bson(wbt_make_single_regex_bson("name", "bob", "").view_of())?
+    let re_no_obj = re_no_opts.get("name") ?? doc_empty_obj()
+    assert (re_no_obj.get(r"$regex") ?? DocValue.Null) == DocValue.Str("bob")
+    assert re_no_obj.get(r"$options") is .None
+
+    let re_unwrap = decode_wire_bson(wbt_make_single_regex_bson(r"$regex", "foo", "im").view_of())?
+    assert (re_unwrap.get(r"$regex") ?? DocValue.Null) == DocValue.Str("foo")
+    assert (re_unwrap.get(r"$options") ?? DocValue.Null) == DocValue.Str("im")
+
+    // Conflicting BSON regex options + explicit $options rejected on wire
+    let conflict_body = std.bytes.Bytes.new()
+    conflict_body.push_byte(0x0Bu8)
+    conflict_body.push_bytes(std.bytes.of_str(r"$regex").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_bytes(std.bytes.of_str("foo").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_bytes(std.bytes.of_str("i").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_byte(0x02u8)
+    conflict_body.push_bytes(std.bytes.of_str(r"$options").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_u32_le(2u32)
+    conflict_body.push_byte(109u8) // 'm'
+    conflict_body.push_byte(0u8)
+    conflict_body.push_byte(0u8)
+    let conflict_bson = std.bytes.Bytes.with_capacity(4u64 + conflict_body.len())
+    conflict_bson.push_u32_le((4u64 + conflict_body.len()).to_u32())
+    conflict_bson.push_bytes(conflict_body.view_of())
+    assert (try { decode_wire_bson(conflict_bson.view_of())? }) is .Err(DbError.InvalidQuery { .. })
+
+    // BSON string missing trailing NUL rejected
+    let bad_str_body = std.bytes.Bytes.new()
+    bad_str_body.push_byte(0x02u8)
+    bad_str_body.push_byte(97u8)
+    bad_str_body.push_byte(0u8)
+    bad_str_body.push_u32_le(2u32)
+    bad_str_body.push_byte(120u8)
+    bad_str_body.push_byte(121u8) // missing trailing NUL!
+    bad_str_body.push_byte(0u8)
+    let bad_str = std.bytes.Bytes.with_capacity(4u64 + bad_str_body.len())
+    bad_str.push_u32_le((4u64 + bad_str_body.len()).to_u32())
+    bad_str.push_bytes(bad_str_body.view_of())
+    assert (try { decode_wire_bson(bad_str.view_of())? }) is .Err(DbError.InvalidQuery { .. })
+    assert (try { decode_bson(bad_str.view_of())? }) is .Err(DbError.Corrupt { .. })
+
+    // New DbError variants
+    let wi_err = DbError.WriteIndeterminate { msg: "rollback failed" }
+    assert wi_err.code() == "WRITE_INDETERMINATE" && wi_err.http_status() == 500u16
+    let rl_err = DbError.RateLimited { msg: "too many attempts" }
+    assert rl_err.code() == "RATE_LIMITED" && rl_err.http_status() == 429u16
+}
+
+test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before saving" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/wbt_dec128"
+        let eng = Engine.new(dir, .None)
+
+        // Insert PyMongo-exact BID Decimal128("12.34") and "-12.34" via OP_MSG
+        let ins1_bson = wbt_make_insert_dec128_cmd_bson("prices", "p1", "amount", 0x0000_0000_0000_04D2u64, 0x303C_0000_0000_0000u64)
+        let ins1_pkt = wbt_wrap_op_msg_flags(1i32, 0u32, ins1_bson.view_of())
+        let r1 = handle_mongo_wire_packet(mut eng, ins1_pkt.view_of(), 1i32)?
+        let (d1, _) = decode_wire_bson_prefix(r1.view_of(), 21u64)?
+        assert (d1.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (d1.get("n") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+
+        let ins2_bson = wbt_make_insert_dec128_cmd_bson("prices", "p2", "amount", 0x0000_0000_0000_04D2u64, 0xB03C_0000_0000_0000u64)
+        let ins2_pkt = wbt_wrap_op_msg_flags(2i32, 0u32, ins2_bson.view_of())
+        let r2 = handle_mongo_wire_packet(mut eng, ins2_pkt.view_of(), 2i32)?
+        let (d2, _) = decode_wire_bson_prefix(r2.view_of(), 21u64)?
+        assert (d2.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+
+        // Verify OP_MSG find returns exact BID Decimal128("12.34")
+        let find_pkt = wbt_wrap_op_msg_flags(3i32, 0u32, encode_wire_bson(parse_doc(r#"{"find":"prices","$db":"bloodb","filter":{"_id":"p1"}}"#)?)?.view_of())
+        let rf = handle_mongo_wire_packet(mut eng, find_pkt.view_of(), 3i32)?
+        let (df, _) = decode_wire_bson_prefix(rf.view_of(), 21u64)?
+        let fbatch = match (df.get("cursor") ?? doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
+        assert fbatch.len() == 1u64
+        match fbatch[0].get("amount") {
+            .Some(.Decimal(dv)) => {
+                assert dv.unscaled == 1234i64 && dv.scale == 2i32 && dv.to_str() == "12.34"
+                let (rlo, rhi) = encode_bid_decimal128(dv)?
+                assert rlo == 0x0000_0000_0000_04D2u64 && rhi == 0x303C_0000_0000_0000u64
+            }
+            _ => assert false
+        }
+
+        // Verify HTTP JSON sees {"$numberDecimal":"12.34"}
+        let http_rep = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"find","collection":"prices","filter":{"_id":"p1"}}"#).view_of(), .None)
+        assert http_rep.status == 200u16 && http_rep.body_json.contains(r#""$numberDecimal":"12.34""#)
+
+        // Unconvertible Decimal128 (+Inf, qNaN, 1E-39, 1E+19) rejected BEFORE saving without advancing LSN or WAL
+        let lsn_before = eng.state.last_lsn
+        let wal_before = file_size_or_zero(eng.wal_path())
+        let bad_wire_decs: Vec<(u64, u64)> = [
+            (0u64, 0x7800_0000_0000_0000u64), // +Inf
+            (0u64, 0x7C00_0000_0000_0000u64), // qNaN
+            (1u64, 0x2FF2_0000_0000_0000u64), // 1E-39
+            (1u64, 0x3066_0000_0000_0000u64), // 1E+19
+            (0x04D2u64, 0xBDB1_0001_0000_0002u64), // legacy tag
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_wire_decs.len() {
+            let (blo, bhi) = bad_wire_decs[bi]
+            let bcmd = wbt_make_insert_dec128_cmd_bson("prices", "bad_${bi}", "amount", blo, bhi)
+            let bpkt = wbt_wrap_op_msg_flags((10u64 + bi).to_i32(), 0u32, bcmd.view_of())
+            let br = handle_mongo_wire_packet(mut eng, bpkt.view_of(), (10u64 + bi).to_i32())?
+            let (bd, _) = decode_wire_bson_prefix(br.view_of(), 21u64)?
+            assert (bd.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+            assert (bd.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(121i64)
+            bi = bi + 1u64
+        }
+        assert eng.state.last_lsn == lsn_before
+        assert file_size_or_zero(eng.wal_path()) == wal_before
+
+        // Checkpoint, reopen cold, and verify OP_QUERY + OP_MSG still return exact BID Decimal128
+        let cp_rep = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+        assert cp_rep.status == 200u16
+        let eng2 = Engine.new(dir, .None)
+        let oq_pkt = wbt_wrap_op_query_raw(20i32, "bloodb.prices", encode_wire_bson(parse_doc(r#"{"_id":"p2"}"#)?)?.view_of())
+        let oq_r = handle_mongo_wire_packet(mut eng2, oq_pkt.view_of(), 20i32)?
+        let (oq_d, _) = decode_wire_bson_prefix(oq_r.view_of(), 36u64)?
+        match oq_d.get("amount") {
+            .Some(.Decimal(dv)) => assert dv.unscaled == -1234i64 && dv.scale == 2i32
+            _ => assert false
+        }
+    }
+}
+
+test "wire mongo P1-17 transactions moreToCome regex error framing and ordered insert" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/wbt_p1_17"
+        let eng = Engine.new(dir, .None)
+
+        // --- #17a: Transaction fields & commands rejected before writing ---
+        let tx_cmds: Vec<str> = [
+            r#"{"insert":"t","$db":"bloodb","documents":[{"_id":"tx1"}],"startTransaction":true,"autocommit":false,"txnNumber":1}"#,
+            r#"{"insert":"t","$db":"bloodb","documents":[{"_id":"tx2"}],"autocommit":false}"#,
+            r#"{"update":"t","$db":"bloodb","updates":[{"q":{"_id":"tx1"},"u":{"$set":{"v":1}},"upsert":true}],"autocommit":false}"#,
+            r#"{"delete":"t","$db":"bloodb","deletes":[{"q":{},"limit":0}],"txnNumber":2}"#,
+            r#"{"abortTransaction":1,"$db":"admin","autocommit":false,"txnNumber":1}"#,
+            r#"{"commitTransaction":1,"$db":"admin"}"#,
+            r#"{"abortTransaction":1,"$db":"bloodb"}"#,
+        ]
+        let ti: u64 = 0u64
+        while ti < tx_cmds.len() {
+            let r = dispatch_mongo_cmd(mut eng, parse_doc(tx_cmds[ti])?)
+            assert (r.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+            assert (r.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(20i64)
+            assert (r.get("codeName") ?? DocValue.Str("")) == DocValue.Str("IllegalOperation")
+            ti = ti + 1u64
+        }
+        assert eng.state.last_lsn == 0u64
+
+        // Non-transactional command carrying lsid + writeConcern still succeeds
+        let lsid_ok = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u1","name":"Ada"},{"_id":"u2","name":"Bob"},{"_id":"u3","name":"ADAM"}],"lsid":{"id":"s1"},"writeConcern":{"w":1}}"#)?)
+        assert (lsid_ok.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (lsid_ok.get("n") ?? DocValue.Int(0i64)) == DocValue.Int(3i64)
+
+        // --- #17b: OP_MSG moreToCome (0x02) executes write and returns empty bytes ---
+        let mtc_cmd = encode_wire_bson(parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u4","name":"Grace"}]}"#)?)?
+        let mtc_pkt = wbt_wrap_op_msg_flags(10i32, 2u32, mtc_cmd.view_of())
+        let mtc_resp = handle_mongo_wire_packet(mut eng, mtc_pkt.view_of(), 10i32)?
+        assert mtc_resp.is_empty()
+
+        // Follow-up find sees u4 and gets its own reply
+        let cnt_cmd = encode_wire_bson(parse_doc(r#"{"count":"users","$db":"bloodb"}"#)?)?
+        let cnt_pkt = wbt_wrap_op_msg_flags(11i32, 0u32, cnt_cmd.view_of())
+        let cnt_resp = handle_mongo_wire_packet(mut eng, cnt_pkt.view_of(), 11i32)?
+        let (cnt_doc, _) = decode_wire_bson_prefix(cnt_resp.view_of(), 21u64)?
+        assert (cnt_doc.get("n") ?? DocValue.Int(0i64)) == DocValue.Int(4i64)
+
+        // moreToCome with invalid BSON also suppresses reply (empty bytes)
+        let bad_type_body = std.bytes.Bytes.new()
+        bad_type_body.push_byte(0x0Fu8) // unsupported JS code_w_s
+        bad_type_body.push_byte(120u8)
+        bad_type_body.push_byte(0u8)
+        bad_type_body.push_byte(0u8)
+        let bad_type_bson = std.bytes.Bytes.with_capacity(4u64 + bad_type_body.len())
+        bad_type_bson.push_u32_le((4u64 + bad_type_body.len()).to_u32())
+        bad_type_bson.push_bytes(bad_type_body.view_of())
+        let mtc_err_pkt = wbt_wrap_op_msg_flags(12i32, 2u32, bad_type_bson.view_of())
+        let mtc_err_resp = handle_mongo_wire_packet(mut eng, mtc_err_pkt.view_of(), 12i32)?
+        assert mtc_err_resp.is_empty()
+
+        // Unknown required flag bit (0x04) rejected; optional bit 16 (exhaustAllowed 0x10000) accepted
+        let bad_flag_pkt = wbt_wrap_op_msg_flags(13i32, 4u32, cnt_cmd.view_of())
+        let bad_flag_resp = handle_mongo_wire_packet(mut eng, bad_flag_pkt.view_of(), 13i32)?
+        let (bad_flag_doc, _) = decode_wire_bson_prefix(bad_flag_resp.view_of(), 21u64)?
+        assert (bad_flag_doc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (bad_flag_doc.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+
+        let opt_flag_pkt = wbt_wrap_op_msg_flags(14i32, 0x10000u32, cnt_cmd.view_of())
+        let opt_flag_resp = handle_mongo_wire_packet(mut eng, opt_flag_pkt.view_of(), 14i32)?
+        let (opt_flag_doc, _) = decode_wire_bson_prefix(opt_flag_resp.view_of(), 21u64)?
+        assert (opt_flag_doc.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+
+        // --- #17c: BSON Regex (0x0B) in OP_MSG and OP_QUERY + no drop on intact-framing errors ---
+        let re_filter = wbt_make_single_regex_bson("name", "^ada", "i")
+        let re_find_cmd = wbt_make_find_raw_filter_bson("users", re_filter.view_of())
+        let re_pkt = wbt_wrap_op_msg_flags(20i32, 0u32, re_find_cmd.view_of())
+        let re_resp = handle_mongo_wire_packet(mut eng, re_pkt.view_of(), 20i32)?
+        let (re_doc, _) = decode_wire_bson_prefix(re_resp.view_of(), 21u64)?
+        let re_batch = match (re_doc.get("cursor") ?? doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
+        assert re_batch.len() == 2u64 // "Ada" and "ADAM"
+
+        // Direct OP_QUERY with BSON Regex 0x0B
+        let oq_re_pkt = wbt_wrap_op_query_raw(21i32, "bloodb.users", wbt_make_single_regex_bson("name", "^Grace$", "").view_of())
+        let oq_re_resp = handle_mongo_wire_packet(mut eng, oq_re_pkt.view_of(), 21i32)?
+        let (oq_re_doc, _) = decode_wire_bson_prefix(oq_re_resp.view_of(), 36u64)?
+        assert (oq_re_doc.get("_id") ?? DocValue.Null) == DocValue.Str("u4")
+
+        // Unsupported BSON type 0x0F in OP_MSG and OP_QUERY returns wire error reply (does not fail/drop)
+        let err_msg_pkt = wbt_wrap_op_msg_flags(22i32, 0u32, bad_type_bson.view_of())
+        let err_msg_resp = handle_mongo_wire_packet(mut eng, err_msg_pkt.view_of(), 22i32)?
+        let (err_msg_doc, _) = decode_wire_bson_prefix(err_msg_resp.view_of(), 21u64)?
+        assert (err_msg_doc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (err_msg_doc.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+
+        let err_oq_pkt = wbt_wrap_op_query_raw(23i32, "bloodb.users", bad_type_bson.view_of())
+        let err_oq_resp = handle_mongo_wire_packet(mut eng, err_oq_pkt.view_of(), 23i32)?
+        let (err_oq_doc, _) = decode_wire_bson_prefix(err_oq_resp.view_of(), 36u64)?
+        assert (err_oq_doc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (err_oq_doc.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+
+        // Truncated OP_MSG payload (msg_len=18) returns error reply without failing
+        let short_pkt = std.bytes.Bytes.with_capacity(18u64)
+        short_pkt.push_u32_le(18u32)
+        short_pkt.push_u32_le(24u32)
+        short_pkt.push_u32_le(0u32)
+        short_pkt.push_u32_le(OP_MSG.to_u32())
+        short_pkt.push_byte(0u8)
+        short_pkt.push_byte(0u8)
+        let short_resp = handle_mongo_wire_packet(mut eng, short_pkt.view_of(), 24i32)?
+        let (short_doc, _) = decode_wire_bson_prefix(short_resp.view_of(), 21u64)?
+        assert (short_doc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+
+        // Negative OP_MSG Section Kind 1 size (-1) returns error reply without trapping on integer overflow
+        let neg_sec = std.bytes.Bytes.with_capacity(25u64)
+        neg_sec.push_u32_le(25u32)
+        neg_sec.push_u32_le(25u32)
+        neg_sec.push_u32_le(0u32)
+        neg_sec.push_u32_le(OP_MSG.to_u32())
+        neg_sec.push_u32_le(0u32)
+        neg_sec.push_byte(1u8) // section kind 1
+        neg_sec.push_u32_le((-1i32).to_u32())
+        let neg_resp = handle_mongo_wire_packet(mut eng, neg_sec.view_of(), 25i32)?
+        let (neg_doc, _) = decode_wire_bson_prefix(neg_resp.view_of(), 21u64)?
+        assert (neg_doc.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (neg_doc.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+
+        // --- #17d: Wire insert respects ordered (default true) and returns per-doc writeErrors ---
+        // Default ordered:true stops at index 1 duplicate ("u1"), inserting "ord_ok1" but NOT "ord_skip"
+        let ins_ord = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"ord_ok1","name":"O1"},{"_id":"u1","name":"Dup"},{"_id":"ord_skip","name":"Skip"}]}"#)?)
+        assert (ins_ord.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (ins_ord.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(1i64)
+        let ord_errs = match ins_ord.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
+        assert ord_errs.len() == 1u64
+        assert (ord_errs[0].get("index") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (ord_errs[0].get("code") ?? DocValue.Null) == DocValue.Int(11000i64)
+        assert (ord_errs[0].get("codeName") ?? DocValue.Null) == DocValue.Str("DUPLICATE_KEY")
+
+        let chk_skip = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"count":"users","$db":"bloodb","query":{"_id":"ord_skip"}}"#)?)
+        assert (chk_skip.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(0i64)
+
+        // ordered:false continues past index 1 duplicate and inserts both "un_ok1" and "un_ok2"
+        let ins_unord = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":false,"documents":[{"_id":"un_ok1","name":"U1"},{"_id":"u1","name":"Dup"},{"_id":"un_ok2","name":"U2"}]}"#)?)
+        assert (ins_unord.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (ins_unord.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(2i64)
+        let un_errs = match ins_unord.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
+        assert un_errs.len() == 1u64
+        assert (un_errs[0].get("index") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (un_errs[0].get("code") ?? DocValue.Null) == DocValue.Int(11000i64)
+
+        let chk_u2 = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"count":"users","$db":"bloodb","query":{"_id":"un_ok2"}}"#)?)
+        assert (chk_u2.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(1i64)
+
+        // Intra-batch duplicate with ordered:false inserts index 0 and index 2, errors index 1
+        let ins_intra = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":false,"documents":[{"_id":"intra1"},{"_id":"intra1"},{"_id":"intra2"}]}"#)?)
+        assert (ins_intra.get("ok") ?? DocValue.Float(0.0)) == DocValue.Float(1.0)
+        assert (ins_intra.get("n") ?? DocValue.Int(-1i64)) == DocValue.Int(2i64)
+        let intra_errs = match ins_intra.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
+        assert intra_errs.len() == 1u64 && (intra_errs[0].get("index") ?? DocValue.Null) == DocValue.Int(1i64)
+
+        // Invalid insert options return command-level ok: 0.0
+        let ins_no_docs = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"insert":"users","$db":"bloodb"}"#)?)
+        assert (ins_no_docs.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        let ins_bad_ord = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":"no","documents":[{"_id":"x"}]}"#)?)
+        assert (ins_bad_ord.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+
+        // Auth-enabled engine still returns command-level ok: 0.0 UNAUTHORIZED (not writeErrors)
+        let e_auth = Engine.new("/wbt_p1_17_auth", .Some("secret"))
+        let unauth_ins = dispatch_mongo_cmd(mut e_auth, parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"a1"}]}"#)?)
+        assert (unauth_ins.get("ok") ?? DocValue.Float(1.0)) == DocValue.Float(0.0)
+        assert (unauth_ins.get("code") ?? DocValue.Int(0i64)) == DocValue.Int(13i64)
+        assert (unauth_ins.get("codeName") ?? DocValue.Str("")) == DocValue.Str("UNAUTHORIZED")
+    }
+}

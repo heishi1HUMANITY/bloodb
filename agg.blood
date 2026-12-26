@@ -51,8 +51,8 @@ priv fn collect_lookup_targets_stage(stage: DocValue, mut out: Vec<str>) {
 
 /// Accumulator state for one group inside `$group`.
 priv enum AccumState {
-    Sum { int_acc: i64, float_acc: f64, is_float: bool },
-    Avg { sum: f64, count: u64 },
+    Sum { int_acc: i64, float_acc: f64, dec_acc: Decimal128, mode: u8 },
+    Avg { sum_i: i64, sum_f: f64, sum_d: Decimal128, mode: u8, count: u64 },
     Min { cur: Option<DocValue> },
     Max { cur: Option<DocValue> },
     First { cur: Option<DocValue> },
@@ -85,10 +85,23 @@ priv fn init_accum(spec: DocValue) -> AccumState fails { DbError } {
                 fail DbError.InvalidQuery { msg: "Group accumulator must have exactly one operator" }
             }
             let op = fields[0].key
+            let arg = fields[0].val
+            if op == r"$count" {
+                match arg {
+                    .Obj(cf) => {
+                        if !cf.is_empty() {
+                            fail DbError.InvalidQuery { msg: r"$count accumulator expects an empty object {}" }
+                        }
+                    }
+                    _ => fail DbError.InvalidQuery { msg: r"$count accumulator expects an empty object {}" }
+                }
+                return AccumState.Count { n: 0i64 }
+            }
+            validate_expr_syntax(arg, false)?
             if op == r"$sum" {
-                AccumState.Sum { int_acc: 0i64, float_acc: 0.0, is_float: false }
+                AccumState.Sum { int_acc: 0i64, float_acc: 0.0, dec_acc: decimal_from_i64(0i64), mode: 0u8 }
             } else if op == r"$avg" {
-                AccumState.Avg { sum: 0.0, count: 0u64 }
+                AccumState.Avg { sum_i: 0i64, sum_f: 0.0, sum_d: decimal_from_i64(0i64), mode: 0u8, count: 0u64 }
             } else if op == r"$min" {
                 AccumState.Min { cur: .None }
             } else if op == r"$max" {
@@ -101,8 +114,6 @@ priv fn init_accum(spec: DocValue) -> AccumState fails { DbError } {
                 AccumState.Push { items: [] }
             } else if op == r"$addToSet" {
                 AccumState.AddToSet { items: [] }
-            } else if op == r"$count" {
-                AccumState.Count { n: 0i64 }
             } else {
                 fail DbError.InvalidQuery { msg: "Unknown group accumulator '${op}'" }
             }
@@ -125,32 +136,84 @@ priv fn update_accum(mut state: AccumState, spec: DocValue, doc: DocValue) fails
             }
             let v = eval_expr(doc, expr)?
             match state {
-                .Sum { int_acc, float_acc, is_float } => {
+                .Sum { int_acc, float_acc, dec_acc, mode } => {
                     match v {
                         .Int(n) => {
-                            if is_float {
-                                state = AccumState.Sum { int_acc, float_acc: float_acc + n.to_f64(), is_float: true }
+                            if mode == 2u8 {
+                                state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(dec_acc, decimal_from_i64(n))?, mode: 2u8 }
+                            } else if mode == 1u8 {
+                                state = AccumState.Sum { int_acc, float_acc: float_acc + n.to_f64(), dec_acc, mode: 1u8 }
                             } else {
                                 match try int_acc.checked_add(n) {
-                                    .Ok(r) => state = AccumState.Sum { int_acc: r, float_acc, is_float: false }
-                                    .Err(_) => state = AccumState.Sum { int_acc, float_acc: int_acc.to_f64() + n.to_f64(), is_float: true }
+                                    .Ok(r) => state = AccumState.Sum { int_acc: r, float_acc, dec_acc, mode: 0u8 }
+                                    .Err(_) => state = AccumState.Sum { int_acc, float_acc: int_acc.to_f64() + n.to_f64(), dec_acc, mode: 1u8 }
                                 }
                             }
                         }
                         .Float(f) => {
-                            let base = if is_float { float_acc } else { int_acc.to_f64() }
-                            state = AccumState.Sum { int_acc, float_acc: base + f, is_float: true }
+                            if mode == 2u8 {
+                                match decimal_from_f64(f) {
+                                    .Some(df) => state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(dec_acc, df)?, mode: 2u8 }
+                                    .None => state = AccumState.Sum { int_acc, float_acc: dec_acc.to_f64() + f, dec_acc, mode: 1u8 }
+                                }
+                            } else {
+                                let base = if mode == 1u8 { float_acc } else { int_acc.to_f64() }
+                                state = AccumState.Sum { int_acc, float_acc: base + f, dec_acc, mode: 1u8 }
+                            }
                         }
                         .Decimal(d) => {
-                            let base = if is_float { float_acc } else { int_acc.to_f64() }
-                            state = AccumState.Sum { int_acc, float_acc: base + d.to_f64(), is_float: true }
+                            if mode == 2u8 {
+                                state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(dec_acc, d)?, mode: 2u8 }
+                            } else if mode == 0u8 {
+                                state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(decimal_from_i64(int_acc), d)?, mode: 2u8 }
+                            } else {
+                                match decimal_from_f64(float_acc) {
+                                    .Some(fa) => state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(fa, d)?, mode: 2u8 }
+                                    .None => state = AccumState.Sum { int_acc, float_acc: float_acc + d.to_f64(), dec_acc, mode: 1u8 }
+                                }
+                            }
                         }
                         _ => {}
                     }
                 }
-                .Avg { sum, count } => {
-                    if v.as_f64() is .Some(f) {
-                        state = AccumState.Avg { sum: sum + f, count: count + 1u64 }
+                .Avg { sum_i, sum_f, sum_d, mode, count } => {
+                    match v {
+                        .Int(n) => {
+                            if mode == 2u8 {
+                                state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(sum_d, decimal_from_i64(n))?, mode: 2u8, count: count + 1u64 }
+                            } else if mode == 1u8 {
+                                state = AccumState.Avg { sum_i, sum_f: sum_f + n.to_f64(), sum_d, mode: 1u8, count: count + 1u64 }
+                            } else {
+                                match try sum_i.checked_add(n) {
+                                    .Ok(r) => state = AccumState.Avg { sum_i: r, sum_f, sum_d, mode: 0u8, count: count + 1u64 }
+                                    .Err(_) => state = AccumState.Avg { sum_i, sum_f: sum_i.to_f64() + n.to_f64(), sum_d, mode: 1u8, count: count + 1u64 }
+                                }
+                            }
+                        }
+                        .Float(f) => {
+                            if mode == 2u8 {
+                                match decimal_from_f64(f) {
+                                    .Some(df) => state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(sum_d, df)?, mode: 2u8, count: count + 1u64 }
+                                    .None => state = AccumState.Avg { sum_i, sum_f: sum_d.to_f64() + f, sum_d, mode: 1u8, count: count + 1u64 }
+                                }
+                            } else {
+                                let base = if mode == 1u8 { sum_f } else { sum_i.to_f64() }
+                                state = AccumState.Avg { sum_i, sum_f: base + f, sum_d, mode: 1u8, count: count + 1u64 }
+                            }
+                        }
+                        .Decimal(d) => {
+                            if mode == 2u8 {
+                                state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(sum_d, d)?, mode: 2u8, count: count + 1u64 }
+                            } else if mode == 0u8 {
+                                state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(decimal_from_i64(sum_i), d)?, mode: 2u8, count: count + 1u64 }
+                            } else {
+                                match decimal_from_f64(sum_f) {
+                                    .Some(fa) => state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(fa, d)?, mode: 2u8, count: count + 1u64 }
+                                    .None => state = AccumState.Avg { sum_i, sum_f: sum_f + d.to_f64(), sum_d, mode: 1u8, count: count + 1u64 }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 .Min { cur } => {
@@ -210,13 +273,27 @@ priv fn update_accum(mut state: AccumState, spec: DocValue, doc: DocValue) fails
     }
 }
 
-priv fn finalize_accum(state: AccumState) -> DocValue {
+priv fn finalize_accum(state: AccumState) -> DocValue fails { DbError } {
     match state {
-        .Sum { int_acc, float_acc, is_float } => {
-            if is_float { DocValue.Float(float_acc) } else { DocValue.Int(int_acc) }
+        .Sum { int_acc, float_acc, dec_acc, mode } => {
+            if mode == 2u8 {
+                DocValue.Decimal(dec_acc)
+            } else if mode == 1u8 {
+                DocValue.Float(float_acc)
+            } else {
+                DocValue.Int(int_acc)
+            }
         }
-        .Avg { sum, count } => {
-            if count == 0u64 { DocValue.Null } else { DocValue.Float(sum / count.to_f64()) }
+        .Avg { sum_i, sum_f, sum_d, mode, count } => {
+            if count == 0u64 {
+                DocValue.Null
+            } else if mode == 2u8 {
+                DocValue.Decimal(decimal_div(sum_d, decimal_from_i64(count.to_i64()))?)
+            } else if mode == 0u8 {
+                DocValue.Float(sum_i.to_f64() / count.to_f64())
+            } else {
+                DocValue.Float(sum_f / count.to_f64())
+            }
         }
         .Min { cur } => cur.clone() ?? DocValue.Null
         .Max { cur } => cur.clone() ?? DocValue.Null
@@ -245,6 +322,13 @@ priv fn run_group(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { 
                 i = i + 1u64
             }
             let id_e = id_expr ?? DocValue.Null
+            // Statically validate _id expression and all accumulator specs even when docs is empty.
+            validate_expr_syntax(id_e, false)?
+            let vi: u64 = 0u64
+            while vi < acc_specs.len() {
+                let _ = init_accum(acc_specs[vi])?
+                vi = vi + 1u64
+            }
             let buckets: Vec<GroupBucket> = []
             let key_to_idx: std.Map<str, u64> = std.Map.new<str, u64>()
             let d: u64 = 0u64
@@ -292,7 +376,7 @@ priv fn run_group(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { 
                 set_field(mut doc, "_id", buckets[b].id_val.clone())
                 let a: u64 = 0u64
                 while a < acc_names.len() {
-                    set_field(mut doc, acc_names[a], finalize_accum(buckets[b].accs[a]))
+                    set_field(mut doc, acc_names[a], finalize_accum(buckets[b].accs[a])?)
                     a = a + 1u64
                 }
                 out.push(move doc)
@@ -599,16 +683,22 @@ pub fn run_pipeline(
                     }
                     docs = next
                 } else if op == r"$project" {
+                    validate_projection(spec, true)?
                     let next: Vec<DocValue> = []
                     let j: u64 = 0u64
                     while j < docs.len() {
-                        next.push(apply_projection(docs[j], spec)?)
+                        next.push(apply_projection_mode(docs[j], spec, true)?)
                         j = j + 1u64
                     }
                     docs = next
                 } else if op == r"$addFields" || op == r"$set" {
                     match spec {
                         .Obj(afields) => {
+                            let vk: u64 = 0u64
+                            while vk < afields.len() {
+                                validate_expr_syntax(afields[vk].val, false)?
+                                vk = vk + 1u64
+                            }
                             let j: u64 = 0u64
                             while j < docs.len() {
                                 let nd = docs[j].clone()
@@ -625,21 +715,34 @@ pub fn run_pipeline(
                         _ => fail DbError.InvalidQuery { msg: "${op} expects an object" }
                     }
                 } else if op == r"$unset" {
+                    match spec {
+                        .Str(_) => {}
+                        .Arr(fs) => {
+                            let vk: u64 = 0u64
+                            while vk < fs.len() {
+                                if !(fs[vk] is .Str(_)) {
+                                    fail DbError.InvalidQuery { msg: r"$unset array elements must be field name strings" }
+                                }
+                                vk = vk + 1u64
+                            }
+                        }
+                        _ => fail DbError.InvalidQuery { msg: r"$unset expects string or array" }
+                    }
                     let j: u64 = 0u64
                     while j < docs.len() {
                         let nd = docs[j].clone()
                         match spec {
-                            .Str(f) => { let _ = unset_path(mut nd, f) }
+                            .Str(f) => { let _ = exclude_path(mut nd, f) }
                             .Arr(fs) => {
                                 let k: u64 = 0u64
                                 while k < fs.len() {
                                     if fs[k] is .Str(f) {
-                                        let _ = unset_path(mut nd, f)
+                                        let _ = exclude_path(mut nd, f)
                                     }
                                     k = k + 1u64
                                 }
                             }
-                            _ => fail DbError.InvalidQuery { msg: r"$unset expects string or array" }
+                            _ => {}
                         }
                         let _ = try std.Vec.replace<DocValue>(mut docs, j, move nd)
                         j = j + 1u64

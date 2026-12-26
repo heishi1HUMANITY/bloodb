@@ -58,16 +58,24 @@ pub fn Metrics.observe_query_us(mut m: Metrics, us: u64) {
     m.lat_inf = m.lat_inf + 1u64
 }
 
-/// Render standard Prometheus exposition text (`text/plain; version=0.0.4`).
-pub fn render_prometheus(
-    m: Metrics,
-    last_lsn: u64,
-    wal_bytes: u64,
-    page_hits: u64,
-    page_misses: u64,
-    page_evictions: u64,
-    replica_lag_lsn: u64,
-) -> str {
+/// Extended runtime gauge snapshot for Prometheus and JSON metrics exposition.
+pub struct RuntimeMetricsSnapshot {
+    pub last_lsn: u64 = 0u64,
+    pub wal_bytes: u64 = 0u64,
+    pub page_hits: u64 = 0u64,
+    pub page_misses: u64 = 0u64,
+    pub page_evictions: u64 = 0u64,
+    pub is_replica: bool = false,
+    pub replica_lag_lsn: Option<u64> = Option<u64>.None,
+    pub last_successful_sync_ms: Option<i64> = Option<i64>.None,
+    pub mvcc_entries: u64 = 0u64,
+    pub mvcc_bytes: u64 = 0u64,
+    pub change_ring_events: u64 = 0u64,
+    pub change_ring_bytes: u64 = 0u64,
+}
+
+/// Render standard Prometheus exposition text (`text/plain; version=0.0.4`) with full runtime gauges.
+pub fn render_prometheus_full(m: Metrics, snap: RuntimeMetricsSnapshot) -> str {
     let out = ""
     out.push("# HELP bloodb_commands_total Total RPC commands handled\n")
     out.push("# TYPE bloodb_commands_total counter\n")
@@ -85,11 +93,11 @@ pub fn render_prometheus(
     out.push("# TYPE bloodb_batched_frames_total counter\n")
     out.push("bloodb_batched_frames_total ${m.batched_frames_total}\n")
     out.push("# TYPE bloodb_page_cache_hits_total counter\n")
-    out.push("bloodb_page_cache_hits_total ${page_hits}\n")
+    out.push("bloodb_page_cache_hits_total ${snap.page_hits}\n")
     out.push("# TYPE bloodb_page_cache_misses_total counter\n")
-    out.push("bloodb_page_cache_misses_total ${page_misses}\n")
+    out.push("bloodb_page_cache_misses_total ${snap.page_misses}\n")
     out.push("# TYPE bloodb_page_cache_evictions_total counter\n")
-    out.push("bloodb_page_cache_evictions_total ${page_evictions}\n")
+    out.push("bloodb_page_cache_evictions_total ${snap.page_evictions}\n")
     out.push("# TYPE bloodb_ttl_deleted_total counter\n")
     out.push("bloodb_ttl_deleted_total ${m.ttl_deleted_total}\n")
     out.push("# TYPE bloodb_validation_warnings_total counter\n")
@@ -103,11 +111,34 @@ pub fn render_prometheus(
     out.push("# TYPE bloodb_index_rebuilds_total counter\n")
     out.push("bloodb_index_rebuilds_total ${m.index_rebuilds_total}\n")
     out.push("# TYPE bloodb_last_lsn gauge\n")
-    out.push("bloodb_last_lsn ${last_lsn}\n")
+    out.push("bloodb_last_lsn ${snap.last_lsn}\n")
     out.push("# TYPE bloodb_wal_bytes gauge\n")
-    out.push("bloodb_wal_bytes ${wal_bytes}\n")
+    out.push("bloodb_wal_bytes ${snap.wal_bytes}\n")
+    out.push("# TYPE bloodb_mvcc_entries gauge\n")
+    out.push("bloodb_mvcc_entries ${snap.mvcc_entries}\n")
+    out.push("# TYPE bloodb_mvcc_bytes gauge\n")
+    out.push("bloodb_mvcc_bytes ${snap.mvcc_bytes}\n")
+    out.push("# TYPE bloodb_change_ring_events gauge\n")
+    out.push("bloodb_change_ring_events ${snap.change_ring_events}\n")
+    out.push("# TYPE bloodb_change_ring_bytes gauge\n")
+    out.push("bloodb_change_ring_bytes ${snap.change_ring_bytes}\n")
+    let lag_known = !snap.is_replica || snap.replica_lag_lsn.is_some()
+    out.push("# TYPE bloodb_replica_lag_known gauge\n")
+    out.push("bloodb_replica_lag_known ${if lag_known { 1u64 } else { 0u64 }}\n")
     out.push("# TYPE bloodb_replica_lag_lsn gauge\n")
-    out.push("bloodb_replica_lag_lsn ${replica_lag_lsn}\n")
+    match snap.replica_lag_lsn {
+        .Some(lag) => out.push("bloodb_replica_lag_lsn ${lag}\n")
+        .None => {
+            if snap.is_replica {
+                out.push("bloodb_replica_lag_lsn NaN\n")
+            } else {
+                out.push("bloodb_replica_lag_lsn 0\n")
+            }
+        }
+    }
+    out.push("# TYPE bloodb_replica_last_successful_sync_ms gauge\n")
+    let sync_ms = snap.last_successful_sync_ms ?? 0i64
+    out.push("bloodb_replica_last_successful_sync_ms ${sync_ms}\n")
     out.push("# TYPE bloodb_query_duration_us histogram\n")
     out.push("bloodb_query_duration_us_bucket{le=\"100\"} ${m.lat_le_100}\n")
     out.push("bloodb_query_duration_us_bucket{le=\"500\"} ${m.lat_le_500}\n")
@@ -117,6 +148,74 @@ pub fn render_prometheus(
     out.push("bloodb_query_duration_us_bucket{le=\"+Inf\"} ${m.lat_inf}\n")
     out.push("bloodb_query_duration_us_count ${m.lat_inf}\n")
     out
+}
+
+/// Render standard Prometheus exposition text (`text/plain; version=0.0.4`).
+pub fn render_prometheus(
+    m: Metrics,
+    last_lsn: u64,
+    wal_bytes: u64,
+    page_hits: u64,
+    page_misses: u64,
+    page_evictions: u64,
+    replica_lag_lsn: u64,
+) -> str {
+    render_prometheus_full(m, RuntimeMetricsSnapshot {
+        last_lsn,
+        wal_bytes,
+        page_hits,
+        page_misses,
+        page_evictions,
+        is_replica: false,
+        replica_lag_lsn: .Some(replica_lag_lsn),
+    })
+}
+
+/// Convert metrics snapshot to JSON `DocValue` including MVCC/changefeed memory and replica sync status.
+pub fn Metrics.to_doc_full(m: Metrics, snap: RuntimeMetricsSnapshot) -> DocValue {
+    let o = doc_empty_obj()
+    set_field(mut o, "commandsTotal", DocValue.Int(m.commands_total.to_i64()))
+    set_field(mut o, "readsTotal", DocValue.Int(m.reads_total.to_i64()))
+    set_field(mut o, "writesTotal", DocValue.Int(m.writes_total.to_i64()))
+    set_field(mut o, "txCommitsTotal", DocValue.Int(m.tx_commits_total.to_i64()))
+    set_field(mut o, "txConflictsTotal", DocValue.Int(m.tx_conflicts_total.to_i64()))
+    set_field(mut o, "groupCommitsTotal", DocValue.Int(m.group_commits_total.to_i64()))
+    set_field(mut o, "batchedFramesTotal", DocValue.Int(m.batched_frames_total.to_i64()))
+    set_field(mut o, "pageCacheHits", DocValue.Int(snap.page_hits.to_i64()))
+    set_field(mut o, "pageCacheMisses", DocValue.Int(snap.page_misses.to_i64()))
+    set_field(mut o, "pageCacheEvictions", DocValue.Int(snap.page_evictions.to_i64()))
+    set_field(mut o, "ttlDeletedTotal", DocValue.Int(m.ttl_deleted_total.to_i64()))
+    set_field(mut o, "validationWarningsTotal", DocValue.Int(m.validation_warnings_total.to_i64()))
+    set_field(mut o, "authFailuresTotal", DocValue.Int(m.auth_failures_total.to_i64()))
+    set_field(mut o, "checkpointErrorsTotal", DocValue.Int(m.checkpoint_errors_total.to_i64()))
+    set_field(mut o, "replErrorsTotal", DocValue.Int(m.repl_errors_total.to_i64()))
+    set_field(mut o, "indexRebuildsTotal", DocValue.Int(m.index_rebuilds_total.to_i64()))
+    set_field(mut o, "lastLsn", DocValue.Int(snap.last_lsn.to_i64()))
+    set_field(mut o, "walBytes", DocValue.Int(snap.wal_bytes.to_i64()))
+    set_field(mut o, "mvccEntries", DocValue.Int(snap.mvcc_entries.to_i64()))
+    set_field(mut o, "mvccBytes", DocValue.Int(snap.mvcc_bytes.to_i64()))
+    set_field(mut o, "changeRingEvents", DocValue.Int(snap.change_ring_events.to_i64()))
+    set_field(mut o, "changeRingBytes", DocValue.Int(snap.change_ring_bytes.to_i64()))
+    match snap.replica_lag_lsn {
+        .Some(lag) => {
+            set_field(mut o, "replicaLagLsn", DocValue.Int(lag.to_i64()))
+            set_field(mut o, "replicaLagKnown", DocValue.Bool(true))
+        }
+        .None => {
+            if snap.is_replica {
+                set_field(mut o, "replicaLagLsn", DocValue.Null)
+                set_field(mut o, "replicaLagKnown", DocValue.Bool(false))
+            } else {
+                set_field(mut o, "replicaLagLsn", DocValue.Int(0i64))
+                set_field(mut o, "replicaLagKnown", DocValue.Bool(true))
+            }
+        }
+    }
+    match snap.last_successful_sync_ms {
+        .Some(ms) => set_field(mut o, "lastSuccessfulSyncMs", DocValue.Int(ms))
+        .None => set_field(mut o, "lastSuccessfulSyncMs", DocValue.Null)
+    }
+    o
 }
 
 /// Convert metrics snapshot to JSON `DocValue`.
@@ -129,25 +228,13 @@ pub fn Metrics.to_doc(
     page_evictions: u64,
     replica_lag_lsn: u64,
 ) -> DocValue {
-    let o = doc_empty_obj()
-    set_field(mut o, "commandsTotal", DocValue.Int(m.commands_total.to_i64()))
-    set_field(mut o, "readsTotal", DocValue.Int(m.reads_total.to_i64()))
-    set_field(mut o, "writesTotal", DocValue.Int(m.writes_total.to_i64()))
-    set_field(mut o, "txCommitsTotal", DocValue.Int(m.tx_commits_total.to_i64()))
-    set_field(mut o, "txConflictsTotal", DocValue.Int(m.tx_conflicts_total.to_i64()))
-    set_field(mut o, "groupCommitsTotal", DocValue.Int(m.group_commits_total.to_i64()))
-    set_field(mut o, "batchedFramesTotal", DocValue.Int(m.batched_frames_total.to_i64()))
-    set_field(mut o, "pageCacheHits", DocValue.Int(page_hits.to_i64()))
-    set_field(mut o, "pageCacheMisses", DocValue.Int(page_misses.to_i64()))
-    set_field(mut o, "pageCacheEvictions", DocValue.Int(page_evictions.to_i64()))
-    set_field(mut o, "ttlDeletedTotal", DocValue.Int(m.ttl_deleted_total.to_i64()))
-    set_field(mut o, "validationWarningsTotal", DocValue.Int(m.validation_warnings_total.to_i64()))
-    set_field(mut o, "authFailuresTotal", DocValue.Int(m.auth_failures_total.to_i64()))
-    set_field(mut o, "checkpointErrorsTotal", DocValue.Int(m.checkpoint_errors_total.to_i64()))
-    set_field(mut o, "replErrorsTotal", DocValue.Int(m.repl_errors_total.to_i64()))
-    set_field(mut o, "indexRebuildsTotal", DocValue.Int(m.index_rebuilds_total.to_i64()))
-    set_field(mut o, "lastLsn", DocValue.Int(last_lsn.to_i64()))
-    set_field(mut o, "walBytes", DocValue.Int(wal_bytes.to_i64()))
-    set_field(mut o, "replicaLagLsn", DocValue.Int(replica_lag_lsn.to_i64()))
-    o
+    m.to_doc_full(RuntimeMetricsSnapshot {
+        last_lsn,
+        wal_bytes,
+        page_hits,
+        page_misses,
+        page_evictions,
+        is_replica: false,
+        replica_lag_lsn: .Some(replica_lag_lsn),
+    })
 }

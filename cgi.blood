@@ -3,7 +3,17 @@ namespace bloodb
 /// Maximum accepted CGI POST request body (16 MiB).
 pub const MAX_CGI_BODY_BYTES: u64 = 16_777_216u64
 
-/// Return true if process was launched under RFC 3875 CGI (`GATEWAY_INTERFACE` or `*.cgi` script/binary name).
+/// Read `argv[0]` via `std.os.argv0_bytes()` (preserving symlink names like `bloodb.cgi`).
+priv fn cgi_argv0_from_env() -> str needs { std.sys.Env } {
+    if std.os.argv0_bytes() is .Some(b) {
+        if (try std.text.from_utf8_slice(b.view_of())) is .Ok(s) {
+            return s
+        }
+    }
+    ""
+}
+
+/// Return true if process was launched under RFC 3875 CGI (`GATEWAY_INTERFACE`, `*.cgi` script, or `*.cgi` binary name).
 pub fn is_cgi_invocation(argv0: str) -> bool needs { std.sys.Env } {
     if std.sys.Env.var("GATEWAY_INTERFACE") is .Some(gi) {
         if !gi.trim().is_empty() { return true }
@@ -11,30 +21,164 @@ pub fn is_cgi_invocation(argv0: str) -> bool needs { std.sys.Env } {
     if std.sys.Env.var("SCRIPT_FILENAME") is .Some(sf) {
         if sf.trim().ends_with(".cgi") { return true }
     }
-    argv0.ends_with(".cgi")
+    if argv0.trim().ends_with(".cgi") {
+        if std.sys.Env.var("REQUEST_METHOD") is .Some(rm) {
+            if !rm.trim().is_empty() { return true }
+        }
+        if std.sys.Env.arg(0u64) is .Some(a0) {
+            if a0 == "--version" || a0 == "-V" || a0 == "--help" || a0 == "-h" {
+                return false
+            }
+        }
+        return true
+    }
+    false
 }
 
-/// Resolve the CGI data directory (`BLOODB_DATA_DIR`, or sibling `../bloodb_data` / `./bloodb_data`).
-pub fn resolve_cgi_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("BLOODB_DATA_DIR") is .Some(custom) {
-        let t = custom.trim()
-        if !t.is_empty() { return t.clone() }
+priv fn cgi_trim_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
     }
-    if std.sys.Env.var("SCRIPT_FILENAME") is .Some(sf) {
-        let t = sf.trim()
-        if !t.is_empty() {
-            if (try std.path.parent(t)) is .Ok(parent) {
-                let leaf = std.path.file_name(parent) ?? ""
-                if leaf == "api" || leaf == "bin" || leaf.starts_with("cgi") {
-                    if (try std.path.parent(parent)) is .Ok(root) {
-                        return std.path.join(root, "bloodb_data")
-                    }
-                }
-                return std.path.join(parent, "bloodb_data")
+    p[0u64..end].clone()
+}
+
+priv fn cgi_path_is_same_or_under(candidate: str, root: str) -> bool {
+    let c = cgi_trim_slashes(candidate)
+    let r = cgi_trim_slashes(root)
+    if r.is_empty() { return false }
+    if r == "/" { return true }
+    c == r || c.starts_with("${r}/")
+}
+
+priv fn cgi_resolve_root_best_effort(raw: str) -> str needs { std.sys.Fs } {
+    let t = cgi_trim_slashes(raw.trim().clone())
+    if t.is_empty() { return "" }
+    match (try { std.sys.Fs.resolve(t)? }) {
+        .Ok(r) => cgi_trim_slashes(r)
+        .Err(_) => cgi_trim_slashes(std.path.normalize(t))
+    }
+}
+
+priv fn cgi_push_derived_webroot(mut roots: Vec<(str, str)>, script_path: str, script_name: Option<str>) {
+    if script_name is .Some(sn_raw) {
+        let sn = cgi_trim_slashes(sn_raw.trim().clone())
+        if sn.len() > 1u64 && sn.starts_with("/") && script_path.ends_with(sn) && script_path.len() > sn.len() {
+            let wr = cgi_trim_slashes(script_path[0u64..script_path.len() - sn.len()].clone())
+            if !wr.is_empty() && wr != "/" {
+                roots.push(("SCRIPT_NAME webroot", wr))
             }
         }
     }
-    "bloodb_data"
+}
+
+priv fn cgi_push_script_roots(mut roots: Vec<(str, str)>, label: str, raw_script: str, script_name: Option<str>) needs { std.sys.Fs } {
+    let t = raw_script.trim().clone()
+    if t.is_empty() { return }
+    // 1. Resolve parent of the invocation/script path itself (handles symlinked script inside webroot)
+    if (try std.path.parent(t)) is .Ok(raw_parent) {
+        let rp = cgi_resolve_root_best_effort(raw_parent)
+        if !rp.is_empty() && rp != "/" {
+            roots.push((label.clone(), rp.clone()))
+            if (try std.path.file_name(t)) is .Ok(leaf) {
+                let logical_script = std.path.join(rp, leaf)
+                cgi_push_derived_webroot(mut roots, logical_script, script_name)
+            }
+        }
+    }
+    // 2. Resolve script path through symlinks and check its target parent as well
+    if (try { std.sys.Fs.resolve(t)? }) is .Ok(res_script) {
+        let rs = cgi_trim_slashes(res_script)
+        if (try std.path.parent(rs)) is .Ok(res_parent) {
+            let rp2 = cgi_trim_slashes(res_parent)
+            if !rp2.is_empty() && rp2 != "/" {
+                roots.push((label.clone(), rp2))
+            }
+        }
+        cgi_push_derived_webroot(mut roots, rs, script_name)
+    }
+}
+
+/// Validate `BLOODB_DATA_DIR` for CGI execution: must be set, resolve cleanly via OS symlink/.. traversal,
+/// not be filesystem root `/`, and not reside inside `DOCUMENT_ROOT`, `CONTEXT_DOCUMENT_ROOT`,
+/// `SCRIPT_FILENAME` directory, CGI binary directory, or `SCRIPT_NAME`-derived webroot.
+pub fn cgi_validate_data_dir(
+    raw_data_dir: Option<str>,
+    document_root: Option<str>,
+    context_document_root: Option<str>,
+    script_filename: Option<str>,
+    script_name: Option<str>,
+    argv0: str,
+) -> str needs { std.sys.Fs } fails { DbError } {
+    let raw = match raw_data_dir {
+        .Some(s) => s.trim().clone()
+        .None => ""
+    }
+    if raw.is_empty() {
+        fail DbError.Forbidden { msg: "CGI mode requires BLOODB_DATA_DIR environment variable pointing outside the webroot" }
+    }
+    let trimmed = cgi_trim_slashes(raw.clone())
+    let resolved_data = match (try { std.sys.Fs.resolve(trimmed)? }) {
+        .Ok(r) => cgi_trim_slashes(r)
+        .Err(e) => fail DbError.Forbidden { msg: "Invalid CGI BLOODB_DATA_DIR '${raw}': ${e.kind.message()}" }
+    }
+    if resolved_data.is_empty() || resolved_data == "/" {
+        fail DbError.Forbidden { msg: "CGI BLOODB_DATA_DIR cannot be filesystem root '/'" }
+    }
+    match (try { std.sys.Fs.lstat(resolved_data)? }) {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.Dir) {
+                fail DbError.Forbidden { msg: "CGI BLOODB_DATA_DIR '${raw}' exists and is not a directory" }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail DbError.Forbidden { msg: "Cannot stat CGI BLOODB_DATA_DIR '${raw}': ${e.kind.message()}" }
+            }
+        }
+    }
+    let forbidden_roots: Vec<(str, str)> = []
+    if document_root is .Some(dr) {
+        let rdr = cgi_resolve_root_best_effort(dr)
+        if !rdr.is_empty() { forbidden_roots.push(("DOCUMENT_ROOT", rdr)) }
+    }
+    if context_document_root is .Some(cdr) {
+        let rcdr = cgi_resolve_root_best_effort(cdr)
+        if !rcdr.is_empty() { forbidden_roots.push(("CONTEXT_DOCUMENT_ROOT", rcdr)) }
+    }
+    if script_filename is .Some(sf) {
+        cgi_push_script_roots(mut forbidden_roots, "SCRIPT_FILENAME directory", sf, script_name)
+    }
+    let a0 = argv0.trim().clone()
+    if !a0.is_empty() && (a0.contains("/") || ((try std.sys.Fs.exists(a0)) is .Ok(true))) {
+        cgi_push_script_roots(mut forbidden_roots, "CGI script directory", a0, script_name)
+    }
+    let i: u64 = 0u64
+    while i < forbidden_roots.len() {
+        let (label, root_path) = forbidden_roots[i]
+        if cgi_path_is_same_or_under(resolved_data, root_path) {
+            fail DbError.Forbidden { msg: "CGI refuses BLOODB_DATA_DIR '${resolved_data}' inside public ${label} '${root_path}'" }
+        }
+        i = i + 1u64
+    }
+    resolved_data
+}
+
+/// Resolve and validate the required CGI data directory from environment variables and `argv0`.
+pub fn resolve_cgi_data_dir_with_argv0(argv0: str) -> str needs { std.sys.Env, std.sys.Fs } fails { DbError } {
+    cgi_validate_data_dir(
+        std.sys.Env.var("BLOODB_DATA_DIR"),
+        std.sys.Env.var("DOCUMENT_ROOT"),
+        std.sys.Env.var("CONTEXT_DOCUMENT_ROOT"),
+        std.sys.Env.var("SCRIPT_FILENAME"),
+        std.sys.Env.var("SCRIPT_NAME"),
+        argv0,
+    )?
+}
+
+/// Resolve and validate the required CGI data directory using `std.os.argv0_bytes()`.
+pub fn resolve_cgi_data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { DbError } {
+    resolve_cgi_data_dir_with_argv0(cgi_argv0_from_env())?
 }
 
 /// Extract optional API credential from CGI environment headers.
@@ -79,6 +223,7 @@ priv fn status_reason(code: u16) -> str {
         409u16 => "Conflict"
         410u16 => "Gone"
         413u16 => "Payload Too Large"
+        429u16 => "Too Many Requests"
         _ => "Internal Server Error"
     }
 }
@@ -119,8 +264,56 @@ priv fn read_cgi_body() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Stdio } 
     buf
 }
 
-/// Execute a single RFC 3875 CGI request.
-pub fn run_cgi() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn cgi_policy_allows_unauth_action(action: str) -> bool {
+    action == "ping" || action == "health" || action == "login"
+        || action == "stats" || action == "metrics"
+        || action == "listCollections" || action == "listIndexes" || action == "getSchema"
+        || action == "find" || action == "findOne" || action == "explain"
+        || action == "count" || action == "countDocuments"
+        || action == "distinct" || action == "aggregate" || action == "vectorSearch"
+        || action == "whoami" || action == "listUsers" || action == "watch" || action == "replPull"
+        || action == "getMore" || action == "killCursors"
+}
+
+/// Enforce CGI security policy before executing a command:
+/// - Always reject `setupAuth` in CGI mode (require CLI initialization).
+/// - When neither `BLOODB_API_KEY` nor `auth.bdb` is configured, reject all write/DDL/admin/transaction actions.
+pub fn cgi_check_command_policy(
+    data_dir: str,
+    env_api_key: Option<str>,
+    req: DocValue,
+) needs { std.sys.Fs } fails { DbError } {
+    if !(req is .Obj(_)) { return }
+    let action = match req.get("action") {
+        .Some(.Str(s)) => s
+        _ => return
+    }
+    if action == "setupAuth" {
+        fail DbError.Forbidden { msg: "setupAuth is disabled in CGI mode; initialize auth via CLI (bloodb query --data <dir> '{\"action\":\"setupAuth\",...}')" }
+    }
+    let has_env_key = match env_api_key {
+        .Some(k) => !k.is_empty()
+        .None => false
+    }
+    let has_auth_init = if auth_store_exists(data_dir)? {
+        (load_auth_store(data_dir)?).initialized
+    } else {
+        false
+    }
+    if !has_env_key && !has_auth_init && !cgi_policy_allows_unauth_action(action) {
+        fail DbError.Forbidden { msg: "CGI mode refuses write/admin action '${action}' before authentication is configured; initialize auth via CLI or set BLOODB_API_KEY" }
+    }
+}
+
+/// Execute a single RFC 3875 CGI request with explicit `argv0`.
+pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let data_dir = try { resolve_cgi_data_dir_with_argv0(argv0)? } catch {
+        e => {
+            let code = e.http_status()
+            write_cgi_response(code, status_reason(code), "application/json; charset=utf-8", e.to_json())
+            return
+        }
+    }
     let method = (std.sys.Env.var("REQUEST_METHOD") ?? "GET").trim().clone()
     let accept = std.sys.Env.var("HTTP_ACCEPT") ?? ""
     if method == "GET" || method == "HEAD" {
@@ -144,10 +337,33 @@ pub fn run_cgi() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, 
             return
         }
     }
-    let data_dir = resolve_cgi_data_dir()
-    let api_key = std.sys.Env.var("BLOODB_API_KEY")
+    let req = try { parse_doc_bytes(body_buf.view_of())? } catch {
+        e => {
+            let code = e.http_status()
+            write_cgi_response(code, status_reason(code), "application/json; charset=utf-8", e.to_json())
+            return
+        }
+    }
+    let api_key: Option<str> = match std.sys.Env.var("BLOODB_API_KEY") {
+        .Some(k) => {
+            let t = k.trim()
+            if t.is_empty() { .None } else { .Some(t.clone()) }
+        }
+        .None => .None
+    }
+    if (try { cgi_check_command_policy(data_dir, api_key, req)? }) is .Err(e) {
+        let code = e.http_status()
+        write_cgi_response(code, status_reason(code), "application/json; charset=utf-8", e.to_json())
+        return
+    }
     let eng = Engine.new(data_dir, api_key)
+    eng.cgi_mode = true
     let supplied_key = extract_cgi_key()
-    let reply = execute_json_command(mut eng, body_buf.view_of(), supplied_key)
+    let reply = execute_command(mut eng, req, supplied_key)
     write_cgi_response(reply.status, status_reason(reply.status), "application/json; charset=utf-8", reply.body_json)
+}
+
+/// Execute a single RFC 3875 CGI request.
+pub fn run_cgi() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    run_cgi_with_argv0(cgi_argv0_from_env())
 }

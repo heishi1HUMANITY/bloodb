@@ -574,6 +574,15 @@ test "m1 high9 replication gap rejection required sha256 and shadow validate bef
         assert (p1.get("lastLsn") ?? DocValue.Null) == DocValue.Int(3i64)
 
         let full = repl_pull_doc(p_dir, 0u64, 10u64)?
+        let p_db_id = full.get("dbId") ?? DocValue.Str("")
+        let dig2 = match wal_frame_digest_at_lsn(p_dir, 2u64)? {
+            .Some(d) => hex_encode(d.view_of())
+            .None => ""
+        }
+        let dig3 = match wal_frame_digest_at_lsn(p_dir, 3u64)? {
+            .Some(d) => hex_encode(d.view_of())
+            .None => ""
+        }
         let all_frames = match full.get("frames") {
             .Some(.Arr(arr)) => arr
             _ => []
@@ -585,6 +594,7 @@ test "m1 high9 replication gap rejection required sha256 and shadow validate bef
 
         // 1. Gapped batch [1, 3] must be rejected without advancing last_lsn or writing replica WAL
         let gap_doc = doc_empty_obj()
+        set_field(mut gap_doc, "dbId", p_db_id.clone())
         set_field(mut gap_doc, "lastLsn", DocValue.Int(3i64))
         set_field(mut gap_doc, "frames", DocValue.Arr([all_frames[0].clone(), all_frames[2].clone()]))
         let gap_res = try { repl_apply_pull_doc(mut r_eng, gap_doc)? }
@@ -594,39 +604,45 @@ test "m1 high9 replication gap rejection required sha256 and shadow validate bef
 
         // Apply frames 1 and 2 cleanly
         let f12_doc = doc_empty_obj()
+        set_field(mut f12_doc, "dbId", p_db_id.clone())
         set_field(mut f12_doc, "lastLsn", DocValue.Int(3i64))
         set_field(mut f12_doc, "frames", DocValue.Arr([all_frames[0].clone(), all_frames[1].clone()]))
         let applied12 = repl_apply_pull_doc(mut r_eng, f12_doc)?
         assert applied12 == 2u64
         assert r_eng.state.last_lsn == 2u64
-        assert r_eng.state.replica_lag_lsn == 1u64
+        assert r_eng.state.replica_lag_lsn is .Some(1u64)
 
-        // 2. Missing sha256 field on frame 3 must fail closed
+        // 2. Missing sha256 field on frame 3 must fail closed and clear lag to unknown (.None)
         let no_sha_obj = doc_empty_obj()
         set_field(mut no_sha_obj, "lsn", DocValue.Int(3i64))
         set_field(mut no_sha_obj, "txId", DocValue.Int(3i64))
         set_field(mut no_sha_obj, "timestampMs", DocValue.Int(3000i64))
-        set_field(mut no_sha_obj, "ops", all_frames[2].get("ops") ?? DocValue.Arr([]))
+        set_field(mut no_sha_obj, "rawFrameB64", all_frames[2].get("rawFrameB64") ?? DocValue.Str(""))
         let no_sha_doc = doc_empty_obj()
+        set_field(mut no_sha_doc, "dbId", p_db_id.clone())
+        set_field(mut no_sha_doc, "baseDigest", DocValue.Str(dig2.clone()))
         set_field(mut no_sha_doc, "lastLsn", DocValue.Int(3i64))
         set_field(mut no_sha_doc, "frames", DocValue.Arr([no_sha_obj]))
         let no_sha_res = try { repl_apply_pull_doc(mut r_eng, no_sha_doc)? }
         assert no_sha_res is .Err(_)
         assert r_eng.state.last_lsn == 2u64
-        assert r_eng.state.replica_lag_lsn == 1u64
+        assert r_eng.state.replica_lag_lsn is .None
 
-        // 3. Validly checksummed frame 3 with duplicate unique email MUST fail before appending to replica WAL
+        // 3. Validly checksummed raw frame 3 with duplicate unique email MUST fail before appending to replica WAL
         let wal_sz_before = file_size_or_zero(r_eng.wal_path())
         let bad_dup_doc = parse_doc(r#"{"_id":"u3","email":"a@x.com"}"#)?
-        let bad_ops_doc = encode_tx_ops([TxOp.PutDoc { col: "users", id_key: "\"u3\"", lsn: 3u64, doc: bad_dup_doc }])
-        let bad_sha = hex_encode(std.crypto.sha256(std.bytes.of_str(encode_doc(bad_ops_doc)).view_of()))
+        let bad_raw = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "users", id_key: "\"u3\"", lsn: 3u64, doc: bad_dup_doc }])?
+        let bad_b64 = base64_encode_bytes(bad_raw.view_of())
+        let bad_sha = sha256_hex(bad_raw.view_of())
         let bad_f = doc_empty_obj()
         set_field(mut bad_f, "lsn", DocValue.Int(3i64))
         set_field(mut bad_f, "txId", DocValue.Int(3i64))
         set_field(mut bad_f, "timestampMs", DocValue.Int(3000i64))
-        set_field(mut bad_f, "ops", bad_ops_doc)
+        set_field(mut bad_f, "rawFrameB64", DocValue.Str(bad_b64))
         set_field(mut bad_f, "sha256", DocValue.Str(bad_sha))
         let bad_pull = doc_empty_obj()
+        set_field(mut bad_pull, "dbId", p_db_id.clone())
+        set_field(mut bad_pull, "baseDigest", DocValue.Str(dig2.clone()))
         set_field(mut bad_pull, "lastLsn", DocValue.Int(3i64))
         set_field(mut bad_pull, "frames", DocValue.Arr([bad_f]))
         let bad_res = try { repl_apply_pull_doc(mut r_eng, bad_pull)? }
@@ -636,16 +652,20 @@ test "m1 high9 replication gap rejection required sha256 and shadow validate bef
 
         // 4. Legitimate frame 3 applies cleanly and zeroes lag
         let f3_doc = doc_empty_obj()
+        set_field(mut f3_doc, "dbId", p_db_id.clone())
+        set_field(mut f3_doc, "baseDigest", DocValue.Str(dig2))
         set_field(mut f3_doc, "lastLsn", DocValue.Int(3i64))
         set_field(mut f3_doc, "frames", DocValue.Arr([all_frames[2].clone()]))
         assert repl_apply_pull_doc(mut r_eng, f3_doc)? == 1u64
         assert r_eng.state.last_lsn == 3u64
-        assert r_eng.state.replica_lag_lsn == 0u64
+        assert r_eng.state.replica_lag_lsn is .Some(0u64)
 
         // 5. Duplicate same-LSN frame with tampered or missing sha256 MUST fail closed
         let dup_bad = all_frames[2].clone()
         set_field(mut dup_bad, "sha256", DocValue.Str("deadbeef"))
         let dup_pull = doc_empty_obj()
+        set_field(mut dup_pull, "dbId", p_db_id.clone())
+        set_field(mut dup_pull, "baseDigest", DocValue.Str(dig3.clone()))
         set_field(mut dup_pull, "lastLsn", DocValue.Int(3i64))
         set_field(mut dup_pull, "frames", DocValue.Arr([all_frames[2].clone(), dup_bad]))
         assert (try { repl_apply_pull_doc(mut r_eng, dup_pull)? }) is .Err(_)
@@ -653,8 +673,10 @@ test "m1 high9 replication gap rejection required sha256 and shadow validate bef
         set_field(mut dup_missing, "lsn", DocValue.Int(3i64))
         set_field(mut dup_missing, "txId", DocValue.Int(3i64))
         set_field(mut dup_missing, "timestampMs", DocValue.Int(3000i64))
-        set_field(mut dup_missing, "ops", all_frames[2].get("ops") ?? DocValue.Arr([]))
+        set_field(mut dup_missing, "rawFrameB64", all_frames[2].get("rawFrameB64") ?? DocValue.Str(""))
         let dup_missing_pull = doc_empty_obj()
+        set_field(mut dup_missing_pull, "dbId", p_db_id)
+        set_field(mut dup_missing_pull, "baseDigest", DocValue.Str(dig3))
         set_field(mut dup_missing_pull, "lastLsn", DocValue.Int(3i64))
         set_field(mut dup_missing_pull, "frames", DocValue.Arr([dup_missing]))
         assert (try { repl_apply_pull_doc(mut r_eng, dup_missing_pull)? }) is .Err(_)
@@ -781,7 +803,7 @@ test "m1 iter2 pitr missing tail future ts non1 wal start and conflicting overla
         std.sys.Fs.write_durable(std.path.join(ov_arch, "stray.wal"), empty_b.view_of(), std.os.SyncMode.Stable)?
         assert (try { read_all_wal_frames_since(ov_dir, 0u64)? }) is .Err(_)
 
-        // 4. gc_orphan_page_files splits on last dot and removes u64-overflow digit suffixes on valid col names
+        // 4. gc_orphan_page_files deletes valid encoded orphans & u64-overflow digit suffixes while leaving non-BlooDB filenames untouched
         let gc_dir = "/m1_i2_gc"
         let gc_pages = pages_dir(gc_dir)
         std.sys.Fs.make_dir_all(gc_pages)?
@@ -789,18 +811,21 @@ test "m1 iter2 pitr missing tail future ts non1 wal start and conflicting overla
         let keep_p = std.path.join(gc_pages, "items.000000000001.pages")
         let keep_idx = std.path.join(gc_pages, "items.000000000001.b0.idx")
         let drop_ovf = std.path.join(gc_pages, "items.99999999999999999999999999999.pages")
-        let drop_dot = std.path.join(gc_pages, "logs.2026.000000000001.pages")
+        let drop_enc = std.path.join(gc_pages, "~users.000000000001.pages")
+        let keep_foreign = std.path.join(gc_pages, "logs.2026.000000000001.pages")
         std.sys.Fs.write_durable(keep_p, stub.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(keep_idx, stub.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(drop_ovf, stub.view_of(), std.os.SyncMode.Stable)?
-        std.sys.Fs.write_durable(drop_dot, stub.view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(drop_enc, stub.view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(keep_foreign, stub.view_of(), std.os.SyncMode.Stable)?
         let active: std.Map<str, u64> = std.Map.new<str, u64>()
         active.insert("items", 1u64)
         gc_orphan_page_files(gc_dir, active)
         assert path_exists(keep_p)
         assert path_exists(keep_idx)
         assert !path_exists(drop_ovf)
-        assert !path_exists(drop_dot)
+        assert !path_exists(drop_enc)
+        assert path_exists(keep_foreign)
     }
 }
 
@@ -917,13 +942,14 @@ test "m1 iter3 intra-file duplicate lsns fail closed and replPull does not clamp
         assert ok_scan.frames.len() == 2u64
         assert ok_scan.frames[0].lsn == 2u64 && ok_scan.frames[1].lsn == 3u64
 
-        // 4. repl_pull_doc with fromLsn=9999 on a 1-LSN primary reports lastLsn=1 and batchLastLsn=1
+        // 4. repl_pull_doc rejects ahead-of-primary fromLsn=9999 on a 1-LSN primary, and at-head fromLsn=1 reports lastLsn=1, batchLastLsn=1
         let p_dir = "/m1_i3_repl_hi"
         let p_eng = Engine.new(p_dir, .None)
         ensure_data_dir(p_eng)?
         let _ = commit_ops_locked_ts(mut p_eng, [TxOp.PutDoc { col: "c", id_key: "\"x\"", lsn: 0u64, doc: d_good }], 1000i64)?
-        let hi = repl_pull_doc(p_dir, 9999u64, 10u64)?
-        assert (hi.get("fromLsn") ?? DocValue.Null) == DocValue.Int(9999i64)
+        assert (try { repl_pull_doc(p_dir, 9999u64, 10u64)? }) is .Err(DbError.Corrupt { .. })
+        let hi = repl_pull_doc(p_dir, 1u64, 10u64)?
+        assert (hi.get("fromLsn") ?? DocValue.Null) == DocValue.Int(1i64)
         assert (hi.get("lastLsn") ?? DocValue.Null) == DocValue.Int(1i64)
         assert (hi.get("batchLastLsn") ?? DocValue.Null) == DocValue.Int(1i64)
         let hi_frames = match hi.get("frames") {
@@ -1917,9 +1943,11 @@ test "m2 iter2 p0 orphan gc multiop replay decimal wire cursor and ttl saturatio
         assert ((wk.get("cursorsKilled") ?? DocValue.Int(0i64)).as_i64() ?? 0i64) == 1i64
         assert !cursor_exists(dir, "cur_${wf_cid}")
 
-        // 3. auth.blood mint_session_token / login saturates ttlMs=i64::MAX without overflow trap
+        // 3. auth.blood login rejects excessive ttlMs=i64::MAX with 400 VALIDATION_FAILED without overflow trap
         let _ = exec_ok(mut e2, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
-        let login_ok = exec_ok(mut e2, r#"{"action":"login","username":"admin","password":"strongpassword","ttlMs":9223372036854775807}"#, .None)?
+        let login_too_long = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"login","username":"admin","password":"strongpassword","ttlMs":9223372036854775807}"#).view_of(), .None)
+        assert login_too_long.status == 400u16 && login_too_long.body_json.contains("VALIDATION_FAILED")
+        let login_ok = exec_ok(mut e2, r#"{"action":"login","username":"admin","password":"strongpassword","ttlMs":60000}"#, .None)?
         let tok = ((login_ok.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
         assert tok.starts_with("bdb_tok_")
         let who = exec_ok(mut e2, r#"{"action":"whoami"}"#, .Some(tok.clone()))?
@@ -3997,10 +4025,20 @@ test "m4 iter8 defer_vec rev_graph dropIndex createCollection vectorSearch readL
         let _ = exec_ok(mut e_cc0, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"dropIndex","collection":"cb","name":"age_1"}]},{"ops":[{"action":"insertOne","collection":"cb","document":{"_id":"d2","email":"b@x.test","age":20}}]}]}"#, .None)?
         assert e_cc0.state.metrics.index_rebuilds_total == 2u64
 
-        // dropIndex(nonexistent) + insertOne on corrupt text & vector -> +1 each
-        let _ = exec_ok(mut e_cc0, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"dropIndex","collection":"ct","name":"no_such"}]},{"ops":[{"action":"insertOne","collection":"ct","document":{"_id":"d2","txt":"gamma","age":2}}]}]}"#, .None)?
+        // dropIndex(nonexistent) must return 404 NOT_FOUND without advancing LSN or rebuilding indexes
+        let lsn_before_nosuch = e_cc0.state.last_lsn
+        let rb_before_nosuch = e_cc0.state.metrics.index_rebuilds_total
+        let r_ns_ct = execute_json_command(mut e_cc0, std.bytes.of_str(r#"{"action":"dropIndex","collection":"ct","name":"no_such"}"#).view_of(), .None)
+        assert r_ns_ct.status == 404u16 && r_ns_ct.body_json.contains("NOT_FOUND")
+        let r_ns_cv = execute_json_command(mut e_cc0, std.bytes.of_str(r#"{"action":"dropIndex","collection":"cv","name":"no_such"}"#).view_of(), .None)
+        assert r_ns_cv.status == 404u16 && r_ns_cv.body_json.contains("NOT_FOUND")
+        assert e_cc0.state.last_lsn == lsn_before_nosuch
+        assert e_cc0.state.metrics.index_rebuilds_total == rb_before_nosuch
+
+        // dropIndex(healthy age_1) + insertOne on corrupt text & vector -> +1 each
+        let _ = exec_ok(mut e_cc0, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"dropIndex","collection":"ct","name":"age_1"}]},{"ops":[{"action":"insertOne","collection":"ct","document":{"_id":"d2","txt":"gamma","age":2}}]}]}"#, .None)?
         assert e_cc0.state.metrics.index_rebuilds_total == 3u64
-        let _ = exec_ok(mut e_cc0, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"dropIndex","collection":"cv","name":"no_such"}]},{"ops":[{"action":"insertOne","collection":"cv","document":{"_id":"d2","emb":[0.0,1.0],"age":2}}]}]}"#, .None)?
+        let _ = exec_ok(mut e_cc0, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"dropIndex","collection":"cv","name":"age_1"}]},{"ops":[{"action":"insertOne","collection":"cv","document":{"_id":"d2","emb":[0.0,1.0],"age":2}}]}]}"#, .None)?
         assert e_cc0.state.metrics.index_rebuilds_total == 4u64
 
         // dropIndex(healthy) with 2 corrupt indexes -> +2 (== 6)
@@ -4659,13 +4697,18 @@ test "m4 iter11 scoped readWrite cannot acquire LOCK_EX or truncate torn WAL via
         let saw_excl = "/m4_iter11_scoped_saw_excl"
         let empty_bytes: std.Vec<u8> = []
         provide { FakeCommitRaceFs("", empty_bytes, "", "", "", saw_excl) } {
-            let r1 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok.clone()))
+            // Pre-update session token must be invalidated immediately (401) without acquiring LOCK_EX
+            let r_stale = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok))
+            assert r_stale.status == 401u16
+            let bob_relogin = exec_ok(mut e_bob, r#"{"action":"login","username":"bob","password":"bobpassword"}"#, .None)?
+            let bob_tok2 = ((bob_relogin.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
+            let r1 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok2.clone()))
             assert r1.status == 403u16
-            let r2 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok.clone()))
+            let r2 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok2.clone()))
             assert r2.status == 403u16
-            let r3 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok.clone()))
+            let r3 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok2.clone()))
             assert r3.status == 403u16
-            let r4 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok))
+            let r4 = execute_command(mut e_bob, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok2))
             assert r4.status == 403u16
         }
         assert !path_exists(saw_excl)
@@ -4684,12 +4727,15 @@ test "m4 iter11 scoped readWrite cannot acquire LOCK_EX or truncate torn WAL via
 }
 
 test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_writer is false on non-empty workspace" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
         let dir = "/m4_iter11_lock_guard"
         let e = Engine.new(dir, .None)
         let setup = exec_ok(mut e, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
         let root_tok = ((setup.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
-        let _ = exec_ok(mut e, r#"{"action":"createUser","username":"bob","password":"bobpassword","roles":[{"role":"readWrite","collection":"pub"}]}"#, .Some(root_tok.clone()))?
+        let bob_created = exec_ok(mut e, r#"{"action":"createUser","username":"bob","password":"bobpassword","roles":[{"role":"readWrite","collection":"pub"}]}"#, .Some(root_tok.clone()))?
+        let bob_key = ((bob_created.get("result") ?? doc_empty_obj()).get("apiKey") ?? DocValue.Str("")).as_str() ?? ""
+        assert bob_key.starts_with("bdb_ak_")
         let bob_login = exec_ok(mut e, r#"{"action":"login","username":"bob","password":"bobpassword"}"#, .None)?
         let bob_tok = ((bob_login.get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut e, r#"{"action":"insertOne","collection":"pub","document":{"_id":"seed","v":0}}"#, .Some(root_tok.clone()))?
@@ -4704,7 +4750,7 @@ test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_write
         let tx_race2 = ((r_b2.get("result") ?? doc_empty_obj()).get("txId") ?? DocValue.Str("")).as_str() ?? ""
         let tx2_path = tx_staging_path(dir, tx_race2)
         let empty_tx2_txt = std.sys.Fs.read_text(tx2_path)?
-        let _ = exec_ok(mut e, "{\"action\":\"insertOne\",\"collection\":\"pub\",\"txId\":\"${tx_race2}\",\"document\":{\"_id\":\"r2\",\"v\":2}}", .Some(bob_tok.clone()))?
+        let _ = exec_ok(mut e, "{\"action\":\"insertOne\",\"collection\":\"pub\",\"txId\":\"${tx_race2}\",\"document\":{\"_id\":\"r2\",\"v\":2}}", .Some(bob_tok))?
         let nonempty_tx2_txt = std.sys.Fs.read_text(tx2_path)?
         std.sys.Fs.write_durable(tx2_path, std.bytes.of_str(empty_tx2_txt).view_of(), std.os.SyncMode.Stable)?
 
@@ -4724,7 +4770,7 @@ test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_write
         let saw_excl1 = "/m4_iter11_saw_excl1"
         let r_case_a = provide { FakeCommitRaceFs(auth_path, auth_rw_bytes.clone(), "", "", flag1, saw_excl1) } {
             try {
-                execute_command_result(mut e_race1, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_tok.clone()))?
+                execute_command_result(mut e_race1, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_key.clone()))?
             }
         }
         assert r_case_a is .Err(DbError.TxConflict { .. })
@@ -4744,7 +4790,7 @@ test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_write
         let empty_bytes: std.Vec<u8> = []
         let r_case_b = provide { FakeCommitRaceFs("", empty_bytes, tx2_path, nonempty_tx2_txt, flag2, saw_excl2) } {
             try {
-                execute_command_result(mut e_race2, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race2}\"}")?, .Some(bob_tok.clone()))?
+                execute_command_result(mut e_race2, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race2}\"}")?, .Some(bob_key.clone()))?
             }
         }
         assert r_case_b is .Err(DbError.TxConflict { .. })
@@ -4757,12 +4803,13 @@ test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_write
         assert ((chk_r2.get("result") ?? doc_empty_obj()).get("document") ?? DocValue.Null) is .Null
 
         // Retrying tx_race1 without the race commits cleanly and recovers the 12 torn bytes
-        let r_retry = execute_command(mut e_race2, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_tok))
+        let r_retry = execute_command(mut e_race2, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_key))
         assert r_retry.status == 200u16
         assert e_race2.state.recovered_torn_bytes == 12u64
         let chk_r1_after = exec_ok(mut e_race2, r#"{"action":"findOne","collection":"pub","filter":{"_id":"r1"}}"#, .Some(root_tok))?
         let doc_r1 = (chk_r1_after.get("result") ?? doc_empty_obj()).get("document") ?? DocValue.Null
         assert (doc_r1.get("v") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+    }
     }
 }
 

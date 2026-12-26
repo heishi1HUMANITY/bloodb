@@ -30,6 +30,12 @@ pub const MAX_PIPELINE_DOCS: u64 = 500_000u64
 pub const MAX_RESPONSE_BYTES: u64 = 67_108_864u64
 /// Maximum absolute magnitude for `$push.$slice` (prevents `i64::MIN` negation overflow and huge allocations).
 pub const MAX_SLICE_ABS: i64 = 1_000_000i64
+/// Maximum allowed key/value pairs parsed inside a single JSON object.
+pub const MAX_OBJECT_KEYS: u64 = 10_000u64
+/// Maximum IEEE-754 double exact integer (`2^53 - 1`, JavaScript `Number.MAX_SAFE_INTEGER`).
+pub const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991i64
+/// Minimum IEEE-754 double exact integer (`-(2^53 - 1)`, JavaScript `Number.MIN_SAFE_INTEGER`).
+pub const JS_MIN_SAFE_INT: i64 = -9_007_199_254_740_991i64
 
 /// Exact base-10 fixed-point decimal (`unscaled * 10^(-scale)`), normalized with `scale >= 0`.
 @derive(Copy)
@@ -62,6 +68,50 @@ priv fn pow10_i64(exp: i32) -> Option<i64> {
         i = i + 1i32
     }
     .Some(r)
+}
+
+/// Multiply a `BigInt` by `10^exp` (`exp >= 0`).
+priv fn bigint_mul_pow10(x: std.bigint.BigInt, exp: i32) -> std.bigint.BigInt {
+    let res = x.clone()
+    let ten = std.bigint.BigInt.from_u64(10u64)
+    let i: i32 = 0i32
+    while i < exp {
+        res = res.mul(ten)
+        i = i + 1i32
+    }
+    res
+}
+
+/// Normalize a `BigInt` decimal representation `(val * 10^-scale_in)` into a `Decimal128`.
+priv fn finalize_bigint_decimal(val: std.bigint.BigInt, scale_in: i32, op_name: str) -> Decimal128 fails { DbError } {
+    if val.is_zero() {
+        return Decimal128 { unscaled: 0i64, scale: 0i32 }
+    }
+    let cur = val.clone()
+    let sc: i64 = scale_in.to_i64()
+    let ten = std.bigint.BigInt.from_u64(10u64)
+    while sc > 0i64 {
+        let (q, r) = try { cur.div_rem(ten)? } catch {
+            _ => fail DbError.InvalidQuery { msg: "Decimal error during ${op_name}" }
+        }
+        if !r.is_zero() { break }
+        cur = q
+        sc = sc - 1i64
+    }
+    while sc < 0i64 {
+        cur = cur.mul(ten)
+        sc = sc + 1i64
+        if cur.bit_len() > 65u64 {
+            fail DbError.InvalidQuery { msg: "Decimal overflow during ${op_name}" }
+        }
+    }
+    if sc < 0i64 || sc > MAX_DECIMAL_SCALE.to_i64() {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during ${op_name}" }
+    }
+    let u = try { cur.to_i64_checked()? } catch {
+        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during ${op_name}" }
+    }
+    Decimal128 { unscaled: u, scale: sc.to_i32() }
 }
 
 /// Parse a base-10 decimal string (e.g. `"-123.450"`) into a normalized `Decimal128`.
@@ -203,6 +253,71 @@ pub fn decimal_from_i64(n: i64) -> Decimal128 {
     Decimal128 { unscaled: n, scale: 0i32 }
 }
 
+/// Convert a finite `f64` into an exact `Decimal128` (supporting scientific notation from `show<f64>`).
+/// Returns `.None` for non-finite floats or values outside `Decimal128`'s scale/mantissa range.
+pub fn decimal_from_f64(f: f64) -> Option<Decimal128> {
+    if !std.f64.is_finite(f) { return .None }
+    if f == 0.0 { return .Some(Decimal128 { unscaled: 0i64, scale: 0i32 }) }
+    let s = std.text.show<f64>(f)
+    let pos: u64 = 0u64
+    let neg = false
+    if pos < s.len() && s.byte(pos) == 45u8 {
+        neg = true
+        pos = pos + 1u64
+    } else if pos < s.len() && s.byte(pos) == 43u8 {
+        pos = pos + 1u64
+    }
+    let digits = std.bytes.Bytes.with_capacity(s.len())
+    let frac_len: i64 = 0i64
+    let seen_dot = false
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == 46u8 {
+            if seen_dot { return .None }
+            seen_dot = true
+            pos = pos + 1u64
+        } else if b >= 48u8 && b <= 57u8 {
+            digits.push_byte(b)
+            if seen_dot { frac_len = frac_len + 1i64 }
+            pos = pos + 1u64
+        } else if b == 101u8 || b == 69u8 {
+            break
+        } else {
+            return .None
+        }
+    }
+    if digits.is_empty() { return .None }
+    let exp_val: i64 = 0i64
+    if pos < s.len() && (s.byte(pos) == 101u8 || s.byte(pos) == 69u8) {
+        pos = pos + 1u64
+        if pos < s.len() && s.byte(pos) == 43u8 {
+            pos = pos + 1u64
+        }
+        if pos >= s.len() { return .None }
+        let exp_str = s[pos..s.len()]
+        let parsed_exp: Option<i64> = try { Option.Some(std.num.parse_i64(exp_str)?) } catch {
+            _ => .None
+        }
+        match parsed_exp {
+            .Some(ev) => exp_val = ev
+            .None => return .None
+        }
+    }
+    let digits_str = try { digits.to_str()? } catch { _ => return .None }
+    let mag_bi = try { std.bigint.BigInt.parse(digits_str)? } catch { _ => return .None }
+    if mag_bi.is_zero() {
+        return .Some(Decimal128 { unscaled: 0i64, scale: 0i32 })
+    }
+    let signed_bi = if neg { mag_bi.neg() } else { mag_bi }
+    let scale_i64 = frac_len - exp_val
+    if scale_i64 < -20i64 || scale_i64 > 80i64 { return .None }
+    try {
+        Option.Some(finalize_bigint_decimal(signed_bi, scale_i64.to_i32(), "f64 conversion")?)
+    } catch {
+        _ => .None
+    }
+}
+
 /// Compare two `Decimal128` values exactly when scales align within `i64`.
 pub fn decimal_cmp(a: Decimal128, b: Decimal128) -> Ordering {
     let na = normalize_decimal(a.unscaled, a.scale)
@@ -232,55 +347,140 @@ pub fn decimal_cmp(a: Decimal128, b: Decimal128) -> Ordering {
     cmp_f64_total(na.to_f64(), nb.to_f64())
 }
 
-/// Add two `Decimal128` values exactly.
+/// Add two `Decimal128` values exactly using arbitrary-precision intermediates.
 pub fn decimal_add(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
-    let target_scale_i64: i64 = if a.scale.to_i64() > b.scale.to_i64() { a.scale.to_i64() } else { b.scale.to_i64() }
-    if target_scale_i64 < 0i64 || target_scale_i64 > MAX_DECIMAL_SCALE.to_i64() {
+    let na = normalize_decimal(a.unscaled, a.scale)
+    let nb = normalize_decimal(b.unscaled, b.scale)
+    if na.scale < 0i32 || na.scale > MAX_DECIMAL_SCALE || nb.scale < 0i32 || nb.scale > MAX_DECIMAL_SCALE {
         fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
     }
-    let diff_a = target_scale_i64 - a.scale.to_i64()
-    let diff_b = target_scale_i64 - b.scale.to_i64()
-    if diff_a < 0i64 || diff_a > 18i64 || diff_b < 0i64 || diff_b > 18i64 {
-        fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
-    }
-    let fa = match pow10_i64(diff_a.to_i32()) {
-        .Some(v) => v
-        .None => fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
-    }
-    let fb = match pow10_i64(diff_b.to_i32()) {
-        .Some(v) => v
-        .None => fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
-    }
-    let ma = try { a.unscaled.checked_mul(fa)? } catch {
-        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during addition" }
-    }
-    let mb = try { b.unscaled.checked_mul(fb)? } catch {
-        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during addition" }
-    }
-    let sum = try { ma.checked_add(mb)? } catch {
-        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during addition" }
-    }
-    let res = normalize_decimal(sum, target_scale_i64.to_i32())
-    if res.scale < 0i32 || res.scale > MAX_DECIMAL_SCALE {
-        fail DbError.InvalidQuery { msg: "Decimal scale overflow during addition" }
-    }
-    res
+    if na.unscaled == 0i64 { return nb }
+    if nb.unscaled == 0i64 { return na }
+    let target_scale = if na.scale > nb.scale { na.scale } else { nb.scale }
+    let ba = bigint_mul_pow10(std.bigint.BigInt.from_i64(na.unscaled), target_scale - na.scale)
+    let bb = bigint_mul_pow10(std.bigint.BigInt.from_i64(nb.unscaled), target_scale - nb.scale)
+    finalize_bigint_decimal(ba.add(bb), target_scale, "addition")?
 }
 
-/// Multiply two `Decimal128` values exactly.
+/// Subtract two `Decimal128` values (`a - b`) exactly using arbitrary-precision intermediates.
+pub fn decimal_sub(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
+    let na = normalize_decimal(a.unscaled, a.scale)
+    let nb = normalize_decimal(b.unscaled, b.scale)
+    if na.scale < 0i32 || na.scale > MAX_DECIMAL_SCALE || nb.scale < 0i32 || nb.scale > MAX_DECIMAL_SCALE {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during subtraction" }
+    }
+    if nb.unscaled == 0i64 { return na }
+    if na.unscaled == 0i64 {
+        return finalize_bigint_decimal(std.bigint.BigInt.from_i64(nb.unscaled).neg(), nb.scale, "subtraction")?
+    }
+    let target_scale = if na.scale > nb.scale { na.scale } else { nb.scale }
+    let ba = bigint_mul_pow10(std.bigint.BigInt.from_i64(na.unscaled), target_scale - na.scale)
+    let bb = bigint_mul_pow10(std.bigint.BigInt.from_i64(nb.unscaled), target_scale - nb.scale)
+    finalize_bigint_decimal(ba.sub(bb), target_scale, "subtraction")?
+}
+
+/// Multiply two `Decimal128` values exactly using arbitrary-precision intermediates.
 pub fn decimal_mul(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
-    let sum_scale = a.scale.to_i64() + b.scale.to_i64()
-    if sum_scale < 0i64 || sum_scale > 1_000_000i64 {
+    let na = normalize_decimal(a.unscaled, a.scale)
+    let nb = normalize_decimal(b.unscaled, b.scale)
+    if na.scale < 0i32 || na.scale > MAX_DECIMAL_SCALE || nb.scale < 0i32 || nb.scale > MAX_DECIMAL_SCALE {
         fail DbError.InvalidQuery { msg: "Decimal scale overflow during multiplication" }
     }
-    let prod = try { a.unscaled.checked_mul(b.unscaled)? } catch {
-        _ => fail DbError.InvalidQuery { msg: "Decimal overflow during multiplication" }
+    if na.unscaled == 0i64 || nb.unscaled == 0i64 {
+        return Decimal128 { unscaled: 0i64, scale: 0i32 }
     }
-    let res = normalize_decimal(prod, sum_scale.to_i32())
-    if res.scale < 0i32 || res.scale > MAX_DECIMAL_SCALE {
-        fail DbError.InvalidQuery { msg: "Decimal scale overflow during multiplication" }
+    let sum_scale = na.scale + nb.scale
+    let prod = std.bigint.BigInt.from_i64(na.unscaled).mul(std.bigint.BigInt.from_i64(nb.unscaled))
+    finalize_bigint_decimal(prod, sum_scale, "multiplication")?
+}
+
+/// Divide two `Decimal128` values (`a / b`) exactly up to `i64` mantissa and `MAX_DECIMAL_SCALE`,
+/// using round-half-to-even for non-terminating quotients.
+pub fn decimal_div(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError } {
+    let na = normalize_decimal(a.unscaled, a.scale)
+    let nb = normalize_decimal(b.unscaled, b.scale)
+    if na.scale < 0i32 || na.scale > MAX_DECIMAL_SCALE || nb.scale < 0i32 || nb.scale > MAX_DECIMAL_SCALE {
+        fail DbError.InvalidQuery { msg: "Decimal scale overflow during division" }
     }
-    res
+    if nb.unscaled == 0i64 {
+        fail DbError.InvalidQuery { msg: "Division by zero in $$divide" }
+    }
+    if na.unscaled == 0i64 {
+        return Decimal128 { unscaled: 0i64, scale: 0i32 }
+    }
+    let neg = (na.unscaled < 0i64) != (nb.unscaled < 0i64)
+    let num = std.bigint.BigInt.from_i64(na.unscaled).abs()
+    let den = std.bigint.BigInt.from_i64(nb.unscaled).abs()
+    let cur_scale: i32 = na.scale - nb.scale
+    if cur_scale < 0i32 {
+        num = bigint_mul_pow10(num, 0i32 - cur_scale)
+        cur_scale = 0i32
+    }
+    let ten = std.bigint.BigInt.from_u64(10u64)
+    let two = std.bigint.BigInt.from_u64(2u64)
+    let one = std.bigint.BigInt.one()
+    let max_i64_bi = std.bigint.BigInt.from_i64(9_223_372_036_854_775_807i64)
+    let (q, r) = try { num.div_rem(den)? } catch {
+        _ => fail DbError.InvalidQuery { msg: "Division by zero in $$divide" }
+    }
+    if q > max_i64_bi {
+        fail DbError.InvalidQuery { msg: "Decimal overflow during division" }
+    }
+    while !r.is_zero() && cur_scale < MAX_DECIMAL_SCALE {
+        let r10 = r.mul(ten)
+        let (digit, next_r) = try { r10.div_rem(den)? } catch {
+            _ => fail DbError.InvalidQuery { msg: "Division by zero in $$divide" }
+        }
+        let next_q = q.mul(ten).add(digit)
+        if next_q > max_i64_bi {
+            break
+        }
+        q = next_q
+        r = next_r
+        cur_scale = cur_scale + 1i32
+    }
+    if !r.is_zero() {
+        let r2 = r.mul(two)
+        let round_up = if r2 > den {
+            true
+        } else if r2 == den {
+            let (_, odd) = try { q.div_rem(two)? } catch {
+                _ => fail DbError.InvalidQuery { msg: "Decimal error during division" }
+            }
+            !odd.is_zero()
+        } else {
+            false
+        }
+        if round_up {
+            let q_inc = q.add(one)
+            if q_inc > max_i64_bi {
+                if cur_scale > 0i32 {
+                    let (q10, r10) = try { q_inc.div_rem(ten)? } catch {
+                        _ => fail DbError.InvalidQuery { msg: "Decimal error during division" }
+                    }
+                    let r10_2 = r10.mul(two)
+                    let ru2 = if r10_2 > ten {
+                        true
+                    } else if r10_2 == ten {
+                        let (_, odd2) = try { q10.div_rem(two)? } catch {
+                            _ => fail DbError.InvalidQuery { msg: "Decimal error during division" }
+                        }
+                        !odd2.is_zero()
+                    } else {
+                        false
+                    }
+                    q = if ru2 { q10.add(one) } else { q10 }
+                    cur_scale = cur_scale - 1i32
+                } else {
+                    fail DbError.InvalidQuery { msg: "Decimal overflow during division" }
+                }
+            } else {
+                q = q_inc
+            }
+        }
+    }
+    let signed_q = if neg { q.neg() } else { q }
+    finalize_bigint_decimal(signed_q, cur_scale, "division")?
 }
 
 /// One key/value field inside a `DocValue.Obj`.
@@ -970,7 +1170,21 @@ priv fn unset_path_rec(mut cur: DocValue, parts: Vec<str>, idx: u64) -> bool {
     if idx >= parts.len() { return false }
     let seg = parts[idx]
     if idx + 1u64 == parts.len() {
-        return remove_field(mut cur, seg)
+        match cur {
+            .Obj(_) => return remove_field(mut cur, seg)
+            .Arr(items) => {
+                if parse_idx_segment(seg) is .Some(ai) {
+                    if ai < items.len() && !(items[ai] is .Null) {
+                        let list = items.clone()
+                        let _ = try std.Vec.replace<DocValue>(mut list, ai, DocValue.Null)
+                        cur = DocValue.Arr(list)
+                        return true
+                    }
+                }
+                return false
+            }
+            _ => return false
+        }
     }
     match cur {
         .Obj(fields) => {
@@ -991,11 +1205,26 @@ priv fn unset_path_rec(mut cur: DocValue, parts: Vec<str>, idx: u64) -> bool {
             }
             false
         }
+        .Arr(items) => {
+            if parse_idx_segment(seg) is .Some(ai) {
+                if ai < items.len() {
+                    let list = items.clone()
+                    if (try std.Vec.take<DocValue>(mut list, ai)) is .Ok(elem) {
+                        let ev = elem
+                        let changed = unset_path_rec(mut ev, parts, idx + 1u64)
+                        let _ = try std.Vec.replace<DocValue>(mut list, ai, move ev)
+                        cur = DocValue.Arr(list)
+                        return changed
+                    }
+                }
+            }
+            false
+        }
         _ => false
     }
 }
 
-/// Remove a dot-separated field path from `doc`, returning `true` if removed.
+/// Remove a dot-separated field path from `doc` (supporting numeric array indices), returning `true` if modified.
 pub fn unset_path(mut doc: DocValue, path: str) -> bool {
     if path.is_empty() { return false }
     if !path.contains(".") {
@@ -1003,6 +1232,108 @@ pub fn unset_path(mut doc: DocValue, path: str) -> bool {
     }
     let parts = path.split(".")
     unset_path_rec(mut doc, parts, 0u64)
+}
+
+priv fn exclude_path_rec(mut cur: DocValue, parts: Vec<str>, idx: u64) -> bool {
+    if idx >= parts.len() { return false }
+    let seg = parts[idx]
+    match cur {
+        .Obj(fields) => {
+            if idx + 1u64 == parts.len() {
+                return remove_field(mut cur, seg)
+            }
+            let fs = fields.clone()
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if fs[i].key == seg {
+                    if (try std.Vec.take<DocField>(mut fs, i)) is .Ok(entry) {
+                        let ev = entry.val
+                        let changed = exclude_path_rec(mut ev, parts, idx + 1u64)
+                        let _ = try std.Vec.replace<DocField>(mut fs, i, DocField { key: entry.key, val: ev })
+                        cur = DocValue.Obj(fs)
+                        return changed
+                    }
+                    return false
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        .Arr(items) => {
+            let list = items.clone()
+            let any_changed = false
+            let i: u64 = 0u64
+            while i < list.len() {
+                if list[i] is .Obj(_) || list[i] is .Arr(_) {
+                    if (try std.Vec.take<DocValue>(mut list, i)) is .Ok(elem) {
+                        let ev = elem
+                        if exclude_path_rec(mut ev, parts, idx) {
+                            any_changed = true
+                        }
+                        let _ = try std.Vec.replace<DocValue>(mut list, i, move ev)
+                    }
+                }
+                i = i + 1u64
+            }
+            if any_changed {
+                cur = DocValue.Arr(list)
+            }
+            any_changed
+        }
+        _ => false
+    }
+}
+
+/// Remove a dot-separated field path from `doc`, recursively traversing arrays of objects (MongoDB projection / agg `$unset` semantics).
+pub fn exclude_path(mut doc: DocValue, path: str) -> bool {
+    if path.is_empty() { return false }
+    if !path.contains(".") {
+        return remove_field(mut doc, path)
+    }
+    let parts = path.split(".")
+    exclude_path_rec(mut doc, parts, 0u64)
+}
+
+priv fn get_expr_path_rec(cur: DocValue, parts: Vec<str>, idx: u64) -> Option<DocValue> {
+    if idx >= parts.len() {
+        return .Some(cur.clone())
+    }
+    let seg = parts[idx]
+    match cur {
+        .Obj(_) => {
+            match cur.get(seg) {
+                .Some(next) => get_expr_path_rec(next, parts, idx + 1u64)
+                .None => .None
+            }
+        }
+        .Arr(items) => {
+            let out: Vec<DocValue> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Obj(_) | .Arr(_) => {
+                        if get_expr_path_rec(items[i], parts, idx) is .Some(v) {
+                            out.push(move v)
+                        }
+                    }
+                    _ => {}
+                }
+                i = i + 1u64
+            }
+            .Some(DocValue.Arr(out))
+        }
+        _ => .None
+    }
+}
+
+/// Resolve a dot-separated field path in aggregation expressions, projecting through intermediate arrays.
+pub fn get_expr_path(doc: DocValue, path: str) -> Option<DocValue> {
+    if path.is_empty() { return .None }
+    if !path.contains(".") {
+        return doc.get(path)
+    }
+    let parts = path.split(".")
+    get_expr_path_rec(doc, parts, 0u64)
 }
 
 /// Convert Gregorian date (year, month 1..12, day 1..31) to days since 1970-01-01 (Howard Hinnant algorithm).
@@ -1156,6 +1487,21 @@ priv fn maybe_decode_ext_json(fields: Vec<DocField>) -> DocValue fails { DbError
             if v is .Str(ls) {
                 let parsed: Option<i64> = try std.num.parse_i64(ls)
                 if parsed is .Some(n) { return DocValue.Int(n) }
+            }
+        } else if k == r"$numberDouble" {
+            if v is .Str(ds) {
+                if ds == "Infinity" {
+                    return DocValue.Float(1.0 / 0.0)
+                } else if ds == "-Infinity" {
+                    return DocValue.Float(-1.0 / 0.0)
+                } else if ds == "NaN" {
+                    return DocValue.Float(0.0 / 0.0)
+                } else {
+                    let parsed = try { std.num.parse_f64(ds)? } catch {
+                        std.Malformed { .. } => fail DbError.InvalidJson { msg: "Invalid $$numberDouble literal '${ds}'" }
+                    }
+                    return DocValue.Float(parsed)
+                }
             }
         } else if k == r"$binary" {
             match v {
@@ -1353,7 +1699,9 @@ priv fn parse_json_num(data: [u8], mut pos: u64) -> DocValue fails { DbError } {
     let f = try { std.num.parse_f64(s)? } catch {
         std.Malformed { .. } => fail DbError.InvalidJson { msg: "Invalid float literal '${s}'" }
     }
-    if f != f { fail DbError.InvalidJson { msg: "NaN is not valid JSON" } }
+    if !std.f64.is_finite(f) {
+        fail DbError.InvalidJson { msg: "Non-finite JSON number '${s}' is not valid JSON" }
+    }
     DocValue.Float(f)
 }
 
@@ -1403,12 +1751,19 @@ priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
             }
             pos = pos + 1u64
             let fields: Vec<DocField> = []
+            let key_idx: std.Map<str, u64> = std.Map.new<str, u64>()
+            let use_map = false
+            let pair_count: u64 = 0u64
             skip_ws(data, mut pos)
             if pos < data.len && data[pos] == 125u8 {
                 pos = pos + 1u64
                 return DocValue.Obj(fields)
             }
             loop {
+                pair_count = pair_count + 1u64
+                if pair_count > MAX_OBJECT_KEYS {
+                    fail DbError.InvalidJson { msg: "JSON object exceeds maximum ${MAX_OBJECT_KEYS} keys" }
+                }
                 skip_ws(data, mut pos)
                 let key = parse_json_str(data, mut pos)?
                 skip_ws(data, mut pos)
@@ -1417,18 +1772,39 @@ priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
                 }
                 pos = pos + 1u64
                 let val = parse_json_val(data, mut pos, depth + 1u64)?
-                let replaced = false
-                let i: u64 = 0u64
-                while i < fields.len() {
-                    if fields[i].key == key {
-                        let _ = try std.Vec.replace<DocField>(mut fields, i, DocField { key: key.clone(), val: val.clone() })
-                        replaced = true
-                        break
+                if use_map {
+                    match key_idx.lookup(key) {
+                        .Some(existing_i) => {
+                            let _ = try std.Vec.replace<DocField>(mut fields, existing_i, DocField { key: key.clone(), val })
+                        }
+                        .None => {
+                            let next_i = fields.len()
+                            key_idx.insert(key.clone(), next_i)
+                            fields.push(DocField { key, val })
+                        }
                     }
-                    i = i + 1u64
-                }
-                if !replaced {
-                    fields.push(DocField { key, val })
+                } else {
+                    let replaced = false
+                    let i: u64 = 0u64
+                    while i < fields.len() {
+                        if fields[i].key == key {
+                            let _ = try std.Vec.replace<DocField>(mut fields, i, DocField { key: key.clone(), val: val.clone() })
+                            replaced = true
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                    if !replaced {
+                        fields.push(DocField { key, val })
+                        if fields.len() >= 16u64 {
+                            use_map = true
+                            let mi: u64 = 0u64
+                            while mi < fields.len() {
+                                key_idx.insert(fields[mi].key.clone(), mi)
+                                mi = mi + 1u64
+                            }
+                        }
+                    }
                 }
                 skip_ws(data, mut pos)
                 if pos >= data.len { fail DbError.InvalidJson { msg: "Unterminated JSON object" } }
@@ -1483,19 +1859,28 @@ pub fn parse_ndjson_or_array(input: str) -> Vec<DocValue> fails { DbError } {
     out
 }
 
-/// Encode `DocValue` compactly into `out` (emitting Extended JSON for `DateTime`, `Bytes`, `Decimal`).
+/// Encode an IEEE-754 `f64` into JSON (using Extended JSON `$numberDouble` for NaN/Infinity/-Infinity).
+priv fn encode_float_into(f: f64, mut out: std.bytes.Bytes) {
+    if std.f64.is_nan(f) {
+        out.push_str(r#"{"$numberDouble":"NaN"}"#)
+    } else if std.f64.is_infinite(f) {
+        if f > 0.0 {
+            out.push_str(r#"{"$numberDouble":"Infinity"}"#)
+        } else {
+            out.push_str(r#"{"$numberDouble":"-Infinity"}"#)
+        }
+    } else {
+        out.push_str(std.text.show<f64>(f))
+    }
+}
+
+/// Encode `DocValue` compactly into `out` (emitting Extended JSON for `DateTime`, `Bytes`, `Decimal`, and non-finite `Float`).
 pub fn encode_doc_into(v: DocValue, mut out: std.bytes.Bytes) {
     match v {
         .Null => out.push_str("null")
         .Bool(b) => out.push_str(if b { "true" } else { "false" })
         .Int(n) => out.push_i64(n)
-        .Float(f) => {
-            if f != f || f == (1.0 / 0.0) || f == (-1.0 / 0.0) {
-                out.push_str("null")
-            } else {
-                out.push_str(std.text.show<f64>(f))
-            }
-        }
+        .Float(f) => encode_float_into(f, mut out)
         .Str(s) => push_json_str(mut out, s)
         .DateTime(ms) => {
             out.push_str(r#"{"$date":"#)
@@ -1600,21 +1985,24 @@ pub fn validate_storable_index_def(def_doc: DocValue) fails { DbError } {
 }
 
 /// Encode `DocValue` compactly into `out`, failing `INVALID_QUERY` if `out.len()` exceeds `max_bytes`.
-pub fn encode_doc_into_checked(v: DocValue, mut out: std.bytes.Bytes, max_bytes: u64) fails { DbError } {
+/// When `safe_int64` is true, integers outside `[JS_MIN_SAFE_INT, JS_MAX_SAFE_INT]` emit `{"$numberLong":"<n>"}`.
+pub fn encode_doc_into_checked_opts(v: DocValue, mut out: std.bytes.Bytes, max_bytes: u64, safe_int64: bool) fails { DbError } {
     if out.len() > max_bytes {
         fail DbError.InvalidQuery { msg: "Response payload exceeds maximum size (${max_bytes} bytes); add projection or limit" }
     }
     match v {
         .Null => out.push_str("null")
         .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        .Int(n) => out.push_i64(n)
-        .Float(f) => {
-            if f != f || f == (1.0 / 0.0) || f == (-1.0 / 0.0) {
-                out.push_str("null")
+        .Int(n) => {
+            if safe_int64 && (n > JS_MAX_SAFE_INT || n < JS_MIN_SAFE_INT) {
+                out.push_str(r#"{"$numberLong":""#)
+                out.push_i64(n)
+                out.push_str("\"}")
             } else {
-                out.push_str(std.text.show<f64>(f))
+                out.push_i64(n)
             }
         }
+        .Float(f) => encode_float_into(f, mut out)
         .Str(s) => push_json_str(mut out, s)
         .DateTime(ms) => {
             out.push_str(r#"{"$date":"#)
@@ -1636,7 +2024,7 @@ pub fn encode_doc_into_checked(v: DocValue, mut out: std.bytes.Bytes, max_bytes:
             let i: u64 = 0u64
             while i < items.len() {
                 if i > 0u64 { out.push_byte(44u8) }
-                encode_doc_into_checked(items[i], mut out, max_bytes)?
+                encode_doc_into_checked_opts(items[i], mut out, max_bytes, safe_int64)?
                 i = i + 1u64
             }
             out.push_byte(93u8)
@@ -1648,7 +2036,7 @@ pub fn encode_doc_into_checked(v: DocValue, mut out: std.bytes.Bytes, max_bytes:
                 if i > 0u64 { out.push_byte(44u8) }
                 push_json_str(mut out, fields[i].key)
                 out.push_byte(58u8)
-                encode_doc_into_checked(fields[i].val, mut out, max_bytes)?
+                encode_doc_into_checked_opts(fields[i].val, mut out, max_bytes, safe_int64)?
                 i = i + 1u64
             }
             out.push_byte(125u8)
@@ -1659,6 +2047,11 @@ pub fn encode_doc_into_checked(v: DocValue, mut out: std.bytes.Bytes, max_bytes:
     }
 }
 
+/// Encode `DocValue` compactly into `out` (`safe_int64 = true`), failing `INVALID_QUERY` if `out.len()` exceeds `max_bytes`.
+pub fn encode_doc_into_checked(v: DocValue, mut out: std.bytes.Bytes, max_bytes: u64) fails { DbError } {
+    encode_doc_into_checked_opts(v, mut out, max_bytes, true)?
+}
+
 /// Encode `DocValue` as compact JSON string.
 pub fn encode_doc(v: DocValue) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
@@ -1666,11 +2059,16 @@ pub fn encode_doc(v: DocValue) -> str {
     out.to_str() ?? "null"
 }
 
-/// Encode `DocValue` as compact JSON string bounded by `max_bytes`.
-pub fn encode_doc_checked(v: DocValue, max_bytes: u64) -> str fails { DbError } {
+/// Encode `DocValue` as compact JSON string bounded by `max_bytes` with explicit `safe_int64` mode.
+pub fn encode_doc_checked_opts(v: DocValue, max_bytes: u64, safe_int64: bool) -> str fails { DbError } {
     let out = std.bytes.Bytes.with_capacity(64u64)
-    encode_doc_into_checked(v, mut out, max_bytes)?
+    encode_doc_into_checked_opts(v, mut out, max_bytes, safe_int64)?
     out.to_str() ?? "null"
+}
+
+/// Encode `DocValue` as compact JSON string bounded by `max_bytes` (using `$numberLong` for integers outside JS safe range).
+pub fn encode_doc_checked(v: DocValue, max_bytes: u64) -> str fails { DbError } {
+    encode_doc_checked_opts(v, max_bytes, true)?
 }
 
 /// Encode `DocValue` as pretty-printed JSON (2-space indent).

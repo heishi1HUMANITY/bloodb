@@ -8,6 +8,11 @@ pub const OP_MSG: i32 = 2013i32
 pub const MAX_WIRE_MSG_BYTES: u64 = 33_554_432u64
 /// Canonical single database name served by BlooDB's MongoDB Wire gateway.
 pub const WIRE_DEFAULT_DB: str = "bloodb"
+/// OP_MSG flagBits masks (MongoDB Wire Protocol specification).
+priv const OP_MSG_FLAG_CHECKSUM: u32 = 1u32
+priv const OP_MSG_FLAG_MORE_TO_COME: u32 = 2u32
+/// Required flag bits 2..15 are unsupported and rejected; optional bits 16..31 (e.g. exhaustAllowed) are ignored.
+priv const OP_MSG_UNKNOWN_REQUIRED_FLAGS: u32 = 0x0000_FFFCu32
 
 priv fn wire_read_cstring(data: [u8], pos: u64, end_off: u64) -> (str, u64) fails { DbError } {
     let i = pos
@@ -54,6 +59,7 @@ priv fn wire_is_admin_cmd(cname: str) -> bool {
         || cname == "saslStart" || cname == "saslContinue"
         || cname == "buildInfo" || cname == "buildinfo"
         || cname == "whatsmyuri"
+        || cname == "abortTransaction" || cname == "commitTransaction" || cname == "prepareTransaction"
 }
 
 priv fn wire_validate_cmd_db(fields: Vec<DocField>, allow_admin: bool) -> Option<DocValue> {
@@ -86,6 +92,23 @@ priv fn wire_validate_cmd_db(fields: Vec<DocField>, allow_admin: bool) -> Option
     .None
 }
 
+priv fn wire_reject_unsupported_tx_opts(fields: Vec<DocField>, cname: str) -> Option<DocValue> {
+    if cname == "abortTransaction" || cname == "commitTransaction" || cname == "prepareTransaction" {
+        return .Some(wire_err_doc_code(20i64, "IllegalOperation", "Mongo wire transaction command '${cname}' is not supported"))
+    }
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let fk = fields[i].key
+        if fk == "autocommit" || fk == "startTransaction" || fk == "txnNumber"
+            || fk == "recoveryToken" || fk == "coordinator"
+        {
+            return .Some(wire_err_doc_code(20i64, "IllegalOperation", "Mongo wire transactions ('${fk}') are not supported in '${cname}' command"))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
 priv fn wire_reject_unsupported_cmd_opts(fields: Vec<DocField>, cname: str) fails { DbError } {
     let i: u64 = 0u64
     while i < fields.len() {
@@ -113,6 +136,21 @@ priv fn wire_error_code(e: DbError) -> i64 {
         .TxExpired { .. } => 251i64
         .Corrupt { .. } => 1i64
         .Io { .. } => 1i64
+        .WriteIndeterminate { .. } => 1i64
+        .RateLimited { .. } => 50i64
+    }
+}
+
+priv fn wire_is_cmd_level_err(e: DbError) -> bool {
+    match e {
+        .Unauthorized { .. } => true
+        .Forbidden { .. } => true
+        .ReplicaReadOnly { .. } => true
+        .Corrupt { .. } => true
+        .Io { .. } => true
+        .WriteIndeterminate { .. } => true
+        .RateLimited { .. } => true
+        _ => false
     }
 }
 
@@ -135,15 +173,18 @@ priv fn wire_exec_rpc(mut eng: Engine, req: DocValue) -> DocValue needs { std.sy
 pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let fields = match cmd {
         .Obj(fs) => fs
-        _ => return wire_err_doc("InvalidArgument", "Wire command must be a BSON document")
+        _ => return wire_err_doc_code(2i64, "InvalidArgument", "Wire command must be a BSON document")
     }
     if fields.is_empty() {
-        return wire_err_doc("CommandNotFound", "Empty wire command")
+        return wire_err_doc_code(59i64, "CommandNotFound", "Empty wire command")
     }
     let cname = fields[0].key
     let cval = fields[0].val
     if wire_validate_cmd_db(fields, wire_is_admin_cmd(cname)) is .Some(err_doc) {
         return err_doc
+    }
+    if wire_reject_unsupported_tx_opts(fields, cname) is .Some(tx_err) {
+        return tx_err
     }
     if cname == "hello" || cname == "ismaster" || cname == "isMaster" {
         let o = wire_ok_doc()
@@ -189,15 +230,91 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
     let res = try {
         wire_reject_unsupported_cmd_opts(fields, cname)?
         if cname == "insert" {
-            let col = cval.as_str() ?? ""
-            let req = doc_empty_obj()
-            set_field(mut req, "action", DocValue.Str("insertMany"))
-            set_field(mut req, "collection", DocValue.Str(col))
-            set_field(mut req, "documents", cmd.get("documents") ?? DocValue.Arr([]))
-            let r = wire_exec_rpc(mut eng, req)?
-            let o = wire_ok_doc()
-            set_field(mut o, "n", r.get("insertedCount") ?? DocValue.Int(0i64))
-            o
+            let col = match cval {
+                .Str(s) => s.clone()
+                _ => fail DbError.InvalidQuery { msg: "Wire insert requires string collection name" }
+            }
+            validate_col_name(col)?
+            let docs = match cmd.get("documents") {
+                .Some(.Arr(arr)) => arr
+                _ => fail DbError.InvalidQuery { msg: "Wire insert requires 'documents' array" }
+            }
+            let ordered = match cmd.get("ordered") {
+                .None => true
+                .Some(.Bool(b)) => b
+                .Some(_) => fail DbError.InvalidQuery { msg: "Wire insert 'ordered' must be a boolean" }
+            }
+            if docs.is_empty() {
+                let req = doc_empty_obj()
+                set_field(mut req, "action", DocValue.Str("insertMany"))
+                set_field(mut req, "collection", DocValue.Str(col))
+                set_field(mut req, "documents", DocValue.Arr([]))
+                let _ = wire_exec_rpc(mut eng, req)?
+                let o = wire_ok_doc()
+                set_field(mut o, "n", DocValue.Int(0i64))
+                o
+            } else {
+                let batch_req = doc_empty_obj()
+                set_field(mut batch_req, "action", DocValue.Str("insertMany"))
+                set_field(mut batch_req, "collection", DocValue.Str(col.clone()))
+                set_field(mut batch_req, "documents", DocValue.Arr(docs.clone()))
+                match (try wire_exec_rpc(mut eng, batch_req)) {
+                    .Ok(r) => {
+                        let o = wire_ok_doc()
+                        set_field(mut o, "n", r.get("insertedCount") ?? DocValue.Int(0i64))
+                        o
+                    }
+                    .Err(e) => {
+                        if wire_is_cmd_level_err(e) {
+                            fail e
+                        }
+                        let inserted_n: i64 = 0i64
+                        let write_errors: Vec<DocValue> = []
+                        let i: u64 = 0u64
+                        while i < docs.len() {
+                            if !(docs[i] is .Obj(_)) {
+                                let werr = doc_empty_obj()
+                                set_field(mut werr, "index", DocValue.Int(i.to_i64()))
+                                set_field(mut werr, "code", DocValue.Int(2i64))
+                                set_field(mut werr, "codeName", DocValue.Str("INVALID_QUERY"))
+                                set_field(mut werr, "errmsg", DocValue.Str("Wire insert document must be an object"))
+                                write_errors.push(move werr)
+                                if ordered { break }
+                                i = i + 1u64
+                                continue
+                            }
+                            let one_req = doc_empty_obj()
+                            set_field(mut one_req, "action", DocValue.Str("insertOne"))
+                            set_field(mut one_req, "collection", DocValue.Str(col.clone()))
+                            set_field(mut one_req, "document", docs[i].clone())
+                            match (try wire_exec_rpc(mut eng, one_req)) {
+                                .Ok(_) => {
+                                    inserted_n = inserted_n + 1i64
+                                }
+                                .Err(ie) => {
+                                    if wire_is_cmd_level_err(ie) {
+                                        fail ie
+                                    }
+                                    let werr = doc_empty_obj()
+                                    set_field(mut werr, "index", DocValue.Int(i.to_i64()))
+                                    set_field(mut werr, "code", DocValue.Int(wire_error_code(ie)))
+                                    set_field(mut werr, "codeName", DocValue.Str(ie.code()))
+                                    set_field(mut werr, "errmsg", DocValue.Str(ie.message()))
+                                    write_errors.push(move werr)
+                                    if ordered { break }
+                                }
+                            }
+                            i = i + 1u64
+                        }
+                        let o = wire_ok_doc()
+                        set_field(mut o, "n", DocValue.Int(inserted_n))
+                        if !write_errors.is_empty() {
+                            set_field(mut o, "writeErrors", DocValue.Arr(write_errors))
+                        }
+                        o
+                    }
+                }
+            }
         } else if cname == "find" {
             let col = cval.as_str() ?? ""
             let req = doc_empty_obj()
@@ -476,7 +593,7 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
             set_field(mut o, "cursor", move cur)
             o
         } else {
-            wire_err_doc("CommandNotFound", "Unsupported Mongo wire command '${cname}'")
+            wire_err_doc_code(59i64, "CommandNotFound", "Unsupported Mongo wire command '${cname}'")
         }
     } catch {
         e => wire_err_doc_code(wire_error_code(e), e.code(), e.message())
@@ -485,7 +602,7 @@ pub fn dispatch_mongo_cmd(mut eng: Engine, cmd: DocValue) -> DocValue needs { st
 }
 
 priv fn encode_op_msg_reply(resp_id: i32, req_id: i32, body_doc: DocValue) -> Vec<u8> fails { DbError } {
-    let bson_body = encode_bson(body_doc)?
+    let bson_body = encode_wire_bson(body_doc)?
     let total_len: u32 = (16u64 + 4u64 + 1u64 + bson_body.len()).to_u32()
     let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
     out.push_u32_le(total_len)
@@ -502,7 +619,7 @@ priv fn encode_op_reply(resp_id: i32, req_id: i32, docs: Vec<DocValue>) -> Vec<u
     let body = std.bytes.Bytes.new()
     let i: u64 = 0u64
     while i < docs.len() {
-        encode_bson_into(docs[i], mut body)?
+        encode_wire_bson_into(docs[i], mut body)?
         i = i + 1u64
     }
     let total_len: u32 = (36u64 + body.len()).to_u32()
@@ -520,6 +637,7 @@ priv fn encode_op_reply(resp_id: i32, req_id: i32, docs: Vec<DocValue>) -> Vec<u
 }
 
 /// Handle a single raw MongoDB wire protocol frame (`OP_MSG` 2013 or legacy `OP_QUERY` 2004).
+/// Returns an empty `Vec<u8>` when `OP_MSG` `moreToCome` (`0x02`) is set (no reply must be sent).
 pub fn handle_mongo_wire_packet(
     mut eng: Engine,
     packet: [u8],
@@ -528,39 +646,66 @@ pub fn handle_mongo_wire_packet(
     if packet.len < 16u64 {
         fail DbError.InvalidQuery { msg: "Truncated Mongo wire header" }
     }
-    let msg_len = read_i32_le(packet, 0u64)?.to_u64()
+    let msg_len_i = read_i32_le(packet, 0u64)?
+    if msg_len_i < 16i32 {
+        fail DbError.InvalidQuery { msg: "Invalid Mongo wire messageLength=${msg_len_i}" }
+    }
+    let msg_len = msg_len_i.to_u64()
     let req_id = read_i32_le(packet, 4u64)?
     let op_code = read_i32_le(packet, 12u64)?
-    if msg_len < 16u64 || msg_len > packet.len || msg_len > MAX_WIRE_MSG_BYTES {
+    if msg_len > packet.len || msg_len > MAX_WIRE_MSG_BYTES {
         fail DbError.InvalidQuery { msg: "Invalid Mongo wire messageLength=${msg_len}" }
     }
     if op_code == OP_MSG {
-        if msg_len < 21u64 {
-            fail DbError.InvalidQuery { msg: "Truncated OP_MSG payload" }
+        if msg_len < 20u64 {
+            return encode_op_msg_reply(next_resp_id, req_id, wire_err_doc_code(2i64, "INVALID_QUERY", "Truncated OP_MSG payload"))?
         }
         let flag_bits = read_u32_le(packet, 16u64)?
-        let end_off = if (flag_bits & 1u32) != 0u32 && msg_len >= 24u64 { msg_len - 4u64 } else { msg_len }
-        let pos: u64 = 20u64
+        let checksum_present = (flag_bits & OP_MSG_FLAG_CHECKSUM) != 0u32
+        let more_to_come = (flag_bits & OP_MSG_FLAG_MORE_TO_COME) != 0u32
+        if (flag_bits & OP_MSG_UNKNOWN_REQUIRED_FLAGS) != 0u32 {
+            if more_to_come { return [] }
+            return encode_op_msg_reply(next_resp_id, req_id, wire_err_doc_code(2i64, "INVALID_QUERY", "Unsupported OP_MSG flagBits ${flag_bits}"))?
+        }
+        let min_op_msg_len: u64 = if checksum_present { 25u64 } else { 21u64 }
+        if msg_len < min_op_msg_len {
+            if more_to_come { return [] }
+            return encode_op_msg_reply(next_resp_id, req_id, wire_err_doc_code(2i64, "INVALID_QUERY", "Truncated OP_MSG payload"))?
+        }
+        let end_off = if checksum_present { msg_len - 4u64 } else { msg_len }
         let (body_doc, seqs) = match (try {
+            let pos: u64 = 20u64
             let bdoc = doc_empty_obj()
+            let seen_body = false
             let svec: Vec<(str, Vec<DocValue>)> = []
             while pos < end_off {
                 let kind = packet[pos]
                 pos = pos + 1u64
                 if kind == 0u8 {
-                    let (d, used) = decode_bson_prefix(packet, pos)?
+                    if seen_body {
+                        fail DbError.InvalidQuery { msg: "Duplicate OP_MSG section kind 0" }
+                    }
+                    let (d, used) = decode_wire_bson_prefix(packet[0u64..end_off], pos)?
                     bdoc = d
+                    seen_body = true
                     pos = pos + used
                 } else if kind == 1u8 {
-                    let sec_len = read_i32_le(packet, pos)?.to_u64()
-                    if sec_len < 5u64 || pos + sec_len > end_off {
+                    if pos + 4u64 > end_off {
+                        fail DbError.InvalidQuery { msg: "Truncated OP_MSG section kind 1 size" }
+                    }
+                    let sec_len_i = read_i32_le(packet, pos)?
+                    if sec_len_i < 5i32 {
+                        fail DbError.InvalidQuery { msg: "Invalid OP_MSG section kind 1 size ${sec_len_i}" }
+                    }
+                    let sec_len = sec_len_i.to_u64()
+                    if sec_len > end_off - pos {
                         fail DbError.InvalidQuery { msg: "Invalid OP_MSG section kind 1 size" }
                     }
                     let sec_end = pos + sec_len
                     let (ident, spos) = wire_read_cstring(packet, pos + 4u64, sec_end)?
                     let items: Vec<DocValue> = []
                     while spos < sec_end {
-                        let (d, used) = decode_bson_prefix(packet, spos)?
+                        let (d, used) = decode_wire_bson_prefix(packet[0u64..sec_end], spos)?
                         items.push(move d)
                         spos = spos + used
                     }
@@ -570,10 +715,16 @@ pub fn handle_mongo_wire_packet(
                     fail DbError.InvalidQuery { msg: "Unsupported OP_MSG section kind ${kind}" }
                 }
             }
+            if !seen_body {
+                fail DbError.InvalidQuery { msg: "Missing OP_MSG section kind 0 body" }
+            }
             (bdoc, svec)
         }) {
             .Ok(v) => v
-            .Err(e) => return encode_op_msg_reply(next_resp_id, req_id, wire_err_doc(e.code(), e.message()))?
+            .Err(e) => {
+                if more_to_come { return [] }
+                return encode_op_msg_reply(next_resp_id, req_id, wire_err_doc_code(wire_error_code(e), e.code(), e.message()))?
+            }
         }
         let si: u64 = 0u64
         while si < seqs.len() {
@@ -582,19 +733,28 @@ pub fn handle_mongo_wire_packet(
             si = si + 1u64
         }
         let reply_doc = dispatch_mongo_cmd(mut eng, body_doc)
+        if more_to_come {
+            return []
+        }
         return encode_op_msg_reply(next_resp_id, req_id, reply_doc)?
     }
     if op_code == OP_QUERY {
-        if msg_len < 29u64 {
-            fail DbError.InvalidQuery { msg: "Truncated OP_QUERY payload" }
+        let (ns, n_skip, n_ret, qdoc) = match (try {
+            if msg_len < 29u64 {
+                fail DbError.InvalidQuery { msg: "Truncated OP_QUERY payload" }
+            }
+            let (ns_s, pos1) = wire_read_cstring(packet, 20u64, msg_len)?
+            if pos1 + 8u64 > msg_len {
+                fail DbError.InvalidQuery { msg: "Truncated OP_QUERY skip/limit" }
+            }
+            let skip_v = read_i32_le(packet, pos1)?
+            let ret_v = read_i32_le(packet, pos1 + 4u64)?
+            let (qd, _) = decode_wire_bson_prefix(packet[0u64..msg_len], pos1 + 8u64)?
+            (ns_s, skip_v, ret_v, qd)
+        }) {
+            .Ok(v) => v
+            .Err(e) => return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(wire_error_code(e), e.code(), e.message())])?
         }
-        let (ns, pos1) = wire_read_cstring(packet, 20u64, msg_len)?
-        if pos1 + 8u64 > msg_len {
-            fail DbError.InvalidQuery { msg: "Truncated OP_QUERY skip/limit" }
-        }
-        let n_skip = read_i32_le(packet, pos1)?
-        let n_ret = read_i32_le(packet, pos1 + 4u64)?
-        let (qdoc, _) = decode_bson_prefix(packet, pos1 + 8u64)?
         if ns.ends_with(".$$cmd") {
             let ns_db = ns[0u64..ns.len() - 5u64].clone()
             if ns_db.is_empty() || ns_db.contains(".") {
@@ -665,7 +825,7 @@ pub fn handle_mongo_wire_packet(
                 _ => []
             }
         } catch {
-            e => [wire_err_doc(e.code(), e.message())]
+            e => [wire_err_doc_code(wire_error_code(e), e.code(), e.message())]
         }
         return encode_op_reply(next_resp_id, req_id, docs)?
     }
@@ -705,14 +865,16 @@ priv fn handle_mongo_client(
             if !wire_recv_exact(client_fd, mut pkt, msg_len) { break }
         }
         let resp_id = next_resp_id
-        next_resp_id = next_resp_id + 1i32
+        next_resp_id = if next_resp_id == 2147483647i32 { 1i32 } else { next_resp_id + 1i32 }
         let reply_res = std.sync.Shared.with_mutex<Engine, std.Result<Vec<u8>, DbError>>(eng_shared, { mut eng =>
             try handle_mongo_wire_packet(mut eng, pkt.view_of(), resp_id)
         })
         match reply_res {
             .Ok(bytes) => {
-                if (try std.sys.Net.send(client_fd, bytes.view_of())) is .Err(_) {
-                    break
+                if !bytes.is_empty() {
+                    if (try std.sys.Net.send(client_fd, bytes.view_of())) is .Err(_) {
+                        break
+                    }
                 }
             }
             .Err(_) => break

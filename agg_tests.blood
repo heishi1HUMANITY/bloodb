@@ -91,3 +91,72 @@ test "m3 iter5 group separates non-finite floats null Bytes and $binary" {
     assert (out[7].get("c") ?? DocValue.Null) == DocValue.Int(2i64)
 }
 
+test "p1-15 aggregation exact Decimal $sum $avg exprs $$ROOT array paths and $unset" {
+    let docs: Vec<DocValue> = [
+        parse_doc(r#"{"_id":1,"g":"a","amt":{"$numberDecimal":"0.10"},"items":[{"q":1},{"q":2}],"users":[{"name":"ada","password":"p1"}]}"#)?,
+        parse_doc(r#"{"_id":2,"g":"a","amt":{"$numberDecimal":"0.20"},"items":[{"q":3}],"users":[{"name":"lin","password":"p2"}]}"#)?,
+    ]
+    let grp_pipe = match parse_doc(r#"[{"$group":{"_id":"$g","total":{"$sum":"$amt"},"avg":{"$avg":"$amt"}}}]"#)? {
+        .Arr(p) => p
+        _ => []
+    }
+    let gout = run_pipeline(docs.clone(), grp_pipe, std.Map.new<str, Vec<DocValue>>())?
+    assert gout.len() == 1u64
+    match gout[0].get("total") {
+        .Some(.Decimal(d)) => assert d.to_str() == "0.3"
+        _ => assert false
+    }
+    match gout[0].get("avg") {
+        .Some(.Decimal(d)) => assert d.to_str() == "0.15"
+        _ => assert false
+    }
+
+    let proj_pipe = match parse_doc(r#"[{"$project":{"_id":1,"mul":{"$multiply":["$amt",3]},"add1":{"$add":["$amt",1]},"qs":"$items.q","root":"$$ROOT"}}]"#)? {
+        .Arr(p) => p
+        _ => []
+    }
+    let pout = run_pipeline(docs.clone(), proj_pipe, std.Map.new<str, Vec<DocValue>>())?
+    assert pout.len() == 2u64
+    match pout[0].get("mul") {
+        .Some(.Decimal(d)) => assert d.to_str() == "0.3"
+        _ => assert false
+    }
+    match pout[0].get("add1") {
+        .Some(.Decimal(d)) => assert d.to_str() == "1.1"
+        _ => assert false
+    }
+    assert doc_eq(pout[0].get("qs") ?? DocValue.Null, parse_doc(r#"[1,2]"#)?)
+    assert doc_eq(pout[0].get("root") ?? DocValue.Null, docs[0])
+
+    let unset_pipe = match parse_doc(r#"[{"$unset":"users.password"}]"#)? {
+        .Arr(p) => p
+        _ => []
+    }
+    let uout = run_pipeline(move docs, unset_pipe, std.Map.new<str, Vec<DocValue>>())?
+    assert doc_eq(uout[0].get("users") ?? DocValue.Null, parse_doc(r#"[{"name":"ada"}]"#)?)
+    assert doc_eq(uout[1].get("users") ?? DocValue.Null, parse_doc(r#"[{"name":"lin"}]"#)?)
+}
+
+test "p1-15 aggregation rejects invalid expressions and accumulators on empty input" {
+    let bad_pipes: Vec<str> = [
+        r#"[{"$project":{"u":{"$toUpper":"$name"}}}]"#,
+        r#"[{"$addFields":{"u":{"$toUpper":"$name"}}}]"#,
+        r#"[{"$addFields":{"u":"$$UNKNOWN"}}]"#,
+        r#"[{"$group":{"_id":null,"u":{"$sum":{"$toUpper":"$x"}}}}]"#,
+        r#"[{"$group":{"_id":"$$BAD","c":{"$sum":1}}}]"#,
+        r#"[{"$group":{"_id":null,"u":{"$bogusAcc":1}}}]"#,
+        r#"[{"$sort":{"v":"desc"}}]"#,
+        r#"[{"$unset":[123]}]"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_pipes.len() {
+        let pipe = match parse_doc(bad_pipes[i])? {
+            .Arr(p) => p
+            _ => []
+        }
+        let empty: Vec<DocValue> = []
+        assert (try { run_pipeline(move empty, pipe, std.Map.new<str, Vec<DocValue>>())? }) is .Err(DbError.InvalidQuery { .. })
+        i = i + 1u64
+    }
+}
+

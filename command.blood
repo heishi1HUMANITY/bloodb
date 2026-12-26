@@ -68,7 +68,7 @@ priv fn is_write_or_ddl_action(action: str) -> bool {
         || action == "deleteOne" || action == "deleteMany"
         || action == "createCollection" || action == "dropCollection"
         || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
-        || action == "setSchema"
+        || action == "setSchema" || action == "sweepTtl"
         || action == "transaction" || action == "beginTransaction" || action == "commitTransaction"
         || action == "groupCommit"
 }
@@ -82,8 +82,43 @@ priv fn is_read_only_action(action: str) -> bool {
         || action == "whoami" || action == "listUsers" || action == "watch" || action == "replPull"
 }
 
+priv fn is_cgi_unauth_allowed_action(action: str) -> bool {
+    is_read_only_action(action) || action == "login" || action == "getMore" || action == "killCursors"
+}
+
+priv fn engine_has_legacy_key(eng: Engine) -> bool {
+    match eng.api_key {
+        .Some(k) => !k.is_empty()
+        .None => false
+    }
+}
+
+priv fn enforce_cgi_policy_pre(eng: Engine, action: str) needs { std.sys.Fs } fails { DbError } {
+    if !eng.cgi_mode { return }
+    if action == "setupAuth" {
+        fail DbError.Forbidden { msg: "setupAuth is disabled in CGI mode; initialize authentication via CLI" }
+    }
+    let has_auth = engine_has_legacy_key(eng) || eng.state.auth.initialized || auth_store_exists(eng.data_dir)?
+    if !has_auth && !is_cgi_unauth_allowed_action(action) {
+        fail DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
+    }
+}
+
 priv fn check_perm_for_action(principal: Principal, action: str, req: DocValue) fails { DbError } {
     if action == "ping" || action == "health" || action == "whoami" || action == "login" {
+        return
+    }
+    if action == "rotateApiKey" || action == "revokeApiKey" {
+        let target = match req.get("username") {
+            .Some(.Str(s)) => if s.is_empty() { principal.username.clone() } else { s }
+            .Some(.Null) => principal.username.clone()
+            .None => principal.username.clone()
+            _ => fail DbError.ValidationFailed { msg: "'username' must be a string" }
+        }
+        let is_self = !principal.is_open_mode && !principal.username.is_empty() && principal.username != "api_key" && target == principal.username
+        if !is_self && !principal_allows(principal, PermKind.UserAdmin, .None) {
+            fail DbError.Forbidden { msg: "Action '${action}' requires userAdmin/root role or operating on own account" }
+        }
         return
     }
     if action == "setupAuth" || action == "createUser" || action == "updateUser" || action == "dropUser" || action == "listUsers" {
@@ -92,11 +127,11 @@ priv fn check_perm_for_action(principal: Principal, action: str, req: DocValue) 
         }
         return
     }
-    if action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "replPull" || action == "replPromote" || action == "sweepTtl" || action == "metrics" || action == "stats" {
+    if action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "pruneWalArchive" || action == "replPull" || action == "replPromote" || action == "sweepTtl" || action == "metrics" || action == "stats" {
         if !principal_allows(principal, PermKind.DbAdmin, .None) && !principal_allows(principal, PermKind.Read, .None) {
             fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
         }
-        if (action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "replPull" || action == "replPromote" || action == "sweepTtl")
+        if (action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "pruneWalArchive" || action == "replPull" || action == "replPromote" || action == "sweepTtl")
             && !principal_allows(principal, PermKind.DbAdmin, .None)
         {
             fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
@@ -438,6 +473,7 @@ priv fn is_forbidden_nested_action(action: str) -> bool {
         || action == "commitTransaction"
         || action == "abortTransaction"
         || action == "checkpoint"
+        || action == "pruneWalArchive"
         || action == "groupCommit"
 }
 
@@ -461,13 +497,14 @@ priv fn is_wal_writer_op_action(action: str) -> bool {
         || action == "createCollection" || action == "dropCollection"
         || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
         || action == "setSchema"
-        || action == "checkpoint" || action == "sweepTtl" || action == "replPromote"
+        || action == "checkpoint" || action == "pruneWalArchive" || action == "sweepTtl" || action == "replPromote"
         || action == "backup" || action == "restorePitr"
 }
 
 priv fn is_mutating_op_action(action: str) -> bool {
     is_wal_writer_op_action(action)
         || action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth"
+        || action == "rotateApiKey" || action == "revokeApiKey"
 }
 
 priv fn check_nested_op_list(
@@ -569,7 +606,9 @@ priv fn command_lock_mode(
     if action == "getMore" || action == "killCursors" {
         return (true, false)
     }
-    if action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth" {
+    if action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth"
+        || action == "rotateApiKey" || action == "revokeApiKey"
+    {
         return (true, false)
     }
     if action == "groupCommit" {
@@ -1132,6 +1171,7 @@ priv fn distinct_bucket_key(v: DocValue) -> str {
 /// Execute a single logical command against `eng` + optional `TxWorkspace`.
 priv fn run_action_on_view(
     mut eng: Engine,
+    principal: Principal,
     action: str,
     req: DocValue,
     mut ws_opt: Option<TxWorkspace>,
@@ -1147,7 +1187,9 @@ priv fn run_action_on_view(
         let arr: Vec<DocValue> = []
         let i: u64 = 0u64
         while i < names.len() {
-            arr.push(DocValue.Str(names[i].clone()))
+            if principal_allows(principal, PermKind.Read, .Some(names[i].clone())) {
+                arr.push(DocValue.Str(names[i].clone()))
+            }
             i = i + 1u64
         }
         let r = doc_empty_obj()
@@ -1167,8 +1209,9 @@ priv fn run_action_on_view(
         if level != "strict" && level != "moderate" && level != "warn" {
             fail DbError.ValidationFailed { msg: "validationLevel must be strict, moderate, or warn" }
         }
-        let schema_val = schema_opt ?? DocValue.Null
-        validate_storable_schema(schema_val)?
+        let raw_schema = schema_opt ?? DocValue.Null
+        validate_storable_schema(raw_schema)?
+        let schema_val = normalize_and_validate_schema(raw_schema)?
         let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level }
         if ws_opt is .Some(w) {
             let nw = w.clone()
@@ -1183,12 +1226,13 @@ priv fn run_action_on_view(
     }
     if action == "setSchema" {
         let cname = req_col(req)?
-        let schema_val = req.get("schema") ?? (req.get("validator") ?? DocValue.Null)
+        let raw_schema = req.get("schema") ?? (req.get("validator") ?? DocValue.Null)
         let level = (req.get("level") ?? (req.get("validationLevel") ?? DocValue.Str("strict"))).as_str() ?? "strict"
         if level != "strict" && level != "moderate" && level != "warn" {
             fail DbError.ValidationFailed { msg: "Schema level must be strict, moderate, or warn" }
         }
-        validate_storable_schema(schema_val)?
+        validate_storable_schema(raw_schema)?
+        let schema_val = normalize_and_validate_schema(raw_schema)?
         let op = TxOp.SetSchema { col: cname.clone(), schema: schema_val, level: level.clone() }
         if ws_opt is .Some(w) {
             let nw = w.clone()
@@ -1395,6 +1439,19 @@ priv fn run_action_on_view(
         }
         if iname == "_id_" {
             fail DbError.ValidationFailed { msg: "Cannot drop built-in _id_ index" }
+        }
+        let idx_exists = match ws_opt {
+            .Some(w) => {
+                let col = overlay_col_for_tx(mut eng, w, cname)?
+                col_has_index_name(col, iname)
+            }
+            .None => match eng.state.cols.get_view(cname) {
+                .Some(col) => col_has_index_name(col, iname)
+                .None => false
+            }
+        }
+        if !idx_exists {
+            fail DbError.NotFound { msg: "Index '${iname}' not found on collection '${cname}'" }
         }
         let op = TxOp.DropIndex { col: cname.clone(), name: iname.clone() }
         if ws_opt is .Some(w) {
@@ -1839,6 +1896,14 @@ priv fn run_action_on_view(
             .Some(.Str(s)) => s == "after"
             _ => req.get("returnNew") is .Some(.Bool(true))
         }
+        let sort_spec = if action == "findOneAndUpdate" { req.get("sort") ?? DocValue.Null } else { DocValue.Null }
+        let proj = if action == "findOneAndUpdate" { req.get("projection") ?? DocValue.Null } else { DocValue.Null }
+        if action == "findOneAndUpdate" {
+            if !(filter is .Obj(_) && filter.has_field(r"$text")) {
+                let _ = parse_sort_spec(sort_spec)?
+            }
+            validate_projection(proj, false)?
+        }
         let is_many = action == "updateMany"
         if is_many {
             match update {
@@ -1867,7 +1932,7 @@ priv fn run_action_on_view(
                 check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
             }
             let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
-            let (matched, qstats) = query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, lim)?
+            let (matched, qstats) = query_collection_paged(mut col, eng.data_dir, filter, sort_spec, DocValue.Null, 0u64, lim)?
             eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
             if ws_opt is .Some(w) {
                 sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
@@ -1911,7 +1976,9 @@ priv fn run_action_on_view(
                 let op = TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc: base.clone() }
                 ops_out.push(move op)
                 upserted_id = .Some(id_val)
-                if return_after { found_ret = base }
+                if action == "findOneAndUpdate" && return_after {
+                    found_ret = apply_projection_mode(base, proj, false)?
+                }
             } else {
                 let synced_tx_base = false
                 let i: u64 = 0u64
@@ -1921,7 +1988,8 @@ priv fn run_action_on_view(
                     let updated = before_doc.clone()
                     let changed = apply_update(mut updated, update, false, tnow)?
                     if action == "findOneAndUpdate" {
-                        found_ret = if return_after { updated.clone() } else { before_doc.clone() }
+                        let raw_ret = if return_after { updated.clone() } else { before_doc.clone() }
+                        found_ret = apply_projection_mode(raw_ret, proj, false)?
                     }
                     if changed {
                         validate_storable_doc(updated)?
@@ -2246,6 +2314,9 @@ pub fn execute_command_result(
     let tnow = wall_now_ms()
     let cred = extract_credential(req, supplied_key)
 
+    // Enforce CGI mode policy before any lock acquisition (blocks setupAuth and unauth writes/admin).
+    enforce_cgi_policy_pre(eng, action)?
+
     // login bypasses session requirement (validates Argon2id password directly)
     if action == "login" {
         let lock_fd = acquire_lock(eng, false)?
@@ -2253,7 +2324,7 @@ pub fn execute_command_result(
         sync_state_locked(mut eng, false)?
         let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
         let pw = (req.get("password") ?? DocValue.Str("")).as_str() ?? ""
-        let ttl = (req.get("ttlMs") ?? DocValue.Int(DEFAULT_TOKEN_TTL_MS)).as_i64() ?? DEFAULT_TOKEN_TTL_MS
+        let ttl = parse_login_ttl_ms(req)?
         let res = try {
             auth_login(eng.state.auth, uname, pw, tnow, ttl)?
         } catch {
@@ -2279,8 +2350,9 @@ pub fn execute_command_result(
         return ok_envelope(move res)
     }
 
-    // Check replica read-only guard early for mutating actions
-    if eng.state.is_replica && is_write_or_ddl_action(action) {
+    // Check replica read-only guard early (both in-memory flag and persistent replica.json marker)
+    if (eng.state.is_replica || is_replica_marker_present(eng.data_dir)?) && is_write_or_ddl_action(action) {
+        eng.state.is_replica = true
         fail DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
     }
 
@@ -2300,6 +2372,14 @@ pub fn execute_command_result(
     defer std.sys.Fs.close_quiet(move lock_fd)
     sync_state_locked(mut eng, needs_writer)?
 
+    // Re-check replica read-only and CGI unconfigured-auth guards after syncing disk state.
+    if eng.state.is_replica && is_write_or_ddl_action(action) {
+        fail DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
+    }
+    if eng.cgi_mode && !engine_has_legacy_key(eng) && !eng.state.auth.initialized && !is_cgi_unauth_allowed_action(action) {
+        fail DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
+    }
+
     // Re-verify against freshly synced auth.bdb to close any concurrent revocation race.
     let principal = try {
         authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
@@ -2312,6 +2392,11 @@ pub fn execute_command_result(
     check_perm_for_action(principal, action, req)?
     if action == "groupCommit" || action == "transaction" {
         let _ = check_nested_batch_perms(principal, action, req)?
+    }
+
+    // Ensure primaries persist a 128-bit random DB ID in db_meta.json before WAL writes.
+    if !eng.state.is_replica && needs_writer && action != "restorePitr" && action != "replPromote" {
+        let _ = ensure_db_id_random(eng.data_dir)?
     }
 
     if action == "whoami" {
@@ -2330,40 +2415,74 @@ pub fn execute_command_result(
         return ok_envelope(move res)
     }
     if action == "updateUser" {
-        let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
-        let store = load_auth_store(eng.data_dir)?
-        let user = match store.users.lookup(uname) {
-            .Some(u) => u
-            .None => fail DbError.NotFound { msg: "User '${uname}' not found" }
-        }
-        if req.get("password") is .Some(.Str(npw)) {
-            if npw.len() < 4u64 {
-                fail DbError.ValidationFailed { msg: "Password must be at least 4 characters" }
+        match req {
+            .Obj(fields) => {
+                let allowed: Vec<str> = ["action", "username", "password", "roles", "rotateApiKey", "revokeApiKey", "apiKey", "token"]
+                let fi: u64 = 0u64
+                while fi < fields.len() {
+                    if !allowed.contains(fields[fi].key) {
+                        fail DbError.InvalidQuery { msg: "Unknown field '${fields[fi].key}' in updateUser request" }
+                    }
+                    fi = fi + 1u64
+                }
             }
-            let salt = try { std.sys.Random.bytes(16u64)? } catch { _ => fail DbError.Io { msg: "Failed to generate random salt" } }
-            user.salt_hex = hex_encode(salt.view_of())
-            user.pw_hash_hex = hash_password_argon2id(npw, salt.view_of())?
+            _ => {}
         }
-        if req.get("roles") is .Some(rv) {
-            user.roles = roles_from_doc(rv)?
+        let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
+        let new_pw: Option<str> = match req.get("password") {
+            .None => .None
+            .Some(.Null) => .None
+            .Some(.Str(s)) => .Some(s)
+            .Some(_) => fail DbError.ValidationFailed { msg: "updateUser 'password' must be a string" }
         }
-        store.users.insert(uname.clone(), move user)
-        save_auth_store(eng.data_dir, store)?
-        eng.state.auth = store
-        let r = doc_empty_obj()
-        set_field(mut r, "updated", DocValue.Str(uname))
-        return ok_envelope(move r)
+        let new_roles: Option<Vec<RoleGrant>> = match req.get("roles") {
+            .None => .None
+            .Some(.Null) => .None
+            .Some(rv) => .Some(roles_from_doc(rv)?)
+        }
+        let rotate_key = match req.get("rotateApiKey") {
+            .None => false
+            .Some(.Null) => false
+            .Some(.Bool(b)) => b
+            .Some(_) => fail DbError.ValidationFailed { msg: "updateUser 'rotateApiKey' must be a boolean" }
+        }
+        let revoke_key = match req.get("revokeApiKey") {
+            .None => false
+            .Some(.Null) => false
+            .Some(.Bool(b)) => b
+            .Some(_) => fail DbError.ValidationFailed { msg: "updateUser 'revokeApiKey' must be a boolean" }
+        }
+        let (res, new_store) = auth_update_user(eng.data_dir, uname, new_pw, new_roles, rotate_key, revoke_key)?
+        eng.state.auth = new_store
+        return ok_envelope(move res)
     }
     if action == "dropUser" {
         let uname = (req.get("username") ?? DocValue.Str("")).as_str() ?? ""
-        let store = load_auth_store(eng.data_dir)?
-        let existed = store.users.remove(uname) is .Some(_)
-        save_auth_store(eng.data_dir, store)?
-        eng.state.auth = store
-        let r = doc_empty_obj()
-        set_field(mut r, "dropped", DocValue.Bool(existed))
-        set_field(mut r, "username", DocValue.Str(uname))
-        return ok_envelope(move r)
+        let (res, new_store) = auth_drop_user(eng.data_dir, uname)?
+        eng.state.auth = new_store
+        return ok_envelope(move res)
+    }
+    if action == "rotateApiKey" {
+        let target = match req.get("username") {
+            .Some(.Str(s)) => if s.is_empty() { principal.username.clone() } else { s }
+            .Some(.Null) => principal.username.clone()
+            .None => principal.username.clone()
+            _ => fail DbError.ValidationFailed { msg: "'username' must be a string" }
+        }
+        let (res, new_store) = rotate_user_api_key(eng.data_dir, target)?
+        eng.state.auth = new_store
+        return ok_envelope(move res)
+    }
+    if action == "revokeApiKey" {
+        let target = match req.get("username") {
+            .Some(.Str(s)) => if s.is_empty() { principal.username.clone() } else { s }
+            .Some(.Null) => principal.username.clone()
+            .None => principal.username.clone()
+            _ => fail DbError.ValidationFailed { msg: "'username' must be a string" }
+        }
+        let (res, new_store) = revoke_user_api_key(eng.data_dir, target)?
+        eng.state.auth = new_store
+        return ok_envelope(move res)
     }
     if action == "listUsers" {
         let store = load_auth_store(eng.data_dir)?
@@ -2395,8 +2514,7 @@ pub fn execute_command_result(
         return ok_envelope(build_stats_doc(eng))
     }
     if action == "metrics" {
-        let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
-        let mdoc = eng.state.metrics.to_doc(eng.state.last_lsn, file_size_or_zero(eng.wal_path()), ph, pm, pe, eng.state.replica_lag_lsn)
+        let mdoc = eng.state.metrics.to_doc_full(build_runtime_metrics_snapshot(eng))
         return ok_envelope(move mdoc)
     }
     if action == "sweepTtl" {
@@ -2415,6 +2533,34 @@ pub fn execute_command_result(
         let _ = checkpoint_locked(mut eng)?
         let manifest = perform_hot_backup(eng.data_dir, dest, eng.state.last_lsn, eng.state.checkpoint_gen, tnow)?
         return ok_envelope(move manifest)
+    }
+    if action == "pruneWalArchive" {
+        match req {
+            .Obj(fields) => {
+                let allowed: Vec<str> = ["action", "keepSegments", "apiKey", "token"]
+                let fi: u64 = 0u64
+                while fi < fields.len() {
+                    if !allowed.contains(fields[fi].key) {
+                        fail DbError.InvalidQuery { msg: "Unknown field '${fields[fi].key}' in pruneWalArchive request" }
+                    }
+                    fi = fi + 1u64
+                }
+            }
+            _ => {}
+        }
+        let keep_segments: u64 = match req.get("keepSegments") {
+            .None => 0u64
+            .Some(.Null) => 0u64
+            .Some(.Int(n)) => {
+                if n < 0i64 {
+                    fail DbError.ValidationFailed { msg: "keepSegments must be a non-negative integer" }
+                }
+                n.to_u64()
+            }
+            .Some(_) => fail DbError.ValidationFailed { msg: "keepSegments must be a non-negative integer" }
+        }
+        let res = prune_wal_archive_locked(mut eng, keep_segments, tnow)?
+        return ok_envelope(move res)
     }
     if action == "restorePitr" {
         let src = (req.get("sourceDir") ?? DocValue.Str(eng.data_dir.clone())).as_str() ?? eng.data_dir
@@ -2544,12 +2690,22 @@ pub fn execute_command_result(
     if action == "replPull" {
         let from_lsn_i = (req.get("fromLsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
         let from_lsn = if from_lsn_i < 0i64 { 0u64 } else { from_lsn_i.to_u64() }
-        let limit_i = (req.get("limit") ?? DocValue.Int(500i64)).as_i64() ?? 500i64
+        let limit_i = (req.get("limit") ?? DocValue.Int(REPL_DEFAULT_LIMIT.to_i64())).as_i64() ?? REPL_DEFAULT_LIMIT.to_i64()
         let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
-        return ok_envelope(repl_pull_doc(eng.data_dir, from_lsn, limit)?)
+        let max_bytes_i = (req.get("maxBytes") ?? DocValue.Int(REPL_DEFAULT_MAX_BYTES.to_i64())).as_i64() ?? REPL_DEFAULT_MAX_BYTES.to_i64()
+        let max_bytes = if max_bytes_i <= 0i64 { REPL_DEFAULT_MAX_BYTES } else { max_bytes_i.to_u64() }
+        let req_db_id: Option<str> = match req.get("dbId") {
+            .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+            _ => .None
+        }
+        let req_last_digest: Option<str> = match req.get("lastDigest") {
+            .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+            _ => .None
+        }
+        return ok_envelope(repl_pull_doc_opts(eng.data_dir, from_lsn, limit, max_bytes, req_db_id, req_last_digest)?)
     }
     if action == "replPromote" {
-        return ok_envelope(repl_promote_locked(mut eng))
+        return ok_envelope(repl_promote_locked(mut eng)?)
     }
     if action == "getMore" {
         let cid = (req.get("cursorId") ?? DocValue.Str("")).as_str() ?? ""
@@ -2663,7 +2819,7 @@ pub fn execute_command_result(
                         if gc_eng.state.cursor_seq > eng.state.cursor_seq {
                             eng.state.cursor_seq = gc_eng.state.cursor_seq
                         }
-                        let r_pair = run_action_on_view(mut eng, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
+                        let r_pair = run_action_on_view(mut eng, principal, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
                         if eng.state.cursor_seq > gc_eng.state.cursor_seq {
                             gc_eng.state.cursor_seq = eng.state.cursor_seq
                         }
@@ -2739,7 +2895,7 @@ pub fn execute_command_result(
                             _ => .None
                         }
                         let view_res = try {
-                            run_action_on_view(mut gc_eng, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
+                            run_action_on_view(mut gc_eng, principal, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
                         }
                         if sync_col_opt is .Some(scn) {
                             let excl = gc_created_idx_map.lookup(scn) ?? std.Set.new<str>()
@@ -2903,7 +3059,7 @@ pub fn execute_command_result(
                     fail DbError.InvalidQuery { msg: "Action '${sub_action}' is not permitted inside transaction batch" }
                 }
                 check_perm_for_action(principal, sub_action, sub)?
-                let (res, emitted) = run_action_on_view(mut eng, sub_action, sub, mut ws_opt, mut pending_cursors, true, tnow, true, mut tx_prebuilt_vecs)?
+                let (res, emitted) = run_action_on_view(mut eng, principal, sub_action, sub, mut ws_opt, mut pending_cursors, true, tnow, true, mut tx_prebuilt_vecs)?
                 results.push(move res)
                 let j: u64 = 0u64
                 while j < emitted.len() {
@@ -3045,7 +3201,7 @@ pub fn execute_command_result(
             let ws_opt: Option<TxWorkspace> = .Some(ws)
             let no_pending: Vec<PendingCursor> = []
             let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
-            let (res, _) = run_action_on_view(mut eng, action, req, mut ws_opt, mut no_pending, false, tnow, false, mut no_tx_vecs)?
+            let (res, _) = run_action_on_view(mut eng, principal, action, req, mut ws_opt, mut no_pending, false, tnow, false, mut no_tx_vecs)?
             if ws_opt is .Some(updated_ws) {
                 save_tx_workspace(eng.data_dir, updated_ws)?
             }
@@ -3057,7 +3213,7 @@ pub fn execute_command_result(
     let no_ws: Option<TxWorkspace> = .None
     let no_pending: Vec<PendingCursor> = []
     let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
-    let (res, emitted) = run_action_on_view(mut eng, action, req, mut no_ws, mut no_pending, false, tnow, false, mut no_tx_vecs)?
+    let (res, emitted) = run_action_on_view(mut eng, principal, action, req, mut no_ws, mut no_pending, false, tnow, false, mut no_tx_vecs)?
     if !read_only && !emitted.is_empty() {
         let cp_errs_before = eng.state.metrics.checkpoint_errors_total
         let lsn = commit_ops_locked_ts(mut eng, emitted, tnow)?
@@ -3217,6 +3373,7 @@ pub fn pre_sync_for_command(
     }
     if action == "ping" || action == "health" { return }
     let tnow = wall_now_ms()
+    enforce_cgi_policy_pre(eng, action)?
     if action == "login" {
         let lock_fd = acquire_lock(eng, false)?
         defer std.sys.Fs.close_quiet(move lock_fd)
@@ -3227,7 +3384,10 @@ pub fn pre_sync_for_command(
         let _ = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
         return
     }
-    if eng.state.is_replica && is_write_or_ddl_action(action) { return }
+    if (eng.state.is_replica || is_replica_marker_present(eng.data_dir)?) && is_write_or_ddl_action(action) {
+        eng.state.is_replica = true
+        return
+    }
     let pre_principal = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
     let has_tx_id = match req.get("txId") {
         .Some(.Str(tx_s)) => !tx_s.is_empty()
@@ -3237,6 +3397,12 @@ pub fn pre_sync_for_command(
     let lock_fd = acquire_lock(eng, needs_excl)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     sync_state_locked(mut eng, needs_writer)?
+    if eng.state.is_replica && is_write_or_ddl_action(action) {
+        return
+    }
+    if eng.cgi_mode && !engine_has_legacy_key(eng) && !eng.state.auth.initialized && !is_cgi_unauth_allowed_action(action) {
+        fail DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
+    }
     // Re-verify against freshly synced auth.bdb so concurrent revocation cannot prewarm sidecars.
     let cred = extract_credential(req, supplied_key)
     let principal = try {

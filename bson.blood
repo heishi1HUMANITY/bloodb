@@ -2,8 +2,145 @@ namespace bloodb
 
 /// Maximum allowed uncompressed size for a single Zstd-compressed storage block (64 MiB).
 pub const MAX_BLOCK_UNCOMPRESSED: u64 = 67_108_864u64
-/// Tag identifying BlooDB's lossless 16-byte `Decimal128` encoding inside BSON element type `0x13`.
-priv const BSON_DEC_TAG: u32 = 0xBDB1_0001u32
+/// IEEE 754-2008 BID Decimal128 exponent bias (`q_min = -6176`, `q_max = +6111`).
+priv const BID_EXP_BIAS: i32 = 6176i32
+/// Upper 49 bits of `10^34 - 1` (`0x0001_ED09_BEAD_87C0_378D_8E63_FFFF_FFFF`).
+priv const BID_MAX_SIG_HI: u64 = 0x0001_ED09_BEAD_87C0u64
+/// Lower 64 bits of `10^34 - 1`.
+priv const BID_MAX_SIG_LO: u64 = 0x378D_8E63_FFFF_FFFFu64
+priv const BID_SIGN_BIT: u64 = 0x8000_0000_0000_0000u64
+priv const BID_SIG_HI_MASK: u64 = 0x0001_FFFF_FFFF_FFFFu64
+priv const BID_I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
+priv const BID_I64_MIN_ABS_U64: u64 = 9_223_372_036_854_775_808u64
+
+@derive(Copy, Eq)
+priv enum BsonMode {
+    Storage,
+    Wire,
+}
+
+priv fn bson_decode_err(mode: BsonMode, msg: str) -> DbError {
+    match mode {
+        .Storage => DbError.Corrupt { msg: msg.clone() }
+        .Wire => DbError.InvalidQuery { msg: msg.clone() }
+    }
+}
+
+priv fn bson_decimal_err(mode: BsonMode, msg: str) -> DbError {
+    match mode {
+        .Storage => DbError.Corrupt { msg: msg.clone() }
+        .Wire => DbError.ValidationFailed { msg: msg.clone() }
+    }
+}
+
+/// Overflow-free 128-bit `(hi, lo)` division by `10` using 32-bit limbs, returning `(q_hi, q_lo, rem)`.
+priv fn divmod10_u128(hi: u64, lo: u64) -> (u64, u64, u64) {
+    let q_hi = hi / 10u64
+    let r0 = hi % 10u64
+    let lo_hi = lo >> 32u64
+    let lo_lo = lo & 0xFFFF_FFFFu64
+    let mid = (r0 << 32u64) | lo_hi
+    let q_lo_hi = mid / 10u64
+    let r1 = mid % 10u64
+    let low = (r1 << 32u64) | lo_lo
+    let q_lo_lo = low / 10u64
+    let rem = low % 10u64
+    (q_hi, (q_lo_hi << 32u64) | q_lo_lo, rem)
+}
+
+/// Encode a BlooDB `Decimal128` into standard 128-bit IEEE 754-2008 BID `(lo, hi)`.
+pub fn encode_bid_decimal128(d: Decimal128) -> (u64, u64) fails { DbError } {
+    if d.scale < 0i32 || d.scale > MAX_DECIMAL_SCALE {
+        fail DbError.ValidationFailed { msg: "Decimal scale ${d.scale} out of range 0..${MAX_DECIMAL_SCALE}" }
+    }
+    let nd = normalize_decimal(d.unscaled, d.scale)
+    if nd.unscaled == 0i64 {
+        return (0u64, BID_EXP_BIAS.to_u64() << 49u64)
+    }
+    let neg = nd.unscaled < 0i64
+    let abs_u: u64 = if neg {
+        if nd.unscaled == -9223372036854775808i64 {
+            BID_I64_MIN_ABS_U64
+        } else {
+            (0i64 - nd.unscaled).to_u64()
+        }
+    } else {
+        nd.unscaled.to_u64()
+    }
+    let exp_biased = (BID_EXP_BIAS - nd.scale).to_u64()
+    let hi = (if neg { BID_SIGN_BIT } else { 0u64 }) | (exp_biased << 49u64)
+    (abs_u, hi)
+}
+
+priv fn decode_bid_decimal128_mode(lo: u64, hi: u64, mode: BsonMode) -> Decimal128 fails { DbError } {
+    let sign = (hi >> 63u64) != 0u64
+    let g01 = (hi >> 61u64) & 3u64
+    if g01 == 3u64 {
+        let g04 = (hi >> 58u64) & 0x1Fu64
+        if g04 == 0x1Eu64 {
+            fail bson_decimal_err(mode, "BSON Decimal128 Infinity is not supported")
+        }
+        if g04 == 0x1Fu64 {
+            fail bson_decimal_err(mode, "BSON Decimal128 NaN is not supported")
+        }
+        // IEEE 754-2008 §3.5.2: combination prefix 1100/1101/1110 implies significand >= 2^113 > 10^34-1 (non-canonical => 0).
+        return Decimal128 { unscaled: 0i64, scale: 0i32 }
+    }
+    let exp_biased = ((hi >> 49u64) & 0x3FFFu64).to_i32()
+    let exp: i32 = exp_biased - BID_EXP_BIAS
+    let sig_hi = hi & BID_SIG_HI_MASK
+    let sig_lo = lo
+    if sig_hi > BID_MAX_SIG_HI || (sig_hi == BID_MAX_SIG_HI && sig_lo > BID_MAX_SIG_LO) {
+        // IEEE 754-2008 §3.5.2: significand > 10^34-1 is non-canonical => 0.
+        return Decimal128 { unscaled: 0i64, scale: 0i32 }
+    }
+    if sig_hi == 0u64 && sig_lo == 0u64 {
+        return Decimal128 { unscaled: 0i64, scale: 0i32 }
+    }
+    // Strip trailing base-10 zeros across full 113-bit significand before range checks.
+    loop {
+        let (q_hi, q_lo, rem) = divmod10_u128(sig_hi, sig_lo)
+        if rem != 0u64 {
+            break
+        }
+        sig_hi = q_hi
+        sig_lo = q_lo
+        exp = exp + 1i32
+    }
+    if sig_hi != 0u64 {
+        fail bson_decimal_err(mode, "BSON Decimal128 significand exceeds BlooDB 64-bit precision")
+    }
+    let mag = sig_lo
+    let scale: i32 = 0i32
+    if exp > 0i32 {
+        if exp > 18i32 {
+            fail bson_decimal_err(mode, "BSON Decimal128 exponent ${exp} overflows BlooDB 64-bit decimal range")
+        }
+        let k: i32 = 0i32
+        while k < exp {
+            if mag > BID_I64_MAX_U64 / 10u64 {
+                fail bson_decimal_err(mode, "BSON Decimal128 magnitude overflows BlooDB 64-bit decimal range")
+            }
+            mag = mag * 10u64
+            k = k + 1i32
+        }
+    } else {
+        scale = 0i32 - exp
+        if scale > MAX_DECIMAL_SCALE {
+            fail bson_decimal_err(mode, "BSON Decimal128 scale ${scale} exceeds BlooDB maximum ${MAX_DECIMAL_SCALE}")
+        }
+    }
+    if mag > BID_I64_MAX_U64 {
+        fail bson_decimal_err(mode, "BSON Decimal128 significand exceeds BlooDB signed 64-bit range")
+    }
+    let unscaled = if sign { 0i64 - mag.to_i64() } else { mag.to_i64() }
+    normalize_decimal(unscaled, scale)
+}
+
+/// Decode a standard 128-bit IEEE 754-2008 BID `(lo, hi)` into a BlooDB `Decimal128` (wire semantics).
+pub fn decode_bid_decimal128(lo: u64, hi: u64) -> Decimal128 fails { DbError } {
+    decode_bid_decimal128_mode(lo, hi, BsonMode.Wire)?
+}
 
 priv fn write_u32_le_at(mut out: std.bytes.Bytes, at: u64, val: u32) {
     let dst = out.slice_mut(at, at + 4u64)
@@ -23,7 +160,7 @@ priv fn push_cstring(mut out: std.bytes.Bytes, s: str) fails { DbError } {
     out.push_byte(0u8)
 }
 
-priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: u64) fails { DbError } {
+priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: u64, mode: BsonMode) fails { DbError } {
     if depth > MAX_DOC_DEPTH {
         fail DbError.InvalidJson { msg: "BSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
     }
@@ -47,7 +184,7 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
         .Obj(fields) => {
             out.push_byte(0x03u8)
             push_cstring(mut out, name)?
-            encode_bson_obj_into(fields, mut out, depth + 1u64)?
+            encode_bson_obj_into(fields, mut out, depth + 1u64, mode)?
         }
         .Arr(items) => {
             if depth + 1u64 > MAX_DOC_DEPTH {
@@ -61,7 +198,7 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
             while i < items.len() {
                 let k = ""
                 std.text.push_u64(mut k, i)
-                push_bson_elem(mut out, k, items[i], depth + 1u64)?
+                push_bson_elem(mut out, k, items[i], depth + 1u64, mode)?
                 i = i + 1u64
             }
             out.push_byte(0u8)
@@ -107,19 +244,16 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
             }
         }
         .Decimal(d) => {
-            if d.scale < 0i32 || d.scale > MAX_DECIMAL_SCALE {
-                fail DbError.ValidationFailed { msg: "Decimal scale ${d.scale} out of range 0..${MAX_DECIMAL_SCALE}" }
-            }
+            let (lo, hi) = encode_bid_decimal128(d)?
             out.push_byte(0x13u8)
             push_cstring(mut out, name)?
-            out.push_u64_le(d.unscaled.to_u64())
-            out.push_u32_le(d.scale.to_u32())
-            out.push_u32_le(BSON_DEC_TAG)
+            out.push_u64_le(lo)
+            out.push_u64_le(hi)
         }
     }
 }
 
-priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, depth: u64) fails { DbError } {
+priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, depth: u64, mode: BsonMode) fails { DbError } {
     if depth > MAX_DOC_DEPTH {
         fail DbError.InvalidJson { msg: "BSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
     }
@@ -127,7 +261,7 @@ priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, de
     out.push_u32_le(0u32)
     let i: u64 = 0u64
     while i < fields.len() {
-        push_bson_elem(mut out, fields[i].key, fields[i].val, depth)?
+        push_bson_elem(mut out, fields[i].key, fields[i].val, depth, mode)?
         i = i + 1u64
     }
     out.push_byte(0u8)
@@ -138,89 +272,133 @@ priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, de
     write_u32_le_at(mut out, start, blen.to_u32())
 }
 
-/// Encode a `DocValue.Obj` into standard MongoDB binary BSON bytes.
-pub fn encode_bson_into(doc: DocValue, mut out: std.bytes.Bytes) fails { DbError } {
+priv fn encode_bson_into_mode(doc: DocValue, mut out: std.bytes.Bytes, mode: BsonMode) fails { DbError } {
     match doc {
-        .Obj(fields) => encode_bson_obj_into(fields, mut out, 0u64)?
+        .Obj(fields) => encode_bson_obj_into(fields, mut out, 0u64, mode)?
         _ => {
             // Wrap non-object root values inside {"_v": doc} if ever needed internally
             let fields: Vec<DocField> = [DocField { key: "_v", val: doc.clone() }]
-            encode_bson_obj_into(fields, mut out, 0u64)?
+            encode_bson_obj_into(fields, mut out, 0u64, mode)?
         }
     }
 }
 
-/// Encode a `DocValue.Obj` into standard MongoDB binary BSON `Vec<u8>`.
+/// Encode a `DocValue.Obj` into standard binary BSON bytes for internal storage (WAL, pages, snapshots).
+pub fn encode_bson_into(doc: DocValue, mut out: std.bytes.Bytes) fails { DbError } {
+    encode_bson_into_mode(doc, mut out, BsonMode.Storage)?
+}
+
+/// Encode a `DocValue.Obj` into standard binary BSON `Vec<u8>` for internal storage.
 pub fn encode_bson(doc: DocValue) -> Vec<u8> fails { DbError } {
     let out = std.bytes.Bytes.with_capacity(64u64)
     encode_bson_into(doc, mut out)?
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn read_cstring(data: [u8], mut pos: u64, end_off: u64) -> str fails { DbError } {
+/// Encode a `DocValue.Obj` into MongoDB Wire Protocol BSON bytes (IEEE 754-2008 BID `Decimal128`).
+pub fn encode_wire_bson_into(doc: DocValue, mut out: std.bytes.Bytes) fails { DbError } {
+    encode_bson_into_mode(doc, mut out, BsonMode.Wire)?
+}
+
+/// Encode a `DocValue.Obj` into MongoDB Wire Protocol BSON `Vec<u8>`.
+pub fn encode_wire_bson(doc: DocValue) -> Vec<u8> fails { DbError } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    encode_wire_bson_into(doc, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_cstring(data: [u8], mut pos: u64, end_off: u64, mode: BsonMode) -> str fails { DbError } {
     let start = pos
     while pos < end_off && data[pos] != 0u8 {
         pos = pos + 1u64
     }
     if pos >= end_off {
-        fail DbError.Corrupt { msg: "Unterminated BSON cstring" }
+        fail bson_decode_err(mode, "Unterminated BSON cstring")
     }
     let s = try { std.text.from_utf8_slice(data[start..pos])? } catch {
-        std.Malformed { .. } => fail DbError.Corrupt { msg: "Invalid UTF-8 in BSON cstring" }
+        std.Malformed { .. } => fail bson_decode_err(mode, "Invalid UTF-8 in BSON cstring")
     }
     pos = pos + 1u64
     s
 }
 
-priv fn decode_bson_at(data: [u8], mut pos: u64, as_array: bool, depth: u64) -> DocValue fails { DbError } {
+priv fn decode_bson_at(
+    data: [u8],
+    mut pos: u64,
+    limit_off: u64,
+    as_array: bool,
+    depth: u64,
+    mode: BsonMode,
+) -> DocValue fails { DbError } {
     if depth > MAX_DOC_DEPTH {
-        fail DbError.Corrupt { msg: "BSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
+        fail bson_decode_err(mode, "BSON nesting depth exceeds ${MAX_DOC_DEPTH}")
+    }
+    if pos + 4u64 > limit_off {
+        fail bson_decode_err(mode, "Truncated BSON document length")
     }
     let total_len_i = read_i32_le(data, pos)?
     if total_len_i < 5i32 {
-        fail DbError.Corrupt { msg: "Invalid BSON document length ${total_len_i}" }
+        fail bson_decode_err(mode, "Invalid BSON document length ${total_len_i}")
     }
     let total_len = total_len_i.to_u64()
-    let end_off = pos + total_len
-    if end_off > data.len {
-        fail DbError.Corrupt { msg: "Truncated BSON document" }
+    if total_len > limit_off - pos {
+        fail bson_decode_err(mode, "Truncated BSON document")
     }
+    let end_off = pos + total_len
+    let body_end = end_off - 1u64
     pos = pos + 4u64
     let fields: Vec<DocField> = []
     let arr: Vec<DocValue> = []
-    while pos < end_off - 1u64 {
+    let pending_regex_opts: Option<str> = .None
+    let saw_explicit_options = false
+    while pos < body_end {
         let etype = data[pos]
         pos = pos + 1u64
-        let key = read_cstring(data, mut pos, end_off)?
+        let key = read_cstring(data, mut pos, body_end, mode)?
+        if !as_array && key == r"$options" {
+            saw_explicit_options = true
+        }
         let val = match etype {
             0x01u8 => {
+                if pos + 8u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON double")
+                }
                 let bits = read_u64_le(data, pos)?
                 pos = pos + 8u64
                 DocValue.Float(std.f64.from_bits(bits))
             }
             0x02u8 => {
+                if pos + 4u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON string length")
+                }
                 let slen_i = read_i32_le(data, pos)?
                 pos = pos + 4u64
                 if slen_i < 1i32 {
-                    fail DbError.Corrupt { msg: "Invalid BSON string length" }
+                    fail bson_decode_err(mode, "Invalid BSON string length")
                 }
                 let slen = slen_i.to_u64()
-                if pos + slen > end_off {
-                    fail DbError.Corrupt { msg: "Truncated BSON string" }
+                if slen > body_end - pos {
+                    fail bson_decode_err(mode, "Truncated BSON string")
+                }
+                if data[pos + slen - 1u64] != 0u8 {
+                    fail bson_decode_err(mode, "Unterminated BSON string")
                 }
                 let s = try { std.text.from_utf8_slice(data[pos..pos + slen - 1u64])? } catch {
-                    std.Malformed { .. } => fail DbError.Corrupt { msg: "Invalid UTF-8 in BSON string" }
+                    std.Malformed { .. } => fail bson_decode_err(mode, "Invalid UTF-8 in BSON string")
                 }
                 pos = pos + slen
                 DocValue.Str(s)
             }
-            0x03u8 => decode_bson_at(data, mut pos, false, depth + 1u64)?
-            0x04u8 => decode_bson_at(data, mut pos, true, depth + 1u64)?
+            0x03u8 => decode_bson_at(data, mut pos, body_end, false, depth + 1u64, mode)?
+            0x04u8 => decode_bson_at(data, mut pos, body_end, true, depth + 1u64, mode)?
             0x05u8 => {
+                if pos + 4u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON binary length")
+                }
                 let blen_i = read_i32_le(data, pos)?
                 pos = pos + 4u64
-                if blen_i < 0i32 || pos + 1u64 + blen_i.to_u64() > end_off {
-                    fail DbError.Corrupt { msg: "Truncated BSON binary" }
+                if blen_i < 0i32 || blen_i.to_u64() + 1u64 > body_end - pos {
+                    fail bson_decode_err(mode, "Truncated BSON binary")
                 }
                 let _subtype = data[pos]
                 pos = pos + 1u64
@@ -236,60 +414,88 @@ priv fn decode_bson_at(data: [u8], mut pos: u64, as_array: bool, depth: u64) -> 
             }
             0x07u8 => {
                 // MongoDB 12-byte ObjectId -> 24-hex string
-                if pos + 12u64 > end_off {
-                    fail DbError.Corrupt { msg: "Truncated BSON ObjectId" }
+                if pos + 12u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON ObjectId")
                 }
                 let hx = hex_encode(data[pos..pos + 12u64])
                 pos = pos + 12u64
                 DocValue.Str(hx)
             }
             0x08u8 => {
-                if pos >= end_off { fail DbError.Corrupt { msg: "Truncated BSON bool" } }
+                if pos >= body_end { fail bson_decode_err(mode, "Truncated BSON bool") }
                 let b = data[pos] != 0u8
                 pos = pos + 1u64
                 DocValue.Bool(b)
             }
             0x09u8 => {
+                if pos + 8u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON DateTime")
+                }
                 let ms = read_i64_le(data, pos)?
                 pos = pos + 8u64
                 DocValue.DateTime(ms)
             }
             0x0Au8 => DocValue.Null
             0x06u8 => DocValue.Null
+            0x0Bu8 => {
+                if mode is .Storage {
+                    fail bson_decode_err(mode, "Unsupported BSON element type 11")
+                }
+                let pat = read_cstring(data, mut pos, body_end, mode)?
+                let opts = read_cstring(data, mut pos, body_end, mode)?
+                if !as_array && key == r"$regex" {
+                    if !opts.is_empty() {
+                        if pending_regex_opts is .Some(_) {
+                            fail DbError.InvalidQuery { msg: r"Duplicate '$regex' options in BSON document" }
+                        }
+                        pending_regex_opts = .Some(opts)
+                    }
+                    DocValue.Str(pat)
+                } else {
+                    if depth + 1u64 > MAX_DOC_DEPTH {
+                        fail bson_decode_err(mode, "BSON nesting depth exceeds ${MAX_DOC_DEPTH}")
+                    }
+                    let rfields: Vec<DocField> = [DocField { key: r"$regex", val: DocValue.Str(pat) }]
+                    if !opts.is_empty() {
+                        rfields.push(DocField { key: r"$options", val: DocValue.Str(opts) })
+                    }
+                    DocValue.Obj(rfields)
+                }
+            }
             0x10u8 => {
+                if pos + 4u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON int32")
+                }
                 let n = read_i32_le(data, pos)?
                 pos = pos + 4u64
                 DocValue.Int(n.to_i64())
             }
             0x11u8 => {
+                if pos + 8u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON timestamp")
+                }
                 let ts = read_u64_le(data, pos)?
                 pos = pos + 8u64
                 DocValue.DateTime(ts.to_i64())
             }
             0x12u8 => {
+                if pos + 8u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON int64")
+                }
                 let n = read_i64_le(data, pos)?
                 pos = pos + 8u64
                 DocValue.Int(n)
             }
             0x13u8 => {
-                if pos + 16u64 > end_off {
-                    fail DbError.Corrupt { msg: "Truncated BSON Decimal128" }
+                if pos + 16u64 > body_end {
+                    fail bson_decode_err(mode, "Truncated BSON Decimal128")
                 }
                 let lo = read_u64_le(data, pos)?
-                let hi_scale = read_i32_le(data, pos + 8u64)?
-                let tag = read_u32_le(data, pos + 12u64)?
+                let hi = read_u64_le(data, pos + 8u64)?
                 pos = pos + 16u64
-                if tag == BSON_DEC_TAG {
-                    if hi_scale < 0i32 || hi_scale > MAX_DECIMAL_SCALE {
-                        fail DbError.Corrupt { msg: "Invalid BSON Decimal128 scale ${hi_scale}" }
-                    }
-                    DocValue.Decimal(normalize_decimal(lo.to_i64(), hi_scale))
-                } else {
-                    // Fallback for external zero/integer Decimal128
-                    DocValue.Decimal(normalize_decimal(lo.to_i64(), 0i32))
-                }
+                DocValue.Decimal(decode_bid_decimal128_mode(lo, hi, mode)?)
             }
-            _ => fail DbError.Corrupt { msg: "Unsupported BSON element type ${etype}" }
+            _ => fail bson_decode_err(mode, "Unsupported BSON element type ${etype}")
         }
         if as_array {
             arr.push(move val)
@@ -297,25 +503,57 @@ priv fn decode_bson_at(data: [u8], mut pos: u64, as_array: bool, depth: u64) -> 
             fields.push(DocField { key, val })
         }
     }
-    if pos != end_off - 1u64 || data[pos] != 0u8 {
-        fail DbError.Corrupt { msg: "Missing BSON trailing NUL terminator" }
+    if pos != body_end || data[pos] != 0u8 {
+        fail bson_decode_err(mode, "Missing BSON trailing NUL terminator")
+    }
+    if !as_array {
+        match pending_regex_opts {
+            .Some(ropts) => {
+                if saw_explicit_options {
+                    fail DbError.InvalidQuery { msg: r"Cannot specify both BSON regex options and '$options'" }
+                }
+                fields.push(DocField { key: r"$options", val: DocValue.Str(ropts.clone()) })
+            }
+            .None => {}
+        }
     }
     pos = end_off
     if as_array { DocValue.Arr(arr) } else { DocValue.Obj(fields) }
 }
 
-/// Decode a single BSON document from the start of `data`, returning `(doc, bytes_consumed)`.
-pub fn decode_bson_prefix(data: [u8], offset: u64) -> (DocValue, u64) fails { DbError } {
+priv fn decode_bson_prefix_mode(data: [u8], offset: u64, mode: BsonMode) -> (DocValue, u64) fails { DbError } {
+    if offset > data.len {
+        fail bson_decode_err(mode, "BSON decode offset out of bounds")
+    }
     let pos = offset
-    let doc = decode_bson_at(data, mut pos, false, 0u64)?
+    let doc = decode_bson_at(data, mut pos, data.len, false, 0u64, mode)?
     (doc, pos - offset)
 }
 
-/// Decode a complete BSON document buffer (rejecting trailing bytes).
+/// Decode a single internal-storage BSON document from `offset`, returning `(doc, bytes_consumed)`.
+pub fn decode_bson_prefix(data: [u8], offset: u64) -> (DocValue, u64) fails { DbError } {
+    decode_bson_prefix_mode(data, offset, BsonMode.Storage)?
+}
+
+/// Decode a complete internal-storage BSON document buffer (rejecting trailing bytes).
 pub fn decode_bson(data: [u8]) -> DocValue fails { DbError } {
     let (doc, used) = decode_bson_prefix(data, 0u64)?
     if used != data.len {
         fail DbError.Corrupt { msg: "Trailing bytes after BSON document" }
+    }
+    doc
+}
+
+/// Decode a single MongoDB Wire Protocol BSON document from `offset`, returning `(doc, bytes_consumed)`.
+pub fn decode_wire_bson_prefix(data: [u8], offset: u64) -> (DocValue, u64) fails { DbError } {
+    decode_bson_prefix_mode(data, offset, BsonMode.Wire)?
+}
+
+/// Decode a complete MongoDB Wire Protocol BSON document buffer (rejecting trailing bytes).
+pub fn decode_wire_bson(data: [u8]) -> DocValue fails { DbError } {
+    let (doc, used) = decode_wire_bson_prefix(data, 0u64)?
+    if used != data.len {
+        fail DbError.InvalidQuery { msg: "Trailing bytes after BSON document" }
     }
     doc
 }

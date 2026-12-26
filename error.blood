@@ -16,6 +16,8 @@ pub enum DbError {
     NotFound { msg: str },
     Corrupt { msg: str },
     Io { msg: str },
+    WriteIndeterminate { msg: str },
+    RateLimited { msg: str },
 }
 
 /// Stable machine-readable error code returned in JSON responses.
@@ -35,6 +37,8 @@ pub fn DbError.code(e: DbError) -> str {
         .NotFound { .. } => "NOT_FOUND"
         .Corrupt { .. } => "CORRUPT_STORAGE"
         .Io { .. } => "IO_ERROR"
+        .WriteIndeterminate { .. } => "WRITE_INDETERMINATE"
+        .RateLimited { .. } => "RATE_LIMITED"
     }
 }
 
@@ -55,6 +59,8 @@ pub fn DbError.message(e: DbError) -> str {
         .NotFound { msg } => msg.clone()
         .Corrupt { msg } => msg.clone()
         .Io { msg } => msg.clone()
+        .WriteIndeterminate { msg } => msg.clone()
+        .RateLimited { msg } => msg.clone()
     }
 }
 
@@ -75,6 +81,8 @@ pub fn DbError.http_status(e: DbError) -> u16 {
         .NotFound { .. } => 404u16
         .Corrupt { .. } => 500u16
         .Io { .. } => 500u16
+        .WriteIndeterminate { .. } => 500u16
+        .RateLimited { .. } => 429u16
     }
 }
 

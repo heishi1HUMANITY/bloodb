@@ -46,9 +46,320 @@ priv fn cp_to_str(cp: u32) -> str {
     b.to_str() ?? ""
 }
 
+priv fn push_str_cps(mut out: Vec<u32>, s: str) {
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let (cp, step) = decode_utf8_cp(s, pos)
+        pos = pos + step
+        out.push(cp)
+    }
+}
+
+priv fn halfwidth_kana_to_fullwidth(cp: u32) -> u32 {
+    match cp {
+        0xFF61u32 => 0x3002u32 // ｡ -> 。
+        0xFF62u32 => 0x300Cu32 // ｢ -> 「
+        0xFF63u32 => 0x300Du32 // ｣ -> 」
+        0xFF64u32 => 0x3001u32 // ､ -> 、
+        0xFF65u32 => 0x30FBu32 // ･ -> ・
+        0xFF66u32 => 0x30F2u32 // ｦ -> ヲ
+        0xFF67u32 => 0x30A1u32 // ｧ -> ァ
+        0xFF68u32 => 0x30A3u32 // ｨ -> ィ
+        0xFF69u32 => 0x30A5u32 // ｩ -> ゥ
+        0xFF6Au32 => 0x30A7u32 // ｪ -> ェ
+        0xFF6Bu32 => 0x30A9u32 // ｫ -> ォ
+        0xFF6Cu32 => 0x30E3u32 // ｬ -> ャ
+        0xFF6Du32 => 0x30E5u32 // ｭ -> ュ
+        0xFF6Eu32 => 0x30E7u32 // ｮ -> ョ
+        0xFF6Fu32 => 0x30C3u32 // ｯ -> ッ
+        0xFF70u32 => 0x30FCu32 // ｰ -> ー
+        0xFF71u32 => 0x30A2u32 // ｱ -> ア
+        0xFF72u32 => 0x30A4u32 // ｲ -> イ
+        0xFF73u32 => 0x30A6u32 // ｳ -> ウ
+        0xFF74u32 => 0x30A8u32 // ｴ -> エ
+        0xFF75u32 => 0x30AAu32 // ｵ -> オ
+        0xFF76u32 => 0x30ABu32 // ｶ -> カ
+        0xFF77u32 => 0x30ADu32 // ｷ -> キ
+        0xFF78u32 => 0x30AFu32 // ｸ -> ク
+        0xFF79u32 => 0x30B1u32 // ｹ -> ケ
+        0xFF7Au32 => 0x30B3u32 // ｺ -> コ
+        0xFF7Bu32 => 0x30B5u32 // ｻ -> サ
+        0xFF7Cu32 => 0x30B7u32 // ｼ -> シ
+        0xFF7Du32 => 0x30B9u32 // ｽ -> ス
+        0xFF7Eu32 => 0x30BBu32 // ｾ -> セ
+        0xFF7Fu32 => 0x30BDu32 // ｿ -> ソ
+        0xFF80u32 => 0x30BFu32 // ﾀ -> タ
+        0xFF81u32 => 0x30C1u32 // ﾁ -> チ
+        0xFF82u32 => 0x30C4u32 // ﾂ -> ツ
+        0xFF83u32 => 0x30C6u32 // ﾃ -> テ
+        0xFF84u32 => 0x30C8u32 // ﾄ -> ト
+        0xFF85u32 => 0x30CAu32 // ﾅ -> ナ
+        0xFF86u32 => 0x30CBu32 // ﾆ -> ニ
+        0xFF87u32 => 0x30CCu32 // ﾇ -> ヌ
+        0xFF88u32 => 0x30CDu32 // ﾈ -> ネ
+        0xFF89u32 => 0x30CEu32 // ﾉ -> ノ
+        0xFF8Au32 => 0x30CFu32 // ﾊ -> ハ
+        0xFF8Bu32 => 0x30D2u32 // ﾋ -> ヒ
+        0xFF8Cu32 => 0x30D5u32 // ﾌ -> フ
+        0xFF8Du32 => 0x30D8u32 // ﾍ -> ヘ
+        0xFF8Eu32 => 0x30DBu32 // ﾎ -> ホ
+        0xFF8Fu32 => 0x30DEu32 // ﾏ -> マ
+        0xFF90u32 => 0x30DFu32 // ﾐ -> ミ
+        0xFF91u32 => 0x30E0u32 // ﾑ -> ム
+        0xFF92u32 => 0x30E1u32 // ﾒ -> メ
+        0xFF93u32 => 0x30E2u32 // ﾓ -> モ
+        0xFF94u32 => 0x30E4u32 // ﾔ -> ヤ
+        0xFF95u32 => 0x30E6u32 // ﾕ -> ユ
+        0xFF96u32 => 0x30E8u32 // ﾖ -> ヨ
+        0xFF97u32 => 0x30E9u32 // ﾗ -> ラ
+        0xFF98u32 => 0x30EAu32 // ﾘ -> リ
+        0xFF99u32 => 0x30EBu32 // ﾙ -> ル
+        0xFF9Au32 => 0x30ECu32 // ﾚ -> レ
+        0xFF9Bu32 => 0x30EDu32 // ﾛ -> ロ
+        0xFF9Cu32 => 0x30EFu32 // ﾜ -> ワ
+        0xFF9Du32 => 0x30F3u32 // ﾝ -> ン
+        0xFF9Eu32 => 0x3099u32 // ﾞ -> combining voiced sound mark
+        0xFF9Fu32 => 0x309Au32 // ﾟ -> combining semi-voiced sound mark
+        _ => cp
+    }
+}
+
+priv fn nfkc_compose_kana(prev: u32, comb: u32) -> Option<u32> {
+    if comb == 0x3099u32 {
+        // Hiragana voiced sound composition
+        if prev >= 0x304Bu32 && prev <= 0x3061u32 && (prev & 1u32) == 1u32 {
+            return .Some(prev + 1u32)
+        }
+        if prev == 0x3064u32 || prev == 0x3066u32 || prev == 0x3068u32 {
+            return .Some(prev + 1u32)
+        }
+        if prev == 0x306Fu32 || prev == 0x3072u32 || prev == 0x3075u32 || prev == 0x3078u32 || prev == 0x307Bu32 {
+            return .Some(prev + 1u32)
+        }
+        if prev == 0x3046u32 { return .Some(0x3094u32) } // う + ゙ -> ゔ
+        if prev == 0x309Du32 { return .Some(0x309Eu32) } // ゝ + ゙ -> ゞ
+        // Katakana voiced sound composition
+        if prev >= 0x30ABu32 && prev <= 0x30C1u32 && (prev & 1u32) == 1u32 {
+            return .Some(prev + 1u32)
+        }
+        if prev == 0x30C4u32 || prev == 0x30C6u32 || prev == 0x30C8u32 {
+            return .Some(prev + 1u32)
+        }
+        if prev == 0x30CFu32 || prev == 0x30D2u32 || prev == 0x30D5u32 || prev == 0x30D8u32 || prev == 0x30DBu32 {
+            return .Some(prev + 1u32)
+        }
+        if prev == 0x30A6u32 { return .Some(0x30F4u32) } // ウ + ゙ -> ヴ
+        if prev == 0x30EFu32 { return .Some(0x30F7u32) } // ワ + ゙ -> ヷ
+        if prev == 0x30F0u32 { return .Some(0x30F8u32) } // ヰ + ゙ -> ヸ
+        if prev == 0x30F1u32 { return .Some(0x30F9u32) } // ヱ + ゙ -> ヹ
+        if prev == 0x30F2u32 { return .Some(0x30FAu32) } // ヲ + ゙ -> ヺ
+        if prev == 0x30FDu32 { return .Some(0x30FEu32) } // ヽ + ゙ -> ヾ
+    } else if comb == 0x309Au32 {
+        // Hiragana & Katakana semi-voiced sound composition
+        if prev == 0x306Fu32 || prev == 0x3072u32 || prev == 0x3075u32 || prev == 0x3078u32 || prev == 0x307Bu32 {
+            return .Some(prev + 2u32)
+        }
+        if prev == 0x30CFu32 || prev == 0x30D2u32 || prev == 0x30D5u32 || prev == 0x30D8u32 || prev == 0x30DBu32 {
+            return .Some(prev + 2u32)
+        }
+    }
+    .None
+}
+
+priv fn nfkc_push_cp(mut out: Vec<u32>, cp: u32) {
+    if (cp == 0x3099u32 || cp == 0x309Au32) && !out.is_empty() {
+        let last_idx = out.len() - 1u64
+        if nfkc_compose_kana(out[last_idx], cp) is .Some(composed) {
+            let _ = try out.set(last_idx, composed)
+            return
+        }
+    }
+    out.push(cp)
+}
+
+priv fn nfkc_decompose_cp(cp: u32, mut out: Vec<u32>) {
+    if cp < 0x80u32 {
+        out.push(cp)
+        return
+    }
+    // Fullwidth ASCII variants (！..～ -> !..~)
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        out.push(cp - 0xFEE0u32)
+        return
+    }
+    // Halfwidth Katakana & punctuation (｡..ﾟ)
+    if cp >= 0xFF61u32 && cp <= 0xFF9Fu32 {
+        nfkc_push_cp(mut out, halfwidth_kana_to_fullwidth(cp))
+        return
+    }
+    // Unicode compatibility spaces -> ASCII space
+    if cp == 0x00A0u32 || cp == 0x3000u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || (cp >= 0x2000u32 && cp <= 0x200Au32) {
+        out.push(0x0020u32)
+        return
+    }
+    // Fullwidth extra symbols
+    if cp == 0xFF5Fu32 { out.push(0x2985u32); return }
+    if cp == 0xFF60u32 { out.push(0x2986u32); return }
+    if cp == 0xFFE0u32 { out.push(0x00A2u32); return }
+    if cp == 0xFFE1u32 { out.push(0x00A3u32); return }
+    if cp == 0xFFE2u32 { out.push(0x00ACu32); return }
+    if cp == 0xFFE3u32 { out.push(0x0020u32); out.push(0x0304u32); return }
+    if cp == 0xFFE4u32 { out.push(0x00A6u32); return }
+    if cp == 0xFFE5u32 { out.push(0x00A5u32); return }
+    if cp == 0xFFE6u32 { out.push(0x20A9u32); return }
+    // Superscripts & subscripts
+    if cp == 0x00B2u32 { out.push(0x0032u32); return }
+    if cp == 0x00B3u32 { out.push(0x0033u32); return }
+    if cp == 0x00B9u32 { out.push(0x0031u32); return }
+    if cp == 0x2070u32 { out.push(0x0030u32); return }
+    if cp >= 0x2074u32 && cp <= 0x2079u32 { out.push(0x0034u32 + (cp - 0x2074u32)); return }
+    if cp >= 0x2080u32 && cp <= 0x2089u32 { out.push(0x0030u32 + (cp - 0x2080u32)); return }
+    // Circled digits & letters
+    if cp == 0x24EAu32 { out.push(0x0030u32); return }
+    if cp >= 0x2460u32 && cp <= 0x2468u32 { out.push(0x0031u32 + (cp - 0x2460u32)); return }
+    if cp >= 0x2469u32 && cp <= 0x2472u32 {
+        out.push(0x0031u32)
+        out.push(0x0030u32 + (cp - 0x2469u32))
+        return
+    }
+    if cp == 0x2473u32 { out.push(0x0032u32); out.push(0x0030u32); return }
+    if cp >= 0x24B6u32 && cp <= 0x24CFu32 { out.push(0x0041u32 + (cp - 0x24B6u32)); return }
+    if cp >= 0x24D0u32 && cp <= 0x24E9u32 { out.push(0x0061u32 + (cp - 0x24D0u32)); return }
+    // Roman numerals (uppercase & lowercase I..XII)
+    if cp >= 0x2160u32 && cp <= 0x216Bu32 {
+        let rn = match cp {
+            0x2160u32 => "I"
+            0x2161u32 => "II"
+            0x2162u32 => "III"
+            0x2163u32 => "IV"
+            0x2164u32 => "V"
+            0x2165u32 => "VI"
+            0x2166u32 => "VII"
+            0x2167u32 => "VIII"
+            0x2168u32 => "IX"
+            0x2169u32 => "X"
+            0x216Au32 => "XI"
+            _ => "XII"
+        }
+        push_str_cps(mut out, rn)
+        return
+    }
+    if cp >= 0x2170u32 && cp <= 0x217Bu32 {
+        let rn = match cp {
+            0x2170u32 => "i"
+            0x2171u32 => "ii"
+            0x2172u32 => "iii"
+            0x2173u32 => "iv"
+            0x2174u32 => "v"
+            0x2175u32 => "vi"
+            0x2176u32 => "vii"
+            0x2177u32 => "viii"
+            0x2178u32 => "ix"
+            0x2179u32 => "x"
+            0x217Au32 => "xi"
+            _ => "xii"
+        }
+        push_str_cps(mut out, rn)
+        return
+    }
+    // Latin ligatures, letterlike symbols, Japanese enclosed/era/unit compatibility characters
+    let compat_opt: Option<str> = match cp {
+        0xFB00u32 => .Some("ff")
+        0xFB01u32 => .Some("fi")
+        0xFB02u32 => .Some("fl")
+        0xFB03u32 => .Some("ffi")
+        0xFB04u32 => .Some("ffl")
+        0xFB05u32 => .Some("st")
+        0xFB06u32 => .Some("st")
+        0x2122u32 => .Some("TM")
+        0x2116u32 => .Some("No")
+        0x2103u32 => .Some("°C")
+        0x2109u32 => .Some("°F")
+        0x2113u32 => .Some("l")
+        0x3231u32 => .Some("(株)")
+        0x3232u32 => .Some("(有)")
+        0x3239u32 => .Some("(代)")
+        0x32FFu32 => .Some("令和")
+        0x337Bu32 => .Some("平成")
+        0x337Cu32 => .Some("昭和")
+        0x337Du32 => .Some("大正")
+        0x337Eu32 => .Some("明治")
+        0x337Fu32 => .Some("株式会社")
+        0x3300u32 => .Some("アパート")
+        0x330Du32 => .Some("カロリー")
+        0x3314u32 => .Some("キロ")
+        0x3318u32 => .Some("グラム")
+        0x3322u32 => .Some("センチ")
+        0x3326u32 => .Some("ドル")
+        0x3327u32 => .Some("トン")
+        0x332Bu32 => .Some("パーセント")
+        0x3336u32 => .Some("ヘクタール")
+        0x333Bu32 => .Some("ページ")
+        0x3349u32 => .Some("ミリ")
+        0x334Du32 => .Some("メートル")
+        0x3351u32 => .Some("リットル")
+        0x3357u32 => .Some("ワット")
+        0x338Eu32 => .Some("mg")
+        0x338Fu32 => .Some("kg")
+        0x3396u32 => .Some("ml")
+        0x3397u32 => .Some("dl")
+        0x339Cu32 => .Some("mm")
+        0x339Du32 => .Some("cm")
+        0x339Eu32 => .Some("km")
+        0x33A1u32 => .Some("m2")
+        0x33A5u32 => .Some("m3")
+        _ => .None
+    }
+    if compat_opt is .Some(cs) {
+        push_str_cps(mut out, cs)
+        return
+    }
+    nfkc_push_cp(mut out, cp)
+}
+
+/// Normalize UTF-8 text using compact NFKC compatibility decomposition and kana voiced composition.
+pub fn normalize_nfkc_cps(input: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(input.len())
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let (cp, step) = decode_utf8_cp(input, pos)
+        pos = pos + step
+        nfkc_decompose_cp(cp, mut out)
+    }
+    out
+}
+
+/// Normalize UTF-8 text to an NFKC string.
+pub fn normalize_nfkc(input: str) -> str {
+    let cps = normalize_nfkc_cps(input)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    while i < cps.len() {
+        push_cp_utf8(mut out, cps[i])
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fold_non_ascii_cp(cp: u32) -> u32 {
+    if cp < 1114112u32 && (cp < 55296u32 || cp > 57343u32) {
+        std.text.lower_char(std.text.Char(cp))
+    } else {
+        cp
+    }
+}
+
 priv fn is_non_ascii_word(cp: u32) -> bool {
-    // Emit bigrams for CJK / Hiragana / Katakana / Hangul / extended scripts (skip CJK punctuation range)
-    cp >= 0x00C0u32 && !(cp >= 0x3000u32 && cp <= 0x303Fu32) && !(cp >= 0xFF00u32 && cp <= 0xFF0Fu32)
+    if cp < 0x00C0u32 { return false }
+    if cp == 0x3005u32 { return true }
+    if cp >= 0x2000u32 && cp <= 0x206Fu32 { return false }
+    if cp >= 0x3000u32 && cp <= 0x303Fu32 { return false }
+    if cp == 0x30FBu32 { return false }
+    if cp >= 0xFF00u32 && cp <= 0xFF0Fu32 { return false }
+    if cp < 1114112u32 && (cp < 55296u32 || cp > 57343u32) {
+        if std.text.is_whitespace(std.text.Char(cp)) { return false }
+    }
+    true
 }
 
 priv fn decode_utf8_cp(s: str, pos: u64) -> (u32, u64) {
@@ -80,19 +391,19 @@ priv fn decode_utf8_cp(s: str, pos: u64) -> (u32, u64) {
     (0xFFFDu32, 1u64)
 }
 
-/// Hybrid tokenizer: lowercased ASCII words + overlapping UTF-8 character bigrams for CJK/non-ASCII text.
-pub fn tokenize_text(input: str) -> Vec<str> {
+priv fn tokenize_text_mode(input: str, include_unigrams: bool) -> Vec<str> {
+    let cps = normalize_nfkc_cps(input)
     let tokens: Vec<str> = []
     let ascii_buf = std.bytes.Bytes.new()
     let prev_non_ascii: Option<u32> = .None
     let non_ascii_run: u64 = 0u64
-    let pos: u64 = 0u64
-    while pos < input.len() {
-        let (cp, step) = decode_utf8_cp(input, pos)
-        pos = pos + step
+    let i: u64 = 0u64
+    while i < cps.len() {
+        let cp = cps[i]
+        i = i + 1u64
         if is_ascii_alnum(cp) {
             if prev_non_ascii is .Some(pcp) {
-                if non_ascii_run == 1u64 { tokens.push(cp_to_str(pcp)) }
+                if !include_unigrams && non_ascii_run == 1u64 { tokens.push(cp_to_str(pcp)) }
                 prev_non_ascii = .None
                 non_ascii_run = 0u64
             }
@@ -102,17 +413,21 @@ pub fn tokenize_text(input: str) -> Vec<str> {
                 if (try ascii_buf.to_str()) is .Ok(w) { tokens.push(w) }
                 ascii_buf.clear()
             }
+            let lcp = fold_non_ascii_cp(cp)
+            if include_unigrams {
+                tokens.push(cp_to_str(lcp))
+            }
             match prev_non_ascii {
                 .Some(pcp) => {
                     let bg = std.bytes.Bytes.with_capacity(8u64)
                     push_cp_utf8(mut bg, pcp)
-                    push_cp_utf8(mut bg, cp)
+                    push_cp_utf8(mut bg, lcp)
                     if (try bg.to_str()) is .Ok(s) { tokens.push(s) }
-                    prev_non_ascii = .Some(cp)
+                    prev_non_ascii = .Some(lcp)
                     non_ascii_run = non_ascii_run + 1u64
                 }
                 .None => {
-                    prev_non_ascii = .Some(cp)
+                    prev_non_ascii = .Some(lcp)
                     non_ascii_run = 1u64
                 }
             }
@@ -122,7 +437,7 @@ pub fn tokenize_text(input: str) -> Vec<str> {
                 ascii_buf.clear()
             }
             if prev_non_ascii is .Some(pcp) {
-                if non_ascii_run == 1u64 { tokens.push(cp_to_str(pcp)) }
+                if !include_unigrams && non_ascii_run == 1u64 { tokens.push(cp_to_str(pcp)) }
                 prev_non_ascii = .None
                 non_ascii_run = 0u64
             }
@@ -132,9 +447,26 @@ pub fn tokenize_text(input: str) -> Vec<str> {
         if (try ascii_buf.to_str()) is .Ok(w) { tokens.push(w) }
     }
     if prev_non_ascii is .Some(pcp) {
-        if non_ascii_run == 1u64 { tokens.push(cp_to_str(pcp)) }
+        if !include_unigrams && non_ascii_run == 1u64 { tokens.push(cp_to_str(pcp)) }
     }
     tokens
+}
+
+/// Index-time hybrid tokenizer: NFKC-normalized lowercased ASCII words plus both
+/// 1-char unigrams and overlapping 2-char bigrams for CJK/non-ASCII runs.
+pub fn tokenize_text_index(input: str) -> Vec<str> {
+    tokenize_text_mode(input, true)
+}
+
+/// Query-time hybrid tokenizer: NFKC-normalized lowercased ASCII words, 1-char unigrams
+/// for single-character CJK runs, and overlapping bigrams for multi-character runs.
+pub fn tokenize_text_query(input: str) -> Vec<str> {
+    tokenize_text_mode(input, false)
+}
+
+/// Hybrid tokenizer (query mode): NFKC-normalized ASCII words + CJK unigram(len=1)/bigrams(len>=2).
+pub fn tokenize_text(input: str) -> Vec<str> {
+    tokenize_text_query(input)
 }
 
 /// Inverted BM25 full-text index across one or more weighted document fields.
@@ -192,17 +524,25 @@ pub fn TextIndex.to_def_doc(idx: TextIndex) -> DocValue {
 
 /// Deserialize a `TextIndex` definition document.
 pub fn text_index_from_def_doc(d: DocValue) -> TextIndex fails { DbError } {
+    if d.get("collation") is .Some(_) {
+        fail DbError.InvalidQuery { msg: "Index 'collation' option is not supported" }
+    }
     let fields: Vec<(str, f64)> = []
     let weights = d.get("weights") ?? doc_empty_obj()
     match d.get("key") {
         .Some(.Obj(kf)) => {
             let i: u64 = 0u64
             while i < kf.len() {
-                if kf[i].val is .Str(t) {
-                    if t == "text" {
-                        let w = (weights.get(kf[i].key) ?? DocValue.Float(1.0)).as_f64() ?? 1.0
-                        fields.push((kf[i].key.clone(), if w <= 0.0 { 1.0 } else { w }))
+                match kf[i].val {
+                    .Str(t) => {
+                        if t == "text" {
+                            let w = (weights.get(kf[i].key) ?? DocValue.Float(1.0)).as_f64() ?? 1.0
+                            fields.push((kf[i].key.clone(), if w <= 0.0 { 1.0 } else { w }))
+                        } else {
+                            fail DbError.InvalidQuery { msg: "Unsupported index type '${t}' for field '${kf[i].key}' in text index; all key values must be 'text'" }
+                        }
                     }
+                    _ => fail DbError.InvalidQuery { msg: "Unsupported index key value for field '${kf[i].key}' in text index; all key values must be 'text'" }
                 }
                 i = i + 1u64
             }
@@ -293,7 +633,7 @@ pub fn TextIndex.insert_doc(mut idx: TextIndex, doc: DocValue, id_key: str) {
         }
         let ti: u64 = 0u64
         while ti < texts.len() {
-            let toks = tokenize_text(texts[ti])
+            let toks = tokenize_text_index(texts[ti])
             total_tokens = total_tokens + toks.len().to_f64() * weight
             let k: u64 = 0u64
             while k < toks.len() {
@@ -340,7 +680,7 @@ priv fn approx_ln(x: f64) -> f64 {
 
 /// Score matching documents using Okapi BM25, returning `(id_key, score)` sorted descending.
 pub fn TextIndex.bm25_search(idx: TextIndex, query: str) -> Vec<(str, f64)> {
-    let qtoks = tokenize_text(query)
+    let qtoks = tokenize_text_query(query)
     if qtoks.is_empty() || idx.doc_lens.is_empty() { return [] }
     let n_docs = idx.doc_lens.len().to_f64()
     let avg_dl = if idx.total_len > 0.0 { idx.total_len / n_docs } else { 1.0 }
@@ -506,6 +846,9 @@ pub fn VectorIndex.to_def_doc(idx: VectorIndex) -> DocValue {
 
 /// Deserialize a `VectorIndex` definition document.
 pub fn vector_index_from_def_doc(d: DocValue) -> VectorIndex fails { DbError } {
+    if d.get("collation") is .Some(_) {
+        fail DbError.InvalidQuery { msg: "Index 'collation' option is not supported" }
+    }
     let path = match d.get("path") {
         .Some(.Str(s)) => s
         _ => fail DbError.InvalidQuery { msg: "Vector index requires string 'path'" }

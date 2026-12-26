@@ -690,6 +690,7 @@ test "regression crash durability BW4L bit-flips torn tails and security LOCK_SH
         let tx_idx = (((reg_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some(bob_tok.clone()))?).get("result") ?? doc_empty_obj()).get("txId") ?? DocValue.Str("")).as_str() ?? ""
         let _ = reg_exec_ok(mut eng, "{\"action\":\"createIndex\",\"collection\":\"pub\",\"txId\":\"${tx_idx}\",\"key\":{\"k\":1}}", .Some(bob_tok.clone()))?
         let _ = reg_exec_ok(mut eng, r#"{"action":"updateUser","username":"bob","roles":[{"role":"readWrite","collection":"pub"}]}"#, .Some(root_tok.clone()))?
+        let bob_tok2 = (((reg_exec_ok(mut eng, r#"{"action":"login","username":"bob","password":"bobpassword"}"#, .None)?).get("result") ?? doc_empty_obj()).get("token") ?? DocValue.Str("")).as_str() ?? ""
         let _ = reg_exec_ok(mut eng, r#"{"action":"insertOne","collection":"pub","document":{"_id":"seed","v":0}}"#, .Some(root_tok.clone()))?
         let (_, torn_len) = reg_append_torn_bw4l(eng.wal_path())?
 
@@ -697,11 +698,12 @@ test "regression crash durability BW4L bit-flips torn tails and security LOCK_SH
         let saw_excl = "/reg_saw_excl"
         provide { FakeRegCommitFs(saw_excl) } {
             assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .None).status == 401u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok)).status == 401u16
             assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(ro_tok)).status == 403u16
-            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok.clone())).status == 403u16
-            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok.clone())).status == 403u16
-            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok.clone())).status == 403u16
-            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok)).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok2.clone())).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok2.clone())).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok2.clone())).status == 403u16
+            assert execute_command(mut e_chk, parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok2)).status == 403u16
         }
         assert !path_exists(saw_excl)
         assert file_size_or_zero(eng.wal_path()) == torn_len
@@ -770,6 +772,24 @@ priv fn reg_nest_obj(wrappers: u64, leaf: DocValue) -> DocValue {
     cur
 }
 
+/// Build a valid nested JSON Schema whose deepest container (`{}` or `[]`) sits at depth `wrappers`.
+priv fn reg_nest_schema(wrappers: u64, arr_leaf: bool) -> DocValue {
+    let cur = doc_empty_obj()
+    let steps = wrappers
+    if arr_leaf && wrappers > 0u64 {
+        set_field(mut cur, "enum", DocValue.Arr([]))
+        steps = wrappers - 1u64
+    }
+    let i: u64 = 0u64
+    while i < steps {
+        let next = doc_empty_obj()
+        set_field(mut next, "items", cur.clone())
+        cur = next
+        i = i + 1u64
+    }
+    cur
+}
+
 priv fn reg_dot_path(seg: str, count: u64) -> str {
     let out = ""
     let i: u64 = 0u64
@@ -801,7 +821,7 @@ priv fn reg_make_crafted_dec128_bson(hi_scale: i32) -> Vec<u8> {
     body.push_byte(0u8)
     body.push_u64_le(42u64)
     body.push_u32_le(hi_scale.to_u32())
-    body.push_u32_le(BSON_DEC_TAG)
+    body.push_u32_le(0xBDB1_0001u32)
     body.push_byte(0u8)
     let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
     out.push_u32_le((4u64 + body.len()).to_u32())
@@ -1313,14 +1333,14 @@ test "regression review P0-2A P0-2B P1-1" {
         let ec = Engine.new(d_c, .None)
 
         // Schema depth 60 ({} and []) succeeds via createCollection and setSchema
-        let sc60_obj = reg_nest_obj(60u64, doc_empty_obj())
+        let sc60_obj = reg_nest_schema(60u64, false)
         let req_sc1 = doc_empty_obj()
         set_field(mut req_sc1, "action", DocValue.Str("createCollection"))
         set_field(mut req_sc1, "collection", DocValue.Str("sc_obj"))
         set_field(mut req_sc1, "validator", sc60_obj)
         assert execute_command(mut ec, req_sc1, .None).status == 200u16
 
-        let sc60_arr = reg_nest_obj(60u64, DocValue.Arr([]))
+        let sc60_arr = reg_nest_schema(60u64, true)
         let req_sc2 = doc_empty_obj()
         set_field(mut req_sc2, "action", DocValue.Str("setSchema"))
         set_field(mut req_sc2, "collection", DocValue.Str("sc_arr"))
@@ -1331,7 +1351,7 @@ test "regression review P0-2A P0-2B P1-1" {
         let wal_after_sc = file_size_or_zero(ec.wal_path())
 
         // Schema depth 61 ({} and []) rejected without advancing LSN or WAL
-        let sc61_obj = reg_nest_obj(61u64, doc_empty_obj())
+        let sc61_obj = reg_nest_schema(61u64, false)
         let req_sc_bad1 = doc_empty_obj()
         set_field(mut req_sc_bad1, "action", DocValue.Str("createCollection"))
         set_field(mut req_sc_bad1, "collection", DocValue.Str("sc_bad1"))
@@ -1339,7 +1359,7 @@ test "regression review P0-2A P0-2B P1-1" {
         let rep_sc_bad1 = execute_command(mut ec, req_sc_bad1, .None)
         assert rep_sc_bad1.status == 400u16 && rep_sc_bad1.body_json.contains("VALIDATION_FAILED")
 
-        let sc61_arr = reg_nest_obj(61u64, DocValue.Arr([]))
+        let sc61_arr = reg_nest_schema(61u64, true)
         let req_sc_bad2 = doc_empty_obj()
         set_field(mut req_sc_bad2, "action", DocValue.Str("setSchema"))
         set_field(mut req_sc_bad2, "collection", DocValue.Str("sc_bad2"))

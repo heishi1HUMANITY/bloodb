@@ -99,103 +99,386 @@ impl std.Ord for IndexKey {
     fn unordered(a: IndexKey) -> bool { false }
 }
 
+/// Ordered primary `_id` B-Tree key sorted by BSON total ordering then canonical `doc_id_key`.
+pub struct IdIndexKey {
+    pub val: KeyAtom,
+    pub doc_id_key: str,
+}
+
+impl std.Eq for IdIndexKey {
+    fn eq(a: IdIndexKey, b: IdIndexKey) -> bool {
+        if a.doc_id_key != b.doc_id_key { return false }
+        cmp_key_atom(a.val, b.val, 1i32) is .Equal
+    }
+}
+
+impl std.Ord for IdIndexKey {
+    fn cmp(a: IdIndexKey, b: IdIndexKey) -> Ordering {
+        let c = cmp_key_atom(a.val, b.val, 1i32)
+        if !(c is .Equal) { return c }
+        a.doc_id_key.cmp(b.doc_id_key)
+    }
+    fn unordered(a: IdIndexKey) -> bool { false }
+}
+
+priv struct ActiveKeyPath {
+    priv parts: Vec<str>,
+    priv depth: u64,
+}
+
+priv fn null_doc_row(n: u64) -> Vec<DocValue> {
+    let row: Vec<DocValue> = Vec.with_capacity<DocValue>(n)
+    let i: u64 = 0u64
+    while i < n {
+        row.push(DocValue.Null)
+        i = i + 1u64
+    }
+    row
+}
+
+priv fn filled_doc_row(n: u64, v: DocValue) -> Vec<DocValue> {
+    let row: Vec<DocValue> = Vec.with_capacity<DocValue>(n)
+    let i: u64 = 0u64
+    while i < n {
+        row.push(v.clone())
+        i = i + 1u64
+    }
+    row
+}
+
+priv fn parse_idx_seg_local(seg: str) -> Option<u64> {
+    if seg.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        i = i + 1u64
+    }
+    try {
+        .Some(std.num.parse_u64(seg)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn combine_subgroup_rows(
+    groups_pos: Vec<Vec<u64>>,
+    groups_rows: Vec<Vec<Vec<DocValue>>>,
+    total_len: u64,
+) -> Vec<Vec<DocValue>> {
+    let acc: Vec<Vec<DocValue>> = [null_doc_row(total_len)]
+    let g: u64 = 0u64
+    while g < groups_rows.len() {
+        let pos_list = groups_pos[g]
+        let srows = groups_rows[g]
+        let next_acc: Vec<Vec<DocValue>> = Vec.with_capacity<Vec<DocValue>>(acc.len() * srows.len())
+        let ai: u64 = 0u64
+        while ai < acc.len() {
+            let si: u64 = 0u64
+            while si < srows.len() {
+                let r = acc[ai].clone()
+                let k: u64 = 0u64
+                while k < pos_list.len() {
+                    let _ = try r.set(pos_list[k], srows[si][k].clone())
+                    k = k + 1u64
+                }
+                next_acc.push(move r)
+                si = si + 1u64
+            }
+            ai = ai + 1u64
+        }
+        acc = next_acc
+        g = g + 1u64
+    }
+    acc
+}
+
+/// Prefix-grouped recursive extractor matching MongoDB compound multikey semantics:
+/// fields sharing the same array traversal (`items.a`, `items.b`) yield paired per-element tuples,
+/// while independent sibling arrays (at top level or nested inside an element) fail as parallel arrays.
+priv fn extract_key_group(
+    cur: DocValue,
+    active: Vec<ActiveKeyPath>,
+    idx_name: str,
+) -> (Vec<Vec<DocValue>>, bool) fails { DbError } {
+    let total = active.len()
+    let at_end: Vec<u64> = []
+    let remaining: Vec<u64> = []
+    let p: u64 = 0u64
+    while p < total {
+        if active[p].depth >= active[p].parts.len() {
+            at_end.push(p)
+        } else {
+            remaining.push(p)
+        }
+        p = p + 1u64
+    }
+    // 1. All active paths reached leaf
+    if remaining.is_empty() {
+        match cur {
+            .Arr(items) => {
+                if items.is_empty() {
+                    return ([null_doc_row(total)], true)
+                }
+                let rows: Vec<Vec<DocValue>> = Vec.with_capacity<Vec<DocValue>>(items.len())
+                let m: u64 = 0u64
+                while m < items.len() {
+                    rows.push(filled_doc_row(total, items[m]))
+                    m = m + 1u64
+                }
+                return (rows, true)
+            }
+            _ => return ([filled_doc_row(total, cur)], false)
+        }
+    }
+    // 2. Object traversal: group remaining paths by next field segment so shared prefixes descend together
+    if cur is .Obj(_) {
+        let groups_pos: Vec<Vec<u64>> = []
+        let groups_rows: Vec<Vec<Vec<DocValue>>> = []
+        if !at_end.is_empty() {
+            groups_pos.push(at_end.clone())
+            groups_rows.push([filled_doc_row(at_end.len(), cur)])
+        }
+        let seg_names: Vec<str> = []
+        let seg_pos: Vec<Vec<u64>> = []
+        let seg_paths: Vec<Vec<ActiveKeyPath>> = []
+        let r: u64 = 0u64
+        while r < remaining.len() {
+            let pos = remaining[r]
+            let ap = active[pos]
+            let seg = ap.parts[ap.depth]
+            let found_g: Option<u64> = .None
+            let gi: u64 = 0u64
+            while gi < seg_names.len() {
+                if seg_names[gi] == seg {
+                    found_g = .Some(gi)
+                    break
+                }
+                gi = gi + 1u64
+            }
+            let next_ap = ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth + 1u64 }
+            match found_g {
+                .Some(gi) => {
+                    let pl = seg_pos[gi].clone()
+                    pl.push(pos)
+                    let _ = try seg_pos.set(gi, move pl)
+                    let pal = seg_paths[gi].clone()
+                    pal.push(move next_ap)
+                    let _ = try seg_paths.set(gi, move pal)
+                }
+                .None => {
+                    seg_names.push(seg.clone())
+                    seg_pos.push([pos])
+                    seg_paths.push([move next_ap])
+                }
+            }
+            r = r + 1u64
+        }
+        let arr_subgroups: u64 = 0u64
+        let sg: u64 = 0u64
+        while sg < seg_names.len() {
+            match cur.get(seg_names[sg]) {
+                .Some(child) => {
+                    let (srows, sarr) = extract_key_group(child, seg_paths[sg], idx_name)?
+                    if sarr {
+                        arr_subgroups = arr_subgroups + 1u64
+                        if arr_subgroups > 1u64 {
+                            fail DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${idx_name}'" }
+                        }
+                    }
+                    groups_pos.push(seg_pos[sg].clone())
+                    groups_rows.push(move srows)
+                }
+                .None => {
+                    groups_pos.push(seg_pos[sg].clone())
+                    groups_rows.push([null_doc_row(seg_pos[sg].len())])
+                }
+            }
+            sg = sg + 1u64
+        }
+        return (combine_subgroup_rows(groups_pos, groups_rows, total), arr_subgroups > 0u64)
+    }
+    // 3. Array traversal with remaining path segments
+    if cur is .Arr(items) {
+        let idx_nums: Vec<u64> = []
+        let idx_pos: Vec<Vec<u64>> = []
+        let idx_paths: Vec<Vec<ActiveKeyPath>> = []
+        let exp_pos: Vec<u64> = []
+        let exp_paths: Vec<ActiveKeyPath> = []
+        let r: u64 = 0u64
+        while r < remaining.len() {
+            let pos = remaining[r]
+            let ap = active[pos]
+            let seg = ap.parts[ap.depth]
+            let matched_explicit = false
+            if parse_idx_seg_local(seg) is .Some(ai) {
+                if ai < items.len() {
+                    matched_explicit = true
+                    let found_g: Option<u64> = .None
+                    let gi: u64 = 0u64
+                    while gi < idx_nums.len() {
+                        if idx_nums[gi] == ai { found_g = .Some(gi); break }
+                        gi = gi + 1u64
+                    }
+                    let next_ap = ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth + 1u64 }
+                    match found_g {
+                        .Some(gi) => {
+                            let pl = idx_pos[gi].clone()
+                            pl.push(pos)
+                            let _ = try idx_pos.set(gi, move pl)
+                            let pal = idx_paths[gi].clone()
+                            pal.push(move next_ap)
+                            let _ = try idx_paths.set(gi, move pal)
+                        }
+                        .None => {
+                            idx_nums.push(ai)
+                            idx_pos.push([pos])
+                            idx_paths.push([move next_ap])
+                        }
+                    }
+                }
+            }
+            if !matched_explicit {
+                exp_pos.push(pos)
+                exp_paths.push(ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth })
+            }
+            r = r + 1u64
+        }
+        let groups_pos: Vec<Vec<u64>> = []
+        let groups_rows: Vec<Vec<Vec<DocValue>>> = []
+        let arr_subgroups: u64 = 0u64
+        let ig: u64 = 0u64
+        while ig < idx_nums.len() {
+            let (srows, sarr) = extract_key_group(items[idx_nums[ig]], idx_paths[ig], idx_name)?
+            if sarr {
+                arr_subgroups = arr_subgroups + 1u64
+                if arr_subgroups > 1u64 {
+                    fail DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${idx_name}'" }
+                }
+            }
+            groups_pos.push(idx_pos[ig].clone())
+            groups_rows.push(move srows)
+            ig = ig + 1u64
+        }
+        if at_end.is_empty() && exp_pos.is_empty() {
+            return (combine_subgroup_rows(groups_pos, groups_rows, total), arr_subgroups > 0u64)
+        }
+        arr_subgroups = arr_subgroups + 1u64
+        if arr_subgroups > 1u64 {
+            fail DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${idx_name}'" }
+        }
+        let bundle_pos: Vec<u64> = []
+        let ae: u64 = 0u64
+        while ae < at_end.len() { bundle_pos.push(at_end[ae]); ae = ae + 1u64 }
+        let ep: u64 = 0u64
+        while ep < exp_pos.len() { bundle_pos.push(exp_pos[ep]); ep = ep + 1u64 }
+        let bundle_rows: Vec<Vec<DocValue>> = []
+        if items.is_empty() {
+            bundle_rows.push(null_doc_row(bundle_pos.len()))
+        } else {
+            let m: u64 = 0u64
+            while m < items.len() {
+                if at_end.is_empty() {
+                    if items[m] is .Obj(_) {
+                        let (erows, _) = extract_key_group(items[m], exp_paths, idx_name)?
+                        let ei: u64 = 0u64
+                        while ei < erows.len() {
+                            bundle_rows.push(erows[ei].clone())
+                            ei = ei + 1u64
+                        }
+                    }
+                } else {
+                    let erows: Vec<Vec<DocValue>> = if exp_paths.is_empty() {
+                        [[]]
+                    } else if items[m] is .Obj(_) {
+                        let (er, _) = extract_key_group(items[m], exp_paths, idx_name)?
+                        er
+                    } else {
+                        [null_doc_row(exp_paths.len())]
+                    }
+                    let ei: u64 = 0u64
+                    while ei < erows.len() {
+                        let brow: Vec<DocValue> = Vec.with_capacity<DocValue>(bundle_pos.len())
+                        let ai2: u64 = 0u64
+                        while ai2 < at_end.len() {
+                            brow.push(items[m].clone())
+                            ai2 = ai2 + 1u64
+                        }
+                        let ej: u64 = 0u64
+                        while ej < erows[ei].len() {
+                            brow.push(erows[ei][ej].clone())
+                            ej = ej + 1u64
+                        }
+                        bundle_rows.push(move brow)
+                        ei = ei + 1u64
+                    }
+                }
+                m = m + 1u64
+            }
+            if bundle_rows.is_empty() {
+                bundle_rows.push(null_doc_row(bundle_pos.len()))
+            }
+        }
+        groups_pos.push(move bundle_pos)
+        groups_rows.push(move bundle_rows)
+        return (combine_subgroup_rows(groups_pos, groups_rows, total), true)
+    }
+    // 4. Non-container scalar with remaining dotted segments
+    let row = null_doc_row(total)
+    let ae: u64 = 0u64
+    while ae < at_end.len() {
+        let _ = try row.set(at_end[ae], cur.clone())
+        ae = ae + 1u64
+    }
+    ([move row], false)
+}
+
 /// Extract index key tuples for `doc` according to `def` (handling multikey arrays).
-/// Rejects parallel arrays in compound indexes just like MongoDB.
+/// Allows compound indexes across fields of the same array while rejecting independent parallel arrays.
 pub fn extract_index_keys(def: IndexDef, doc: DocValue, doc_id_key: str) -> Vec<IndexKey> fails { DbError } {
     let dirs: Vec<i32> = []
-    let col_vals: Vec<Vec<DocValue>> = []
-    let array_cols: u64 = 0u64
+    let active: Vec<ActiveKeyPath> = []
     let all_missing = true
     let i: u64 = 0u64
     while i < def.keys.len() {
         let kf = def.keys[i]
         dirs.push(kf.dir)
-        let raw_vals = get_path_values(doc, kf.field)
-        if !raw_vals.is_empty() {
+        if !get_path_values(doc, kf.field).is_empty() {
             all_missing = false
         }
-        let expanded: Vec<DocValue> = []
-        let has_arr = doc_path_traverses_array(doc, kf.field)
-        if raw_vals.is_empty() {
-            expanded.push(DocValue.Null)
-        } else {
-            let j: u64 = 0u64
-            while j < raw_vals.len() {
-                match raw_vals[j] {
-                    .Arr(items) => {
-                        has_arr = true
-                        if items.is_empty() {
-                            expanded.push(DocValue.Null)
-                        } else {
-                            let m: u64 = 0u64
-                            while m < items.len() {
-                                // Deduplicate identical elements in the same doc
-                                let dup = false
-                                let e: u64 = 0u64
-                                while e < expanded.len() {
-                                    if doc_eq(expanded[e], items[m]) { dup = true; break }
-                                    e = e + 1u64
-                                }
-                                if !dup { expanded.push(items[m].clone()) }
-                                m = m + 1u64
-                            }
-                        }
-                    }
-                    _ => {
-                        let dup = false
-                        let e: u64 = 0u64
-                        while e < expanded.len() {
-                            if doc_eq(expanded[e], raw_vals[j]) { dup = true; break }
-                            e = e + 1u64
-                        }
-                        if !dup { expanded.push(raw_vals[j].clone()) }
-                    }
-                }
-                j = j + 1u64
-            }
-        }
-        if has_arr {
-            array_cols = array_cols + 1u64
-            if array_cols > 1u64 {
-                fail DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${def.name}'" }
-            }
-        }
-        col_vals.push(move expanded)
+        let parts: Vec<str> = if kf.field.is_empty() { [] } else { kf.field.split(".") }
+        active.push(ActiveKeyPath { parts, depth: 0u64 })
         i = i + 1u64
     }
+    if active.is_empty() {
+        return []
+    }
+    let (rows, _) = extract_key_group(doc, active, def.name)?
     if def.sparse && all_missing {
         return []
     }
-    let out: Vec<IndexKey> = []
-    let cur: Vec<KeyAtom> = []
-    build_key_combos(col_vals, 0u64, dirs, doc_id_key, mut cur, mut out)
+    let seen: std.Set<str> = std.Set.new<str>()
+    let out: Vec<IndexKey> = Vec.with_capacity<IndexKey>(rows.len())
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        let row = rows[ri]
+        let parts: Vec<KeyAtom> = Vec.with_capacity<KeyAtom>(row.len())
+        let ci: u64 = 0u64
+        while ci < row.len() {
+            parts.push(KeyAtom.Val(row[ci].clone()))
+            ci = ci + 1u64
+        }
+        let tk = unique_tuple_key(parts)
+        if seen.insert(tk) {
+            out.push(IndexKey {
+                parts,
+                dirs: dirs.clone(),
+                doc_id_key: doc_id_key.clone(),
+            })
+        }
+        ri = ri + 1u64
+    }
     out
-}
-
-priv fn build_key_combos(
-    cols: Vec<Vec<DocValue>>,
-    idx: u64,
-    dirs: Vec<i32>,
-    doc_id_key: str,
-    mut cur: Vec<KeyAtom>,
-    mut out: Vec<IndexKey>,
-) {
-    if idx >= cols.len() {
-        out.push(IndexKey {
-            parts: cur.clone(),
-            dirs: dirs.clone(),
-            doc_id_key: doc_id_key.clone(),
-        })
-        return
-    }
-    let col = cols[idx]
-    let i: u64 = 0u64
-    while i < col.len() {
-        cur.push(KeyAtom.Val(col[i].clone()))
-        build_key_combos(cols, idx + 1u64, dirs, doc_id_key, mut cur, mut out)
-        let _ = try cur.pop()
-        i = i + 1u64
-    }
 }
 
 /// Canonical string key for values, normalizing numeric types and sorting object keys recursively.
@@ -513,6 +796,7 @@ pub fn MemIndex.expired_ttl_ids(idx: MemIndex, cutoff_ms: i64) -> Vec<str> {
 /// Selected physical execution plan for a query filter, sort, and projection.
 pub enum QueryPlan {
     IdLookup { id_val: DocValue },
+    IdInLookup { id_vals: Vec<DocValue> },
     IxScan {
         index_name: str,
         candidate_ids: Vec<str>,
@@ -533,6 +817,7 @@ pub enum QueryPlan {
 pub fn QueryPlan.label(p: QueryPlan) -> str {
     match p {
         .IdLookup { .. } => "ID_LOOKUP"
+        .IdInLookup { .. } => "IXSCAN(_id_)"
         .IxScan { index_name, sort_pushdown, covered, .. } => {
             if covered {
                 "IXSCAN_COVERED(${index_name})"
@@ -547,57 +832,201 @@ pub fn QueryPlan.label(p: QueryPlan) -> str {
     }
 }
 
-/// Extract optional exact/range bounds for a single field from a top-level filter object.
+/// Maximum number of B-Tree probes for a single `$in` column and for multi-column compound `$in` expansion.
+priv const MAX_SINGLE_IN_PROBES: u64 = 10_000u64
+priv const MAX_COMPOUND_IN_PROBES: u64 = 256u64
+
+/// Parse a strict MongoDB index or sort direction (`1`, `-1`, `1.0`, `-1.0`, or exact Decimal ±1).
+/// Rejects unsupported index types (such as `"2dsphere"`, `"2d"`, `"geoHaystack"`, `"hashed"`, `"desc"`)
+/// and invalid numeric/non-numeric directions.
+pub fn parse_index_key_dir(field: str, val: DocValue) -> i32 fails { DbError } {
+    match val {
+        .Int(n) => {
+            if n == 1i64 { 1i32 }
+            else if n == -1i64 { -1i32 }
+            else { fail DbError.InvalidQuery { msg: "Invalid index key direction ${n} for field '${field}'; expected 1 or -1" } }
+        }
+        .Float(f) => {
+            if f == 1.0 { 1i32 }
+            else if f == -1.0 { -1i32 }
+            else { fail DbError.InvalidQuery { msg: "Invalid index key direction for field '${field}'; expected 1 or -1" } }
+        }
+        .Decimal(d) => {
+            let nd = normalize_decimal(d.unscaled, d.scale)
+            if nd.scale == 0i32 && nd.unscaled == 1i64 { 1i32 }
+            else if nd.scale == 0i32 && nd.unscaled == -1i64 { -1i32 }
+            else { fail DbError.InvalidQuery { msg: "Invalid index key direction for field '${field}'; expected 1 or -1" } }
+        }
+        .Str(s) => fail DbError.InvalidQuery { msg: "Unsupported index type '${s}' for field '${field}'; supported index types are 1, -1, and 'text'" }
+        _ => fail DbError.InvalidQuery { msg: "Invalid index key value for field '${field}'; expected 1, -1, or 'text'" }
+    }
+}
+
+/// Recursively collect all conjunctive filter conditions on `field` from top-level and `$and` clauses.
+priv fn collect_field_conditions(filter: DocValue, field: str, mut out: Vec<DocValue>) {
+    if filter is .Obj(fields) {
+        let i: u64 = 0u64
+        while i < fields.len() {
+            let k = fields[i].key
+            let v = fields[i].val
+            if k == field {
+                out.push(v.clone())
+            } else if k == r"$and" {
+                if v is .Arr(clauses) {
+                    let c: u64 = 0u64
+                    while c < clauses.len() {
+                        collect_field_conditions(clauses[c], field, mut out)
+                        c = c + 1u64
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+/// Extract optional exact/`$in`/range bounds for a single field from a filter (including `$and`).
 priv struct FieldBound {
     priv has_eq: bool,
     priv eq_val: DocValue,
+    priv in_vals: Option<Vec<DocValue>>,
     priv lo: Option<(DocValue, bool)>,
     priv hi: Option<(DocValue, bool)>,
+    priv type_conflict: bool,
 }
 
-priv fn extract_field_bound(filter: DocValue, field: str) -> FieldBound {
-    let empty = FieldBound { has_eq: false, eq_val: DocValue.Null, lo: .None, hi: .None }
-    match filter.get(field) {
-        .None => empty
-        .Some(cond) => {
-            match cond {
-                .Obj(sub_fields) => {
-                    if !is_operator_obj(sub_fields) {
-                        return FieldBound { has_eq: true, eq_val: cond, lo: .None, hi: .None }
+priv fn dedup_in_vals(items: Vec<DocValue>) -> Option<Vec<DocValue>> {
+    let seen: std.Set<str> = std.Set.new<str>()
+    let out: Vec<DocValue> = Vec.with_capacity<DocValue>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        // Arrays are unwound into scalar elements in B-Tree keys, never indexed as whole arrays.
+        if items[i] is .Arr(_) {
+            return .None
+        }
+        let ck = canonical_scalar_key(items[i])
+        if seen.insert(ck) {
+            out.push(items[i].clone())
+        }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn merge_lo_bound(cur: Option<(DocValue, bool)>, v: DocValue, inc: bool) -> Option<(DocValue, bool)> {
+    match cur {
+        .None => .Some((v.clone(), inc))
+        .Some((cv, cinc)) => match bson_cmp(v, cv) {
+            .Greater => .Some((v.clone(), inc))
+            .Equal => .Some((cv.clone(), cinc && inc))
+            .Less => .Some((cv.clone(), cinc))
+        }
+    }
+}
+
+priv fn merge_hi_bound(cur: Option<(DocValue, bool)>, v: DocValue, inc: bool) -> Option<(DocValue, bool)> {
+    match cur {
+        .None => .Some((v.clone(), inc))
+        .Some((cv, cinc)) => match bson_cmp(v, cv) {
+            .Less => .Some((v.clone(), inc))
+            .Equal => .Some((cv.clone(), cinc && inc))
+            .Greater => .Some((cv.clone(), cinc))
+        }
+    }
+}
+
+priv fn extract_field_bound(filter: DocValue, field: str, is_multikey: bool) -> FieldBound {
+    let conds: Vec<DocValue> = []
+    collect_field_conditions(filter, field, mut conds)
+    let has_eq = false
+    let eq_val = DocValue.Null
+    let in_vals: Option<Vec<DocValue>> = .None
+    let lo: Option<(DocValue, bool)> = .None
+    let hi: Option<(DocValue, bool)> = .None
+    let range_rank: Option<u8> = .None
+    let type_conflict = false
+    let ci: u64 = 0u64
+    while ci < conds.len() {
+        let cond = conds[ci]
+        match cond {
+            .Obj(sub_fields) => {
+                if !is_operator_obj(sub_fields) {
+                    if !has_eq {
+                        has_eq = true
+                        eq_val = cond.clone()
                     }
-                    let lo: Option<(DocValue, bool)> = .None
-                    let hi: Option<(DocValue, bool)> = .None
-                    let has_eq = false
-                    let eq_val = DocValue.Null
+                } else {
                     let i: u64 = 0u64
                     while i < sub_fields.len() {
                         let op = sub_fields[i].key
                         let v = sub_fields[i].val
-                        // Arrays are unwound into scalar elements in B-Tree keys, never indexed as whole arrays.
-                        if !(v is .Arr(_)) {
+                        if op == r"$in" {
+                            if v is .Arr(items) {
+                                if dedup_in_vals(items) is .Some(dv) {
+                                    let replace = match in_vals {
+                                        .None => true
+                                        .Some(cur_in) => dv.len() < cur_in.len()
+                                    }
+                                    if replace {
+                                        in_vals = .Some(dv)
+                                    }
+                                }
+                            }
+                        } else if !(v is .Arr(_)) {
                             if op == r"$eq" {
-                                has_eq = true
-                                eq_val = v.clone()
-                            } else if op == r"$gte" {
-                                lo = .Some((v.clone(), true))
-                            } else if op == r"$gt" {
-                                lo = .Some((v.clone(), false))
-                            } else if op == r"$lte" {
-                                hi = .Some((v.clone(), true))
-                            } else if op == r"$lt" {
-                                hi = .Some((v.clone(), false))
+                                if !has_eq {
+                                    has_eq = true
+                                    eq_val = v.clone()
+                                }
+                            } else if op == r"$gte" || op == r"$gt" || op == r"$lte" || op == r"$lt" {
+                                let is_lo = op == r"$gte" || op == r"$gt"
+                                let inc = op == r"$gte" || op == r"$lte"
+                                if !is_multikey {
+                                    if v is .Null {
+                                        type_conflict = true
+                                    } else {
+                                        let vr = v.type_rank()
+                                        match range_rank {
+                                            .None => range_rank = .Some(vr)
+                                            .Some(rr) => {
+                                                if rr != vr { type_conflict = true }
+                                            }
+                                        }
+                                    }
+                                    if is_lo {
+                                        lo = merge_lo_bound(lo, v.clone(), inc)
+                                    } else {
+                                        hi = merge_hi_bound(hi, v.clone(), inc)
+                                    }
+                                } else {
+                                    // Multikey soundness: never intersect separate non-$elemMatch lo & hi bounds
+                                    // because different array elements can independently satisfy lo and hi.
+                                    if lo is .None && hi is .None {
+                                        if is_lo {
+                                            lo = .Some((v.clone(), inc))
+                                        } else {
+                                            hi = .Some((v.clone(), inc))
+                                        }
+                                    }
+                                }
                             }
                         }
                         i = i + 1u64
                     }
-                    FieldBound { has_eq, eq_val, lo, hi }
                 }
-                .Null => empty
-                .Arr(_) => empty
-                _ => FieldBound { has_eq: true, eq_val: cond, lo: .None, hi: .None }
+            }
+            .Null => {}
+            .Arr(_) => {}
+            _ => {
+                if !has_eq {
+                    has_eq = true
+                    eq_val = cond.clone()
+                }
             }
         }
+        ci = ci + 1u64
     }
+    FieldBound { has_eq, eq_val, in_vals, lo, hi, type_conflict }
 }
 
 priv fn doc_single_field(k: str, v: DocValue) -> DocValue {
@@ -613,6 +1042,22 @@ priv fn op_list_implies(q_ops: Vec<DocField>, p_op: str, p_val: DocValue) -> boo
         let qv = q_ops[i].val
         if qo == p_op && doc_eq(qv, p_val) { return true }
         if p_op == r"$eq" && qo == r"$eq" && (bson_cmp(qv, p_val) is .Equal) { return true }
+        if qo == r"$in" {
+            if qv is .Arr(items) {
+                if !items.is_empty() {
+                    let all_ok = true
+                    let ii: u64 = 0u64
+                    while ii < items.len() {
+                        if !op_list_implies([DocField { key: r"$eq", val: items[ii].clone() }], p_op, p_val) {
+                            all_ok = false
+                            break
+                        }
+                        ii = ii + 1u64
+                    }
+                    if all_ok { return true }
+                }
+            }
+        }
         let same_non_null_type = !(qv is .Null) && !(p_val is .Null) && qv.type_rank() == p_val.type_rank()
         if same_non_null_type {
             if p_op == r"$gte" {
@@ -635,7 +1080,7 @@ priv fn op_list_implies(q_ops: Vec<DocField>, p_op: str, p_val: DocValue) -> boo
     false
 }
 
-/// Conservatively check whether `query_filter` implies every constraint in `partial_filter`.
+/// Conservatively check whether `query_filter` (including `$and` clauses) implies every constraint in `partial_filter`.
 priv fn filter_implies_partial(query_filter: DocValue, partial_filter: DocValue) -> bool {
     match partial_filter {
         .Obj(pfields) => {
@@ -660,45 +1105,80 @@ priv fn filter_implies_partial(query_filter: DocValue, partial_filter: DocValue)
                         .None => return false
                     }
                 } else {
-                    let qv = match query_filter.get(pk) {
-                        .Some(x) => x
-                        .None => return false
+                    let qconds: Vec<DocValue> = []
+                    collect_field_conditions(query_filter, pk, mut qconds)
+                    if qconds.is_empty() { return false }
+                    // Merge all operator objects on `pk` across top-level and `$and` clauses
+                    let merged_qops: Vec<DocField> = []
+                    let qi: u64 = 0u64
+                    while qi < qconds.len() {
+                        if qconds[qi] is .Obj(qops) {
+                            if is_operator_obj(qops) {
+                                let oi: u64 = 0u64
+                                while oi < qops.len() {
+                                    merged_qops.push(qops[oi].clone())
+                                    oi = oi + 1u64
+                                }
+                            }
+                        }
+                        qi = qi + 1u64
                     }
                     match pv {
                         .Obj(pops) => {
                             if is_operator_obj(pops) {
-                                match qv {
-                                    .Obj(qops) => {
-                                        if is_operator_obj(qops) {
-                                            let pi: u64 = 0u64
-                                            while pi < pops.len() {
-                                                if !op_list_implies(qops, pops[pi].key, pops[pi].val) {
-                                                    return false
-                                                }
-                                                pi = pi + 1u64
-                                            }
-                                        } else {
-                                            let probe = doc_single_field(pk, qv)
-                                            let cond = doc_single_field(pk, pv)
-                                            if !((try matches_filter(probe, cond)) is .Ok(true)) { return false }
+                                let ops_ok = !merged_qops.is_empty()
+                                if ops_ok {
+                                    let pi: u64 = 0u64
+                                    while pi < pops.len() {
+                                        if !op_list_implies(merged_qops, pops[pi].key, pops[pi].val) {
+                                            ops_ok = false
+                                            break
                                         }
-                                    }
-                                    _ => {
-                                        let probe = doc_single_field(pk, qv)
-                                        let cond = doc_single_field(pk, pv)
-                                        if !((try matches_filter(probe, cond)) is .Ok(true)) { return false }
+                                        pi = pi + 1u64
                                     }
                                 }
-                            } else if !doc_eq(qv, pv) {
-                                return false
+                                if !ops_ok {
+                                    let scalar_ok = false
+                                    let si: u64 = 0u64
+                                    while si < qconds.len() {
+                                        let is_op = match qconds[si] {
+                                            .Obj(qops) => is_operator_obj(qops)
+                                            _ => false
+                                        }
+                                        if !is_op {
+                                            let probe = doc_single_field(pk, qconds[si])
+                                            let cond = doc_single_field(pk, pv)
+                                            if (try matches_filter(probe, cond)) is .Ok(true) {
+                                                scalar_ok = true
+                                                break
+                                            }
+                                        }
+                                        si = si + 1u64
+                                    }
+                                    if !scalar_ok { return false }
+                                }
+                            } else {
+                                let any_eq = false
+                                let si: u64 = 0u64
+                                while si < qconds.len() {
+                                    if doc_eq(qconds[si], pv) { any_eq = true; break }
+                                    si = si + 1u64
+                                }
+                                if !any_eq { return false }
                             }
                         }
                         _ => {
-                            let eq_ok = doc_eq(qv, pv) || (qv.is_number() && pv.is_number() && (bson_cmp(qv, pv) is .Equal))
-                            let op_eq_ok = match qv {
-                                .Obj(qops) => is_operator_obj(qops) && op_list_implies(qops, r"$eq", pv)
-                                _ => false
+                            let eq_ok = false
+                            let si: u64 = 0u64
+                            while si < qconds.len() {
+                                let qv = qconds[si]
+                                if doc_eq(qv, pv) || (qv.is_number() && pv.is_number() && (bson_cmp(qv, pv) is .Equal)) {
+                                    eq_ok = true
+                                    break
+                                }
+                                si = si + 1u64
                             }
+                            let op_eq_ok = !merged_qops.is_empty() && op_list_implies(merged_qops, r"$eq", pv)
                             if !eq_ok && !op_eq_ok { return false }
                         }
                     }
@@ -733,15 +1213,13 @@ priv fn field_cond_guarantees_present(cond: DocValue) -> bool {
                     if want { return true }
                 } else if op == r"$in" {
                     if rhs is .Arr(items) {
-                        if !items.is_empty() {
-                            let has_null = false
-                            let j: u64 = 0u64
-                            while j < items.len() {
-                                if items[j] is .Null { has_null = true; break }
-                                j = j + 1u64
-                            }
-                            if !has_null { return true }
+                        let has_null = false
+                        let j: u64 = 0u64
+                        while j < items.len() {
+                            if items[j] is .Null { has_null = true; break }
+                            j = j + 1u64
                         }
+                        if !has_null { return true }
                     }
                 } else if op == r"$type" || op == r"$size" || op == r"$all"
                     || op == r"$elemMatch" || op == r"$regex"
@@ -826,7 +1304,10 @@ priv fn check_sort_pushdown(sort_spec: DocValue, idx: MemIndex) -> (bool, bool) 
                 if sfields[i].key != def.keys[i].field {
                     return (false, false)
                 }
-                let sd = if (sfields[i].val.as_i64() ?? 1i64) < 0i64 { -1i32 } else { 1i32 }
+                let sd = match try parse_index_key_dir(sfields[i].key, sfields[i].val) {
+                    .Ok(d) => d
+                    .Err(_) => return (false, false)
+                }
                 if sd != def.keys[i].dir { all_same = false }
                 if sd != (0i32 - def.keys[i].dir) { all_rev = false }
                 i = i + 1u64
@@ -835,6 +1316,47 @@ priv fn check_sort_pushdown(sort_spec: DocValue, idx: MemIndex) -> (bool, bool) 
         }
         _ => (false, false)
     }
+}
+
+priv fn check_id_sort_pushdown(sort_spec: DocValue) -> (bool, bool) {
+    match sort_spec {
+        .Obj(sfields) => {
+            if sfields.len() != 1u64 || sfields[0].key != "_id" {
+                return (false, false)
+            }
+            match try parse_index_key_dir("_id", sfields[0].val) {
+                .Ok(d) => if d > 0i32 { (true, false) } else { (true, true) }
+                .Err(_) => (false, false)
+            }
+        }
+        _ => (false, false)
+    }
+}
+
+priv fn first_path_seg(path: str) -> str {
+    match try path.find(".") {
+        .Ok(dot) => path[0u64..dot].clone()
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn keys_share_prefix(a: str, b: str) -> bool {
+    if a == b { return true }
+    first_path_seg(a) == first_path_seg(b)
+}
+
+/// On multikey indexes, two compound key components that share a dot-prefix (e.g. `items.a` and `items.b`)
+/// cannot both be simultaneously constrained in B-Tree bounds without missing cross-element matches.
+priv fn col_shares_prior_prefix(def: IndexDef, col_idx: u64) -> bool {
+    let target = def.keys[col_idx].field
+    let j: u64 = 0u64
+    while j < col_idx {
+        if keys_share_prefix(def.keys[j].field, target) {
+            return true
+        }
+        j = j + 1u64
+    }
+    false
 }
 
 priv fn index_key_pos(def: IndexDef, field: str) -> Option<u64> {
@@ -936,54 +1458,251 @@ priv fn covered_projection_fields(
     .Some(proj_fields)
 }
 
-/// Return the lookup `_id` value when `filter` enables the primary `ID_LOOKUP` fast path.
+/// Return all canonical `doc_id_key` strings in `id_tree` matching `id_val` under BSON equality
+/// (handling cross-type numeric equality and object key order).
+pub fn id_tree_lookup_exact(id_tree: std.BTreeMap<IdIndexKey, str>, id_val: DocValue) -> Vec<str> {
+    let lo_key = IdIndexKey { val: KeyAtom.Val(id_val.clone()), doc_id_key: "" }
+    let hi_key = IdIndexKey { val: KeyAtom.Val(id_val.clone()), doc_id_key: "\u{10FFFF}" }
+    let entries = id_tree.range_cloned(std.Bound.Included { value: lo_key }, std.Bound.Included { value: hi_key })
+    let out: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (_, dk) = entries[i]
+        out.push(dk.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn id_tree_rank_lo_bound(rank: u8) -> std.Bound<IdIndexKey> {
+    if rank == 2u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(DocValue.Null), doc_id_key: "\u{10FFFF}" } }
+    } else if rank == 3u8 {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(DocValue.Str("")), doc_id_key: "" } }
+    } else if rank == 4u8 {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(doc_empty_obj()), doc_id_key: "" } }
+    } else if rank == 5u8 {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(DocValue.Arr([])), doc_id_key: "" } }
+    } else if rank == 6u8 {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(DocValue.Bytes([])), doc_id_key: "" } }
+    } else if rank == 7u8 {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(DocValue.Bool(false)), doc_id_key: "" } }
+    } else if rank == 8u8 {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(DocValue.DateTime(-9223372036854775808i64)), doc_id_key: "" } }
+    } else {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Min, doc_id_key: "" } }
+    }
+}
+
+priv fn id_tree_rank_hi_bound(rank: u8) -> std.Bound<IdIndexKey> {
+    if rank == 2u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(DocValue.Str("")), doc_id_key: "" } }
+    } else if rank == 3u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(doc_empty_obj()), doc_id_key: "" } }
+    } else if rank == 4u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(DocValue.Arr([])), doc_id_key: "" } }
+    } else if rank == 5u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(DocValue.Bytes([])), doc_id_key: "" } }
+    } else if rank == 6u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(DocValue.Bool(false)), doc_id_key: "" } }
+    } else if rank == 7u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(DocValue.DateTime(-9223372036854775808i64)), doc_id_key: "" } }
+    } else {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Max, doc_id_key: "\u{10FFFF}" } }
+    }
+}
+
+priv fn id_atom_excluded_by_bounds(
+    atom: KeyAtom,
+    lo_opt: Option<(DocValue, bool)>,
+    hi_opt: Option<(DocValue, bool)>,
+) -> bool {
+    if atom is .Val(ev) {
+        if lo_opt is .Some((lv, false)) {
+            if bson_cmp(ev, lv) is .Equal { return true }
+        }
+        if hi_opt is .Some((hv, false)) {
+            if bson_cmp(ev, hv) is .Equal { return true }
+        }
+    }
+    false
+}
+
+/// Scan `id_tree` for a primary `_id` range query, respecting BSON same-type range semantics,
+/// exclusive/inclusive endpoints, and optional reverse scan order. Returns `(candidate_ids, keys_examined)`.
+pub fn id_tree_scan_range(
+    id_tree: std.BTreeMap<IdIndexKey, str>,
+    lo_opt: Option<(DocValue, bool)>,
+    hi_opt: Option<(DocValue, bool)>,
+    reverse: bool,
+) -> (Vec<str>, u64) {
+    let want_rank: Option<u8> = .None
+    if lo_opt is .Some((lv, _)) {
+        if lv is .Null { return ([], 0u64) }
+        want_rank = .Some(lv.type_rank())
+    }
+    if hi_opt is .Some((hv, _)) {
+        if hv is .Null { return ([], 0u64) }
+        let hr = hv.type_rank()
+        if want_rank is .Some(lr) {
+            if lr != hr { return ([], 0u64) }
+        } else {
+            want_rank = .Some(hr)
+        }
+    }
+    let rank = match want_rank {
+        .Some(r) => r
+        .None => return ([], 0u64)
+    }
+    let lo_bound = match lo_opt {
+        .Some((lv, _)) => std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(lv.clone()), doc_id_key: "" } }
+        .None => id_tree_rank_lo_bound(rank)
+    }
+    let hi_bound = match hi_opt {
+        .Some((hv, _)) => std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(hv.clone()), doc_id_key: "\u{10FFFF}" } }
+        .None => id_tree_rank_hi_bound(rank)
+    }
+    let entries = id_tree.range_cloned(lo_bound, hi_bound)
+    let ke = entries.len()
+    let ids: Vec<str> = Vec.with_capacity<str>(ke)
+    if reverse {
+        let e = entries.len()
+        while e > 0u64 {
+            e = e - 1u64
+            let (ek, dk) = entries[e]
+            if !id_atom_excluded_by_bounds(ek.val, lo_opt, hi_opt) {
+                ids.push(dk.clone())
+            }
+        }
+    } else {
+        let e: u64 = 0u64
+        while e < entries.len() {
+            let (ek, dk) = entries[e]
+            if !id_atom_excluded_by_bounds(ek.val, lo_opt, hi_opt) {
+                ids.push(dk.clone())
+            }
+            e = e + 1u64
+        }
+    }
+    (ids, ke)
+}
+
+/// Return the lookup `_id` value when `filter` (including `$and` clauses) enables the primary `ID_LOOKUP` fast path.
 pub fn extract_id_lookup(filter: DocValue) -> Option<DocValue> {
-    if filter is .Obj(fields) {
-        let i: u64 = 0u64
-        while i < fields.len() {
-            if fields[i].key == "_id" {
-                match fields[i].val {
-                    .Obj(sub) => {
-                        if is_operator_obj(sub) {
-                            if sub.len() == 1u64 && sub[0].key == r"$eq" {
-                                return .Some(sub[0].val.clone())
+    let conds: Vec<DocValue> = []
+    collect_field_conditions(filter, "_id", mut conds)
+    let i: u64 = 0u64
+    while i < conds.len() {
+        match conds[i] {
+            .Obj(sub) => {
+                if is_operator_obj(sub) {
+                    let j: u64 = 0u64
+                    while j < sub.len() {
+                        if sub[j].key == r"$eq" {
+                            if !(sub[j].val is .Null) && !(sub[j].val is .Arr(_)) {
+                                return .Some(sub[j].val.clone())
                             }
-                        } else {
-                            return .Some(fields[i].val.clone())
                         }
+                        j = j + 1u64
                     }
-                    .Null => {}
-                    _ => return .Some(fields[i].val.clone())
+                } else {
+                    return .Some(conds[i].clone())
                 }
             }
-            i = i + 1u64
+            .Null => {}
+            .Arr(_) => {}
+            _ => return .Some(conds[i].clone())
         }
+        i = i + 1u64
     }
     .None
 }
 
-/// Choose the best physical plan for `filter`, `sort_spec`, and `projection` across available indexes.
-pub fn plan_query_with_opts(
+/// Return deduplicated `_id` values when `filter` (including `$and`) contains an indexable `_id: {$in: [...]}` predicate.
+pub fn extract_id_in_lookup(filter: DocValue) -> Option<Vec<DocValue>> {
+    let conds: Vec<DocValue> = []
+    collect_field_conditions(filter, "_id", mut conds)
+    let best: Option<Vec<DocValue>> = .None
+    let i: u64 = 0u64
+    while i < conds.len() {
+        if conds[i] is .Obj(sub) {
+            if is_operator_obj(sub) {
+                let j: u64 = 0u64
+                while j < sub.len() {
+                    if sub[j].key == r"$in" {
+                        if sub[j].val is .Arr(items) {
+                            if dedup_in_vals(items) is .Some(dv) {
+                                let replace = match best {
+                                    .None => true
+                                    .Some(cur) => dv.len() < cur.len()
+                                }
+                                if replace {
+                                    best = .Some(dv)
+                                }
+                            }
+                        }
+                    }
+                    j = j + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+/// Return true if `filter` (including `$and`) constrains `_id` with a range operator (`$gt`/`$gte`/`$lt`/`$lte`).
+pub fn filter_has_id_range(filter: DocValue) -> bool {
+    let fb = extract_field_bound(filter, "_id", false)
+    fb.type_conflict || fb.lo.is_some() || fb.hi.is_some()
+}
+
+/// Return true if `filter` contains a top-level `$or` where any branch uses `_id` range/equality/`$in`.
+pub fn filter_or_needs_id_tree(filter: DocValue) -> bool {
+    if filter is .Obj(_) {
+        if filter.get(r"$or") is .Some(.Arr(branches)) {
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if filter_has_id_range(branches[i]) || extract_id_in_lookup(branches[i]).is_some() || filter_or_needs_id_tree(branches[i]) {
+                    return true
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    false
+}
+
+/// Choose the best physical plan for `filter`, `sort_spec`, and `projection` across secondary indexes
+/// and an optional primary `_id` B-Tree (`has_id_tree == true`).
+pub fn plan_query_with_id_and_opts(
     filter: DocValue,
     sort_spec: DocValue,
     projection: DocValue,
     indexes: Vec<MemIndex>,
+    id_tree: std.BTreeMap<IdIndexKey, str>,
+    has_id_tree: bool,
 ) -> QueryPlan {
-    // 1. Primary _id exact lookup fast-path
+    // 1. Primary _id exact lookup and _id $in fast-paths (including inside $and)
     if !(filter is .Obj(_)) {
         return QueryPlan.CollScan
     }
     if extract_id_lookup(filter) is .Some(id_val) {
         return QueryPlan.IdLookup { id_val }
     }
-    // 2. Score secondary indexes by matched equality prefix + range + sort pushdown + covered bonus
+    if extract_id_in_lookup(filter) is .Some(id_vals) {
+        return QueryPlan.IdInLookup { id_vals }
+    }
+    // 2. Score secondary indexes by matched eq prefix + $in + range + sort pushdown
     let best_idx: Option<u64> = .None
     let best_score: u64 = 0u64
     let best_sort_push = false
     let best_rev = false
     let idx_i: u64 = 0u64
     while idx_i < indexes.len() {
-        let def = indexes[idx_i].def
+        let idx_ref = indexes[idx_i]
+        let def = idx_ref.def
+        let is_mk = idx_ref.multikey_count > 0u64
         let partial_ok = match def.partial_filter {
             .None => true
             .Some(pf) => filter_implies_partial(filter, pf)
@@ -991,13 +1710,33 @@ pub fn plan_query_with_opts(
         let sparse_ok = filter_implies_sparse(filter, def)
         if partial_ok && sparse_ok {
             let eq_prefix: u64 = 0u64
+            let in_cols: u64 = 0u64
+            let probe_count: u64 = 1u64
             let has_range = false
             let k: u64 = 0u64
             while k < def.keys.len() {
-                let fb = extract_field_bound(filter, def.keys[k].field)
+                if is_mk && k > 0u64 && col_shares_prior_prefix(def, k) {
+                    break
+                }
+                let fb = extract_field_bound(filter, def.keys[k].field, is_mk)
                 if fb.has_eq {
                     eq_prefix = eq_prefix + 1u64
-                } else if fb.lo.is_some() || fb.hi.is_some() {
+                } else if fb.in_vals is .Some(iv) {
+                    let cap = if in_cols == 0u64 { MAX_SINGLE_IN_PROBES } else { MAX_COMPOUND_IN_PROBES }
+                    let ok_probes = if iv.is_empty() {
+                        true
+                    } else if probe_count <= cap / iv.len() {
+                        true
+                    } else {
+                        false
+                    }
+                    if ok_probes {
+                        in_cols = in_cols + 1u64
+                        probe_count = probe_count * iv.len()
+                    } else {
+                        break
+                    }
+                } else if fb.type_conflict || fb.lo.is_some() || fb.hi.is_some() {
                     has_range = true
                     break
                 } else {
@@ -1005,10 +1744,12 @@ pub fn plan_query_with_opts(
                 }
                 k = k + 1u64
             }
-            let (sort_ok, rev) = check_sort_pushdown(sort_spec, indexes[idx_i])
-            let can_use = eq_prefix > 0u64 || has_range || sort_ok
+            let (raw_sort_ok, rev) = check_sort_pushdown(sort_spec, idx_ref)
+            let sort_ok = raw_sort_ok && in_cols == 0u64
+            let can_use = eq_prefix > 0u64 || in_cols > 0u64 || has_range || sort_ok
             if can_use {
                 let score = eq_prefix * 10u64
+                    + in_cols * 8u64
                     + (if has_range { 5u64 } else { 0u64 })
                     + (if def.unique && eq_prefix == def.keys.len() { 4u64 } else { 0u64 })
                     + (if sort_ok { 3u64 } else { 0u64 })
@@ -1022,6 +1763,32 @@ pub fn plan_query_with_opts(
         }
         idx_i = idx_i + 1u64
     }
+    // 2b. Compete primary `_id_` range scan ONLY when filter has an explicit `_id` range predicate
+    // (never select `_id_` for sort-only queries lacking an `_id` filter predicate).
+    if has_id_tree {
+        let id_fb = extract_field_bound(filter, "_id", false)
+        if id_fb.type_conflict || id_fb.lo.is_some() || id_fb.hi.is_some() {
+            let (id_sort_ok, id_rev) = check_id_sort_pushdown(sort_spec)
+            let id_score = 5u64 + (if id_sort_ok { 3u64 } else { 0u64 })
+            if id_score > best_score {
+                let (cand_ids, ke) = if id_fb.type_conflict {
+                    let empty_ids: Vec<str> = []
+                    (empty_ids, 0u64)
+                } else {
+                    id_tree_scan_range(id_tree, id_fb.lo, id_fb.hi, id_rev)
+                }
+                return QueryPlan.IxScan {
+                    index_name: "_id_",
+                    candidate_ids: cand_ids,
+                    keys_examined: ke,
+                    sort_pushdown: id_sort_ok,
+                    reverse_scan: id_rev,
+                    covered: false,
+                    covered_docs: [],
+                }
+            }
+        }
+    }
     // 3. If no single index wins, try OR_INDEX_MERGE for top-level `$or`
     if best_idx is .None {
         if filter.get(r"$or") is .Some(.Arr(branches)) {
@@ -1033,13 +1800,43 @@ pub fn plan_query_with_opts(
                 let all_indexed = true
                 let bi: u64 = 0u64
                 while bi < branches.len() {
-                    let sub_plan = plan_query_with_opts(branches[bi], doc_empty_obj(), doc_empty_obj(), indexes)
+                    let sub_plan = plan_query_with_id_and_opts(branches[bi], doc_empty_obj(), doc_empty_obj(), indexes, id_tree, has_id_tree)
                     match sub_plan {
                         .IdLookup { id_val } => {
-                            let idk = id_to_key(id_val)
-                            total_ke = total_ke + 1u64
                             if !merged_names.contains("_id_") { merged_names.push("_id_") }
-                            if seen_ids.insert(idk.clone()) { merged_ids.push(idk) }
+                            if has_id_tree {
+                                let matched_ks = id_tree_lookup_exact(id_tree, id_val)
+                                total_ke = total_ke + (if matched_ks.is_empty() { 1u64 } else { matched_ks.len() })
+                                let mi: u64 = 0u64
+                                while mi < matched_ks.len() {
+                                    if seen_ids.insert(matched_ks[mi].clone()) { merged_ids.push(matched_ks[mi].clone()) }
+                                    mi = mi + 1u64
+                                }
+                            } else {
+                                let idk = id_to_key(id_val)
+                                total_ke = total_ke + 1u64
+                                if seen_ids.insert(idk.clone()) { merged_ids.push(idk) }
+                            }
+                        }
+                        .IdInLookup { id_vals } => {
+                            if !merged_names.contains("_id_") { merged_names.push("_id_") }
+                            let vi: u64 = 0u64
+                            while vi < id_vals.len() {
+                                if has_id_tree {
+                                    let matched_ks = id_tree_lookup_exact(id_tree, id_vals[vi])
+                                    total_ke = total_ke + (if matched_ks.is_empty() { 1u64 } else { matched_ks.len() })
+                                    let mi: u64 = 0u64
+                                    while mi < matched_ks.len() {
+                                        if seen_ids.insert(matched_ks[mi].clone()) { merged_ids.push(matched_ks[mi].clone()) }
+                                        mi = mi + 1u64
+                                    }
+                                } else {
+                                    let idk = id_to_key(id_vals[vi])
+                                    total_ke = total_ke + 1u64
+                                    if seen_ids.insert(idk.clone()) { merged_ids.push(idk) }
+                                }
+                                vi = vi + 1u64
+                            }
                         }
                         .IxScan { index_name, candidate_ids, keys_examined, .. } => {
                             total_ke = total_ke + keys_examined
@@ -1090,129 +1887,208 @@ pub fn plan_query_with_opts(
         .None => return QueryPlan.CollScan
     }
     let idx = indexes[chosen]
-    let dirs: Vec<i32> = []
-    let lo_parts: Vec<KeyAtom> = []
-    let hi_parts: Vec<KeyAtom> = []
+    let is_mk = idx.multikey_count > 0u64
+    let dirs: Vec<i32> = Vec.with_capacity<i32>(idx.def.keys.len())
+    let di: u64 = 0u64
+    while di < idx.def.keys.len() {
+        dirs.push(idx.def.keys[di].dir)
+        di = di + 1u64
+    }
+    // Build one or more (lo_parts, hi_parts) probes supporting eq, $in expansion, and range bounds
+    let probes_lo: Vec<Vec<KeyAtom>> = [[]]
+    let probes_hi: Vec<Vec<KeyAtom>> = [[]]
+    let in_cols_used: u64 = 0u64
+    let empty_scan = false
     let k: u64 = 0u64
     while k < idx.def.keys.len() {
+        if is_mk && k > 0u64 && col_shares_prior_prefix(idx.def, k) {
+            break
+        }
         let d = idx.def.keys[k].dir
-        dirs.push(d)
-        let fb = extract_field_bound(filter, idx.def.keys[k].field)
+        let fb = extract_field_bound(filter, idx.def.keys[k].field, is_mk)
         if fb.has_eq {
-            lo_parts.push(KeyAtom.Val(fb.eq_val.clone()))
-            hi_parts.push(KeyAtom.Val(fb.eq_val))
-        } else if fb.lo.is_some() || fb.hi.is_some() {
-            if d >= 0i32 {
-                lo_parts.push(match fb.lo { .Some((v, _)) => KeyAtom.Val(v), .None => KeyAtom.Min })
-                hi_parts.push(match fb.hi { .Some((v, _)) => KeyAtom.Val(v), .None => KeyAtom.Max })
-            } else {
-                lo_parts.push(match fb.hi { .Some((v, _)) => KeyAtom.Val(v), .None => KeyAtom.Min })
-                hi_parts.push(match fb.lo { .Some((v, _)) => KeyAtom.Val(v), .None => KeyAtom.Max })
+            let pi: u64 = 0u64
+            while pi < probes_lo.len() {
+                let lp = probes_lo[pi].clone()
+                lp.push(KeyAtom.Val(fb.eq_val.clone()))
+                let _ = try probes_lo.set(pi, move lp)
+                let hp = probes_hi[pi].clone()
+                hp.push(KeyAtom.Val(fb.eq_val.clone()))
+                let _ = try probes_hi.set(pi, move hp)
+                pi = pi + 1u64
             }
-            k = k + 1u64
+        } else if fb.in_vals is .Some(iv) {
+            let cap = if in_cols_used == 0u64 { MAX_SINGLE_IN_PROBES } else { MAX_COMPOUND_IN_PROBES }
+            if iv.is_empty() {
+                empty_scan = true
+                break
+            }
+            if probes_lo.len() <= cap / iv.len() {
+                in_cols_used = in_cols_used + 1u64
+                let next_lo: Vec<Vec<KeyAtom>> = Vec.with_capacity<Vec<KeyAtom>>(probes_lo.len() * iv.len())
+                let next_hi: Vec<Vec<KeyAtom>> = Vec.with_capacity<Vec<KeyAtom>>(probes_hi.len() * iv.len())
+                let pi: u64 = 0u64
+                while pi < probes_lo.len() {
+                    let vi: u64 = 0u64
+                    while vi < iv.len() {
+                        let lp = probes_lo[pi].clone()
+                        lp.push(KeyAtom.Val(iv[vi].clone()))
+                        next_lo.push(move lp)
+                        let hp = probes_hi[pi].clone()
+                        hp.push(KeyAtom.Val(iv[vi].clone()))
+                        next_hi.push(move hp)
+                        vi = vi + 1u64
+                    }
+                    pi = pi + 1u64
+                }
+                probes_lo = next_lo
+                probes_hi = next_hi
+            } else {
+                break
+            }
+        } else if fb.type_conflict {
+            empty_scan = true
+            break
+        } else if fb.lo.is_some() || fb.hi.is_some() {
+            let lo_atom = if d >= 0i32 {
+                match fb.lo { .Some((v, _)) => KeyAtom.Val(v.clone()), .None => KeyAtom.Min }
+            } else {
+                match fb.hi { .Some((v, _)) => KeyAtom.Val(v.clone()), .None => KeyAtom.Min }
+            }
+            let hi_atom = if d >= 0i32 {
+                match fb.hi { .Some((v, _)) => KeyAtom.Val(v.clone()), .None => KeyAtom.Max }
+            } else {
+                match fb.lo { .Some((v, _)) => KeyAtom.Val(v.clone()), .None => KeyAtom.Max }
+            }
+            let pi: u64 = 0u64
+            while pi < probes_lo.len() {
+                let lp = probes_lo[pi].clone()
+                lp.push(lo_atom.clone())
+                let _ = try probes_lo.set(pi, move lp)
+                let hp = probes_hi[pi].clone()
+                hp.push(hi_atom.clone())
+                let _ = try probes_hi.set(pi, move hp)
+                pi = pi + 1u64
+            }
             break
         } else {
             break
         }
         k = k + 1u64
     }
-    while lo_parts.len() < idx.def.keys.len() {
-        dirs.push(idx.def.keys[lo_parts.len()].dir)
-        lo_parts.push(KeyAtom.Min)
-    }
-    while hi_parts.len() < idx.def.keys.len() {
-        hi_parts.push(KeyAtom.Max)
-    }
-    let lo_key = IndexKey { parts: lo_parts, dirs: dirs.clone(), doc_id_key: "" }
-    let hi_key = IndexKey { parts: hi_parts, dirs, doc_id_key: "\u{10FFFF}" }
-    let entries = idx.tree.range_cloned(std.Bound.Included { value: lo_key }, std.Bound.Included { value: hi_key })
     let seen: std.Set<str> = std.Set.new<str>()
     let ids: Vec<str> = []
     let covered_opt = covered_projection_fields(filter, sort_spec, best_sort_push, projection, idx)
     let is_covered = covered_opt is .Some(_)
     let covered_docs: Vec<DocValue> = []
-    if best_rev {
-        let e = entries.len()
-        while e > 0u64 {
-            e = e - 1u64
-            let (ek, doc_id_k) = entries[e]
-            if is_covered {
-                if covered_opt is .Some(pcols) {
-                    let kdoc = doc_empty_obj()
-                    let ki: u64 = 0u64
-                    while ki < idx.def.keys.len() && ki < ek.parts.len() {
-                        if ek.parts[ki] is .Val(kv) {
-                            set_field(mut kdoc, idx.def.keys[ki].field, kv.clone())
-                        }
-                        ki = ki + 1u64
-                    }
-                    if (try matches_filter(kdoc, filter)) is .Ok(true) {
-                        if seen.insert(doc_id_k.clone()) {
-                            let pdoc = doc_empty_obj()
-                            let pi: u64 = 0u64
-                            while pi < pcols.len() {
-                                if kdoc.get(pcols[pi]) is .Some(pv) {
-                                    set_field(mut pdoc, pcols[pi], pv)
+    let total_keys_examined: u64 = 0u64
+    if !empty_scan {
+        let pi: u64 = 0u64
+        while pi < probes_lo.len() {
+            let lp = probes_lo[pi].clone()
+            let hp = probes_hi[pi].clone()
+            while lp.len() < idx.def.keys.len() { lp.push(KeyAtom.Min) }
+            while hp.len() < idx.def.keys.len() { hp.push(KeyAtom.Max) }
+            let lo_key = IndexKey { parts: lp, dirs: dirs.clone(), doc_id_key: "" }
+            let hi_key = IndexKey { parts: hp, dirs: dirs.clone(), doc_id_key: "\u{10FFFF}" }
+            let entries = idx.tree.range_cloned(std.Bound.Included { value: lo_key }, std.Bound.Included { value: hi_key })
+            total_keys_examined = total_keys_examined + entries.len()
+            if best_rev && probes_lo.len() == 1u64 {
+                let e = entries.len()
+                while e > 0u64 {
+                    e = e - 1u64
+                    let (ek, doc_id_k) = entries[e]
+                    if is_covered {
+                        if covered_opt is .Some(pcols) {
+                            let kdoc = doc_empty_obj()
+                            let ki: u64 = 0u64
+                            while ki < idx.def.keys.len() && ki < ek.parts.len() {
+                                if ek.parts[ki] is .Val(kv) {
+                                    set_field(mut kdoc, idx.def.keys[ki].field, kv.clone())
                                 }
-                                pi = pi + 1u64
+                                ki = ki + 1u64
                             }
-                            covered_docs.push(move pdoc)
+                            if (try matches_filter(kdoc, filter)) is .Ok(true) {
+                                if seen.insert(doc_id_k.clone()) {
+                                    let pdoc = doc_empty_obj()
+                                    let pj: u64 = 0u64
+                                    while pj < pcols.len() {
+                                        if kdoc.get(pcols[pj]) is .Some(pv) {
+                                            set_field(mut pdoc, pcols[pj], pv)
+                                        }
+                                        pj = pj + 1u64
+                                    }
+                                    covered_docs.push(move pdoc)
+                                    ids.push(doc_id_k.clone())
+                                }
+                            }
+                        }
+                    } else {
+                        if seen.insert(doc_id_k.clone()) {
                             ids.push(doc_id_k.clone())
                         }
                     }
                 }
             } else {
-                if seen.insert(doc_id_k.clone()) {
-                    ids.push(doc_id_k.clone())
-                }
-            }
-        }
-    } else {
-        let e: u64 = 0u64
-        while e < entries.len() {
-            let (ek, doc_id_k) = entries[e]
-            if is_covered {
-                if covered_opt is .Some(pcols) {
-                    let kdoc = doc_empty_obj()
-                    let ki: u64 = 0u64
-                    while ki < idx.def.keys.len() && ki < ek.parts.len() {
-                        if ek.parts[ki] is .Val(kv) {
-                            set_field(mut kdoc, idx.def.keys[ki].field, kv.clone())
-                        }
-                        ki = ki + 1u64
-                    }
-                    if (try matches_filter(kdoc, filter)) is .Ok(true) {
-                        if seen.insert(doc_id_k.clone()) {
-                            let pdoc = doc_empty_obj()
-                            let pi: u64 = 0u64
-                            while pi < pcols.len() {
-                                if kdoc.get(pcols[pi]) is .Some(pv) {
-                                    set_field(mut pdoc, pcols[pi], pv)
+                let e: u64 = 0u64
+                while e < entries.len() {
+                    let (ek, doc_id_k) = entries[e]
+                    if is_covered {
+                        if covered_opt is .Some(pcols) {
+                            let kdoc = doc_empty_obj()
+                            let ki: u64 = 0u64
+                            while ki < idx.def.keys.len() && ki < ek.parts.len() {
+                                if ek.parts[ki] is .Val(kv) {
+                                    set_field(mut kdoc, idx.def.keys[ki].field, kv.clone())
                                 }
-                                pi = pi + 1u64
+                                ki = ki + 1u64
                             }
-                            covered_docs.push(move pdoc)
+                            if (try matches_filter(kdoc, filter)) is .Ok(true) {
+                                if seen.insert(doc_id_k.clone()) {
+                                    let pdoc = doc_empty_obj()
+                                    let pj: u64 = 0u64
+                                    while pj < pcols.len() {
+                                        if kdoc.get(pcols[pj]) is .Some(pv) {
+                                            set_field(mut pdoc, pcols[pj], pv)
+                                        }
+                                        pj = pj + 1u64
+                                    }
+                                    covered_docs.push(move pdoc)
+                                    ids.push(doc_id_k.clone())
+                                }
+                            }
+                        }
+                    } else {
+                        if seen.insert(doc_id_k.clone()) {
                             ids.push(doc_id_k.clone())
                         }
                     }
-                }
-            } else {
-                if seen.insert(doc_id_k.clone()) {
-                    ids.push(doc_id_k.clone())
+                    e = e + 1u64
                 }
             }
-            e = e + 1u64
+            pi = pi + 1u64
         }
     }
     QueryPlan.IxScan {
         index_name: idx.def.name.clone(),
         candidate_ids: ids,
-        keys_examined: entries.len(),
+        keys_examined: total_keys_examined,
         sort_pushdown: best_sort_push,
-        reverse_scan: best_rev,
+        reverse_scan: best_rev && probes_lo.len() == 1u64,
         covered: is_covered,
         covered_docs,
     }
+}
+
+/// Choose the best physical plan for `filter`, `sort_spec`, and `projection` across secondary indexes.
+pub fn plan_query_with_opts(
+    filter: DocValue,
+    sort_spec: DocValue,
+    projection: DocValue,
+    indexes: Vec<MemIndex>,
+) -> QueryPlan {
+    let empty_id_tree: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
+    plan_query_with_id_and_opts(filter, sort_spec, projection, indexes, empty_id_tree, false)
 }
 
 /// Backward-compatible planner wrapper without sort/projection pushdown hints.
@@ -1259,10 +2135,10 @@ pub fn index_def_from_doc(d: DocValue) -> IndexDef fails { DbError } {
             }
             let i: u64 = 0u64
             while i < fields.len() {
-                let dir_i = fields[i].val.as_i64() ?? 1i64
+                let dir = parse_index_key_dir(fields[i].key, fields[i].val)?
                 keys.push(IndexKeyField {
                     field: fields[i].key.clone(),
-                    dir: if dir_i < 0i64 { -1i32 } else { 1i32 },
+                    dir,
                 })
                 i = i + 1u64
             }

@@ -217,17 +217,47 @@ priv fn implicit_eq_match(val: DocValue, expected: DocValue) -> bool {
     }
 }
 
-/// Evaluate an aggregation/filter expression (`$field`, literal, or operator object) against `doc`.
+priv fn doc_to_decimal_exact(v: DocValue) -> Option<Decimal128> {
+    match v {
+        .Decimal(d) => .Some(d)
+        .Int(n) => .Some(decimal_from_i64(n))
+        .Float(f) => decimal_from_f64(f)
+        _ => .None
+    }
+}
+
+priv fn resolve_dollar_var_or_path(doc: DocValue, s: str) -> DocValue fails { DbError } {
+    if s.starts_with(r"$$") {
+        if s == r"$$ROOT" || s == r"$$CURRENT" {
+            return doc.clone()
+        }
+        if s.starts_with(r"$$ROOT.") {
+            let sub = s[7u64..s.len()]
+            if sub.is_empty() {
+                fail DbError.InvalidQuery { msg: "Invalid system variable path '${s}'" }
+            }
+            return get_expr_path(doc, sub) ?? DocValue.Null
+        }
+        if s.starts_with(r"$$CURRENT.") {
+            let sub = s[10u64..s.len()]
+            if sub.is_empty() {
+                fail DbError.InvalidQuery { msg: "Invalid system variable path '${s}'" }
+            }
+            return get_expr_path(doc, sub) ?? DocValue.Null
+        }
+        fail DbError.InvalidQuery { msg: "Unsupported system variable '${s}'" }
+    }
+    if s.starts_with(r"$") && s.len() > 1u64 {
+        let path = s[1u64..s.len()]
+        return get_expr_path(doc, path) ?? DocValue.Null
+    }
+    DocValue.Str(s.clone())
+}
+
+/// Evaluate an aggregation/filter expression (`$field`, `$$ROOT`, literal, or operator object) against `doc`.
 pub fn eval_expr(doc: DocValue, expr: DocValue) -> DocValue fails { DbError } {
     match expr {
-        .Str(s) => {
-            if s.starts_with(r"$") && s.len() > 1u64 {
-                let path = s[1u64..s.len()]
-                get_path(doc, path) ?? DocValue.Null
-            } else {
-                DocValue.Str(s.clone())
-            }
-        }
+        .Str(s) => resolve_dollar_var_or_path(doc, s)?
         .Arr(items) => {
             let out: Vec<DocValue> = []
             let i: u64 = 0u64
@@ -295,34 +325,128 @@ pub fn eval_expr(doc: DocValue, expr: DocValue) -> DocValue fails { DbError } {
                         .Arr(list) => {
                             let sum_i: i64 = 0i64
                             let sum_f: f64 = 0.0
-                            let is_float = false
+                            let sum_d: Decimal128 = decimal_from_i64(0i64)
+                            let mode: u8 = 0u8
                             let i: u64 = 0u64
                             while i < list.len() {
                                 let v = eval_expr(doc, list[i])?
                                 match v {
                                     .Int(n) => {
-                                        if is_float { sum_f = sum_f + n.to_f64() } else {
+                                        if mode == 2u8 {
+                                            sum_d = decimal_add(sum_d, decimal_from_i64(n))?
+                                        } else if mode == 1u8 {
+                                            sum_f = sum_f + n.to_f64()
+                                        } else {
                                             match try sum_i.checked_add(n) {
                                                 .Ok(r) => sum_i = r
-                                                .Err(_) => { is_float = true; sum_f = sum_i.to_f64() + n.to_f64() }
+                                                .Err(_) => { mode = 1u8; sum_f = sum_i.to_f64() + n.to_f64() }
                                             }
                                         }
                                     }
                                     .Float(f) => {
-                                        if !is_float { is_float = true; sum_f = sum_i.to_f64() }
-                                        sum_f = sum_f + f
+                                        if mode == 2u8 {
+                                            match decimal_from_f64(f) {
+                                                .Some(df) => sum_d = decimal_add(sum_d, df)?
+                                                .None => { mode = 1u8; sum_f = sum_d.to_f64() + f }
+                                            }
+                                        } else {
+                                            if mode == 0u8 { mode = 1u8; sum_f = sum_i.to_f64() }
+                                            sum_f = sum_f + f
+                                        }
+                                    }
+                                    .Decimal(d) => {
+                                        if mode == 2u8 {
+                                            sum_d = decimal_add(sum_d, d)?
+                                        } else if mode == 0u8 {
+                                            mode = 2u8
+                                            sum_d = decimal_add(decimal_from_i64(sum_i), d)?
+                                        } else {
+                                            match decimal_from_f64(sum_f) {
+                                                .Some(sf) => { mode = 2u8; sum_d = decimal_add(sf, d)? }
+                                                .None => sum_f = sum_f + d.to_f64()
+                                            }
+                                        }
                                     }
                                     .Null => return DocValue.Null
                                     _ => fail DbError.InvalidQuery { msg: r"$add expects numbers" }
                                 }
                                 i = i + 1u64
                             }
-                            return if is_float { DocValue.Float(sum_f) } else { DocValue.Int(sum_i) }
+                            return if mode == 2u8 {
+                                DocValue.Decimal(sum_d)
+                            } else if mode == 1u8 {
+                                DocValue.Float(sum_f)
+                            } else {
+                                DocValue.Int(sum_i)
+                            }
                         }
                         _ => fail DbError.InvalidQuery { msg: r"$add expects an array" }
                     }
                 }
-                if op == r"$subtract" || op == r"$multiply" || op == r"$divide" {
+                if op == r"$multiply" {
+                    match arg {
+                        .Arr(list) => {
+                            let prod_i: i64 = 1i64
+                            let prod_f: f64 = 1.0
+                            let prod_d: Decimal128 = decimal_from_i64(1i64)
+                            let mode: u8 = 0u8
+                            let i: u64 = 0u64
+                            while i < list.len() {
+                                let v = eval_expr(doc, list[i])?
+                                match v {
+                                    .Int(n) => {
+                                        if mode == 2u8 {
+                                            prod_d = decimal_mul(prod_d, decimal_from_i64(n))?
+                                        } else if mode == 1u8 {
+                                            prod_f = prod_f * n.to_f64()
+                                        } else {
+                                            match try prod_i.checked_mul(n) {
+                                                .Ok(r) => prod_i = r
+                                                .Err(_) => { mode = 1u8; prod_f = prod_i.to_f64() * n.to_f64() }
+                                            }
+                                        }
+                                    }
+                                    .Float(f) => {
+                                        if mode == 2u8 {
+                                            match decimal_from_f64(f) {
+                                                .Some(df) => prod_d = decimal_mul(prod_d, df)?
+                                                .None => { mode = 1u8; prod_f = prod_d.to_f64() * f }
+                                            }
+                                        } else {
+                                            if mode == 0u8 { mode = 1u8; prod_f = prod_i.to_f64() }
+                                            prod_f = prod_f * f
+                                        }
+                                    }
+                                    .Decimal(d) => {
+                                        if mode == 2u8 {
+                                            prod_d = decimal_mul(prod_d, d)?
+                                        } else if mode == 0u8 {
+                                            mode = 2u8
+                                            prod_d = decimal_mul(decimal_from_i64(prod_i), d)?
+                                        } else {
+                                            match decimal_from_f64(prod_f) {
+                                                .Some(pf) => { mode = 2u8; prod_d = decimal_mul(pf, d)? }
+                                                .None => prod_f = prod_f * d.to_f64()
+                                            }
+                                        }
+                                    }
+                                    .Null => return DocValue.Null
+                                    _ => fail DbError.InvalidQuery { msg: r"$multiply expects numeric operands" }
+                                }
+                                i = i + 1u64
+                            }
+                            return if mode == 2u8 {
+                                DocValue.Decimal(prod_d)
+                            } else if mode == 1u8 {
+                                DocValue.Float(prod_f)
+                            } else {
+                                DocValue.Int(prod_i)
+                            }
+                        }
+                        _ => fail DbError.InvalidQuery { msg: r"$multiply expects an array" }
+                    }
+                }
+                if op == r"$subtract" || op == r"$divide" {
                     match arg {
                         .Arr(pair) => {
                             if pair.len() != 2u64 {
@@ -331,11 +455,22 @@ pub fn eval_expr(doc: DocValue, expr: DocValue) -> DocValue fails { DbError } {
                             let av = eval_expr(doc, pair[0])?
                             let bv = eval_expr(doc, pair[1])?
                             if av is .Null || bv is .Null { return DocValue.Null }
-                            let af = av.as_f64() ?? 0.0
-                            let bf = bv.as_f64() ?? 0.0
                             if !av.is_number() || !bv.is_number() {
                                 fail DbError.InvalidQuery { msg: "${op} expects numeric operands" }
                             }
+                            if av is .Decimal(_) || bv is .Decimal(_) {
+                                if doc_to_decimal_exact(av) is .Some(ad) {
+                                    if doc_to_decimal_exact(bv) is .Some(bd) {
+                                        if op == r"$subtract" {
+                                            return DocValue.Decimal(decimal_sub(ad, bd)?)
+                                        } else {
+                                            return DocValue.Decimal(decimal_div(ad, bd)?)
+                                        }
+                                    }
+                                }
+                            }
+                            let af = av.as_f64() ?? 0.0
+                            let bf = bv.as_f64() ?? 0.0
                             if op == r"$subtract" {
                                 match (av, bv) {
                                     (.Int(ai), .Int(bi)) => {
@@ -347,17 +482,6 @@ pub fn eval_expr(doc: DocValue, expr: DocValue) -> DocValue fails { DbError } {
                                     _ => {}
                                 }
                                 return DocValue.Float(af - bf)
-                            } else if op == r"$multiply" {
-                                match (av, bv) {
-                                    (.Int(ai), .Int(bi)) => {
-                                        match try ai.checked_mul(bi) {
-                                            .Ok(r) => return DocValue.Int(r)
-                                            .Err(_) => {}
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                return DocValue.Float(af * bf)
                             } else {
                                 if bf == 0.0 {
                                     fail DbError.InvalidQuery { msg: "Division by zero in $$divide" }
@@ -936,14 +1060,31 @@ priv fn is_zero_expr_literal(expr: DocValue) -> bool {
     }
 }
 
-/// Statically validate `$expr` syntax without short-circuiting or evaluating against an empty doc.
-priv fn validate_expr_syntax(expr: DocValue, expect_arr: bool) fails { DbError } {
-    match expr {
-        .Str(s) => {
-            if expect_arr && !(s.starts_with(r"$") && s.len() > 1u64) {
+priv fn validate_dollar_str(s: str, expect_arr: bool) fails { DbError } {
+    if s.starts_with(r"$$") {
+        if s == r"$$ROOT" || s == r"$$CURRENT" {
+            if expect_arr {
                 fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
             }
+            return
         }
+        if s.starts_with(r"$$ROOT.") && s.len() > 7u64 {
+            return
+        }
+        if s.starts_with(r"$$CURRENT.") && s.len() > 10u64 {
+            return
+        }
+        fail DbError.InvalidQuery { msg: "Unsupported system variable '${s}'" }
+    }
+    if expect_arr && !(s.starts_with(r"$") && s.len() > 1u64) {
+        fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
+    }
+}
+
+/// Statically validate `$expr` / aggregation expression syntax without short-circuiting or evaluating against an empty doc.
+pub fn validate_expr_syntax(expr: DocValue, expect_arr: bool) fails { DbError } {
+    match expr {
+        .Str(s) => validate_dollar_str(s, expect_arr)?
         .Arr(items) => {
             let i: u64 = 0u64
             while i < items.len() {
@@ -1000,7 +1141,7 @@ priv fn validate_expr_syntax(expr: DocValue, expect_arr: bool) fails { DbError }
                     }
                     return
                 }
-                if op == r"$add" || op == r"$concat" {
+                if op == r"$add" || op == r"$multiply" || op == r"$concat" {
                     match arg {
                         .Arr(list) => {
                             let i: u64 = 0u64
@@ -1016,7 +1157,7 @@ priv fn validate_expr_syntax(expr: DocValue, expect_arr: bool) fails { DbError }
                         _ => fail DbError.InvalidQuery { msg: "${op} expects an array" }
                     }
                 }
-                if op == r"$subtract" || op == r"$multiply" || op == r"$divide" {
+                if op == r"$subtract" || op == r"$divide" {
                     match arg {
                         .Arr(pair) => {
                             if pair.len() != 2u64 {
@@ -1507,14 +1648,14 @@ pub fn apply_update(mut doc: DocValue, update: DocValue, is_insert: bool, now_ms
                                             }
                                             if pval.get(r"$sort") is .Some(sort_spec) {
                                                 match sort_spec {
-                                                    .Int(dir) => {
+                                                    .Obj(_) => sort_docs(mut arr, sort_spec)?
+                                                    _ => {
+                                                        let dir = parse_sort_dir(sort_spec)?
                                                         arr.sort_by({ (a: DocValue, b: DocValue) -> Ordering =>
                                                             let c = bson_cmp(a, b)
-                                                            if dir < 0i64 { reverse_ord(c) } else { c }
+                                                            if dir < 0i32 { reverse_ord(c) } else { c }
                                                         })
                                                     }
-                                                    .Obj(_) => sort_docs(mut arr, sort_spec)?
-                                                    _ => {}
                                                 }
                                             }
                                             if pval.get(r"$slice") is .Some(sl_val) {
@@ -1699,77 +1840,437 @@ priv fn reverse_ord(c: Ordering) -> Ordering {
     }
 }
 
-/// Apply MongoDB projection (`{field: 1}` inclusion or `{field: 0}` exclusion; `_id` included unless `0`).
-pub fn apply_projection(doc: DocValue, proj: DocValue) -> DocValue fails { DbError } {
-    match proj {
-        .Null => doc.clone()
-        .Obj(fields) => {
-            if fields.is_empty() { return doc.clone() }
-            let has_inc = false
-            let has_exc = false
-            let hide_id = false
-            let i: u64 = 0u64
-            while i < fields.len() {
-                let k = fields[i].key
-                let inc = fields[i].val.is_truthy()
-                if k == "_id" {
-                    if !inc { hide_id = true }
-                } else if inc {
-                    has_inc = true
-                } else {
-                    has_exc = true
-                }
-                i = i + 1u64
+priv struct ProjChild {
+    key: str,
+    node: ProjNode,
+}
+
+priv struct ProjNode {
+    include_whole: bool,
+    children: Vec<ProjChild>,
+}
+
+impl std.Default for ProjNode {
+    fn default() -> ProjNode { ProjNode { include_whole: false, children: [] } }
+}
+
+impl std.Default for ProjChild {
+    fn default() -> ProjChild { ProjChild { key: "", node: ProjNode { include_whole: false, children: [] } } }
+}
+
+@derive(Copy)
+priv struct SliceSpec {
+    has_skip: bool,
+    skip: i64,
+    limit: i64,
+}
+
+priv struct ParsedProj {
+    is_empty: bool,
+    has_inc: bool,
+    has_exc: bool,
+    hide_id: bool,
+    explicit_inc_id: bool,
+    inc_paths: Vec<str>,
+    exc_paths: Vec<str>,
+    expr_fields: Vec<DocField>,
+    slices: Vec<(str, SliceSpec)>,
+}
+
+priv fn parse_proj_flag(v: DocValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        .Int(n) => .Some(n != 0i64)
+        .Float(f) => {
+            if std.f64.is_finite(f) { .Some(f != 0.0) } else { .None }
+        }
+        .Decimal(d) => .Some(d.unscaled != 0i64)
+        _ => .None
+    }
+}
+
+priv fn validate_proj_path(path: str) fails { DbError } {
+    if path.is_empty() {
+        fail DbError.InvalidQuery { msg: "Projection field path cannot be empty" }
+    }
+    if path.starts_with(r"$") {
+        fail DbError.InvalidQuery { msg: "Projection field path cannot start with '$': '${path}'" }
+    }
+    if path.contains(".") {
+        let parts = path.split(".")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            if parts[i].is_empty() {
+                fail DbError.InvalidQuery { msg: "Empty segment in projection path '${path}'" }
             }
-            if has_inc && has_exc {
-                fail DbError.InvalidQuery { msg: "Cannot mix inclusion and exclusion in projection" }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn parse_exact_slice_i64(v: DocValue, min_v: i64, max_v: i64) -> i64 fails { DbError } {
+    let n: i64 = match v {
+        .Int(x) => x
+        .Float(f) => {
+            if !std.f64.is_finite(f) || f < min_v.to_f64() || f > max_v.to_f64() {
+                fail DbError.InvalidQuery { msg: r"$slice value out of allowed range" }
             }
-            if !has_inc {
-                let out = doc.clone()
-                if hide_id { let _ = remove_field(mut out, "_id") }
-                let j: u64 = 0u64
-                while j < fields.len() {
-                    if !fields[j].val.is_truthy() {
-                        let _ = unset_path(mut out, fields[j].key)
+            let fi = f.to_i64()
+            if fi.to_f64() != f {
+                fail DbError.InvalidQuery { msg: r"$slice expects an integer" }
+            }
+            fi
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$slice expects an integer" }
+    }
+    if n < min_v || n > max_v {
+        fail DbError.InvalidQuery { msg: r"$slice value out of allowed range" }
+    }
+    n
+}
+
+priv fn parse_slice_spec(v: DocValue) -> SliceSpec fails { DbError } {
+    let lo = 0i64 - MAX_SLICE_ABS
+    match v {
+        .Arr(pair) => {
+            if pair.len() != 2u64 {
+                fail DbError.InvalidQuery { msg: r"$slice array expects [skip, limit]" }
+            }
+            let skip = parse_exact_slice_i64(pair[0], lo, MAX_SLICE_ABS)?
+            let limit = parse_exact_slice_i64(pair[1], 0i64, MAX_SLICE_ABS)?
+            SliceSpec { has_skip: true, skip, limit }
+        }
+        _ => {
+            let n = parse_exact_slice_i64(v, lo, MAX_SLICE_ABS)?
+            SliceSpec { has_skip: false, skip: 0i64, limit: n }
+        }
+    }
+}
+
+priv fn parse_proj_entries(fields: Vec<DocField>, prefix: str, allow_exprs: bool, mut out: ParsedProj) fails { DbError } {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let raw_k = fields[i].key
+        let v = fields[i].val
+        let full_k = if prefix.is_empty() { raw_k.clone() } else { "${prefix}.${raw_k}" }
+        validate_proj_path(full_k)?
+        if parse_proj_flag(v) is .Some(inc) {
+            if full_k == "_id" {
+                if inc { out.explicit_inc_id = true } else { out.hide_id = true }
+            } else if inc {
+                out.has_inc = true
+                out.inc_paths.push(full_k)
+            } else {
+                out.has_exc = true
+                out.exc_paths.push(full_k)
+            }
+        } else if allow_exprs {
+            validate_expr_syntax(v, false)?
+            if full_k == "_id" {
+                out.hide_id = true
+            }
+            out.has_inc = true
+            out.expr_fields.push(DocField { key: full_k, val: v.clone() })
+        } else {
+            match v {
+                .Obj(sub) => {
+                    if sub.is_empty() {
+                        fail DbError.InvalidQuery { msg: "Empty projection object for field '${full_k}'" }
                     }
-                    j = j + 1u64
-                }
-                return out
-            }
-            let out = doc_empty_obj()
-            if !hide_id {
-                if doc.get("_id") is .Some(id) {
-                    set_field(mut out, "_id", move id)
-                }
-            }
-            let j: u64 = 0u64
-            while j < fields.len() {
-                let k = fields[j].key
-                let v = fields[j].val
-                if k != "_id" {
-                    match v {
-                        .Str(_) => {
-                            let ev = eval_expr(doc, v)?
-                            set_path(mut out, k, move ev)?
+                    let first_dollar: Option<str> = .None
+                    let si: u64 = 0u64
+                    while si < sub.len() {
+                        if sub[si].key.starts_with(r"$") {
+                            first_dollar = .Some(sub[si].key.clone())
+                            break
                         }
-                        .Obj(_) => {
-                            let ev = eval_expr(doc, v)?
-                            set_path(mut out, k, move ev)?
-                        }
-                        _ => {
-                            if v.is_truthy() {
-                                if get_path(doc, k) is .Some(fv) {
-                                    set_path(mut out, k, move fv)?
-                                }
+                        si = si + 1u64
+                    }
+                    if first_dollar is .Some(bad_op) {
+                        if sub.len() == 1u64 && sub[0].key == r"$slice" {
+                            if full_k == "_id" {
+                                fail DbError.InvalidQuery { msg: r"Cannot apply $slice to '_id'" }
                             }
+                            let sp = parse_slice_spec(sub[0].val)?
+                            out.slices.push((full_k, sp))
+                        } else {
+                            fail DbError.InvalidQuery { msg: "Unsupported projection operator '${bad_op}'" }
                         }
+                    } else {
+                        if full_k == "_id" {
+                            fail DbError.InvalidQuery { msg: "Invalid projection value for '_id'" }
+                        }
+                        parse_proj_entries(sub, full_k, false, mut out)?
                     }
                 }
-                j = j + 1u64
+                _ => fail DbError.InvalidQuery { msg: "Invalid projection value for field '${full_k}'" }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn parse_projection(proj: DocValue, allow_exprs: bool) -> ParsedProj fails { DbError } {
+    let out = ParsedProj {
+        is_empty: true,
+        has_inc: false,
+        has_exc: false,
+        hide_id: false,
+        explicit_inc_id: false,
+        inc_paths: [],
+        exc_paths: [],
+        expr_fields: [],
+        slices: [],
+    }
+    match proj {
+        .Null => return out
+        .Obj(fields) => {
+            if fields.is_empty() { return out }
+            out.is_empty = false
+            parse_proj_entries(fields, "", allow_exprs, mut out)?
+            if out.has_inc && out.has_exc {
+                fail DbError.InvalidQuery { msg: "Cannot mix inclusion and exclusion in projection" }
             }
             out
         }
         _ => fail DbError.InvalidQuery { msg: "Projection must be an object" }
+    }
+}
+
+priv fn proj_node_insert(mut node: ProjNode, parts: Vec<str>, idx: u64) {
+    if idx >= parts.len() {
+        node.include_whole = true
+        return
+    }
+    let seg = parts[idx]
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        if node.children[i].key == seg {
+            if (try std.Vec.take<ProjChild>(mut node.children, i)) is .Ok(ch) {
+                let cn = ch.node
+                proj_node_insert(mut cn, parts, idx + 1u64)
+                let _ = try std.Vec.replace<ProjChild>(mut node.children, i, ProjChild { key: ch.key, node: cn })
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    let child = ProjNode { include_whole: false, children: [] }
+    proj_node_insert(mut child, parts, idx + 1u64)
+    node.children.push(ProjChild { key: seg.clone(), node: child })
+}
+
+priv fn project_include_val(val: DocValue, node: ProjNode, inside_arr: bool) -> Option<DocValue> {
+    if node.include_whole {
+        return .Some(val.clone())
+    }
+    match val {
+        .Obj(_) => {
+            let out: Vec<DocField> = []
+            let i: u64 = 0u64
+            while i < node.children.len() {
+                let ck = node.children[i].key
+                if val.get(ck) is .Some(cv) {
+                    if project_include_val(cv, node.children[i].node, false) is .Some(pv) {
+                        out.push(DocField { key: ck.clone(), val: pv })
+                    }
+                }
+                i = i + 1u64
+            }
+            if out.is_empty() && !inside_arr {
+                .None
+            } else {
+                .Some(DocValue.Obj(out))
+            }
+        }
+        .Arr(items) => {
+            let out: Vec<DocValue> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i] is .Obj(_) || items[i] is .Arr(_) {
+                    if project_include_val(items[i], node, true) is .Some(pv) {
+                        out.push(move pv)
+                    }
+                }
+                i = i + 1u64
+            }
+            .Some(DocValue.Arr(out))
+        }
+        _ => .None
+    }
+}
+
+priv fn apply_slice_to_arr(items: Vec<DocValue>, sp: SliceSpec) -> Vec<DocValue> {
+    let len = items.len()
+    if !sp.has_skip {
+        if sp.limit == 0i64 {
+            return []
+        } else if sp.limit > 0i64 {
+            let take = sp.limit.to_u64()
+            return if take >= len { items.clone() } else { items.slice(0u64, take) }
+        } else {
+            let keep = (0i64 - sp.limit).to_u64()
+            return if keep >= len { items.clone() } else { items.slice(len - keep, len) }
+        }
+    }
+    let start: u64 = if sp.skip >= 0i64 {
+        let su = sp.skip.to_u64()
+        if su >= len { return [] }
+        su
+    } else {
+        let back = (0i64 - sp.skip).to_u64()
+        if back >= len { 0u64 } else { len - back }
+    }
+    let take = sp.limit.to_u64()
+    let end = if take >= len - start { len } else { start + take }
+    items.slice(start, end)
+}
+
+priv fn apply_slice_at_path(mut cur: DocValue, parts: Vec<str>, idx: u64, sp: SliceSpec) {
+    if idx >= parts.len() { return }
+    let seg = parts[idx]
+    match cur {
+        .Obj(fields) => {
+            let fs = fields.clone()
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if fs[i].key == seg {
+                    if (try std.Vec.take<DocField>(mut fs, i)) is .Ok(entry) {
+                        let ev = entry.val
+                        if idx + 1u64 == parts.len() {
+                            let sliced_opt: Option<Vec<DocValue>> = match ev {
+                                .Arr(items) => .Some(apply_slice_to_arr(items, sp))
+                                _ => .None
+                            }
+                            if sliced_opt is .Some(sarr) {
+                                ev = DocValue.Arr(sarr)
+                            }
+                        } else {
+                            apply_slice_at_path(mut ev, parts, idx + 1u64, sp)
+                        }
+                        let _ = try std.Vec.replace<DocField>(mut fs, i, DocField { key: entry.key, val: ev })
+                        cur = DocValue.Obj(fs)
+                    }
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+        .Arr(items) => {
+            let list = items.clone()
+            let i: u64 = 0u64
+            while i < list.len() {
+                if list[i] is .Obj(_) || list[i] is .Arr(_) {
+                    if (try std.Vec.take<DocValue>(mut list, i)) is .Ok(elem) {
+                        let ev = elem
+                        apply_slice_at_path(mut ev, parts, idx, sp)
+                        let _ = try std.Vec.replace<DocValue>(mut list, i, move ev)
+                    }
+                }
+                i = i + 1u64
+            }
+            cur = DocValue.Arr(list)
+        }
+        _ => {}
+    }
+}
+
+/// Statically validate a MongoDB projection specification (`allow_exprs = false` for `find`, `true` for `$project`).
+pub fn validate_projection(proj: DocValue, allow_exprs: bool) fails { DbError } {
+    let _ = parse_projection(proj, allow_exprs)?
+}
+
+/// Apply MongoDB projection (`{field: 1}` inclusion, `{field: 0}` exclusion, `$slice`, or `$project` expressions).
+pub fn apply_projection_mode(doc: DocValue, proj: DocValue, allow_exprs: bool) -> DocValue fails { DbError } {
+    let parsed = parse_projection(proj, allow_exprs)?
+    if parsed.is_empty {
+        return doc.clone()
+    }
+    let is_inclusion_mode = parsed.has_inc || (parsed.explicit_inc_id && !parsed.has_exc && parsed.slices.is_empty())
+    if !is_inclusion_mode {
+        let out = doc.clone()
+        if parsed.hide_id { let _ = remove_field(mut out, "_id") }
+        let ei: u64 = 0u64
+        while ei < parsed.exc_paths.len() {
+            let _ = exclude_path(mut out, parsed.exc_paths[ei])
+            ei = ei + 1u64
+        }
+        let si: u64 = 0u64
+        while si < parsed.slices.len() {
+            let (sp_path, sp) = parsed.slices[si]
+            apply_slice_at_path(mut out, sp_path.split("."), 0u64, sp)
+            si = si + 1u64
+        }
+        return out
+    }
+    let root = ProjNode { include_whole: false, children: [] }
+    let ii: u64 = 0u64
+    while ii < parsed.inc_paths.len() {
+        proj_node_insert(mut root, parsed.inc_paths[ii].split("."), 0u64)
+        ii = ii + 1u64
+    }
+    let si0: u64 = 0u64
+    while si0 < parsed.slices.len() {
+        let (sp_path, _) = parsed.slices[si0]
+        proj_node_insert(mut root, sp_path.split("."), 0u64)
+        si0 = si0 + 1u64
+    }
+    let out = doc_empty_obj()
+    if !parsed.hide_id {
+        if doc.get("_id") is .Some(id) {
+            set_field(mut out, "_id", move id)
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < root.children.len() {
+        let ck = root.children[ci].key
+        if doc.get(ck) is .Some(cv) {
+            if project_include_val(cv, root.children[ci].node, false) is .Some(pv) {
+                set_field(mut out, ck, move pv)
+            }
+        }
+        ci = ci + 1u64
+    }
+    let si: u64 = 0u64
+    while si < parsed.slices.len() {
+        let (sp_path, sp) = parsed.slices[si]
+        apply_slice_at_path(mut out, sp_path.split("."), 0u64, sp)
+        si = si + 1u64
+    }
+    let xi: u64 = 0u64
+    while xi < parsed.expr_fields.len() {
+        let ev = eval_expr(doc, parsed.expr_fields[xi].val)?
+        set_path(mut out, parsed.expr_fields[xi].key, move ev)?
+        xi = xi + 1u64
+    }
+    out
+}
+
+/// Apply MongoDB `find` projection (`{field: 1}` inclusion, `{field: 0}` exclusion, `$slice`; `_id` included unless `0`).
+pub fn apply_projection(doc: DocValue, proj: DocValue) -> DocValue fails { DbError } {
+    apply_projection_mode(doc, proj, false)?
+}
+
+/// Parse a strict sort/index direction value: accepts only `1`, `-1`, `1.0`, `-1.0`, or exact Decimal `1`/`-1`.
+pub fn parse_sort_dir(v: DocValue) -> i32 fails { DbError } {
+    match v {
+        .Int(n) => {
+            if n == 1i64 { 1i32 }
+            else if n == -1i64 { -1i32 }
+            else { fail DbError.InvalidQuery { msg: "Sort/index direction must be 1 or -1, got ${n}" } }
+        }
+        .Float(f) => {
+            if std.f64.is_finite(f) && f == 1.0 { 1i32 }
+            else if std.f64.is_finite(f) && f == -1.0 { -1i32 }
+            else { fail DbError.InvalidQuery { msg: "Sort/index direction must be 1 or -1" } }
+        }
+        .Decimal(d) => {
+            let nd = normalize_decimal(d.unscaled, d.scale)
+            if nd.scale == 0i32 && nd.unscaled == 1i64 { 1i32 }
+            else if nd.scale == 0i32 && nd.unscaled == -1i64 { -1i32 }
+            else { fail DbError.InvalidQuery { msg: "Sort/index direction must be 1 or -1" } }
+        }
+        _ => fail DbError.InvalidQuery { msg: "Sort/index direction must be 1 or -1" }
     }
 }
 
@@ -1781,8 +2282,8 @@ pub fn parse_sort_spec(spec: DocValue) -> Vec<(str, i32)> fails { DbError } {
             let out: Vec<(str, i32)> = []
             let i: u64 = 0u64
             while i < fields.len() {
-                let d = fields[i].val.as_i64() ?? 1i64
-                out.push((fields[i].key.clone(), if d < 0i64 { -1i32 } else { 1i32 }))
+                let dir = parse_sort_dir(fields[i].val)?
+                out.push((fields[i].key.clone(), dir))
                 i = i + 1u64
             }
             out

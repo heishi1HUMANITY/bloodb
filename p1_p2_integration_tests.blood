@@ -1,0 +1,549 @@
+namespace bloodb
+
+priv fn int_exec_raw(
+    mut eng: Engine,
+    json: str,
+    key: Option<str>,
+) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+}
+
+priv fn int_exec_ok(
+    mut eng: Engine,
+    json: str,
+    key: Option<str>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let rep = int_exec_raw(mut eng, json, key)
+    if rep.status != 200u16 {
+        fail DbError.InvalidQuery { msg: "Expected 200, got ${rep.status}: ${rep.body_json}" }
+    }
+    parse_doc(rep.body_json)?
+}
+
+priv fn int_res(resp: DocValue) -> DocValue {
+    resp.get("result") ?? doc_empty_obj()
+}
+
+priv fn int_docs(resp: DocValue) -> Vec<DocValue> {
+    match int_res(resp).get("documents") {
+        .Some(.Arr(xs)) => xs
+        _ => []
+    }
+}
+
+priv fn int_str(obj: DocValue, k: str) -> str {
+    (obj.get(k) ?? DocValue.Str("")).as_str() ?? ""
+}
+
+priv fn int_i64(obj: DocValue, k: str) -> i64 {
+    (obj.get(k) ?? DocValue.Int(-1i64)).as_i64() ?? -1i64
+}
+
+priv fn int_col_names(resp: DocValue) -> Vec<str> {
+    let out: Vec<str> = []
+    if int_res(resp).get("collections") is .Some(.Arr(xs)) {
+        let i: u64 = 0u64
+        while i < xs.len() {
+            if xs[i] is .Str(s) { out.push(s.clone()) }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+test "int p1-10 auth scoped root session invalidation ttl cap api keys and listCollections" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let eng = Engine.new("/int_p1_10", .None)
+
+        let sa = int_exec_ok(mut eng, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
+        let root_tok = int_str(int_res(sa), "token")
+        assert !root_tok.is_empty()
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"pub_col","document":{"_id":"p1","v":1}}"#, .Some(root_tok.clone()))?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"sec_col","document":{"_id":"s1","v":2}}"#, .Some(root_tok.clone()))?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"priv_col","document":{"_id":"x1","v":3}}"#, .Some(root_tok.clone()))?
+
+        // Collection-scoped root rejected on createUser and updateUser
+        let bad_root_c = int_exec_raw(mut eng, r#"{"action":"createUser","username":"badroot","password":"password123","roles":[{"role":"root","collection":"pub_col"}]}"#, .Some(root_tok.clone()))
+        assert bad_root_c.status == 400u16
+
+        // Startup warning helper flags persisted collection-scoped root grants
+        let warn_store = AuthStore.empty()
+        warn_store.initialized = true
+        warn_store.users.insert("legacy_root", UserRecord {
+            username: "legacy_root",
+            salt_hex: "",
+            pw_hash_hex: "",
+            api_key: .None,
+            roles: [RoleGrant { role: "root", collection: .Some("orders") }],
+            token_gen: 1u64,
+        })
+        let warns = auth_store_scoped_root_warnings(warn_store)
+        assert warns.len() == 1u64
+        assert warns[0].contains("legacy_root") && warns[0].contains("orders")
+
+        // Create scoped users
+        let c_alice = int_exec_ok(mut eng, r#"{"action":"createUser","username":"alice","password":"alicepass1","roles":[{"role":"read","collection":"pub_col"}]}"#, .Some(root_tok.clone()))?
+        let alice_key1 = int_str(int_res(c_alice), "apiKey")
+        let _ = int_exec_ok(mut eng, r#"{"action":"createUser","username":"uadmin","password":"uadminpass1","roles":[{"role":"userAdmin"}]}"#, .Some(root_tok.clone()))?
+        let c_bob = int_exec_ok(mut eng, r#"{"action":"createUser","username":"bob","password":"bobpass1","roles":[{"role":"readWrite","collection":"pub_col"}]}"#, .Some(root_tok.clone()))?
+        let bob_key1 = int_str(int_res(c_bob), "apiKey")
+
+        // Reject collection-scoped root on updateUser
+        let bad_root_u = int_exec_raw(mut eng, r#"{"action":"updateUser","username":"alice","roles":[{"role":"root","collection":"pub_col"}]}"#, .Some(root_tok.clone()))
+        assert bad_root_u.status == 400u16
+
+        // TTL bounds enforced on login
+        let over_ttl = MAX_TOKEN_TTL_MS + 1i64
+        let bad_ttls: Vec<str> = [
+            r#"{"action":"login","username":"alice","password":"alicepass1","ttlMs":0}"#,
+            r#"{"action":"login","username":"alice","password":"alicepass1","ttlMs":-5}"#,
+            "{\"action\":\"login\",\"username\":\"alice\",\"password\":\"alicepass1\",\"ttlMs\":${over_ttl}}",
+            r#"{"action":"login","username":"alice","password":"alicepass1","ttlMs":9223372036854775807}"#,
+            r#"{"action":"login","username":"alice","password":"alicepass1","ttlMs":"long"}"#,
+        ]
+        let ti: u64 = 0u64
+        while ti < bad_ttls.len() {
+            let br = int_exec_raw(mut eng, bad_ttls[ti], .None)
+            assert br.status == 400u16 && br.body_json.contains("VALIDATION_FAILED")
+            ti = ti + 1u64
+        }
+
+        let l_alice1 = int_exec_ok(mut eng, r#"{"action":"login","username":"alice","password":"alicepass1","ttlMs":60000}"#, .None)?
+        let alice_tok1 = int_str(int_res(l_alice1), "token")
+        let l_uadmin = int_exec_ok(mut eng, r#"{"action":"login","username":"uadmin","password":"uadminpass1"}"#, .None)?
+        let uadmin_tok = int_str(int_res(l_uadmin), "token")
+        let l_bob = int_exec_ok(mut eng, r#"{"action":"login","username":"bob","password":"bobpass1"}"#, .None)?
+        let bob_tok = int_str(int_res(l_bob), "token")
+
+        // listCollections filters to readable collections only ([] for userAdmin-only)
+        let alice_cols = int_col_names(int_exec_ok(mut eng, r#"{"action":"listCollections"}"#, .Some(alice_tok1.clone()))?)
+        assert alice_cols.len() == 1u64 && alice_cols[0] == "pub_col"
+        let uadmin_cols = int_col_names(int_exec_ok(mut eng, r#"{"action":"listCollections"}"#, .Some(uadmin_tok.clone()))?)
+        assert uadmin_cols.is_empty()
+        let root_cols = int_col_names(int_exec_ok(mut eng, r#"{"action":"listCollections"}"#, .Some(root_tok.clone()))?)
+        assert root_cols.len() == 3u64
+
+        // Password change invalidates old session token AND rotates existing API key
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_tok1.clone())).status == 200u16
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_key1.clone())).status == 200u16
+        let upd_pw = int_exec_ok(mut eng, r#"{"action":"updateUser","username":"alice","password":"alicepass2"}"#, .Some(root_tok.clone()))?
+        let alice_key2 = int_str(int_res(upd_pw), "apiKey")
+        assert !alice_key2.is_empty() && alice_key2 != alice_key1
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_tok1.clone())).status == 401u16
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_key1)).status == 401u16
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_key2.clone())).status == 200u16
+
+        // Role change invalidates session token
+        let l_alice2 = int_exec_ok(mut eng, r#"{"action":"login","username":"alice","password":"alicepass2"}"#, .None)?
+        let alice_tok2 = int_str(int_res(l_alice2), "token")
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_tok2.clone())).status == 200u16
+        let _ = int_exec_ok(mut eng, r#"{"action":"updateUser","username":"alice","roles":[{"role":"read","collection":"sec_col"}]}"#, .Some(root_tok.clone()))?
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_tok2)).status == 401u16
+
+        let l_alice3 = int_exec_ok(mut eng, r#"{"action":"login","username":"alice","password":"alicepass2"}"#, .None)?
+        let alice_tok3 = int_str(int_res(l_alice3), "token")
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"sec_col","filter":{}}"#, .Some(alice_tok3.clone())).status == 200u16
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(alice_tok3.clone())).status == 403u16
+
+        // dropUser + recreate same username keeps old token invalidated
+        let _ = int_exec_ok(mut eng, r#"{"action":"dropUser","username":"alice"}"#, .Some(root_tok.clone()))?
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"sec_col","filter":{}}"#, .Some(alice_tok3.clone())).status == 401u16
+        let _ = int_exec_ok(mut eng, r#"{"action":"createUser","username":"alice","password":"alicepass2","roles":[{"role":"read","collection":"sec_col"}]}"#, .Some(root_tok.clone()))?
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"sec_col","filter":{}}"#, .Some(alice_tok3)).status == 401u16
+
+        // rotateApiKey & revokeApiKey (self-service, cross-user forbidden, userAdmin allowed)
+        let bob_rot = int_exec_ok(mut eng, r#"{"action":"rotateApiKey"}"#, .Some(bob_tok.clone()))?
+        let bob_key2 = int_str(int_res(bob_rot), "apiKey")
+        assert !bob_key2.is_empty() && bob_key2 != bob_key1
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(bob_key1)).status == 401u16
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(bob_key2.clone())).status == 200u16
+
+        assert int_exec_raw(mut eng, r#"{"action":"rotateApiKey","username":"alice"}"#, .Some(bob_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"revokeApiKey","username":"alice"}"#, .Some(bob_tok.clone())).status == 403u16
+
+        let ua_rot = int_exec_ok(mut eng, r#"{"action":"rotateApiKey","username":"alice"}"#, .Some(uadmin_tok))?
+        let alice_key3 = int_str(int_res(ua_rot), "apiKey")
+        assert !alice_key3.is_empty()
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"sec_col","filter":{}}"#, .Some(alice_key3)).status == 200u16
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"revokeApiKey"}"#, .Some(bob_tok))?
+        assert int_exec_raw(mut eng, r#"{"action":"find","collection":"pub_col","filter":{}}"#, .Some(bob_key2)).status == 401u16
+        }
+    }
+}
+
+test "int p1-13 array projection exclusion inclusion and $unset" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p1_13", .None)
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"teams","document":{"_id":"t1","users":[{"name":"ada","age":36,"password":"s1"},{"name":"lin","password":"s2"}],"arr":[10,20,30]}}"#, .None)?
+
+        let exc = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"users.password":0}}"#, .None)?)
+        assert exc.len() == 1u64
+        assert doc_eq(exc[0], parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin"}],"arr":[10,20,30]}"#)?)
+
+        let inc1 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"users.name":1}}"#, .None)?)
+        assert doc_eq(inc1[0], parse_doc(r#"{"_id":"t1","users":[{"name":"ada"},{"name":"lin"}]}"#)?)
+
+        let inc2 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"users.name":1,"users.age":1}}"#, .None)?)
+        assert doc_eq(inc2[0], parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin"}]}"#)?)
+
+        let id_only = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"_id":1}}"#, .None)?)
+        assert doc_eq(id_only[0], parse_doc(r#"{"_id":"t1"}"#)?)
+
+        // updateOne $unset on numeric array index paths
+        let u1 = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"teams","filter":{"_id":"t1"},"update":{"$unset":{"users.0.password":""}}}"#, .None)?
+        assert int_i64(int_res(u1), "modifiedCount") == 1i64
+        let u2 = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"teams","filter":{"_id":"t1"},"update":{"$unset":{"arr.1":""}}}"#, .None)?
+        assert int_i64(int_res(u2), "modifiedCount") == 1i64
+
+        let after_u = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"teams","filter":{"_id":"t1"}}"#, .None)?).get("document") ?? DocValue.Null
+        assert doc_eq(after_u, parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin","password":"s2"}],"arr":[10,null,30]}"#)?)
+
+        // Aggregation $unset traverses array subfields
+        let agg = int_docs(int_exec_ok(mut eng, r#"{"action":"aggregate","collection":"teams","pipeline":[{"$unset":"users.password"}]}"#, .None)?)
+        assert agg.len() == 1u64
+        assert doc_eq(agg[0].get("users") ?? DocValue.Null, parse_doc(r#"[{"name":"ada","age":36},{"name":"lin"}]"#)?)
+    }
+}
+
+test "int p1-14 schema $jsonSchema unwrap keyword rejection and unicode length" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p1_14", .None)
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"createCollection","collection":"profiles","validationLevel":"strict","validator":{"$jsonSchema":{"bsonType":"object","required":["name"],"properties":{"name":{"bsonType":"string","minLength":2,"maxLength":5}}}}}"#, .None)?
+
+        // Missing required field rejected
+        assert int_exec_raw(mut eng, r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p0"}}"#, .None).status == 400u16
+        // 3 Japanese chars (9 UTF-8 bytes) passes maxLength: 5
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p1","name":"あいう"}}"#, .None)?
+        // 6 Japanese chars rejected by maxLength: 5; 1 char rejected by minLength: 2
+        assert int_exec_raw(mut eng, r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p2","name":"あいうえおか"}}"#, .None).status == 400u16
+        assert int_exec_raw(mut eng, r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p3","name":"あ"}}"#, .None).status == 400u16
+
+        // Stray top-level keys with $jsonSchema and unsupported keywords rejected on registration
+        let bad_schemas: Vec<str> = [
+            r#"{"action":"setSchema","collection":"bad1","schema":{"$jsonSchema":{"type":"object"},"extra":1}}"#,
+            r#"{"action":"createCollection","collection":"bad2","validator":{"type":"object","exclusiveMaximum":10}}"#,
+            r#"{"action":"setSchema","collection":"bad3","schema":{"type":"object","properties":{"n":{"type":"number","multipleOf":2}}}}"#,
+            r#"{"action":"setSchema","collection":"bad4","schema":{"type":"object","not":{"type":"null"}}}"#,
+            r#"{"action":"setSchema","collection":"bad5","schema":{"type":"object","anyOf":[{"type":"string"}]}}"#,
+        ]
+        let i: u64 = 0u64
+        while i < bad_schemas.len() {
+            let r = int_exec_raw(mut eng, bad_schemas[i], .None)
+            assert r.status == 400u16 && r.body_json.contains("VALIDATION_FAILED")
+            i = i + 1u64
+        }
+    }
+}
+
+test "int p1-15 aggregation Decimal unknown ops $$ROOT array paths and find $slice" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p1_15", .None)
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"orders","documents":[{"_id":"o1","g":"a","name":"first","amt":{"$numberDecimal":"0.10"},"items":[{"q":1},{"q":2}],"tags":["x","y","z"]},{"_id":"o2","g":"a","name":"second","amt":{"$numberDecimal":"0.20"},"items":[{"q":3}],"tags":["m","n"]}]}"#, .None)?
+
+        // Exact Decimal $sum and $avg
+        let grp = int_docs(int_exec_ok(mut eng, r#"{"action":"aggregate","collection":"orders","pipeline":[{"$group":{"_id":"$g","total":{"$sum":"$amt"},"avg":{"$avg":"$amt"}}}]}"#, .None)?)
+        assert grp.len() == 1u64
+        match grp[0].get("total") {
+            .Some(.Decimal(d)) => assert d.to_str() == "0.3"
+            _ => assert false
+        }
+        match grp[0].get("avg") {
+            .Some(.Decimal(d)) => assert d.to_str() == "0.15"
+            _ => assert false
+        }
+
+        // Exact Decimal $multiply, $add, $subtract, $divide + $$ROOT + $items.q
+        let proj = int_docs(int_exec_ok(mut eng, r#"{"action":"aggregate","collection":"orders","pipeline":[{"$match":{"_id":"o1"}},{"$project":{"mul":{"$multiply":["$amt",3]},"add1":{"$add":["$amt",1]},"sub":{"$subtract":[1,"$amt"]},"div":{"$divide":[{"$numberDecimal":"0.30"},2]},"root":"$$ROOT","rname":"$$ROOT.name","qs":"$items.q"}}]}"#, .None)?)
+        assert proj.len() == 1u64
+        match proj[0].get("mul") { .Some(.Decimal(d)) => assert d.to_str() == "0.3", _ => assert false }
+        match proj[0].get("add1") { .Some(.Decimal(d)) => assert d.to_str() == "1.1", _ => assert false }
+        match proj[0].get("sub") { .Some(.Decimal(d)) => assert d.to_str() == "0.9", _ => assert false }
+        match proj[0].get("div") { .Some(.Decimal(d)) => assert d.to_str() == "0.15", _ => assert false }
+        assert (proj[0].get("rname") ?? DocValue.Null) == DocValue.Str("first")
+        assert doc_eq(proj[0].get("qs") ?? DocValue.Null, parse_doc(r#"[1,2]"#)?)
+        let root_doc = proj[0].get("root") ?? DocValue.Null
+        assert (root_doc.get("_id") ?? DocValue.Null) == DocValue.Str("o1")
+        assert (root_doc.get("name") ?? DocValue.Null) == DocValue.Str("first")
+
+        // Unknown operator & unsupported $$ var fail on BOTH non-empty and empty collections
+        let bad_aggs: Vec<str> = [
+            r#"{"action":"aggregate","collection":"orders","pipeline":[{"$project":{"u":{"$toUpper":"$name"}}}]}"#,
+            r#"{"action":"aggregate","collection":"empty_col","pipeline":[{"$project":{"u":{"$toUpper":"$name"}}}]}"#,
+            r#"{"action":"aggregate","collection":"orders","pipeline":[{"$addFields":{"u":"$$UNKNOWN"}}]}"#,
+            r#"{"action":"aggregate","collection":"empty_col","pipeline":[{"$addFields":{"u":"$$UNKNOWN"}}]}"#,
+            r#"{"action":"aggregate","collection":"empty_col","pipeline":[{"$group":{"_id":null,"u":{"$sum":{"$toUpper":"$amt"}}}}]}"#,
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_aggs.len() {
+            let br = int_exec_raw(mut eng, bad_aggs[bi], .None)
+            assert br.status == 400u16 && br.body_json.contains("INVALID_QUERY")
+            bi = bi + 1u64
+        }
+
+        // find projection $slice works and unknown $ projection operator fails even on 0 matched docs
+        let sl = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"orders","filter":{"_id":"o1"},"projection":{"tags":{"$slice":1}}}"#, .None)?)
+        assert sl.len() == 1u64
+        assert doc_eq(sl[0].get("tags") ?? DocValue.Null, parse_doc(r#"["x"]"#)?)
+        assert (sl[0].get("name") ?? DocValue.Null) == DocValue.Str("first")
+
+        let bad_p1 = int_exec_raw(mut eng, r#"{"action":"find","collection":"orders","filter":{"_id":"missing"},"projection":{"tags":{"$elemMatch":{"x":1}}}}"#, .None)
+        assert bad_p1.status == 400u16 && bad_p1.body_json.contains("INVALID_QUERY")
+        let bad_p2 = int_exec_raw(mut eng, r#"{"action":"find","collection":"empty_col","filter":{},"projection":{"tags":{"$badOp":1}}}"#, .None)
+        assert bad_p2.status == 400u16 && bad_p2.body_json.contains("INVALID_QUERY")
+    }
+}
+
+test "int p1-16 sort direction index direction and findOneAndUpdate sort projection" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p1_16", .None)
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"nums","documents":[{"_id":"n1","v":1},{"_id":"n2","v":3},{"_id":"n3","v":2}]}"#, .None)?
+
+        // CollScan sort with -1.0 sorts descending
+        let s1 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"nums","filter":{},"sort":{"v":-1.0}}"#, .None)?)
+        assert (s1[0].get("v") ?? DocValue.Null) == DocValue.Int(3i64)
+        assert (s1[2].get("v") ?? DocValue.Null) == DocValue.Int(1i64)
+
+        // createIndex accepts -1.0 (creates v_-1) and rejects "desc"
+        let ci = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"nums","key":{"v":-1.0}}"#, .None)?
+        assert int_str(int_res(ci), "created") == "v_-1"
+        assert int_exec_raw(mut eng, r#"{"action":"createIndex","collection":"nums","key":{"v":"desc"}}"#, .None).status == 400u16
+
+        // Indexed sort with -1.0 sorts descending
+        let s2 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"nums","filter":{},"sort":{"v":-1.0}}"#, .None)?)
+        assert (s2[0].get("v") ?? DocValue.Null) == DocValue.Int(3i64)
+        assert (s2[2].get("v") ?? DocValue.Null) == DocValue.Int(1i64)
+
+        // Invalid sort directions rejected on indexed, non-indexed, and empty collections
+        let bad_sorts: Vec<str> = [
+            r#"{"action":"find","collection":"nums","filter":{},"sort":{"v":"desc"}}"#,
+            r#"{"action":"find","collection":"nums","filter":{},"sort":{"v":0}}"#,
+            r#"{"action":"find","collection":"nums","filter":{},"sort":{"v":2}}"#,
+            r#"{"action":"find","collection":"empty_col","filter":{},"sort":{"v":"desc"}}"#,
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_sorts.len() {
+            assert int_exec_raw(mut eng, bad_sorts[bi], .None).status == 400u16
+            bi = bi + 1u64
+        }
+
+        // findOneAndUpdate honors sort and projection without corrupting stored document
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"tasks","documents":[{"_id":"t0","prio":0,"secret":"k0"},{"_id":"t1","prio":1,"secret":"k1"},{"_id":"t2","prio":2,"secret":"k2"},{"_id":"t3","prio":3,"secret":"k3"}]}"#, .None)?
+
+        let f1 = int_exec_ok(mut eng, r#"{"action":"findOneAndUpdate","collection":"tasks","filter":{},"sort":{"prio":-1},"projection":{"_id":0,"prio":1,"done":1},"update":{"$set":{"done":true}},"returnDocument":"before"}"#, .None)?
+        let d1 = int_res(f1).get("document") ?? DocValue.Null
+        assert doc_eq(d1, parse_doc(r#"{"prio":3}"#)?)
+        let stored_t3 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t3"}}"#, .None)?).get("document") ?? DocValue.Null
+        assert (stored_t3.get("secret") ?? DocValue.Null) == DocValue.Str("k3")
+        assert (stored_t3.get("done") ?? DocValue.Null) == DocValue.Bool(true)
+        let stored_t0 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t0"}}"#, .None)?).get("document") ?? DocValue.Null
+        assert stored_t0.get("done") is .None
+
+        let f2 = int_exec_ok(mut eng, r#"{"action":"findOneAndUpdate","collection":"tasks","filter":{"done":{"$exists":false}},"sort":{"prio":-1},"projection":{"_id":0,"prio":1,"done":1},"update":{"$set":{"done":true}},"returnDocument":"after"}"#, .None)?
+        let d2 = int_res(f2).get("document") ?? DocValue.Null
+        assert doc_eq(d2, parse_doc(r#"{"prio":2,"done":true}"#)?)
+        let stored_t2 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t2"}}"#, .None)?).get("document") ?? DocValue.Null
+        assert (stored_t2.get("secret") ?? DocValue.Null) == DocValue.Str("k2")
+
+        let f3 = int_exec_ok(mut eng, r#"{"action":"findOneAndUpdate","collection":"tasks","filter":{"_id":"t99"},"projection":{"_id":0,"prio":1},"update":{"$set":{"prio":99,"secret":"ku"}},"upsert":true,"returnDocument":"after"}"#, .None)?
+        let d3 = int_res(f3).get("document") ?? DocValue.Null
+        assert doc_eq(d3, parse_doc(r#"{"prio":99}"#)?)
+        let stored_t99 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t99"}}"#, .None)?).get("document") ?? DocValue.Null
+        assert (stored_t99.get("secret") ?? DocValue.Null) == DocValue.Str("ku")
+    }
+}
+
+test "int p2-20 japanese single char and nfkc full-text search" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p2_20", .None)
+        let _ = int_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"articles","key":{"title":"text","body":"text"}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"articles","documents":[{"_id":"d1","title":"黒猫が東京都に住む","body":"ＡＢＣ ｶﾀｶﾅ ｶﾞﾗｽ"},{"_id":"d2","title":"料理","body":"今日はカレーを作ります"},{"_id":"d3","title":"Blood DB","body":"高速なドキュメントデータベース"}]}"#, .None)?
+
+        let cat = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"猫"}}}"#, .None)?)
+        assert cat.len() == 1u64 && (cat[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+
+        let db = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"データベース"}}}"#, .None)?)
+        assert db.len() == 1u64 && (db[0].get("_id") ?? DocValue.Null) == DocValue.Str("d3")
+
+        let abc1 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ABC"}}}"#, .None)?)
+        assert abc1.len() == 1u64 && (abc1[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+        let abc2 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ＡＢＣ"}}}"#, .None)?)
+        assert abc2.len() == 1u64 && (abc2[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+
+        let kata = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"カタカナ"}}}"#, .None)?)
+        assert kata.len() == 1u64 && (kata[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+        let glass = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ガラス"}}}"#, .None)?)
+        assert glass.len() == 1u64 && (glass[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+
+        // Fast update and delete remove old unigram/bigram NFKC postings cleanly
+        let _ = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"articles","filter":{"_id":"d1"},"update":{"$set":{"title":"別の記事","body":"更新後"}}}"#, .None)?
+        assert int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"猫"}}}"#, .None)?).is_empty()
+        assert int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ABC"}}}"#, .None)?).is_empty()
+        assert int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ガラス"}}}"#, .None)?).is_empty()
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"deleteOne","collection":"articles","filter":{"_id":"d3"}}"#, .None)?
+        assert int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"データベース"}}}"#, .None)?).is_empty()
+    }
+}
+
+test "int p2-21 id in range and secondary in plans vs collscan parity" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p2_21", .None)
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"cat":1}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"cat":1,"rank":1}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"opt":1},"sparse":true}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"rank":1},"partialFilterExpression":{"active":true}}"#, .None)?
+
+        let docs_arr: Vec<DocValue> = []
+        let i: i64 = 1i64
+        while i <= 100i64 {
+            let d = doc_empty_obj()
+            set_field(mut d, "_id", DocValue.Int(i))
+            set_field(mut d, "cat", DocValue.Str("c${i % 10i64}"))
+            set_field(mut d, "rank", DocValue.Int(i))
+            set_field(mut d, "active", DocValue.Bool((i % 2i64) == 0i64))
+            if (i % 2i64) == 0i64 {
+                set_field(mut d, "opt", DocValue.Int(i))
+            }
+            docs_arr.push(move d)
+            i = i + 1i64
+        }
+        let req_ix = doc_empty_obj()
+        set_field(mut req_ix, "action", DocValue.Str("insertMany"))
+        set_field(mut req_ix, "collection", DocValue.Str("ix"))
+        set_field(mut req_ix, "documents", DocValue.Arr(docs_arr.clone()))
+        assert execute_command(mut eng, req_ix, .None).status == 200u16
+
+        let req_raw = doc_empty_obj()
+        set_field(mut req_raw, "action", DocValue.Str("insertMany"))
+        set_field(mut req_raw, "collection", DocValue.Str("raw"))
+        set_field(mut req_raw, "documents", DocValue.Arr(docs_arr))
+        assert execute_command(mut eng, req_raw, .None).status == 200u16
+
+        // 1. _id $in -> IXSCAN(_id_)
+        let ex_in = int_res(int_exec_ok(mut eng, r#"{"action":"explain","collection":"ix","filter":{"_id":{"$in":[5,50,95]}}}"#, .None)?)
+        assert int_str(ex_in, "plan") == "IXSCAN(_id_)"
+        assert int_i64(ex_in, "docsExamined") <= 3i64
+        let r_in = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"ix","filter":{"_id":{"$in":[5,50,95]}},"sort":{"_id":1}}"#, .None)?)
+        assert r_in.len() == 3u64 && (r_in[0].get("_id") ?? DocValue.Null) == DocValue.Int(5i64)
+
+        // 2. _id range -> IXSCAN(_id_)
+        let ex_rng = int_res(int_exec_ok(mut eng, r#"{"action":"explain","collection":"ix","filter":{"_id":{"$gte":10,"$lte":15}}}"#, .None)?)
+        assert int_str(ex_rng, "plan") == "IXSCAN(_id_)"
+        assert int_i64(ex_rng, "docsExamined") <= 6i64
+        let r_rng = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"ix","filter":{"_id":{"$gte":10,"$lte":15}},"sort":{"_id":1}}"#, .None)?)
+        assert r_rng.len() == 6u64
+
+        // 3. _id $and range & exact ID_LOOKUP
+        let ex_and = int_res(int_exec_ok(mut eng, r#"{"action":"explain","collection":"ix","filter":{"$and":[{"_id":{"$gt":20}},{"_id":{"$lt":25}}]}}"#, .None)?)
+        assert int_str(ex_and, "plan") == "IXSCAN(_id_)"
+        assert int_i64(ex_and, "docsExamined") <= 4i64
+        let ex_id = int_res(int_exec_ok(mut eng, r#"{"action":"explain","collection":"ix","filter":{"$and":[{"_id":42},{"rank":42}]}}"#, .None)?)
+        assert int_str(ex_id, "plan") == "ID_LOOKUP"
+        assert int_i64(ex_id, "docsExamined") == 1i64
+
+        // 4. Secondary $in (single, compound, sparse, partial, $or) parity vs raw COLLSCAN
+        let filters: Vec<str> = [
+            r#"{"cat":{"$in":["c1","c2"]}}"#,
+            r#"{"cat":{"$in":["c1","c2"]},"rank":{"$gte":50}}"#,
+            r#"{"opt":{"$in":[2,4,6]}}"#,
+            r#"{"active":true,"rank":{"$in":[2,3,4]}}"#,
+            r#"{"$or":[{"_id":{"$in":[1,2]}},{"cat":{"$in":["c9"]}}]}"#,
+        ]
+        let fi: u64 = 0u64
+        while fi < filters.len() {
+            let ex = int_res(int_exec_ok(mut eng, "{\"action\":\"explain\",\"collection\":\"ix\",\"filter\":${filters[fi]}}", .None)?)
+            let pl = int_str(ex, "plan")
+            assert pl != "COLLSCAN"
+            assert int_i64(ex, "docsExamined") < 50i64
+            let got_ix = int_docs(int_exec_ok(mut eng, "{\"action\":\"find\",\"collection\":\"ix\",\"filter\":${filters[fi]},\"sort\":{\"_id\":1}}", .None)?)
+            let got_raw = int_docs(int_exec_ok(mut eng, "{\"action\":\"find\",\"collection\":\"raw\",\"filter\":${filters[fi]},\"sort\":{\"_id\":1}}", .None)?)
+            assert got_ix.len() == got_raw.len()
+            let di: u64 = 0u64
+            while di < got_ix.len() {
+                assert doc_eq(got_ix[di], got_raw[di])
+                di = di + 1u64
+            }
+            fi = fi + 1u64
+        }
+
+        // 5. Sort-only without _id predicate remains COLLSCAN
+        let ex_sort = int_res(int_exec_ok(mut eng, r#"{"action":"explain","collection":"ix","filter":{},"sort":{"_id":1}}"#, .None)?)
+        assert int_str(ex_sort, "plan") == "COLLSCAN"
+    }
+}
+
+test "int p2-22 safe int64 numberLong roundtrip and exact delete" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p2_22", .None)
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"ids","document":{"_id":{"$numberLong":"9007199254740992"},"v":1}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"ids","document":{"_id":{"$numberLong":"9007199254740993"},"v":2}}"#, .None)?
+
+        let rep = int_exec_raw(mut eng, r#"{"action":"find","collection":"ids","filter":{},"sort":{"_id":1}}"#, .None)
+        assert rep.status == 200u16
+        assert rep.body_json.contains(r#"{"$numberLong":"9007199254740992"}"#)
+        assert rep.body_json.contains(r#"{"$numberLong":"9007199254740993"}"#)
+
+        let del = int_exec_ok(mut eng, r#"{"action":"deleteOne","collection":"ids","filter":{"_id":{"$numberLong":"9007199254740993"}}}"#, .None)?
+        assert int_i64(int_res(del), "deletedCount") == 1i64
+
+        let rem = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"ids","filter":{}}"#, .None)?)
+        assert rem.len() == 1u64
+        assert (rem[0].get("_id") ?? DocValue.Null) == DocValue.Int(9_007_199_254_740_992i64)
+    }
+}
+
+test "int p2-23 same-array compound index 2dsphere dropIndex 404 and non-finite floats" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = Engine.new("/int_p2_23", .None)
+
+        // 23a: Compound index on same array succeeds & matches cross-element query; parallel arrays rejected
+        let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"carts","key":{"items.a":1,"items.b":1}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"carts","document":{"_id":"c1","items":[{"a":1,"b":2},{"a":3,"b":4}]}}"#, .None)?
+        let cross = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"carts","filter":{"items.a":1,"items.b":4}}"#, .None)?)
+        assert cross.len() == 1u64 && (cross[0].get("_id") ?? DocValue.Null) == DocValue.Str("c1")
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"par","key":{"a":1,"b":1}}"#, .None)?
+        let par_bad = int_exec_raw(mut eng, r#"{"action":"insertOne","collection":"par","document":{"_id":"p1","a":[1,2],"b":[3,4]}}"#, .None)
+        assert par_bad.status == 400u16 && par_bad.body_json.contains("parallel arrays")
+
+        // 23b: Unsupported index type 2dsphere rejected without advancing LSN
+        let lsn_before_2d = eng.state.last_lsn
+        let bad_2d = int_exec_raw(mut eng, r#"{"action":"createIndex","collection":"places","key":{"loc":"2dsphere"}}"#, .None)
+        assert bad_2d.status == 400u16
+        assert eng.state.last_lsn == lsn_before_2d
+
+        // 23c: dropIndex on nonexistent collection or index fails 404 NOT_FOUND without advancing LSN
+        let lsn_before_di = eng.state.last_lsn
+        let di1 = int_exec_raw(mut eng, r#"{"action":"dropIndex","collection":"no_such_col","name":"x_1"}"#, .None)
+        assert di1.status == 404u16 && di1.body_json.contains("NOT_FOUND")
+        let di2 = int_exec_raw(mut eng, r#"{"action":"dropIndex","collection":"carts","name":"no_such_idx"}"#, .None)
+        assert di2.status == 404u16 && di2.body_json.contains("NOT_FOUND")
+        assert eng.state.last_lsn == lsn_before_di
+
+        // 23d: Raw JSON 1e999 rejected; $numberDouble Infinity/-Infinity/NaN & $mul overflow round-trip & coexist with _id: null
+        let bad_inf = int_exec_raw(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":1e999,"v":1}}"#, .None)
+        assert bad_inf.status == 400u16 && bad_inf.body_json.contains("INVALID_JSON")
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":{"$numberDouble":"Infinity"},"v":1}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":{"$numberDouble":"-Infinity"},"v":2}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":{"$numberDouble":"NaN"},"v":3}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":null,"v":4}}"#, .None)?
+
+        let f_inf = int_exec_ok(mut eng, r#"{"action":"findOne","collection":"nf","filter":{"_id":{"$numberDouble":"Infinity"}}}"#, .None)?
+        assert int_i64(int_res(f_inf).get("document") ?? doc_empty_obj(), "v") == 1i64
+        let f_null = int_exec_ok(mut eng, r#"{"action":"findOne","collection":"nf","filter":{"_id":null}}"#, .None)?
+        assert int_i64(int_res(f_null).get("document") ?? doc_empty_obj(), "v") == 4i64
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":"big","x":1e308}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"nf","filter":{"_id":"big"},"update":{"$mul":{"x":10}}}"#, .None)?
+        let big_rep = int_exec_raw(mut eng, r#"{"action":"findOne","collection":"nf","filter":{"_id":"big"}}"#, .None)
+        assert big_rep.status == 200u16 && big_rep.body_json.contains(r#"{"$numberDouble":"Infinity"}"#)
+    }
+}

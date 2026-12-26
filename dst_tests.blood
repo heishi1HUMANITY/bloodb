@@ -116,7 +116,7 @@ priv fn run_dst_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { DbEr
     rep_eng.state.is_replica = true
     let _ = repl_apply_pull_doc(mut rep_eng, pull)?
     assert rep_eng.state.last_lsn == eng.state.last_lsn
-    assert rep_eng.state.replica_lag_lsn == 0u64
+    assert rep_eng.state.replica_lag_lsn is .Some(0u64)
     let r_col = rep_eng.state.cols.lookup("kv") ?? Collection.new("kv")
     let r_all = col_all_docs_map(mut r_col, r_dir)?
     assert r_all.len() == oracle.len()
@@ -506,7 +506,7 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
     rep_eng.state.is_replica = true
     let _ = repl_apply_pull_doc(mut rep_eng, pull)?
     assert rep_eng.state.last_lsn == eng.state.last_lsn
-    assert rep_eng.state.replica_lag_lsn == 0u64
+    assert rep_eng.state.replica_lag_lsn is .Some(0u64)
     let r_col = rep_eng.state.cols.lookup("items") ?? Collection.new("items")
     let r_all = col_all_docs_map(mut r_col, r_dir)?
     dst_assert_doc_map_eq(r_all, oracle_val, "val")
@@ -748,11 +748,11 @@ test "dst fail-closed corrupt final WAL frame BW4L header bit-flip PITR missing 
             let gap_pull = repl_pull_doc(dir, 1u64, 100u64)?
             let rep = Engine.new("/dst_fc_rep_${seed}", .None)
             rep.state.is_replica = true
-            rep.state.replica_lag_lsn = lsn3
+            rep.state.replica_lag_lsn = .Some(lsn3)
             let r_gap = try { repl_apply_pull_doc(mut rep, gap_pull)? }
             assert r_gap is .Err(DbError.Corrupt { .. })
             assert rep.state.last_lsn == 0u64
-            assert rep.state.replica_lag_lsn == lsn3
+            assert rep.state.replica_lag_lsn is .None
 
             // 4. Missing first archive segment -> restore_pitr fails closed Corrupt
             let arch_dir = wal_archive_dir(dir)

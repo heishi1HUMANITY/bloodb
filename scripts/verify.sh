@@ -140,44 +140,68 @@ PY
 
 echo "=== Gate 4/6: 8-Process Concurrent CGI ACID Bank Transfer Torture Test ==="
 CGI_DB="$TMP_ROOT/cgi_db"
-python3 - "$REPO_ROOT/dist/bloodb.cgi" "$CGI_DB" << 'PY'
+python3 - "$REPO_ROOT/dist/bloodb" "$REPO_ROOT/dist/bloodb.cgi" "$CGI_DB" << 'PY'
 import concurrent.futures, json, os, random, subprocess, sys, time
 
-cgi_bin, db_dir = sys.argv[1], sys.argv[2]
+cli_bin, cgi_bin, db_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 
-def cgi_get(accept):
+def cgi_get(accept, data_dir=db_dir):
     env = {
         **os.environ,
-        "BLOODB_DATA_DIR": db_dir,
         "GATEWAY_INTERFACE": "CGI/1.1",
         "REQUEST_METHOD": "GET",
         "HTTP_ACCEPT": accept,
     }
+    if data_dir is None:
+        env.pop("BLOODB_DATA_DIR", None)
+    else:
+        env["BLOODB_DATA_DIR"] = data_dir
     p = subprocess.run([cgi_bin], stdout=subprocess.PIPE, env=env, check=True)
     hdrs, body = p.stdout.split(b"\r\n\r\n", 1)
     status = int([l for l in hdrs.decode().split("\r\n") if l.startswith("Status:")][0].split()[1])
     return status, body.decode()
 
-def cgi_post(payload):
+def cgi_post(payload, api_key=None, data_dir=db_dir):
     body = json.dumps(payload).encode()
     env = {
         **os.environ,
-        "BLOODB_DATA_DIR": db_dir,
         "GATEWAY_INTERFACE": "CGI/1.1",
         "REQUEST_METHOD": "POST",
         "CONTENT_LENGTH": str(len(body)),
         "CONTENT_TYPE": "application/json",
     }
+    if data_dir is None:
+        env.pop("BLOODB_DATA_DIR", None)
+    else:
+        env["BLOODB_DATA_DIR"] = data_dir
+    if api_key is not None:
+        env["HTTP_X_API_KEY"] = api_key
     p = subprocess.run([cgi_bin], input=body, stdout=subprocess.PIPE, env=env, check=True)
     hdrs, out = p.stdout.split(b"\r\n\r\n", 1)
     status = int([l for l in hdrs.decode().split("\r\n") if l.startswith("Status:")][0].split()[1])
     return status, json.loads(out.decode())
 
+# Verify CGI refuses missing BLOODB_DATA_DIR, unauthenticated writes, and setupAuth over CGI (P1 #12)
+st_nodir, _ = cgi_get("application/json", data_dir=None)
+assert st_nodir == 403, st_nodir
 st_code, html = cgi_get("text/html")
 assert st_code == 200 and "BlooDB Studio" in html, st_code
+st_unauth_w, _ = cgi_post({"action": "insertOne", "collection": "accounts", "document": {"_id": "bad"}})
+assert st_unauth_w == 403, st_unauth_w
+st_unauth_sa, _ = cgi_post({"action": "setupAuth", "username": "admin", "password": "strongpassword"})
+assert st_unauth_sa == 403, st_unauth_sa
+
+# Bootstrap RBAC via CLI (required by P1 #12) and authenticate subsequent CGI calls
+sa_out = subprocess.check_output(
+    [cli_bin, "query", "--data", db_dir, json.dumps({"action": "setupAuth", "username": "admin", "password": "strongpassword"})],
+    text=True,
+)
+sa = json.loads(sa_out)
+assert sa["ok"], sa
+api_tok = sa["result"]["token"]
 
 for i in range(4):
-    s, r = cgi_post({"action": "insertOne", "collection": "accounts", "document": {"_id": f"a{i}", "balance": 1000}})
+    s, r = cgi_post({"action": "insertOne", "collection": "accounts", "document": {"_id": f"a{i}", "balance": 1000}}, api_key=api_tok)
     assert s == 200 and r["ok"], (s, r)
 
 def worker(wid):
@@ -190,16 +214,16 @@ def worker(wid):
             dst = f"a{rng.randrange(4)}"
         amt = rng.randint(1, 50)
         for attempt in range(40):
-            s, b = cgi_post({"action": "beginTransaction", "ttlMs": 30000})
+            s, b = cgi_post({"action": "beginTransaction", "ttlMs": 30000}, api_key=api_tok)
             assert s == 200 and b["ok"], b
             tx_id = b["result"]["txId"]
-            cgi_post({"action": "findOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": src}})
-            cgi_post({"action": "findOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": dst}})
-            s1, _ = cgi_post({"action": "updateOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": src}, "update": {"$inc": {"balance": -amt}}})
-            s2, _ = cgi_post({"action": "updateOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": dst}, "update": {"$inc": {"balance": amt}}})
-            s3, _ = cgi_post({"action": "insertOne", "txId": tx_id, "collection": "ledger", "document": {"wid": wid, "step": step, "src": src, "dst": dst, "amt": amt}})
+            cgi_post({"action": "findOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": src}}, api_key=api_tok)
+            cgi_post({"action": "findOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": dst}}, api_key=api_tok)
+            s1, _ = cgi_post({"action": "updateOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": src}, "update": {"$inc": {"balance": -amt}}}, api_key=api_tok)
+            s2, _ = cgi_post({"action": "updateOne", "txId": tx_id, "collection": "accounts", "filter": {"_id": dst}, "update": {"$inc": {"balance": amt}}}, api_key=api_tok)
+            s3, _ = cgi_post({"action": "insertOne", "txId": tx_id, "collection": "ledger", "document": {"wid": wid, "step": step, "src": src, "dst": dst, "amt": amt}}, api_key=api_tok)
             assert s1 == 200 and s2 == 200 and s3 == 200
-            sc, cr = cgi_post({"action": "commitTransaction", "txId": tx_id})
+            sc, cr = cgi_post({"action": "commitTransaction", "txId": tx_id}, api_key=api_tok)
             if sc == 200:
                 committed += 1
                 break
@@ -213,14 +237,14 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
     total_committed = sum(ex.map(worker, range(8)))
 
 assert total_committed == 40, total_committed
-s, accs = cgi_post({"action": "find", "collection": "accounts", "filter": {}})
+s, accs = cgi_post({"action": "find", "collection": "accounts", "filter": {}}, api_key=api_tok)
 assert s == 200
 total_bal = sum(d["balance"] for d in accs["result"]["documents"])
 assert total_bal == 4000, f"Balance conservation violated! got {total_bal}"
 
-s, led = cgi_post({"action": "count", "collection": "ledger"})
+s, led = cgi_post({"action": "count", "collection": "ledger"}, api_key=api_tok)
 assert s == 200 and led["result"]["count"] == 40, led
-print(f"[OK] Gate 4 passed: 8 CGI workers, 40 ACID transfers, total balance strictly {total_bal}, ledger count 40.")
+print(f"[OK] Gate 4 passed: CGI security refusals + CLI auth bootstrap + 8 CGI workers, 40 ACID transfers, total balance strictly {total_bal}, ledger count 40.")
 PY
 
 echo "=== Gate 5/6: Live HTTP (RBAC, BM25, Vector, Cursors, NDJSON, SSE, Metrics, Restart) + TLS 1.3 ==="

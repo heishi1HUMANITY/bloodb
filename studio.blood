@@ -239,9 +239,81 @@ label.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight
 <div id="toast" class="toast hidden"></div>
 <script>
 const ENDPOINT = location.pathname.endsWith(".cgi") ? location.pathname : "/api";
+const MAX_SAFE_INT = 9007199254740991n;
+const MIN_SAFE_INT = -9007199254740991n;
+const I64_MAX = 9223372036854775807n;
+const I64_MIN = -9223372036854775808n;
 let activeCol = "";
 let activeTxId = "";
 document.getElementById("api-key").value = sessionStorage.getItem("bloodb_key") || "";
+
+function quoteUnsafeInts(text) {
+  let out = "";
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < n) {
+        if (text[j] === '\\') { j += 2; continue; }
+        if (text[j] === '"') { j++; break; }
+        j++;
+      }
+      out += text.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      const prev = out.length ? out[out.length - 1] : '';
+      if (!/[A-Za-z0-9_$]/.test(prev)) {
+        let j = i;
+        if (text[j] === '-') j++;
+        const dStart = j;
+        while (j < n && text[j] >= '0' && text[j] <= '9') j++;
+        const hasFracOrExp = j < n && (text[j] === '.' || text[j] === 'e' || text[j] === 'E');
+        const hasLeadingZero = j > dStart + 1 && text[dStart] === '0';
+        if (!hasFracOrExp && !hasLeadingZero && j > dStart && (j - dStart) >= 16) {
+          const numStr = text.slice(i, j);
+          try {
+            const bi = BigInt(numStr);
+            if ((bi > MAX_SAFE_INT || bi < MIN_SAFE_INT) && bi >= I64_MIN && bi <= I64_MAX) {
+              out += '{"$numberLong":"' + numStr + '"}';
+              i = j;
+              continue;
+            }
+          } catch (_) {}
+        }
+        if (j < n && text[j] === '.') { j++; while (j < n && text[j] >= '0' && text[j] <= '9') j++; }
+        if (j < n && (text[j] === 'e' || text[j] === 'E')) {
+          j++;
+          if (j < n && (text[j] === '+' || text[j] === '-')) j++;
+          while (j < n && text[j] >= '0' && text[j] <= '9') j++;
+        }
+        out += text.slice(i, j);
+        i = j;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function parseSafeJson(text) {
+  return JSON.parse(quoteUnsafeInts(String(text)));
+}
+
+function formatId(id) {
+  if (id && typeof id === "object" && !Array.isArray(id)) {
+    const keys = Object.keys(id);
+    if (keys.length === 1 && keys[0] === "$numberLong" && typeof id.$numberLong === "string") {
+      return id.$numberLong;
+    }
+  }
+  return JSON.stringify(id);
+}
 
 function toast(msg, isErr) {
   const el = document.getElementById("toast");
@@ -256,11 +328,11 @@ async function rpc(payload, skipTx) {
   if (activeTxId && !skipTx && !["ping","health","stats","metrics","checkpoint","beginTransaction","commitTransaction","abortTransaction","transaction","login","setupAuth","whoami","watch","backup","restorePitr"].includes(body.action)) {
     body.txId = activeTxId;
   }
-  const headers = {"Content-Type": "application/json"};
+  const headers = {"Content-Type": "application/json", "X-BlooDB-Safe-Int": "1"};
   const key = document.getElementById("api-key").value.trim();
   if (key) headers["X-API-Key"] = key;
   const res = await fetch(ENDPOINT, {method: "POST", headers, body: JSON.stringify(body)});
-  const data = await res.json();
+  const data = parseSafeJson(await res.text());
   if (!data.ok) throw new Error((data.code ? data.code + ": " : "") + (data.error || "request failed"));
   return data.result;
 }
@@ -301,7 +373,7 @@ async function refreshStats() {
 }
 
 function esc(s) {
-  return String(s).replace(/[&<>"]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[ch]));
+  return String(s).replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
 }
 
 function addCol() {
@@ -336,9 +408,9 @@ function setPlanBadge(stats) {
 async function runFind() {
   if (!activeCol) return;
   try {
-    const filter = JSON.parse(document.getElementById("q-filter").value || "{}");
-    const sort = JSON.parse(document.getElementById("q-sort").value || "{}");
-    const projection = JSON.parse(document.getElementById("q-proj").value || "{}");
+    const filter = parseSafeJson(document.getElementById("q-filter").value || "{}");
+    const sort = parseSafeJson(document.getElementById("q-sort").value || "{}");
+    const projection = parseSafeJson(document.getElementById("q-proj").value || "{}");
     const limit = parseInt(document.getElementById("q-limit").value || "25", 10);
     const r = await rpc({action: "find", collection: activeCol, filter, sort, projection, limit});
     setPlanBadge(r.stats);
@@ -348,12 +420,30 @@ async function runFind() {
     r.documents.forEach(doc => {
       const card = document.createElement("div");
       card.className = "doc-card";
-      const idStr = JSON.stringify(doc._id);
-      card.innerHTML = `<div class="doc-head"><span>_id: ${esc(idStr)}</span><button class="sm" data-id='${esc(idStr)}'>Delete</button></div><pre>${esc(JSON.stringify(doc, null, 2))}</pre>`;
-      card.querySelector("button").onclick = async () => {
+      const idDisp = formatId(doc._id);
+      const idRaw = JSON.stringify(doc._id);
+      card.innerHTML = `<div class="doc-head"><span>_id: ${esc(idDisp)}</span><div class="row"><button class="sm" data-act="edit">Edit</button><button class="sm" data-act="del" data-id="${esc(idRaw)}">Delete</button></div></div><pre>${esc(JSON.stringify(doc, null, 2))}</pre><div class="hidden" data-edit-box style="margin-top:8px"><textarea rows="6"></textarea><div class="row" style="margin-top:6px"><button class="sm primary" data-act="save">Save</button><button class="sm" data-act="cancel">Cancel</button></div></div>`;
+      const editBox = card.querySelector("[data-edit-box]");
+      const editTa = editBox.querySelector("textarea");
+      card.querySelector('[data-act="edit"]').onclick = () => {
+        editTa.value = JSON.stringify(doc, null, 2);
+        editBox.classList.toggle("hidden");
+      };
+      card.querySelector('[data-act="cancel"]').onclick = () => {
+        editBox.classList.add("hidden");
+      };
+      card.querySelector('[data-act="save"]').onclick = async () => {
+        try {
+          const updated = parseSafeJson(editTa.value);
+          await rpc({action: "updateOne", collection: activeCol, filter: {_id: doc._id}, update: updated});
+          toast("Updated " + idDisp, false);
+          runFind(); refreshStats();
+        } catch (e) { toast(e.message, true); }
+      };
+      card.querySelector('[data-act="del"]').onclick = async () => {
         try {
           await rpc({action: "deleteOne", collection: activeCol, filter: {_id: doc._id}});
-          toast("Deleted " + idStr, false);
+          toast("Deleted " + idDisp, false);
           runFind(); refreshStats();
         } catch (e) { toast(e.message, true); }
       };
@@ -365,7 +455,7 @@ async function runFind() {
 async function runExplain() {
   if (!activeCol) return;
   try {
-    const filter = JSON.parse(document.getElementById("q-filter").value || "{}");
+    const filter = parseSafeJson(document.getElementById("q-filter").value || "{}");
     const r = await rpc({action: "explain", collection: activeCol, filter});
     setPlanBadge(r);
     toast("Plan: " + r.plan, false);
@@ -375,9 +465,9 @@ async function runExplain() {
 async function doInsert() {
   if (!activeCol) { toast("Select or create a collection first", true); return; }
   try {
-    const doc = JSON.parse(document.getElementById("insert-json").value);
+    const doc = parseSafeJson(document.getElementById("insert-json").value);
     const r = await rpc({action: "insertOne", collection: activeCol, document: doc});
-    toast("Inserted _id " + JSON.stringify(r.insertedId), false);
+    toast("Inserted _id " + formatId(r.insertedId), false);
     runFind(); refreshStats();
   } catch (e) { toast(e.message, true); }
 }
@@ -394,7 +484,7 @@ function setAggTpl(k) {
 async function runAgg() {
   if (!activeCol) return;
   try {
-    const pipeline = JSON.parse(document.getElementById("agg-pipe").value);
+    const pipeline = parseSafeJson(document.getElementById("agg-pipe").value);
     const r = await rpc({action: "aggregate", collection: activeCol, pipeline});
     document.getElementById("agg-out").textContent = JSON.stringify(r.documents, null, 2);
   } catch (e) { toast(e.message, true); }
@@ -428,7 +518,7 @@ async function loadIndexes() {
 async function doCreateIndex() {
   if (!activeCol) return;
   try {
-    const key = JSON.parse(document.getElementById("ix-keys").value);
+    const key = parseSafeJson(document.getElementById("ix-keys").value);
     const name = document.getElementById("ix-name").value.trim();
     const unique = document.getElementById("ix-unique").checked;
     const sparse = document.getElementById("ix-sparse").checked;
@@ -440,7 +530,7 @@ async function doCreateIndex() {
 
 async function runTxBatch() {
   try {
-    const ops = JSON.parse(document.getElementById("tx-ops").value);
+    const ops = parseSafeJson(document.getElementById("tx-ops").value);
     const r = await rpc({action: "transaction", ops}, true);
     document.getElementById("tx-out").textContent = JSON.stringify(r, null, 2);
     toast(`Committed ${r.opCount} ops at LSN ${r.commitLsn}`, false);
@@ -501,7 +591,7 @@ async function runBm25() {
 async function runVector() {
   if (!activeCol) return;
   try {
-    const qv = JSON.parse(document.getElementById("vec-q").value);
+    const qv = parseSafeJson(document.getElementById("vec-q").value);
     const lim = parseInt(document.getElementById("vec-lim").value || "5", 10);
     const r = await rpc({action:"vectorSearch",collection:activeCol,queryVector:qv,limit:lim});
     document.getElementById("vec-out").textContent = JSON.stringify(r.documents, null, 2);
@@ -510,7 +600,7 @@ async function runVector() {
 async function saveSchema() {
   if (!activeCol) return;
   try {
-    const schema = JSON.parse(document.getElementById("sc-json").value);
+    const schema = parseSafeJson(document.getElementById("sc-json").value);
     const level = document.getElementById("sc-level").value;
     const r = await rpc({action:"setSchema",collection:activeCol,schema,level});
     document.getElementById("sc-out").textContent = JSON.stringify(r, null, 2);

@@ -3,10 +3,25 @@ namespace bloodb
 /// Unified 5-mode BlooDB entrypoint:
 /// auto-detects RFC 3875 CGI (`GATEWAY_INTERFACE` or `*.cgi` binary name),
 /// otherwise runs CLI subcommands (`serve` incl. `--mongo-port`/`--tls-cert`/`--replica-of`, `cgi`, `query`, `import`, `export`, `checkpoint`, `backup`, `pitr`, `stats`, `shell`).
+/// Resolve executable invocation name (`argv[0]` preserving symlink names like `bloodb.cgi`),
+/// falling back to `std.sys.Process.self_path()`.
+priv fn resolve_self_argv0() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.os.argv0_bytes() is .Some(b) {
+        if (try std.text.from_utf8_slice(b.view_of())) is .Ok(s) {
+            if !s.is_empty() { return s }
+        }
+    }
+    match (try std.sys.Process.self_path()) {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        if is_cgi_invocation("") {
-            run_cgi()
+        let argv0 = resolve_self_argv0()
+        if is_cgi_invocation(argv0) {
+            run_cgi_with_argv0(argv0)
             return 0u8
         }
         let args: Vec<str> = []

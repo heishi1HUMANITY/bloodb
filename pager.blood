@@ -61,23 +61,75 @@ pub fn pages_dir(data_dir: str) -> str {
     std.path.join(data_dir, "pages")
 }
 
-/// Legacy path to `<data_dir>/pages/<col>.pages` (used when `col_gen == 0`).
-pub fn col_pages_path(data_dir: str, col_name: str) -> str {
-    std.path.join(pages_dir(data_dir), "${col_name}.pages")
+/// Encode a collection name (`[a-zA-Z0-9_-]{1,64}`) into a case-insensitive-safe filesystem stem.
+/// Lowercase letters, digits, `_`, and `-` stay verbatim; uppercase `A-Z` encodes as `~a`..`~z`.
+pub fn encode_col_fs_name(col_name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(col_name.len())
+    let i: u64 = 0u64
+    while i < col_name.len() {
+        let b = col_name.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(126u8)
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? col_name.clone()
 }
 
-/// Path to `<data_dir>/pages/<col>.<pad12(col_gen)>.pages` (falls back to `<col>.pages` when `col_gen == 0`).
-pub fn col_pages_path_for_gen(data_dir: str, col_name: str, col_gen: u64) -> str {
+/// Decode a case-insensitive-safe filesystem stem back into its original collection name.
+/// Rejects uppercase ASCII, invalid characters, or malformed `~` escapes.
+pub fn decode_col_fs_name(fs_name: str) -> Option<str> {
+    if fs_name.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(fs_name.len())
+    let i: u64 = 0u64
+    while i < fs_name.len() {
+        let b = fs_name.byte(i)
+        if b == 126u8 {
+            if i + 1u64 >= fs_name.len() { return .None }
+            let nb = fs_name.byte(i + 1u64)
+            if nb < 97u8 || nb > 122u8 { return .None }
+            out.push_byte(nb - 32u8)
+            i = i + 2u64
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 {
+            out.push_byte(b)
+            i = i + 1u64
+        } else {
+            return .None
+        }
+    }
+    let decoded = try { out.to_str()? } catch { _ => return .None }
+    if decoded.is_empty() || decoded.len() > 64u64 || decoded.starts_with("system.") {
+        return .None
+    }
+    .Some(decoded)
+}
+
+/// Canonical filename for `<fs_col>.<pad12(col_gen)>.pages` (or `<fs_col>.pages` when `col_gen == 0`).
+pub fn col_pages_filename_for_gen(col_name: str, col_gen: u64) -> str {
+    let fs_col = encode_col_fs_name(col_name)
     if col_gen == 0u64 {
-        col_pages_path(data_dir, col_name)
+        "${fs_col}.pages"
     } else {
-        std.path.join(pages_dir(data_dir), "${col_name}.${pad_lsn(col_gen)}.pages")
+        "${fs_col}.${pad_lsn(col_gen)}.pages"
     }
 }
 
-/// Legacy path to `<data_dir>/pages/<col>.pdir` (no longer written; kept for cleanup/tests).
+/// Legacy path to `<data_dir>/pages/<fs_col>.pages` (used when `col_gen == 0`).
+pub fn col_pages_path(data_dir: str, col_name: str) -> str {
+    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pages")
+}
+
+/// Path to `<data_dir>/pages/<fs_col>.<pad12(col_gen)>.pages` (falls back to `<fs_col>.pages` when `col_gen == 0`).
+pub fn col_pages_path_for_gen(data_dir: str, col_name: str, col_gen: u64) -> str {
+    std.path.join(pages_dir(data_dir), col_pages_filename_for_gen(col_name, col_gen))
+}
+
+/// Legacy path to `<data_dir>/pages/<fs_col>.pdir` (no longer written; kept for cleanup/tests).
 pub fn col_pdir_path(data_dir: str, col_name: str) -> str {
-    std.path.join(pages_dir(data_dir), "${col_name}.pdir")
+    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pdir")
 }
 
 priv fn lru_touch(mut cache: PageCache, page_id: u32) {
@@ -445,29 +497,36 @@ priv fn gc_orphan_pages_inner(
                         let col_part = stem[0u64..dot]
                         let gen_part = stem[dot + 1u64..stem.len()]
                         if is_ascii_digits(gen_part) {
-                            let fgen_opt: Option<u64> = try std.num.parse_u64(gen_part)
-                            match fgen_opt {
-                                .Some(fgen) => {
-                                    if fgen == 0u64 {
-                                        true
-                                    } else {
-                                        match active_gens.lookup(col_part) {
-                                            .Some(ag) => ag != fgen
-                                            .None => true
+                            match decode_col_fs_name(col_part) {
+                                .Some(col_name) => {
+                                    let fgen_opt: Option<u64> = try std.num.parse_u64(gen_part)
+                                    match fgen_opt {
+                                        .Some(fgen) => {
+                                            if fgen == 0u64 {
+                                                true
+                                            } else {
+                                                match active_gens.lookup(col_name) {
+                                                    .Some(ag) => ag != fgen
+                                                    .None => true
+                                                }
+                                            }
                                         }
+                                        .None => true
                                     }
                                 }
-                                .None => (try { validate_col_name(col_part)? }) is .Ok(_)
+                                .None => false
                             }
                         } else {
                             false
                         }
                     }
                     .None => {
-                        // Legacy `<col>.pages`: keep only if active collection is still at gen 0
-                        match active_gens.lookup(stem) {
-                            .Some(ag) => ag != 0u64
-                            .None => true
+                        match decode_col_fs_name(stem) {
+                            .Some(col_name) => match active_gens.lookup(col_name) {
+                                .Some(ag) => ag != 0u64
+                                .None => true
+                            }
+                            .None => false
                         }
                     }
                 }
