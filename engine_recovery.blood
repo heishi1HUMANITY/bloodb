@@ -1,0 +1,407 @@
+namespace bloodb
+
+/// Inspect or repair trailing `wal.log` corruption under exclusive `flock`, preserving the original WAL as a verified `.bak`.
+pub fn repair_wal_locked(
+    data_dir: str,
+    backup_ts_ms: i64,
+    dry_run: bool,
+    allow_interior: bool,
+) -> WalRepairOutcome needs { std.sys.Fs } fails { DbError } {
+    let st = match (try { std.sys.Fs.lstat(data_dir)? }) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail DbError.NotFound { msg: "Data directory '${data_dir}' does not exist" }
+            }
+            fail io_err("stat data_dir for repair-wal", e)
+        }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "Data path '${data_dir}' is not a directory" }
+    }
+    let eng = Engine.new(data_dir, .None)
+    let lock_fd = acquire_lock(eng, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    repair_wal_file(data_dir, backup_ts_ms, dry_run, allow_interior)?
+}
+
+priv fn collect_active_page_filenames(active_gens: std.Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let gkeys = active_gens.keys_view()
+    let i: u64 = 0u64
+    while i < gkeys.len() {
+        let cn = gkeys[i]
+        if active_gens.lookup(cn) is .Some(cg) {
+            out.push(col_pages_filename_for_gen(cn, cg))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Checkpoint, durably save an immutable verified `pitr_base/` snapshot, and prune superseded `wal_archive/*.wal`
+/// segments (`last_lsn <= base_lsn`, retaining newest `keep_segments`). Caller holds `LOCK_EX`.
+pub fn prune_wal_archive_locked(
+    mut eng: Engine,
+    keep_segments: u64,
+    now_ms: i64,
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    let _ = checkpoint_locked(mut eng)?
+    let active_pages = collect_active_page_filenames(eng.state.snap_active_gens)
+    let base_info = write_pitr_base_snapshot(
+        eng.data_dir,
+        eng.state.checkpoint_gen,
+        eng.state.last_lsn,
+        active_pages,
+        now_ms,
+    )?
+    let pruned = prune_wal_archive_segments(eng.data_dir, base_info.base_lsn, keep_segments)?
+    let out = doc_empty_obj()
+    set_field(mut out, "baseLsn", DocValue.Int(base_info.base_lsn.to_i64()))
+    set_field(mut out, "checkpointGen", DocValue.Int(base_info.checkpoint_gen.to_i64()))
+    set_field(mut out, "prunedSegments", DocValue.Int(pruned.pruned_segments.to_i64()))
+    set_field(mut out, "prunedBytes", DocValue.Int(pruned.pruned_bytes.to_i64()))
+    set_field(mut out, "remainingSegments", DocValue.Int(pruned.remaining_segments.to_i64()))
+    set_field(mut out, "remainingBytes", DocValue.Int(pruned.remaining_bytes.to_i64()))
+    out
+}
+
+priv fn materialize_pitr_base_cols(
+    base_gen_dir: str,
+    mut base_cols: std.Map<str, Collection>,
+) -> std.Map<str, Collection> needs { std.sys.Fs } fails { DbError } {
+    let out: std.Map<str, Collection> = std.Map.new<str, Collection>()
+    let cnames_v = base_cols.keys_view()
+    let cnames: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cnames_v.len() {
+        cnames.push(cnames_v[i].clone())
+        i = i + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < cnames.len() {
+        let cn = cnames[ci].clone()
+        if base_cols.remove(cn) is .Some(col) {
+            let entries = col_all_docs_entries(mut col, base_gen_dir)?
+            col.docs.clear()
+            col.doc_locs.clear()
+            col.page_spans.clear()
+            col.doc_lsns.clear()
+            col.id_tree.clear()
+            col.id_tree_ready = false
+            col.pages_gen = 0u64
+            col.pages_dirty = true
+            col.page_cache.invalidate(0u64)
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let (ek, elsn, edoc) = entries[ei]
+                col.docs.insert(ek.clone(), edoc.clone())
+                col.doc_lsns.insert(ek.clone(), elsn)
+                ei = ei + 1u64
+            }
+            let bi: u64 = 0u64
+            while bi < col.indexes.len() {
+                col.indexes[bi].sidecar_file = .None
+                col.indexes[bi].sidecar_gen = 0u64
+                col.indexes[bi].sidecar_lsn = 0u64
+                col.indexes[bi].sidecar_dirty = true
+                col.indexes[bi].loaded = false
+                bi = bi + 1u64
+            }
+            let ti: u64 = 0u64
+            while ti < col.text_indexes.len() {
+                col.text_indexes[ti].sidecar_file = .None
+                col.text_indexes[ti].sidecar_gen = 0u64
+                col.text_indexes[ti].sidecar_lsn = 0u64
+                col.text_indexes[ti].sidecar_dirty = true
+                col.text_indexes[ti].loaded = false
+                ti = ti + 1u64
+            }
+            let vi: u64 = 0u64
+            while vi < col.vector_indexes.len() {
+                col.vector_indexes[vi].sidecar_file = .None
+                col.vector_indexes[vi].sidecar_gen = 0u64
+                col.vector_indexes[vi].sidecar_lsn = 0u64
+                col.vector_indexes[vi].sidecar_dirty = true
+                col.vector_indexes[vi].loaded = false
+                vi = vi + 1u64
+            }
+            let _ = ensure_btree_indexes_loaded(mut col, base_gen_dir)?
+            let _ = ensure_text_indexes_loaded(mut col, base_gen_dir)?
+            let _ = ensure_vector_indexes_loaded(mut col, base_gen_dir)?
+            sync_col_indexes_ready(mut col)
+            out.insert(cn, move col)
+        }
+        ci = ci + 1u64
+    }
+    out
+}
+
+priv fn select_pitr_base_snapshot(
+    source_dir: str,
+    pitr_base_opt: Option<PitrBaseInfo>,
+    target_lsn: Option<u64>,
+    target_ts_ms: Option<i64>,
+) -> (bool, str, u64, i64) needs { std.sys.Fs } fails { DbError } {
+    let use_base = false
+    let base_gen_dir = ""
+    let base_lsn: u64 = 0u64
+    let base_created_ms: i64 = 0i64
+    if pitr_base_opt is .Some(base) {
+        let wants_before_base = match target_lsn {
+            .Some(tl) => tl < base.base_lsn
+            .None => false
+        }
+        if wants_before_base {
+            use_base = false
+        } else if target_ts_ms is .Some(_) && target_lsn is .None {
+            // If full WAL history from LSN 1 still exists, prefer LSN 0 so pre-base timestamps can still be targeted.
+            let has_lsn1 = (try { read_wal_frames_for_pitr(source_dir, 0u64, .Some(1u64), .None)? }) is .Ok(r) && !r.frames.is_empty()
+            if !has_lsn1 {
+                use_base = true
+                base_gen_dir = base.gen_dir.clone()
+                base_lsn = base.base_lsn
+                base_created_ms = base.created_at_ms
+            }
+        } else {
+            use_base = true
+            base_gen_dir = base.gen_dir.clone()
+            base_lsn = base.base_lsn
+            base_created_ms = base.created_at_ms
+        }
+    }
+    (use_base, base_gen_dir, base_lsn, base_created_ms)
+}
+
+priv fn load_pitr_source_state_and_frames(
+    source_dir: str,
+    src_snap_lsn: u64,
+    pitr_base_opt: Option<PitrBaseInfo>,
+    base_sel: (bool, str, u64, i64),
+    target_lsn: Option<u64>,
+    target_ts_ms: Option<i64>,
+    mut dest_eng: Engine,
+) -> (Vec<WalFrame>, bool) needs { std.sys.Fs } fails { DbError } {
+    let (use_base, base_gen_dir, base_lsn, _) = base_sel
+    if use_base {
+        let (bg, blsn, bpayload) = match read_snapshot_full(std.path.join(base_gen_dir, "snapshot.bdb"))? {
+            .Some(s) => s
+            .None => fail DbError.Corrupt { msg: "PITR base snapshot.bdb missing in '${base_gen_dir}'" }
+        }
+        let (base_cols, base_ddl) = deserialize_state_snapshot_full(bpayload)?
+        validate_loaded_snapshot(base_gen_dir, bg, blsn, base_cols, base_ddl)?
+        dest_eng.state.cols = materialize_pitr_base_cols(base_gen_dir, mut base_cols)?
+        dest_eng.state.col_ddl_lsns = base_ddl
+        dest_eng.state.last_lsn = base_lsn
+        let pitr_wal = read_wal_frames_for_pitr(source_dir, base_lsn, target_lsn, target_ts_ms)?
+        return (pitr_wal.frames, pitr_wal.stopped_by_ts)
+    }
+    let pitr_res = try { read_wal_frames_for_pitr(source_dir, 0u64, target_lsn, target_ts_ms)? }
+    let (frames, stopped_by_ts) = match pitr_res {
+        .Ok(pw) => (pw.frames, pw.stopped_by_ts)
+        .Err(e) => {
+            if pitr_base_opt is .Some(base) {
+                if target_lsn is .Some(tl) {
+                    if tl < base.base_lsn {
+                        fail DbError.Corrupt { msg: "PITR targetLsn=${tl} precedes retained base snapshot LSN=${base.base_lsn} and early WAL segments were pruned" }
+                    }
+                }
+            }
+            fail e
+        }
+    }
+    let wants_nonzero = match target_lsn {
+        .Some(tl) => tl > 0u64
+        .None => true
+    }
+    let src_has_pages = !list_dir_if_exists(pages_dir(source_dir), "list source pages dir")?.is_empty()
+    if (src_snap_lsn > 0u64 || src_has_pages) && frames.is_empty() && wants_nonzero {
+        fail DbError.Corrupt { msg: "PITR WAL history missing: source snapshot/pages exist (LSN=${src_snap_lsn}) but no WAL frames were found" }
+    }
+    (frames, stopped_by_ts)
+}
+
+priv fn read_pitr_source_auth(
+    source_dir: str,
+    use_base: bool,
+    base_gen_dir: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { DbError } {
+    // Read source auth.bdb upfront so any read error aborts before creating or modifying dest_dir
+    match (try { std.sys.Fs.read(auth_store_path(source_dir))? }) {
+        .Ok(ab) => .Some(ab)
+        .Err(e) => {
+            if e.kind is .NotFound {
+                if use_base {
+                    match (try { std.sys.Fs.read(auth_store_path(base_gen_dir))? }) {
+                        .Ok(bab) => .Some(bab)
+                        .Err(be) => if be.kind is .NotFound { .None } else { fail io_err("read pitr_base auth.bdb", be) }
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                fail io_err("read source auth.bdb", e)
+            }
+        }
+    }
+}
+
+priv fn replay_pitr_frames_and_encode_wal(
+    mut dest_eng: Engine,
+    frames: Vec<WalFrame>,
+    src_snap_lsn: u64,
+    target_lsn: Option<u64>,
+    target_ts_ms: Option<i64>,
+    stopped_by_ts_in: bool,
+) -> (u64, std.bytes.Bytes) needs { std.sys.Fs } fails { DbError } {
+    // Replay strictly in memory before creating dest_dir or writing any persistent files
+    let stopped_by_ts = stopped_by_ts_in
+    let replayed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < frames.len() {
+        let f = frames[i]
+        let ok_lsn = match target_lsn {
+            .Some(tl) => f.lsn <= tl
+            .None => true
+        }
+        if !ok_lsn {
+            break
+        }
+        let ok_ts = match target_ts_ms {
+            .Some(tt) => f.timestamp_ms <= tt
+            .None => true
+        }
+        if !ok_ts {
+            stopped_by_ts = true
+            break
+        }
+        let j: u64 = 0u64
+        while j < f.ops.len() {
+            let _ = apply_op_to_cols_paged_ddl(mut dest_eng.state.cols, mut dest_eng.state.col_ddl_lsns, "", f.ops[j], Option.Some(f.lsn))?
+            j = j + 1u64
+        }
+        dest_eng.state.last_lsn = f.lsn
+        if f.tx_id > dest_eng.state.next_tx_num { dest_eng.state.next_tx_num = f.tx_id }
+        replayed = replayed + 1u64
+        i = i + 1u64
+    }
+    if !stopped_by_ts {
+        match target_lsn {
+            .None => {
+                if dest_eng.state.last_lsn < src_snap_lsn {
+                    fail DbError.Corrupt { msg: "PITR WAL history incomplete: source snapshot.bdb is at LSN=${src_snap_lsn}, but only reached LSN=${dest_eng.state.last_lsn}" }
+                }
+            }
+            .Some(tl) => {
+                if dest_eng.state.last_lsn < tl {
+                    fail DbError.Corrupt { msg: "PITR targetLsn=${tl} not reached (restored LSN=${dest_eng.state.last_lsn})" }
+                }
+            }
+        }
+    }
+    // Pre-encode replayed WAL history in memory before creating dest_dir
+    let seg_buf = std.bytes.Bytes.new()
+    if replayed > 0u64 {
+        let wi: u64 = 0u64
+        while wi < replayed {
+            let f = frames[wi]
+            let fb = encode_wal_frame(f.lsn, f.tx_id, f.timestamp_ms, f.ops)?
+            seg_buf.push_bytes(fb.view_of())
+            wi = wi + 1u64
+        }
+    }
+    (replayed, seg_buf)
+}
+
+priv fn persist_pitr_destination(
+    mut dest_eng: Engine,
+    validated_dest: str,
+    frames: Vec<WalFrame>,
+    replayed: u64,
+    seg_buf: std.bytes.Bytes,
+    src_auth_opt: Option<Vec<u8>>,
+    base_sel: (bool, str, u64, i64),
+) needs { std.sys.Fs } fails { DbError } {
+    let (use_base, _, _, base_created_ms) = base_sel
+    dest_eng.data_dir = validated_dest.clone()
+    ensure_data_dir(dest_eng)?
+    if replayed > 0u64 {
+        let dest_arch = wal_archive_dir(validated_dest)
+        let arch_existed = path_exists_checked(dest_arch, "stat dest wal_archive dir")?
+        try { std.sys.Fs.make_dir_all(dest_arch)? } catch {
+            e => fail io_err("create dest wal_archive dir", e)
+        }
+        if !arch_existed {
+            sync_parent_dir(dest_arch)?
+        }
+        let seg_path = std.path.join(dest_arch, "seg_${pad_lsn(frames[0].lsn)}_${pad_lsn(dest_eng.state.last_lsn)}.wal")
+        try { std.sys.Fs.write_durable(seg_path, seg_buf.view_of(), std.os.SyncMode.Stable)? } catch {
+            e => fail io_err("write dest wal archive segment", e)
+        }
+    }
+    // Persist clean checkpointed state into validated_dest
+    let _ = checkpoint_locked(mut dest_eng)?
+    // Copy auth.bdb if present in source_dir / pitr_base
+    if src_auth_opt is .Some(ab) {
+        try { std.sys.Fs.write_durable(auth_store_path(validated_dest), ab.view_of(), std.os.SyncMode.Stable)? } catch {
+            e => fail io_err("write dest auth.bdb", e)
+        }
+    }
+    // If restored from a pruned base snapshot, seed a verified pitr_base in dest_dir so dest_dir remains PITR-capable.
+    if use_base && dest_eng.state.checkpoint_gen > 0u64 {
+        let dest_pages = collect_active_page_filenames(dest_eng.state.snap_active_gens)
+        let _ = write_pitr_base_snapshot(
+            validated_dest,
+            dest_eng.state.checkpoint_gen,
+            dest_eng.state.last_lsn,
+            dest_pages,
+            base_created_ms,
+        )?
+    }
+}
+
+/// Point-in-Time Recovery: replay from LSN 0 (or verified `pitr_base/` snapshot after WAL archive pruning)
+/// through `wal_archive/*.wal` + `wal.log` up to `target_lsn` and/or `target_ts_ms` into a fresh `dest_dir`,
+/// stopping immediately once the target is reached without scanning corrupt trailing bytes past it.
+pub fn restore_pitr(
+    source_dir: str,
+    dest_dir: str,
+    target_lsn: Option<u64>,
+    target_ts_ms: Option<i64>,
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    validate_fresh_dest_dir(source_dir, dest_dir, "PITR")?
+    let src_snap_lsn = match read_snapshot_full(std.path.join(source_dir, "snapshot.bdb"))? {
+        .Some((_, l, _)) => l
+        .None => 0u64
+    }
+    let pitr_base_opt = verify_pitr_base_snapshot(source_dir)?
+    let base_sel = select_pitr_base_snapshot(source_dir, pitr_base_opt, target_lsn, target_ts_ms)?
+    let (use_base, base_gen_dir, base_lsn, _) = base_sel
+    let dest_eng = Engine.new("", .None)
+    let (frames, stopped_by_ts) = load_pitr_source_state_and_frames(source_dir, src_snap_lsn, pitr_base_opt, base_sel, target_lsn, target_ts_ms, mut dest_eng)?
+    let src_auth_opt = read_pitr_source_auth(source_dir, use_base, base_gen_dir)?
+    let (replayed, seg_buf) = replay_pitr_frames_and_encode_wal(mut dest_eng, frames, src_snap_lsn, target_lsn, target_ts_ms, stopped_by_ts)?
+    // All validation passed; acquire exclusive destination lock and use validated_dest for all writes
+    let (dest_lock_fd, validated_dest) = lock_and_validate_fresh_dest_dir(source_dir, dest_dir, "PITR")?
+    defer std.sys.Fs.close_quiet(move dest_lock_fd)
+    persist_pitr_destination(mut dest_eng, validated_dest, frames, replayed, seg_buf, src_auth_opt, base_sel)?
+    let total_docs: u64 = 0u64
+    let cnames = dest_eng.state.cols.keys_view()
+    let ci: u64 = 0u64
+    while ci < cnames.len() {
+        if dest_eng.state.cols.get_view(cnames[ci]) is .Some(c) {
+            total_docs = total_docs + c.doc_lsns.len()
+        }
+        ci = ci + 1u64
+    }
+    let out = doc_empty_obj()
+    set_field(mut out, "sourceDir", DocValue.Str(source_dir.clone()))
+    set_field(mut out, "destDir", DocValue.Str(validated_dest))
+    set_field(mut out, "baseSnapshotLsn", DocValue.Int(base_lsn.to_i64()))
+    set_field(mut out, "restoredLsn", DocValue.Int(dest_eng.state.last_lsn.to_i64()))
+    set_field(mut out, "replayedFrames", DocValue.Int(replayed.to_i64()))
+    set_field(mut out, "totalCollections", DocValue.Int(cnames.len().to_i64()))
+    set_field(mut out, "totalDocuments", DocValue.Int(total_docs.to_i64()))
+    out
+}

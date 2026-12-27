@@ -1,0 +1,771 @@
+namespace bloodb
+
+priv fn gc_load_col_if_needed(
+    mut eng: Engine,
+    mut gc_eng: Engine,
+    mut loaded: std.Set<str>,
+    mut warmed: std.Set<str>,
+    gc_dirty_cols: std.Set<str>,
+    cname: str,
+    warm: bool,
+) needs { std.sys.Fs } fails { DbError } {
+    let need_copy = !loaded.contains(cname)
+    let need_warm = warm && !warmed.contains(cname) && !gc_dirty_cols.contains(cname)
+    if !need_copy && !need_warm {
+        return
+    }
+    if need_copy {
+        let _ = loaded.insert(cname.clone())
+        if eng.state.col_ddl_lsns.lookup(cname) is .Some(dl) {
+            record_col_ddl_lsn(mut gc_eng.state.col_ddl_lsns, cname, dl)
+        }
+    }
+    if need_warm {
+        let can_warm = if need_copy {
+            match eng.state.cols.get_view(cname) {
+                .Some(c) => !c.indexes_ready
+                .None => false
+            }
+        } else {
+            match gc_eng.state.cols.get_view(cname) {
+                .Some(gc_c) => !gc_c.indexes_ready
+                .None => false
+            }
+        }
+        if can_warm {
+            if eng.state.cols.remove(cname) is .Some(col) {
+                let rb_r = try {
+                    ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                }
+                eng.state.cols.insert(cname.clone(), move col)
+                let warm_rb = rb_r?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+            }
+            let _ = warmed.insert(cname.clone())
+            if eng.state.cols.get_view(cname) is .Some(wc) {
+                gc_eng.state.cols.insert(cname.clone(), wc.to_owned())
+            }
+            return
+        } else {
+            let _ = warmed.insert(cname.clone())
+        }
+    }
+    if need_copy {
+        if eng.state.cols.get_view(cname) is .Some(c) {
+            gc_eng.state.cols.insert(cname.clone(), c.to_owned())
+        }
+    }
+}
+
+priv fn ws_has_col_ops(w: TxWorkspace, cname: str) -> bool {
+    let i: u64 = 0u64
+    while i < w.staged_ops.len() {
+        if tx_op_matches_col(w.staged_ops[i], cname) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ws_has_col_doc_or_drop_ops(w: TxWorkspace, cname: str) -> bool {
+    let i: u64 = 0u64
+    while i < w.staged_ops.len() {
+        match w.staged_ops[i] {
+            .PutDoc { col, .. } => if col == cname { return true }
+            .DelDoc { col, .. } => if col == cname { return true }
+            .DropCol { col } => if col == cname { return true }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tx_op_created_idx_key(op: TxOp) -> Option<(str, str)> {
+    match op {
+        .CreateIndex { col, def } => .Some((col.clone(), "b:${def.name}"))
+        .CreateTextIndex { col, def } => {
+            if def.get("name") is .Some(.Str(nm)) {
+                .Some((col.clone(), "t:${nm}"))
+            } else {
+                .None
+            }
+        }
+        .CreateVectorIndex { col, def } => {
+            if def.get("name") is .Some(.Str(nm)) {
+                .Some((col.clone(), "v:${nm}"))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn ws_created_idx_keys(w: TxWorkspace, cname: str) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new<str>()
+    let i: u64 = 0u64
+    while i < w.staged_ops.len() {
+        if tx_op_created_idx_key(w.staged_ops[i]) is .Some((col, key)) {
+            if col == cname {
+                let _ = out.insert(key)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Propagate genuinely loaded/rebuilt surviving indexes from a clean HEAD tx overlay back to `eng.state.cols`
+/// before any uncommitted doc mutation runs on `col`, preventing double rebuilds after `dropIndex`/`setSchema`.
+priv fn sync_tx_loaded_indexes_if_safe(
+    mut eng: Engine,
+    w: TxWorkspace,
+    cname: str,
+    col: Collection,
+) {
+    if w.read_lsn != eng.state.last_lsn || ws_has_col_doc_or_drop_ops(w, cname) {
+        return
+    }
+    let excl = ws_created_idx_keys(w, cname)
+    if eng.state.cols.remove(cname) is .Some(base_col) {
+        sync_loaded_indexes_into(mut base_col, col, excl)
+        eng.state.cols.insert(cname.clone(), move base_col)
+    }
+}
+
+/// Safely warm a committed base collection's indexes during a tx mutation when `ws` is at HEAD
+/// and has no prior staged ops on `cname`, preventing double/O(k) rebuilds without leaking writes.
+priv fn warm_tx_base_col_if_safe(
+    mut eng: Engine,
+    w: TxWorkspace,
+    cname: str,
+    mut col: Collection,
+) needs { std.sys.Fs } fails { DbError } {
+    if w.read_lsn != eng.state.last_lsn || ws_has_col_ops(w, cname) {
+        return
+    }
+    let needs_warm = match eng.state.cols.get_view(cname) {
+        .Some(vc) => !vc.indexes_ready
+        .None => false
+    }
+    if needs_warm {
+        let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+        eng.state.cols.insert(cname.clone(), col.clone())
+    }
+}
+
+priv fn overlay_col_for_tx(
+    mut eng: Engine,
+    w: TxWorkspace,
+    cname: str,
+) -> Collection needs { std.sys.Fs } fails { DbError } {
+    let (ov_col, ov_rb) = overlay_collection_paged_counted(eng.state, eng.data_dir, w, cname)?
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + ov_rb
+    ov_col
+}
+
+priv fn tx_op_invalidates_vec(op: TxOp) -> bool {
+    match op {
+        .PutDoc { .. } => true
+        .DelDoc { .. } => true
+        .DropIndex { .. } => true
+        .CreateVectorIndex { .. } => true
+        .DropCol { .. } => true
+        _ => false
+    }
+}
+
+priv struct GroupCommitCtx {
+    pub gc_eng: Engine,
+    pub loaded: std.Set<str>,
+    pub warmed: std.Set<str>,
+    pub dirty_cols: std.Set<str>,
+    pub dropped_cols: std.Set<str>,
+    pub doc_mutated_cols: std.Set<str>,
+    pub created_idx_map: std.Map<str, std.Set<str>>,
+    pub dirty_vec: std.Map<str, u64>,
+    pub clean_vec_cols: Vec<str>,
+    pub shadow_lsn: u64,
+}
+
+priv fn GroupCommitCtx.new(eng: Engine) -> GroupCommitCtx {
+    let gc_eng = Engine.new(eng.data_dir, eng.api_key)
+    gc_eng.state.last_lsn = eng.state.last_lsn
+    gc_eng.state.next_tx_num = eng.state.next_tx_num
+    gc_eng.state.oid_seq = eng.state.oid_seq
+    gc_eng.state.cursor_seq = eng.state.cursor_seq
+    gc_eng.state.mvcc_dropped_lsn = eng.state.mvcc_dropped_lsn
+    GroupCommitCtx {
+        gc_eng: gc_eng,
+        loaded: std.Set.new<str>(),
+        warmed: std.Set.new<str>(),
+        dirty_cols: std.Set.new<str>(),
+        dropped_cols: std.Set.new<str>(),
+        doc_mutated_cols: std.Set.new<str>(),
+        created_idx_map: std.Map.new<str, std.Set<str>>(),
+        dirty_vec: std.Map.new<str, u64>(),
+        clean_vec_cols: [],
+        shadow_lsn: eng.state.last_lsn,
+    }
+}
+
+priv fn group_commit_use_base_read(
+    sa: str,
+    sub: DocValue,
+    dirty_cols: std.Set<str>,
+) -> bool fails { DbError } {
+    let is_hist_cap = sa == "find" || sa == "findOne" || sa == "explain"
+        || sa == "count" || sa == "countDocuments" || sa == "distinct"
+        || sa == "vectorSearch" || sa == "aggregate"
+    let has_valid_read_lsn = match sub.get("readLsn") {
+        .None => false
+        .Some(.Null) => false
+        .Some(.Int(n)) => n >= 0i64
+        .Some(_) => {
+            if is_hist_cap {
+                fail DbError.ValidationFailed { msg: "readLsn must be a non-negative integer" }
+            }
+            false
+        }
+    }
+    let is_pure_read = sa == "find" || sa == "findOne" || sa == "explain"
+        || sa == "count" || sa == "countDocuments" || sa == "distinct"
+        || sa == "vectorSearch"
+    let read_col_clean = match sub.get("collection") {
+        .Some(.Str(rcn)) => !dirty_cols.contains(rcn)
+        _ => false
+    }
+    (is_hist_cap && has_valid_read_lsn) || (is_pure_read && read_col_clean)
+}
+
+priv fn exec_group_commit_shadow_op(
+    mut eng: Engine,
+    mut ctx: GroupCommitCtx,
+    principal: Principal,
+    sa: str,
+    sub: DocValue,
+    mut pending_cursors: Vec<PendingCursor>,
+    tnow: i64,
+) -> (DocValue, Vec<TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if sa == "listCollections" {
+        let all_names_v = eng.state.cols.keys_view()
+        let all_names: Vec<str> = Vec.with_capacity<str>(all_names_v.len())
+        let ki: u64 = 0u64
+        while ki < all_names_v.len() {
+            all_names.push(all_names_v[ki].clone())
+            ki = ki + 1u64
+        }
+        let li: u64 = 0u64
+        while li < all_names.len() {
+            gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, all_names[li], false)?
+            li = li + 1u64
+        }
+    } else {
+        let should_warm = sa != "dropCollection"
+            && sa != "dropIndex"
+            && sa != "listIndexes"
+            && sa != "getSchema"
+            && sa != "createCollection"
+        if sub.get("collection") is .Some(.Str(scn)) {
+            gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, scn, should_warm)?
+        }
+        if sa == "aggregate" {
+            if sub.get("pipeline") is .Some(.Arr(pipe)) {
+                let targets = collect_pipeline_read_cols(pipe)
+                let ti: u64 = 0u64
+                while ti < targets.len() {
+                    gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, targets[ti], false)?
+                    ti = ti + 1u64
+                }
+            }
+        }
+    }
+    let needs_vec_flush = sa == "vectorSearch" || (sa == "aggregate" && match sub.get("pipeline") {
+        .Some(.Arr(pipe)) => if !pipe.is_empty() {
+            match single_stage_op(pipe[0]) {
+                .Some((op0, _)) => op0 == r"$vectorSearch"
+                .None => false
+            }
+        } else { false }
+        _ => false
+    })
+    let sync_col_opt: Option<str> = match sub.get("collection") {
+        .Some(.Str(scn)) => {
+            if needs_vec_flush {
+                if ctx.dirty_vec.remove(scn) is .Some(mask) {
+                    let one_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
+                    one_dirty.insert(scn.clone(), mask)
+                    flush_deferred_vec_graphs(mut ctx.gc_eng.state.cols, mut one_dirty)
+                    if !ctx.clean_vec_cols.contains(scn) {
+                        ctx.clean_vec_cols.push(scn.clone())
+                    }
+                }
+            }
+            if ctx.dirty_cols.contains(scn) && !ctx.dropped_cols.contains(scn) && !ctx.doc_mutated_cols.contains(scn) {
+                let empty_excl: std.Set<str> = std.Set.new<str>()
+                if eng.state.cols.get_view(scn) is .Some(base_c) {
+                    if ctx.gc_eng.state.cols.remove(scn) is .Some(gc_c) {
+                        sync_loaded_indexes_into(mut gc_c, base_c, empty_excl)
+                        ctx.gc_eng.state.cols.insert(scn.clone(), move gc_c)
+                    }
+                }
+                .Some(scn.clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let no_ws: Option<TxWorkspace> = .None
+    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let view_res = try {
+        run_action_on_view(mut ctx.gc_eng, principal, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
+    }
+    if sync_col_opt is .Some(scn) {
+        let excl = ctx.created_idx_map.lookup(scn) ?? std.Set.new<str>()
+        if ctx.gc_eng.state.cols.get_view(scn) is .Some(gc_c) {
+            if eng.state.cols.remove(scn) is .Some(base_c) {
+                sync_loaded_indexes_into(mut base_c, gc_c, excl)
+                eng.state.cols.insert(scn.clone(), move base_c)
+            }
+        }
+    }
+    view_res?
+}
+
+priv fn apply_group_commit_emitted_ops(
+    mut eng: Engine,
+    mut ctx: GroupCommitCtx,
+    emitted: Vec<TxOp>,
+    batch_lsn: u64,
+    is_last_op: bool,
+    mut b_ops: Vec<TxOp>,
+) needs { std.sys.Fs } fails { DbError } {
+    let ei: u64 = 0u64
+    while ei < emitted.len() {
+        let eop = emitted[ei]
+        let op_col = extract_tx_op_col(eop)
+        if !is_last_op {
+            let is_doc_op = match eop {
+                .PutDoc { .. } => true
+                .DelDoc { .. } => true
+                _ => false
+            }
+            if is_doc_op && ctx.dirty_cols.contains(op_col) && !ctx.dropped_cols.contains(op_col) && !ctx.doc_mutated_cols.contains(op_col) {
+                if ctx.gc_eng.state.cols.remove(op_col) is .Some(gc_c) {
+                    let wres = try { ensure_indexes_loaded_counted(mut gc_c, ctx.gc_eng.data_dir)? }
+                    let excl = ctx.created_idx_map.lookup(op_col) ?? std.Set.new<str>()
+                    if eng.state.cols.remove(op_col) is .Some(base_c) {
+                        sync_loaded_indexes_into(mut base_c, gc_c, excl)
+                        eng.state.cols.insert(op_col.clone(), move base_c)
+                    }
+                    ctx.gc_eng.state.cols.insert(op_col.clone(), move gc_c)
+                    ctx.gc_eng.state.metrics.index_rebuilds_total = ctx.gc_eng.state.metrics.index_rebuilds_total + wres?
+                }
+            }
+            let op_defer = emitted.len() >= 16u64 || ctx.dirty_vec.contains(op_col)
+            let (_, rb) = apply_op_to_cols_paged_ddl_counted_defer(mut ctx.gc_eng.state.cols, mut ctx.gc_eng.state.col_ddl_lsns, ctx.gc_eng.data_dir, eop, Option.Some(batch_lsn), op_defer, mut ctx.dirty_vec)?
+            ctx.gc_eng.state.metrics.index_rebuilds_total = ctx.gc_eng.state.metrics.index_rebuilds_total + rb
+            let _ = ctx.dirty_cols.insert(op_col.clone())
+            if tx_op_created_idx_key(eop) is .Some((ccol, ckey)) {
+                let cset = ctx.created_idx_map.lookup(ccol) ?? std.Set.new<str>()
+                let _ = cset.insert(ckey)
+                ctx.created_idx_map.insert(ccol, cset)
+            }
+            match eop {
+                .PutDoc { .. } => { let _ = ctx.doc_mutated_cols.insert(op_col.clone()) }
+                .DelDoc { .. } => { let _ = ctx.doc_mutated_cols.insert(op_col.clone()) }
+                .DropCol { .. } => { let _ = ctx.dropped_cols.insert(op_col.clone()) }
+                _ => {}
+            }
+        }
+        if tx_op_invalidates_vec(eop) {
+            let rvi: u64 = 0u64
+            while rvi < ctx.clean_vec_cols.len() {
+                if ctx.clean_vec_cols[rvi] == op_col {
+                    let last_v = ctx.clean_vec_cols.len() - 1u64
+                    if rvi != last_v {
+                        let tail = ctx.clean_vec_cols[last_v].clone()
+                        let _ = try std.Vec.replace<str>(mut ctx.clean_vec_cols, rvi, move tail)
+                    }
+                    let _ = try ctx.clean_vec_cols.pop()
+                    break
+                }
+                rvi = rvi + 1u64
+            }
+        }
+        b_ops.push(eop.clone())
+        ei = ei + 1u64
+    }
+}
+
+priv fn collect_gc_prebuilt_vecs(mut ctx: GroupCommitCtx) -> std.Map<str, Vec<VectorIndex>> {
+    let prebuilt_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let cvi: u64 = 0u64
+    while cvi < ctx.clean_vec_cols.len() {
+        let cvn = ctx.clean_vec_cols[cvi].clone()
+        if !ctx.dirty_vec.contains(cvn) {
+            if ctx.gc_eng.state.cols.remove(cvn) is .Some(gc_col) {
+                prebuilt_vecs.insert(cvn, move gc_col.vector_indexes)
+            }
+        }
+        cvi = cvi + 1u64
+    }
+    prebuilt_vecs
+}
+
+priv fn run_group_commit_batch(
+    mut eng: Engine,
+    mut ctx: GroupCommitCtx,
+    principal: Principal,
+    op_list: Vec<DocValue>,
+    is_last_batch: bool,
+    mut pending_cursors: Vec<PendingCursor>,
+    tnow: i64,
+) -> (Vec<TxOp>, DocValue) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let b_ops: Vec<TxOp> = []
+    let b_res: Vec<DocValue> = []
+    let batch_lsn = ctx.shadow_lsn + 1u64
+    let oi: u64 = 0u64
+    while oi < op_list.len() {
+        let sub = op_list[oi]
+        let sa = match sub.get("action") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.InvalidQuery { msg: "Each batch op must have string 'action'" }
+        }
+        if is_forbidden_nested_action(sa) {
+            fail DbError.InvalidQuery { msg: "Action '${sa}' is not permitted inside groupCommit batch" }
+        }
+        check_perm_for_action(principal, sa, sub)?
+        let (res, emitted) = if group_commit_use_base_read(sa, sub, ctx.dirty_cols)? {
+            if ctx.gc_eng.state.cursor_seq > eng.state.cursor_seq {
+                eng.state.cursor_seq = ctx.gc_eng.state.cursor_seq
+            }
+            let no_ws: Option<TxWorkspace> = .None
+            let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+            let r_pair = run_action_on_view(mut eng, principal, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
+            if eng.state.cursor_seq > ctx.gc_eng.state.cursor_seq {
+                ctx.gc_eng.state.cursor_seq = eng.state.cursor_seq
+            }
+            r_pair
+        } else {
+            exec_group_commit_shadow_op(mut eng, mut ctx, principal, sa, sub, mut pending_cursors, tnow)?
+        }
+        b_res.push(move res)
+        let is_last_op = is_last_batch && (oi + 1u64 == op_list.len())
+        apply_group_commit_emitted_ops(mut eng, mut ctx, emitted, batch_lsn, is_last_op, mut b_ops)?
+        oi = oi + 1u64
+    }
+    if !b_ops.is_empty() {
+        ctx.shadow_lsn = batch_lsn
+        ctx.gc_eng.state.last_lsn = batch_lsn
+    }
+    (move b_ops, DocValue.Arr(b_res))
+}
+
+// Group Commit: serialize batches against a lazy shadow state and coalesce into ONE WAL fsync
+priv fn exec_group_commit_command(
+    mut eng: Engine,
+    principal: Principal,
+    req: DocValue,
+    tnow: i64,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let batch_list = match req.get("batches") {
+        .Some(.Arr(arr)) => arr
+        _ => fail DbError.InvalidQuery { msg: "groupCommit requires 'batches' array" }
+    }
+    let saved_metrics = eng.state.metrics.clone()
+    let ctx = GroupCommitCtx.new(eng)
+    let tx_batches: Vec<Vec<TxOp>> = []
+    let all_results: Vec<DocValue> = []
+    let pending_cursors: Vec<PendingCursor> = []
+    let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+    let gc_run = try {
+        let bi: u64 = 0u64
+        while bi < batch_list.len() {
+            let bobj = batch_list[bi]
+            let op_list = match bobj.get("ops") {
+                .Some(.Arr(ops)) => ops
+                _ => fail DbError.InvalidQuery { msg: "Each groupCommit batch requires 'ops' array" }
+            }
+            let is_last_batch = bi + 1u64 == batch_list.len()
+            let (b_ops, b_res_arr) = run_group_commit_batch(mut eng, mut ctx, principal, op_list, is_last_batch, mut pending_cursors, tnow)?
+            tx_batches.push(move b_ops)
+            all_results.push(move b_res_arr)
+            bi = bi + 1u64
+        }
+        let prebuilt_vecs = collect_gc_prebuilt_vecs(mut ctx)
+        commit_ops_group_locked_with_vecs(mut eng, tx_batches, tnow, mut prebuilt_vecs)?
+    }
+    let lsns = match gc_run {
+        .Ok(ls) => ls
+        .Err(e) => {
+            let eng_rb = eng.state.metrics.index_rebuilds_total
+            let gc_rb_delta = ctx.gc_eng.state.metrics.index_rebuilds_total
+            eng.state.metrics = saved_metrics
+            eng.state.metrics.index_rebuilds_total = eng_rb + gc_rb_delta
+            fail e
+        }
+    }
+    eng.state.oid_seq = ctx.gc_eng.state.oid_seq
+    if ctx.gc_eng.state.cursor_seq > eng.state.cursor_seq {
+        eng.state.cursor_seq = ctx.gc_eng.state.cursor_seq
+    }
+    eng.state.metrics.reads_total = eng.state.metrics.reads_total + ctx.gc_eng.state.metrics.reads_total
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + ctx.gc_eng.state.metrics.index_rebuilds_total
+    // Persist cursor files strictly AFTER commit succeeds so failed batches never leak uncommitted docs.
+    // Return 200 OK with cursorWarning if post-commit cursor persistence fails so committed writes are not retried.
+    let cursor_warn_opt: Option<str> = match flush_pending_cursors(eng.data_dir, pending_cursors, tnow) {
+        .None => .None
+        .Some((fail_idx, msg)) => {
+            clear_pending_cursor_flags_from(mut all_results, pending_cursors, fail_idx)
+            .Some(msg)
+        }
+    }
+    let lsn_arr: Vec<DocValue> = []
+    let li: u64 = 0u64
+    while li < lsns.len() {
+        lsn_arr.push(DocValue.Int(lsns[li].to_i64()))
+        li = li + 1u64
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "committedBatches", DocValue.Int(lsns.len().to_i64()))
+    set_field(mut r, "lsns", DocValue.Arr(lsn_arr))
+    set_field(mut r, "results", DocValue.Arr(all_results))
+    if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+        set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+    }
+    if cursor_warn_opt is .Some(cw) {
+        set_field(mut r, "cursorWarning", DocValue.Str(cw))
+    }
+    ok_envelope(move r)
+}
+
+// Single-roundtrip atomic multi-op transaction batch
+priv fn exec_transaction_command(
+    mut eng: Engine,
+    principal: Principal,
+    req: DocValue,
+    tnow: i64,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let op_list = match req.get("ops") {
+        .Some(.Arr(arr)) => arr
+        _ => fail DbError.InvalidQuery { msg: "transaction requires 'ops' array" }
+    }
+    let saved_metrics = eng.state.metrics.clone()
+    let ws = TxWorkspace.new_with_owner("batch", eng.state.last_lsn, tnow, DEFAULT_TX_TTL_MS, if principal.is_open_mode { "" } else { principal.username.clone() })
+    let ws_opt: Option<TxWorkspace> = .Some(ws)
+    let results: Vec<DocValue> = []
+    let all_ops: Vec<TxOp> = []
+    let pending_cursors: Vec<PendingCursor> = []
+    let tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+    let tx_run = try {
+        let i: u64 = 0u64
+        while i < op_list.len() {
+            let sub = op_list[i]
+            let sub_action = match sub.get("action") {
+                .Some(.Str(s)) => s
+                _ => fail DbError.InvalidQuery { msg: "Each transaction op must have string 'action'" }
+            }
+            if is_forbidden_nested_action(sub_action) {
+                fail DbError.InvalidQuery { msg: "Action '${sub_action}' is not permitted inside transaction batch" }
+            }
+            check_perm_for_action(principal, sub_action, sub)?
+            let (res, emitted) = run_action_on_view(mut eng, principal, sub_action, sub, mut ws_opt, mut pending_cursors, true, tnow, true, mut tx_prebuilt_vecs)?
+            results.push(move res)
+            let j: u64 = 0u64
+            while j < emitted.len() {
+                let eop = emitted[j]
+                if tx_op_invalidates_vec(eop) {
+                    let _ = tx_prebuilt_vecs.remove(extract_tx_op_col(eop))
+                }
+                all_ops.push(eop.clone())
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        commit_ops_locked_ts_with_vecs(mut eng, all_ops, tnow, mut tx_prebuilt_vecs)?
+    }
+    let commit_lsn = match tx_run {
+        .Ok(lsn) => lsn
+        .Err(e) => {
+            let rb_now = eng.state.metrics.index_rebuilds_total
+            eng.state.metrics = saved_metrics
+            if rb_now > eng.state.metrics.index_rebuilds_total {
+                eng.state.metrics.index_rebuilds_total = rb_now
+            }
+            fail e
+        }
+    }
+    eng.state.metrics.tx_commits_total = eng.state.metrics.tx_commits_total + 1u64
+    let cursor_warn_opt: Option<str> = match flush_pending_cursors(eng.data_dir, pending_cursors, tnow) {
+        .None => .None
+        .Some((fail_idx, msg)) => {
+            clear_pending_cursor_flags_from(mut results, pending_cursors, fail_idx)
+            .Some(msg)
+        }
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "committed", DocValue.Bool(true))
+    set_field(mut r, "commitLsn", DocValue.Int(commit_lsn.to_i64()))
+    set_field(mut r, "opCount", DocValue.Int(results.len().to_i64()))
+    set_field(mut r, "results", DocValue.Arr(results))
+    if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+        set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+    }
+    if cursor_warn_opt is .Some(cw) {
+        set_field(mut r, "cursorWarning", DocValue.Str(cw))
+    }
+    ok_envelope(move r)
+}
+
+priv fn exec_begin_transaction_command(
+    mut eng: Engine,
+    principal: Principal,
+    req: DocValue,
+    tnow: i64,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let ttl_ms = (req.get("ttlMs") ?? DocValue.Int(DEFAULT_TX_TTL_MS)).as_i64() ?? DEFAULT_TX_TTL_MS
+    gc_expired_txs(eng.data_dir, tnow)
+    let (pid, nonce) = std.sys.Fs.temp_seed("tx")
+    let seq = eng.state.oid_seq
+    eng.state.oid_seq = seq + 1u64
+    let tx_id = "tx_${new_object_id(seq, pid.to_u64() ^ nonce)}"
+    let owner = if principal.is_open_mode { "" } else { principal.username.clone() }
+    let ws = TxWorkspace.new_with_owner(tx_id, eng.state.last_lsn, tnow, ttl_ms, owner)
+    save_tx_workspace(eng.data_dir, ws)?
+    let r = doc_empty_obj()
+    set_field(mut r, "txId", DocValue.Str(tx_id))
+    set_field(mut r, "readLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
+    set_field(mut r, "expiresAtMs", DocValue.Int(ws.expires_at_ms))
+    ok_envelope(move r)
+}
+
+priv fn exec_commit_transaction_command(
+    mut eng: Engine,
+    principal: Principal,
+    req: DocValue,
+    tnow: i64,
+    needs_excl: bool,
+    needs_writer: bool,
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    let tx_id = match req.get("txId") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: "commitTransaction requires string 'txId'" }
+    }
+    let ws = load_tx_workspace(eng.data_dir, tx_id)?
+    // Check owner and per-op RBAC BEFORE expiry deletion or conflict probing.
+    check_tx_owner_or_admin(principal, ws)?
+    let pi: u64 = 0u64
+    while pi < ws.staged_ops.len() {
+        check_perm_for_tx_op(principal, ws.staged_ops[pi])?
+        pi = pi + 1u64
+    }
+    if tnow > ws.expires_at_ms {
+        remove_tx_workspace(eng.data_dir, tx_id)
+        fail DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
+    }
+    let conflict = try { check_osi_conflicts(eng.state, ws)? }
+    if conflict is .Err(e) {
+        remove_tx_workspace(eng.data_dir, tx_id)
+        eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+        fail e
+    }
+    let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+    if !ws.staged_ops.is_empty() && (!needs_excl || !needs_writer) {
+        fail DbError.TxConflict { msg: "Transaction lock mode changed during commitTransaction; retry" }
+    }
+    let commit_lsn = commit_ops_locked_ts(mut eng, ws.staged_ops, tnow)?
+    eng.state.metrics.tx_commits_total = eng.state.metrics.tx_commits_total + 1u64
+    remove_tx_workspace(eng.data_dir, tx_id)
+    let r = doc_empty_obj()
+    set_field(mut r, "committed", DocValue.Bool(true))
+    set_field(mut r, "txId", DocValue.Str(tx_id))
+    set_field(mut r, "commitLsn", DocValue.Int(commit_lsn.to_i64()))
+    if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+        set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+    }
+    ok_envelope(move r)
+}
+
+priv fn exec_abort_transaction_command(
+    eng: Engine,
+    principal: Principal,
+    req: DocValue,
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    let tx_id = match req.get("txId") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: "abortTransaction requires string 'txId'" }
+    }
+    validate_tx_id(tx_id)?
+    let existed = path_exists(tx_staging_path(eng.data_dir, tx_id))
+    if existed {
+        let loaded = try { load_tx_workspace(eng.data_dir, tx_id)? }
+        match loaded {
+            .Ok(ws) => check_tx_owner_or_admin(principal, ws)?
+            .Err(_) => {
+                if !principal_allows(principal, PermKind.DbAdmin, .None) {
+                    fail DbError.Forbidden { msg: "Transaction metadata unreadable; requires dbAdmin or root role" }
+                }
+            }
+        }
+        remove_tx_workspace(eng.data_dir, tx_id)
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "aborted", DocValue.Bool(existed))
+    set_field(mut r, "txId", DocValue.Str(tx_id))
+    ok_envelope(move r)
+}
+
+// Active stateful txId session
+priv fn exec_stateful_tx_action(
+    mut eng: Engine,
+    principal: Principal,
+    action: str,
+    req: DocValue,
+    tx_id: str,
+    tnow: i64,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let ws = load_tx_workspace(eng.data_dir, tx_id)?
+    check_tx_owner_or_admin(principal, ws)?
+    if tnow > ws.expires_at_ms {
+        remove_tx_workspace(eng.data_dir, tx_id)
+        fail DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
+    }
+    let ws_opt: Option<TxWorkspace> = .Some(ws)
+    let no_pending: Vec<PendingCursor> = []
+    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let (res, _) = run_action_on_view(mut eng, principal, action, req, mut ws_opt, mut no_pending, false, tnow, false, mut no_tx_vecs)?
+    if ws_opt is .Some(updated_ws) {
+        save_tx_workspace(eng.data_dir, updated_ws)?
+    }
+    ok_envelope(move res)
+}
+
+// Auto-commit single operation
+priv fn exec_autocommit_action(
+    mut eng: Engine,
+    principal: Principal,
+    action: str,
+    req: DocValue,
+    read_only: bool,
+    tnow: i64,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let no_ws: Option<TxWorkspace> = .None
+    let no_pending: Vec<PendingCursor> = []
+    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let (res, emitted) = run_action_on_view(mut eng, principal, action, req, mut no_ws, mut no_pending, false, tnow, false, mut no_tx_vecs)?
+    if !read_only && !emitted.is_empty() {
+        let cp_errs_before = eng.state.metrics.checkpoint_errors_total
+        let lsn = commit_ops_locked_ts(mut eng, emitted, tnow)?
+        set_field(mut res, "lsn", DocValue.Int(lsn.to_i64()))
+        if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
+            set_field(mut res, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        }
+    }
+    ok_envelope(move res)
+}

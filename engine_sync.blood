@@ -1,0 +1,571 @@
+namespace bloodb
+
+priv fn reset_sync_cache(mut state: DbState) {
+    state.cols = std.Map.new<str, Collection>()
+    state.col_ddl_lsns = std.Map.new<str, u64>()
+    state.snap_active_gens = std.Map.new<str, u64>()
+    state.snap_active_sidecars = std.Set.new<str>()
+    state.snap_last_lsn = 0u64
+    state.checkpoint_gen = 0u64
+    state.last_lsn = 0u64
+    state.wal_valid_bytes = 0u64
+    state.wal_frames = 0u64
+    state.mvcc_log = []
+    state.mvcc_bytes = 0u64
+    state.mvcc_dropped_lsn = 0u64
+    state.change_ring = []
+    state.change_ring_bytes = 0u64
+    state.change_ring_floor_lsn = 0u64
+    state.has_cp_fail = false
+    state.last_cp_fail_wal_frames = 0u64
+    state.last_cp_fail_wal_bytes = 0u64
+}
+
+priv fn set_cols_snap_meta(mut cols: std.Map<str, Collection>, snap_gen: u64, snap_last_lsn: u64) {
+    cols.for_each_mut({ _, mut c =>
+        c.snap_gen = snap_gen
+        c.snap_last_lsn = snap_last_lsn
+    })
+}
+
+priv fn list_dir_if_exists(dir: str, label: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { DbError } {
+    match (try { std.sys.Fs.stat(dir)? }) {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.Dir) {
+                return []
+            }
+        }
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return []
+            }
+            fail io_err(label, e)
+        }
+    }
+    try { std.sys.Fs.list(dir)? } catch {
+        e => fail io_err(label, e)
+    }
+}
+
+priv fn doc_wal_sig(col: str, id_key: str, doc: DocValue) -> str fails { DbError } {
+    let raw = encode_bson(doc)?
+    "${col}\u{0}${id_key}\u{0}${hex_encode(std.crypto.sha256(raw.view_of()))}"
+}
+
+priv fn validate_loaded_snapshot(
+    data_dir: str,
+    g: u64,
+    last_lsn: u64,
+    cols: std.Map<str, Collection>,
+    col_ddl_lsns: std.Map<str, u64>,
+) needs { std.sys.Fs } fails { DbError } {
+    let dkeys = col_ddl_lsns.keys_view()
+    let di: u64 = 0u64
+    while di < dkeys.len() {
+        let dl = col_ddl_lsns.lookup(dkeys[di]) ?? 0u64
+        if dl > last_lsn {
+            fail DbError.Corrupt { msg: "Snapshot colDdlLsns entry for '${dkeys[di]}' (LSN=${dl}) exceeds snapshot lastLsn=${last_lsn}" }
+        }
+        di = di + 1u64
+    }
+    let ckeys = cols.keys_view()
+    let ci: u64 = 0u64
+    while ci < ckeys.len() {
+        let cn = ckeys[ci].clone()
+        if cols.get_view(cn) is .Some(c) {
+            if c.pages_gen > g {
+                fail DbError.Corrupt { msg: "Snapshot collection '${cn}' pagesGen=${c.pages_gen} exceeds snapshot gen=${g}" }
+            }
+            if c.max_lsn > last_lsn || c.max_doc_lsn > last_lsn || c.ddl_lsn > last_lsn {
+                fail DbError.Corrupt { msg: "Snapshot collection '${cn}' LSN metadata exceeds snapshot lastLsn=${last_lsn}" }
+            }
+            let kkeys = c.key_lsns.keys_view()
+            let ki: u64 = 0u64
+            while ki < kkeys.len() {
+                let kl = c.key_lsns.lookup(kkeys[ki]) ?? 0u64
+                if kl > last_lsn {
+                    fail DbError.Corrupt { msg: "Snapshot collection '${cn}' keyLsn=${kl} exceeds snapshot lastLsn=${last_lsn}" }
+                }
+                ki = ki + 1u64
+            }
+            if !c.page_spans.is_empty() || !c.doc_locs.is_empty() {
+                let pp = col_pages_path_for_gen(data_dir, cn, c.pages_gen)
+                let st = match (try { std.sys.Fs.lstat(pp)? }) {
+                    .Ok(s) => s
+                    .Err(e) => {
+                        if e.kind is .NotFound {
+                            fail DbError.Corrupt { msg: "Snapshot references missing page file '${pp}'" }
+                        }
+                        fail io_err("stat snapshot page file", e)
+                    }
+                }
+                if !(st.kind is std.sys.FileKind.File) {
+                    fail DbError.Corrupt { msg: "Snapshot page file '${pp}' is not a regular file" }
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+}
+
+priv fn parse_gen1_sidecar_entry(ename: str) -> Option<(str, str, u16)> {
+    if !ename.ends_with(".idx") || ename.len() <= 4u64 { return .None }
+    let stem = ename[0u64..ename.len() - 4u64]
+    let dot2 = match rfind_byte(stem, 46u8) {
+        .Some(d) => d
+        .None => return .None
+    }
+    let tag = stem[dot2 + 1u64..stem.len()]
+    let col_and_gen = stem[0u64..dot2]
+    if tag.len() <= 1u64 { return .None }
+    let kind_ch = tag[0u64..1u64]
+    let kind_u16: u16 = if kind_ch == "b" {
+        BIDX_KIND_BTREE
+    } else if kind_ch == "t" {
+        BIDX_KIND_TEXT
+    } else if kind_ch == "v" {
+        BIDX_KIND_VECTOR
+    } else {
+        return .None
+    }
+    let slot_s = tag[1u64..tag.len()]
+    if !is_ascii_digits(slot_s) { return .None }
+    let slot_opt: Option<u64> = try std.num.parse_u64(slot_s)
+    if slot_opt is .None { return .None }
+    let dot1 = match rfind_byte(col_and_gen, 46u8) {
+        .Some(d) => d
+        .None => return .None
+    }
+    let col_part = col_and_gen[0u64..dot1]
+    let gen_part = col_and_gen[dot1 + 1u64..col_and_gen.len()]
+    if gen_part != "000000000001" { return .None }
+    match decode_col_fs_name(col_part) {
+        .Some(col_name) => .Some((col_name, kind_ch.clone(), kind_u16))
+        .None => .None
+    }
+}
+
+priv fn parse_gen1_page_col(ename: str) -> Option<str> {
+    if !ename.ends_with(".pages") || ename.len() <= 6u64 { return .None }
+    let stem = ename[0u64..ename.len() - 6u64]
+    let dot = match rfind_byte(stem, 46u8) {
+        .Some(d) => d
+        .None => return .None
+    }
+    let col_part = stem[0u64..dot]
+    let gen_part = stem[dot + 1u64..stem.len()]
+    if gen_part != "000000000001" { return .None }
+    decode_col_fs_name(col_part)
+}
+
+priv fn scan_gen1_page_and_idx_entries(
+    pdir: str,
+    page_entries: Vec<std.sys.DirEntry>,
+    corrupt_msg: str,
+) -> (Vec<(str, str)>, Vec<(str, str, str, u16)>, Vec<str>) fails { DbError } {
+    let gen1_page_files: Vec<(str, str)> = []
+    let gen1_idx_files: Vec<(str, str, str, u16)> = []
+    let referenced_cols: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < page_entries.len() {
+        let pe = page_entries[pi]
+        if pe.kind is .Dir {
+            fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        let ename = pe.name
+        if is_blood_tmp_filename(ename) {
+            pi = pi + 1u64
+            continue
+        }
+        if parse_gen1_page_col(ename) is .Some(col_part) {
+            gen1_page_files.push((col_part.clone(), std.path.join(pdir, ename)))
+            referenced_cols.push(col_part)
+        } else if parse_gen1_sidecar_entry(ename) is .Some((col_part, kind_ch, kind_u16)) {
+            gen1_idx_files.push((ename.clone(), col_part.clone(), kind_ch, kind_u16))
+            referenced_cols.push(col_part)
+        } else {
+            fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        pi = pi + 1u64
+    }
+    (gen1_page_files, gen1_idx_files, referenced_cols)
+}
+
+priv fn scan_gen1_archive_entries(
+    arch_entries: Vec<std.sys.DirEntry>,
+    corrupt_msg: str,
+) -> Vec<str> fails { DbError } {
+    let arch_segs: Vec<str> = []
+    let ai: u64 = 0u64
+    while ai < arch_entries.len() {
+        let ae = arch_entries[ai]
+        if ae.kind is .Dir {
+            fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        if is_blood_tmp_filename(ae.name) {
+            ai = ai + 1u64
+            continue
+        }
+        if !ae.name.ends_with(".wal") {
+            fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        match parse_wal_seg_bounds(ae.name) {
+            .Some((seg_first, seg_last)) => {
+                if seg_first != 1u64 || seg_last < 1u64 {
+                    fail DbError.Corrupt { msg: corrupt_msg.clone() }
+                }
+            }
+            .None => fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        arch_segs.push(ae.name.clone())
+        ai = ai + 1u64
+    }
+    arch_segs
+}
+
+priv fn verify_gen1_archive_matches_wal(
+    arch_dir: str,
+    arch_segs: Vec<str>,
+    wal_scan: WalScanResult,
+    wal_digests: Vec<Vec<u8>>,
+    corrupt_msg: str,
+) needs { std.sys.Fs } fails { DbError } {
+    let asi: u64 = 0u64
+    while asi < arch_segs.len() {
+        let seg_name = arch_segs[asi]
+        let seg_path = std.path.join(arch_dir, seg_name)
+        let (arch_scan, arch_digests) = try { scan_wal_from_with_digests(seg_path, 0u64, 0u64, false)? } catch {
+            e => match e {
+                .Io { .. } => fail e
+                _ => fail DbError.Corrupt { msg: corrupt_msg.clone() }
+            }
+        }
+        if arch_scan.torn_bytes > 0u64 || arch_scan.frames.is_empty() || arch_scan.frames[0].lsn != 1u64 {
+            fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        if wal_scan.frames.len() < arch_scan.frames.len() {
+            fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        let dk: u64 = 0u64
+        while dk < arch_scan.frames.len() {
+            if !bytes_equal(wal_digests[dk].view_of(), arch_digests[dk].view_of()) {
+                fail DbError.Corrupt { msg: corrupt_msg.clone() }
+            }
+            dk = dk + 1u64
+        }
+        asi = asi + 1u64
+    }
+}
+
+priv fn collect_wal_cols_and_put_sigs(
+    wal_scan: WalScanResult,
+    corrupt_msg: str,
+) -> (std.Set<str>, std.Set<str>) fails { DbError } {
+    let wal_cols: std.Set<str> = std.Set.new<str>()
+    let put_set: std.Set<str> = std.Set.new<str>()
+    let fi: u64 = 0u64
+    while fi < wal_scan.frames.len() {
+        let f = wal_scan.frames[fi]
+        let oi: u64 = 0u64
+        while oi < f.ops.len() {
+            match f.ops[oi] {
+                .PutDoc { col, id_key, lsn: _, doc } => {
+                    let _ = wal_cols.insert(col.clone())
+                    let sig = try { doc_wal_sig(col, id_key, doc)? } catch {
+                        _ => fail DbError.Corrupt { msg: corrupt_msg.clone() }
+                    }
+                    let _ = put_set.insert(sig)
+                }
+                .DelDoc { col, .. } => { let _ = wal_cols.insert(col.clone()) }
+                .CreateIndex { col, .. } => { let _ = wal_cols.insert(col.clone()) }
+                .DropIndex { col, .. } => { let _ = wal_cols.insert(col.clone()) }
+                .CreateTextIndex { col, .. } => { let _ = wal_cols.insert(col.clone()) }
+                .CreateVectorIndex { col, .. } => { let _ = wal_cols.insert(col.clone()) }
+                .SetSchema { col, .. } => { let _ = wal_cols.insert(col.clone()) }
+                .DropCol { col } => { let _ = wal_cols.insert(col.clone()) }
+            }
+            oi = oi + 1u64
+        }
+        fi = fi + 1u64
+    }
+    (wal_cols, put_set)
+}
+
+priv fn verify_gen1_pages_and_sidecars_covered(
+    data_dir: str,
+    gen1_page_files: Vec<(str, str)>,
+    gen1_idx_files: Vec<(str, str, str, u16)>,
+    put_set: std.Set<str>,
+    max_wal_lsn: u64,
+    corrupt_msg: str,
+) needs { std.sys.Fs } fails { DbError } {
+    let gi: u64 = 0u64
+    while gi < gen1_page_files.len() {
+        let (col_name, ppath) = gen1_page_files[gi]
+        let entries = try { pager_verify_and_read_all_entries(ppath)? } catch {
+            _ => fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        if entries.is_empty() {
+            fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let (id_key, pdoc) = entries[ei]
+            let sig = try { doc_wal_sig(col_name, id_key, pdoc)? } catch {
+                _ => fail DbError.Corrupt { msg: corrupt_msg.clone() }
+            }
+            if !put_set.contains(sig) {
+                fail DbError.Corrupt { msg: corrupt_msg.clone() }
+            }
+            ei = ei + 1u64
+        }
+        gi = gi + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < gen1_idx_files.len() {
+        let (ename, col_name, kind_ch, kind_u16) = gen1_idx_files[ii]
+        try { verify_bidx_file_max_lsn(data_dir, ename, col_name, kind_ch, kind_u16, 1u64, max_wal_lsn)? } catch {
+            _ => fail DbError.Corrupt { msg: corrupt_msg.clone() }
+        }
+        ii = ii + 1u64
+    }
+}
+
+/// When `snapshot.bdb` is absent, distinguish a brand-new DB or genuine uncommitted first checkpoint (`0 -> 1`)
+/// with 100% WAL coverage from a deleted/missing snapshot over existing persistent data.
+priv fn verify_missing_snapshot_storage(data_dir: str) needs { std.sys.Fs } fails { DbError } {
+    let corrupt_msg = "Missing snapshot.bdb while persistent storage files exist; refusing access and GC to prevent data loss (recover committed WAL history to a new directory with 'bloodb pitr --data <dir> --dest <new_dir>')"
+    if read_pitr_base_info(data_dir)?.is_some() {
+        fail DbError.Corrupt { msg: corrupt_msg }
+    }
+    let pdir = pages_dir(data_dir)
+    let arch_dir = wal_archive_dir(data_dir)
+    let page_entries = list_dir_if_exists(pdir, "list pages dir")?
+    let arch_entries = list_dir_if_exists(arch_dir, "list wal_archive dir")?
+    if page_entries.is_empty() && arch_entries.is_empty() {
+        return
+    }
+    let (gen1_page_files, gen1_idx_files, referenced_cols) = scan_gen1_page_and_idx_entries(pdir, page_entries, corrupt_msg)?
+    let arch_segs = scan_gen1_archive_entries(arch_entries, corrupt_msg)?
+    if gen1_page_files.is_empty() && gen1_idx_files.is_empty() && arch_segs.is_empty() {
+        return
+    }
+    let wp = std.path.join(data_dir, "wal.log")
+    if wal_readable_size(wp)? == 0u64 {
+        fail DbError.Corrupt { msg: corrupt_msg }
+    }
+    let (wal_scan, wal_digests) = try { scan_wal_from_with_digests(wp, 0u64, 0u64, false)? } catch {
+        e => match e {
+            .Io { .. } => fail e
+            _ => fail DbError.Corrupt { msg: corrupt_msg }
+        }
+    }
+    if wal_scan.frames.is_empty() || wal_scan.frames[0].lsn != 1u64 {
+        fail DbError.Corrupt { msg: corrupt_msg }
+    }
+    verify_gen1_archive_matches_wal(arch_dir, arch_segs, wal_scan, wal_digests, corrupt_msg)?
+    let (wal_cols, put_set) = collect_wal_cols_and_put_sigs(wal_scan, corrupt_msg)?
+    let ri: u64 = 0u64
+    while ri < referenced_cols.len() {
+        if !wal_cols.contains(referenced_cols[ri]) {
+            fail DbError.Corrupt { msg: corrupt_msg }
+        }
+        ri = ri + 1u64
+    }
+    let max_wal_lsn = wal_scan.frames[wal_scan.frames.len() - 1u64].lsn
+    verify_gen1_pages_and_sidecars_covered(data_dir, gen1_page_files, gen1_idx_files, put_set, max_wal_lsn, corrupt_msg)?
+}
+
+priv fn reload_snapshot_into_state(mut eng: Engine, sp: str) needs { std.sys.Fs } fails { DbError } {
+    let (g, last_lsn, payload) = match read_snapshot_full(sp)? {
+        .Some(s) => s
+        .None => fail DbError.Corrupt { msg: "snapshot.bdb disappeared during reload" }
+    }
+    let (loaded_cols, loaded_ddl) = deserialize_state_snapshot_full(payload)?
+    validate_loaded_snapshot(eng.data_dir, g, last_lsn, loaded_cols, loaded_ddl)?
+    set_cols_snap_meta(mut loaded_cols, g, last_lsn)
+    eng.state.cols = loaded_cols
+    eng.state.col_ddl_lsns = loaded_ddl
+    eng.state.snap_active_gens = collect_active_page_gens(eng.state.cols)
+    eng.state.snap_active_sidecars = collect_active_sidecars(eng.state.cols)
+    eng.state.snap_last_lsn = last_lsn
+    eng.state.checkpoint_gen = g
+    eng.state.ever_had_snapshot = true
+    eng.state.last_lsn = last_lsn
+    eng.state.wal_valid_bytes = 0u64
+    eng.state.wal_frames = 0u64
+    eng.state.mvcc_log = []
+    eng.state.mvcc_bytes = 0u64
+    eng.state.mvcc_dropped_lsn = 0u64
+    eng.state.change_ring = []
+    eng.state.change_ring_bytes = 0u64
+    eng.state.change_ring_floor_lsn = last_lsn
+    eng.state.has_cp_fail = false
+    eng.state.last_cp_fail_wal_frames = 0u64
+    eng.state.last_cp_fail_wal_bytes = 0u64
+}
+
+priv fn replay_multi_op_wal_frame(
+    mut eng: Engine,
+    f: WalFrame,
+    defer_vec: bool,
+    mut dirty_vec: std.Map<str, u64>,
+    mut pending_mvcc: Vec<MvccEntry>,
+    mut pending_changes: Vec<ChangeEvent>,
+) needs { std.sys.Fs } fails { DbError } {
+    // Stage multi-op frame onto a touched-collection shadow so mid-frame errors never leave half-applied state.
+    let touched = ops_touched_cols(f.ops)
+    let shadow: std.Map<str, Collection> = std.Map.new<str, Collection>()
+    let shadow_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
+    let frame_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
+    let t: u64 = 0u64
+    while t < touched.len() {
+        let cn = touched[t].clone()
+        if eng.state.cols.get_view(cn) is .Some(c) {
+            shadow.insert(cn.clone(), c.to_owned())
+        }
+        if eng.state.col_ddl_lsns.lookup(cn) is .Some(dl) {
+            shadow_ddl.insert(cn.clone(), dl)
+        }
+        if dirty_vec.lookup(cn) is .Some(dm) {
+            frame_dirty.insert(cn, dm)
+        }
+        t = t + 1u64
+    }
+    let frame_rb: u64 = 0u64
+    let j: u64 = 0u64
+    while j < f.ops.len() {
+        let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, f.lsn, f.timestamp_ms, f.ops[j], mut pending_mvcc, mut pending_changes)?
+        let (_, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, f.ops[j], Option.Some(f.lsn), prev_opt, defer_vec, mut frame_dirty)?
+        frame_rb = frame_rb + rb
+        j = j + 1u64
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + frame_rb
+    let u: u64 = 0u64
+    while u < touched.len() {
+        let cn = touched[u].clone()
+        if shadow.remove(cn) is .Some(updated) {
+            eng.state.cols.insert(cn.clone(), move updated)
+        } else {
+            let _ = eng.state.cols.remove(cn)
+        }
+        if shadow_ddl.lookup(cn) is .Some(dl) {
+            record_col_ddl_lsn(mut eng.state.col_ddl_lsns, cn, dl)
+        }
+        if frame_dirty.remove(cn) is .Some(dm) {
+            dirty_vec.insert(cn, dm)
+        } else {
+            let _ = dirty_vec.remove(cn)
+        }
+        u = u + 1u64
+    }
+}
+
+priv fn replay_wal_frames_into_state(
+    mut eng: Engine,
+    wp: str,
+    is_writer: bool,
+) needs { std.sys.Fs } fails { DbError } {
+    // Defer torn-tail truncation until after LSN contiguity and replay succeed.
+    let scan = scan_wal_from(wp, eng.state.wal_valid_bytes, eng.state.last_lsn, false)?
+    let applied_any = false
+    let replay = try {
+        let total_replay_ops: u64 = 0u64
+        let fc: u64 = 0u64
+        while fc < scan.frames.len() {
+            total_replay_ops = total_replay_ops + scan.frames[fc].ops.len()
+            fc = fc + 1u64
+        }
+        let defer_vec = total_replay_ops >= 16u64
+        let dirty_vec: std.Map<str, u64> = std.Map.new<str, u64>()
+        let i: u64 = 0u64
+        while i < scan.frames.len() {
+            let f = scan.frames[i]
+            if f.lsn != eng.state.last_lsn + 1u64 {
+                fail DbError.Corrupt { msg: "WAL sequence gap during recovery: expected LSN=${eng.state.last_lsn + 1u64}, got LSN=${f.lsn}" }
+            }
+            let pending_mvcc: Vec<MvccEntry> = []
+            let pending_changes: Vec<ChangeEvent> = []
+            if f.ops.len() <= 1u64 {
+                // O(1) fast path for single-op frames so large uncheckpointed replays stay within budget.
+                let j: u64 = 0u64
+                while j < f.ops.len() {
+                    let prev_opt = capture_op_mvcc_and_change_prev(mut eng.state.cols, eng.data_dir, f.lsn, f.timestamp_ms, f.ops[j], mut pending_mvcc, mut pending_changes)?
+                    let (_, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut eng.state.cols, mut eng.state.col_ddl_lsns, eng.data_dir, f.ops[j], Option.Some(f.lsn), prev_opt, defer_vec, mut dirty_vec)?
+                    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+                    j = j + 1u64
+                }
+            } else {
+                replay_multi_op_wal_frame(mut eng, f, defer_vec, mut dirty_vec, mut pending_mvcc, mut pending_changes)?
+            }
+            flush_mvcc_frame(mut eng.state, f.lsn, move pending_mvcc)
+            flush_change_events(mut eng.state, move pending_changes)
+            eng.state.last_lsn = f.lsn
+            if f.tx_id > eng.state.next_tx_num { eng.state.next_tx_num = f.tx_id }
+            eng.state.wal_frames = eng.state.wal_frames + 1u64
+            applied_any = true
+            i = i + 1u64
+        }
+        if defer_vec {
+            flush_deferred_vec_graphs(mut eng.state.cols, mut dirty_vec)
+        }
+        if is_writer && scan.torn_bytes > 0u64 {
+            truncate_wal_file(wp, scan.valid_bytes)?
+            eng.state.recovered_torn_bytes = eng.state.recovered_torn_bytes + scan.torn_bytes
+        }
+        eng.state.wal_valid_bytes = scan.valid_bytes
+    }
+    if replay is .Err(e) {
+        // Never leave last_lsn ahead of wal_valid_bytes after partial multi-frame replay.
+        if applied_any {
+            reset_sync_cache(mut eng.state)
+        }
+        fail e
+    }
+}
+
+/// Synchronize in-memory `Engine.state` with on-disk `snapshot.bdb`, `wal.log`, `replica.json`, and `auth.bdb` while caller holds `flock`.
+pub fn sync_state_locked(mut eng: Engine, is_writer: bool) needs { std.sys.Fs } fails { DbError } {
+    if read_replica_marker(eng.data_dir)? is .Some(purl) {
+        eng.state.is_replica = true
+        if eng.state.primary_url is .None && !purl.is_empty() {
+            eng.state.primary_url = .Some(purl)
+        }
+    }
+    if eng.state.wal_write_halted {
+        if is_writer {
+            check_wal_not_halted(eng.state)?
+        }
+        eng.state.auth = load_auth_store(eng.data_dir)?
+        return
+    }
+    let sp = eng.snap_path()
+    let wp = eng.wal_path()
+    let snap_hdr_opt = read_snapshot_header(sp)?
+    let cur_wal_size = wal_readable_size(wp)?
+    if snap_hdr_opt is .Some((disk_gen, disk_lsn)) {
+        if disk_gen != eng.state.checkpoint_gen || disk_lsn != eng.state.snap_last_lsn || cur_wal_size < eng.state.wal_valid_bytes {
+            reload_snapshot_into_state(mut eng, sp)?
+        }
+    } else {
+        if eng.state.checkpoint_gen > 0u64 || eng.state.ever_had_snapshot {
+            fail DbError.Corrupt { msg: "Missing snapshot.bdb: previously committed snapshot disappeared from disk (recover committed WAL history to a new directory with 'bloodb pitr --data <dir> --dest <new_dir>')" }
+        }
+        verify_missing_snapshot_storage(eng.data_dir)?
+        if cur_wal_size < eng.state.wal_valid_bytes {
+            reset_sync_cache(mut eng.state)
+        }
+    }
+    // Keep AuthStore synchronized with disk
+    eng.state.auth = load_auth_store(eng.data_dir)?
+    if cur_wal_size > eng.state.wal_valid_bytes {
+        replay_wal_frames_into_state(mut eng, wp, is_writer)?
+    }
+    if is_writer {
+        cleanup_stale_blood_tmp_files(eng.data_dir)
+        if eng.state.checkpoint_gen > 0u64 {
+            // Protect every generation and .idx sidecar still referenced by snapshot.bdb (even after uncheckpointed DropCol/DropIndex in WAL).
+            gc_orphan_page_and_index_files(eng.data_dir, eng.state.snap_active_gens, eng.state.snap_active_sidecars)
+        }
+    }
+}

@@ -1,0 +1,548 @@
+namespace bloodb
+
+priv fn seed_upsert_base_rec(
+    filter: DocValue,
+    mut base: DocValue,
+    mut has_whole_id: bool,
+    mut has_sub_id: bool,
+    mut seen_id_paths: Vec<str>,
+    mut seen_id_encs: Vec<str>,
+) fails { DbError } {
+    if filter is .Obj(ff) {
+        let i: u64 = 0u64
+        while i < ff.len() {
+            let fk = ff[i].key
+            let fv = ff[i].val
+            if fk == r"$and" {
+                if fv is .Arr(clauses) {
+                    let c: u64 = 0u64
+                    while c < clauses.len() {
+                        seed_upsert_base_rec(clauses[c], mut base, mut has_whole_id, mut has_sub_id, mut seen_id_paths, mut seen_id_encs)?
+                        c = c + 1u64
+                    }
+                }
+            } else if !fk.starts_with(r"$") {
+                let eq_opt: Option<DocValue> = match fv {
+                    .Obj(sub) => {
+                        if !is_operator_obj(sub) {
+                            .Some(fv.clone())
+                        } else {
+                            let found: Option<DocValue> = .None
+                            let found_enc = ""
+                            let si: u64 = 0u64
+                            while si < sub.len() {
+                                if sub[si].key == r"$eq" {
+                                    let cur_eq_enc = strict_doc_key(sub[si].val)
+                                    if found is .Some(_) {
+                                        if found_enc != cur_eq_enc {
+                                            fail DbError.InvalidQuery { msg: r"Conflicting $eq predicates in upsert filter" }
+                                        }
+                                    } else {
+                                        found = .Some(sub[si].val.clone())
+                                        found_enc = cur_eq_enc
+                                    }
+                                }
+                                si = si + 1u64
+                            }
+                            found
+                        }
+                    }
+                    _ => .Some(fv.clone())
+                }
+                if eq_opt is .Some(ev) {
+                    let skip_set = false
+                    if path_touches_id(fk) {
+                        if fk == "_id" {
+                            if has_sub_id {
+                                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                            }
+                            if base.get("_id") is .Some(existing_id) {
+                                if strict_doc_key(existing_id) != strict_doc_key(ev) {
+                                    fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                                }
+                                skip_set = true
+                            }
+                            has_whole_id = true
+                        } else {
+                            if has_whole_id {
+                                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                            }
+                            let cur_enc = strict_doc_key(ev)
+                            let pi: u64 = 0u64
+                            while pi < seen_id_paths.len() {
+                                let prev = seen_id_paths[pi]
+                                if prev == fk {
+                                    if seen_id_encs[pi] != cur_enc {
+                                        fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                                    }
+                                    skip_set = true
+                                } else if prev.starts_with("${fk}.") || fk.starts_with("${prev}.") {
+                                    fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+                                }
+                                pi = pi + 1u64
+                            }
+                            if !skip_set {
+                                seen_id_paths.push(fk.clone())
+                                seen_id_encs.push(cur_enc)
+                            }
+                            has_sub_id = true
+                        }
+                    }
+                    if !skip_set {
+                        set_path(mut base, fk, ev)?
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn seed_upsert_base(filter: DocValue, mut base: DocValue) fails { DbError } {
+    let has_whole_id = false
+    let has_sub_id = false
+    let seen_id_paths: Vec<str> = []
+    let seen_id_encs: Vec<str> = []
+    seed_upsert_base_rec(filter, mut base, mut has_whole_id, mut has_sub_id, mut seen_id_paths, mut seen_id_encs)?
+}
+
+priv fn validate_req_keys_and_filter(req: DocValue, action: str, allowed: Vec<str>) -> DocValue fails { DbError } {
+    match req {
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if !allowed.contains(fields[i].key) {
+                    fail DbError.InvalidQuery { msg: "Unknown field '${fields[i].key}' in ${action} request" }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: "${action} request must be a JSON object" }
+    }
+    match req.get("filter") {
+        .Some(f) => {
+            if !(f is .Obj(_)) {
+                fail DbError.InvalidQuery { msg: "${action} 'filter' must be a JSON object" }
+            }
+            validate_query_filter_syntax(f, true)?
+            f
+        }
+        .None => fail DbError.InvalidQuery { msg: "${action} requires 'filter' object (use {} to match all documents)" }
+    }
+}
+
+priv fn exec_insert_one(
+    mut eng: Engine,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    mut ops_out: Vec<TxOp>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let cname = req_col(req)?
+    let doc = match req.get("document") {
+        .Some(d) => d
+        .None => fail DbError.InvalidQuery { msg: "insertOne requires 'document' object" }
+    }
+    let (idk, id_val) = ensure_doc_id(mut eng, mut doc)?
+    let (existed, col) = match ws_opt {
+        .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+        .None => match eng.state.cols.remove(cname) {
+            .Some(c) => (true, c)
+            .None => (false, Collection.new(cname))
+        }
+    }
+    let val_res = try {
+        if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+            fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
+        }
+        let _ = col_check_schema(col, .None, doc)?
+        if ws_opt is .Some(w) {
+            warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+        }
+        let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+        if ws_opt is .Some(w) {
+            sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+        }
+        col_validate_put_doc_in_mem(col, doc, idk)?
+    }
+    if existed {
+        eng.state.cols.insert(cname.clone(), move col)
+    }
+    if val_res is .Err(e) { fail e }
+    let op = TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc }
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        nw.record_write_key(cname, idk)
+        nw.staged_ops.push(op.clone())
+        ws_opt = .Some(nw)
+    }
+    ops_out.push(move op)
+    let r = doc_empty_obj()
+    set_field(mut r, "insertedId", move id_val)
+    r
+}
+
+priv fn exec_insert_many(
+    mut eng: Engine,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    mut ops_out: Vec<TxOp>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let cname = req_col(req)?
+    let docs_val = match req.get("documents") {
+        .Some(.Arr(ds)) => ds
+        _ => fail DbError.InvalidQuery { msg: "insertMany requires 'documents' array" }
+    }
+    let (existed, col) = match ws_opt {
+        .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+        .None => match eng.state.cols.remove(cname) {
+            .Some(c) => (true, c)
+            .None => (false, Collection.new(cname))
+        }
+    }
+    let inserted_ids: Vec<DocValue> = []
+    let batch_ids: std.Set<str> = std.Set.new<str>()
+    let batch_unique: Vec<std.Map<str, str>> = []
+    let ins_res = try {
+        if !docs_val.is_empty() {
+            if ws_opt is .Some(w) {
+                warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+            }
+            let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            }
+        }
+        let ui: u64 = 0u64
+        while ui < col.indexes.len() {
+            batch_unique.push(std.Map.new<str, str>())
+            ui = ui + 1u64
+        }
+        let i: u64 = 0u64
+        while i < docs_val.len() {
+            let doc = docs_val[i].clone()
+            let (idk, id_val) = ensure_doc_id(mut eng, mut doc)?
+            if batch_ids.contains(idk) || col.docs.contains(idk) || col.doc_locs.contains(idk) {
+                fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
+            }
+            let _ = col_check_schema(col, .None, doc)?
+            col_validate_put_doc_batch(col, doc, idk, mut batch_unique, true)?
+            let _ = batch_ids.insert(idk.clone())
+            ops_out.push(TxOp.PutDoc { col: cname.clone(), id_key: idk, lsn: 0u64, doc })
+            inserted_ids.push(move id_val)
+            i = i + 1u64
+        }
+    }
+    if existed {
+        eng.state.cols.insert(cname.clone(), move col)
+    }
+    if ins_res is .Err(e) { fail e }
+    if ws_opt is .Some(w) && !ops_out.is_empty() {
+        let nw = w.clone()
+        let si: u64 = 0u64
+        while si < ops_out.len() {
+            if ops_out[si] is .PutDoc { id_key, .. } {
+                nw.record_write_key(cname, id_key)
+            }
+            nw.staged_ops.push(ops_out[si].clone())
+            si = si + 1u64
+        }
+        ws_opt = .Some(nw)
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "insertedCount", DocValue.Int(inserted_ids.len().to_i64()))
+    set_field(mut r, "insertedIds", DocValue.Arr(inserted_ids))
+    r
+}
+
+priv fn exec_update_upsert(
+    mut eng: Engine,
+    mut col: Collection,
+    mut saved_back: bool,
+    cname: str,
+    filter: DocValue,
+    update: DocValue,
+    ws_opt: Option<TxWorkspace>,
+    tnow: i64,
+) -> (DocValue, DocValue, TxOp) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let base = doc_empty_obj()
+    seed_upsert_base(filter, mut base)?
+    let _ = apply_update(mut base, update, true, tnow)?
+    let (idk, id_val) = ensure_doc_id(mut eng, mut base)?
+    if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+        fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
+    }
+    let _ = col_check_schema(col, .None, base)?
+    if !saved_back {
+        let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+        eng.state.cols.insert(cname.clone(), col.clone())
+        saved_back = true
+    } else if ws_opt is .Some(w) {
+        warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+        let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+        sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+    }
+    let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, base.clone(), .Some(.None), false)?
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+    let op = TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc: base.clone() }
+    (id_val, base, op)
+}
+
+priv fn exec_update_matched_docs(
+    mut eng: Engine,
+    mut col: Collection,
+    mut saved_back: bool,
+    cname: str,
+    matched: Vec<DocValue>,
+    update: DocValue,
+    proj_ret_opt: Option<(DocValue, bool)>,
+    ws_opt: Option<TxWorkspace>,
+    tnow: i64,
+    mut ops_out: Vec<TxOp>,
+) -> (i64, DocValue) needs { std.sys.Fs } fails { DbError } {
+    let modified_count: i64 = 0i64
+    let found_ret: DocValue = DocValue.Null
+    let synced_tx_base = false
+    let i: u64 = 0u64
+    while i < matched.len() {
+        let before_doc = matched[i].clone()
+        let orig_key = id_to_key(before_doc.get("_id") ?? DocValue.Null)
+        let updated = before_doc.clone()
+        let changed = apply_update(mut updated, update, false, tnow)?
+        if proj_ret_opt is .Some((proj, return_after)) {
+            let raw_ret = if return_after { updated.clone() } else { before_doc.clone() }
+            found_ret = apply_projection_mode(raw_ret, proj, false)?
+        }
+        if changed {
+            validate_storable_doc(updated)?
+            let old_opt: Option<DocValue> = .Some(move before_doc)
+            let _ = col_check_schema(col, old_opt, updated)?
+            let id_v = updated.get("_id") ?? DocValue.Null
+            let idk = id_to_key(id_v)
+            if idk != orig_key {
+                fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
+            }
+            if !saved_back {
+                let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+                eng.state.cols.insert(cname.clone(), col.clone())
+                saved_back = true
+            } else if !synced_tx_base {
+                if ws_opt is .Some(w) {
+                    warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+                    let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+                    sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                }
+                synced_tx_base = true
+            }
+            let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, updated.clone(), .Some(move old_opt), false)?
+            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+            ops_out.push(TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc: updated })
+            modified_count = modified_count + 1i64
+        }
+        i = i + 1u64
+    }
+    (modified_count, found_ret)
+}
+
+priv fn exec_update_action(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    tnow: i64,
+    mut ops_out: Vec<TxOp>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let cname = req_col(req)?
+    let allowed_keys: Vec<str> = if action == "findOneAndUpdate" {
+        ["action", "collection", "filter", "update", "upsert", "returnDocument", "returnNew", "sort", "projection", "txId", "apiKey", "token"]
+    } else {
+        ["action", "collection", "filter", "update", "upsert", "txId", "apiKey", "token"]
+    }
+    let filter = validate_req_keys_and_filter(req, action, allowed_keys)?
+    let update = match req.get("update") {
+        .Some(u) => u
+        .None => fail DbError.InvalidQuery { msg: "${action} requires 'update' object" }
+    }
+    let upsert = req.get("upsert") is .Some(.Bool(true))
+    let return_after = match req.get("returnDocument") {
+        .Some(.Str(s)) => s == "after"
+        _ => req.get("returnNew") is .Some(.Bool(true))
+    }
+    let sort_spec = if action == "findOneAndUpdate" { req.get("sort") ?? DocValue.Null } else { DocValue.Null }
+    let proj = if action == "findOneAndUpdate" { req.get("projection") ?? DocValue.Null } else { DocValue.Null }
+    if action == "findOneAndUpdate" {
+        if !(filter is .Obj(_) && filter.has_field(r"$text")) {
+            let _ = parse_sort_spec(sort_spec)?
+        }
+        validate_projection(proj, false)?
+    }
+    let is_many = action == "updateMany"
+    if is_many {
+        match update {
+            .Obj(ufields) => {
+                if ufields.is_empty() || !is_operator_obj(ufields) {
+                    fail DbError.InvalidQuery { msg: "updateMany requires update operator expressions (keys starting with '$')" }
+                }
+            }
+            _ => fail DbError.InvalidQuery { msg: "Update specification must be a JSON object" }
+        }
+    }
+    let (existed, col) = match ws_opt {
+        .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+        .None => match eng.state.cols.remove(cname) {
+            .Some(c) => (true, c)
+            .None => (false, Collection.new(cname))
+        }
+    }
+    let saved_back = !existed
+    let modified_count: i64 = 0i64
+    let matched_count: i64 = 0i64
+    let upserted_id: Option<DocValue> = .None
+    let found_ret: DocValue = DocValue.Null
+    let upd_res = try {
+        if ws_opt is .Some(w) {
+            check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+        }
+        let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
+        let (matched, qstats) = query_collection_paged(mut col, eng.data_dir, filter, sort_spec, DocValue.Null, 0u64, lim)?
+        eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+        if ws_opt is .Some(w) {
+            sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+        }
+        matched_count = matched.len().to_i64()
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            if qstats.did_full_scan && matched.is_empty() {
+                nw.record_read_scan(cname)
+            } else {
+                let k: u64 = 0u64
+                while k < qstats.touched_keys.len() {
+                    nw.record_read_key(cname, qstats.touched_keys[k])
+                    k = k + 1u64
+                }
+            }
+            ws_opt = .Some(nw)
+        }
+        if matched.is_empty() && upsert {
+            let (id_val, base, op) = exec_update_upsert(mut eng, mut col, mut saved_back, cname, filter, update, ws_opt, tnow)?
+            ops_out.push(move op)
+            upserted_id = .Some(id_val)
+            if action == "findOneAndUpdate" && return_after {
+                found_ret = apply_projection_mode(base, proj, false)?
+            }
+        } else {
+            let proj_ret_opt: Option<(DocValue, bool)> = if action == "findOneAndUpdate" {
+                .Some((proj, return_after))
+            } else {
+                .None
+            }
+            let (mc, fr) = exec_update_matched_docs(mut eng, mut col, mut saved_back, cname, matched, update, proj_ret_opt, ws_opt, tnow, mut ops_out)?
+            modified_count = mc
+            found_ret = fr
+        }
+    }
+    // Zero-clone writeback on no-match, no-op, or pre-mutation errors; clean copy already restored before mutation.
+    if !saved_back {
+        eng.state.cols.insert(cname.clone(), move col)
+    }
+    if upd_res is .Err(e) { fail e }
+    if ws_opt is .Some(w) && !ops_out.is_empty() {
+        let nw = w.clone()
+        let si: u64 = 0u64
+        while si < ops_out.len() {
+            if ops_out[si] is .PutDoc { id_key, .. } {
+                nw.record_write_key(cname, id_key)
+            }
+            nw.staged_ops.push(ops_out[si].clone())
+            si = si + 1u64
+        }
+        ws_opt = .Some(nw)
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "matchedCount", DocValue.Int(matched_count))
+    set_field(mut r, "modifiedCount", DocValue.Int(modified_count))
+    if upserted_id is .Some(uid) {
+        set_field(mut r, "upsertedId", move uid)
+    }
+    if action == "findOneAndUpdate" {
+        set_field(mut r, "document", move found_ret)
+    }
+    r
+}
+
+priv fn exec_delete_action(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    mut ops_out: Vec<TxOp>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let cname = req_col(req)?
+    let filter = validate_req_keys_and_filter(req, action, ["action", "collection", "filter", "txId", "apiKey", "token"])?
+    let is_many = action == "deleteMany"
+    let (existed, col) = match ws_opt {
+        .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+        .None => match eng.state.cols.remove(cname) {
+            .Some(c) => (true, c)
+            .None => (false, Collection.new(cname))
+        }
+    }
+    let res_r = try {
+        if ws_opt is .Some(w) {
+            check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+        }
+        let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
+        query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, lim)?
+    }
+    if !existed {
+        if res_r is .Ok(_) {
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            }
+        }
+    } else {
+        eng.state.cols.insert(cname.clone(), move col)
+    }
+    let (matched, qstats) = res_r?
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        if qstats.did_full_scan && matched.is_empty() {
+            nw.record_read_scan(cname)
+        } else {
+            let k: u64 = 0u64
+            while k < qstats.touched_keys.len() {
+                nw.record_read_key(cname, qstats.touched_keys[k])
+                k = k + 1u64
+            }
+        }
+        ws_opt = .Some(nw)
+    }
+    let i: u64 = 0u64
+    while i < matched.len() {
+        let id_v = matched[i].get("_id") ?? DocValue.Null
+        let idk = id_to_key(id_v)
+        ops_out.push(TxOp.DelDoc { col: cname.clone(), id_key: idk, lsn: 0u64 })
+        i = i + 1u64
+    }
+    if ws_opt is .Some(w) && !ops_out.is_empty() {
+        let nw = w.clone()
+        let si: u64 = 0u64
+        while si < ops_out.len() {
+            if ops_out[si] is .DelDoc { id_key, .. } {
+                nw.record_write_key(cname, id_key)
+            }
+            nw.staged_ops.push(ops_out[si].clone())
+            si = si + 1u64
+        }
+        ws_opt = .Some(nw)
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "deletedCount", DocValue.Int(matched.len().to_i64()))
+    r
+}

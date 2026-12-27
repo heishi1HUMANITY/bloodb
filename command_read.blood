@@ -1,0 +1,726 @@
+namespace bloodb
+
+priv fn parse_read_lsn_opt(req: DocValue) -> Option<u64> {
+    match req.get("readLsn") {
+        .Some(rv) => match rv.as_i64() {
+            .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn run_vector_search_on_col(
+    mut col: Collection,
+    data_dir: str,
+    spec: DocValue,
+) -> (Vec<DocValue>, u64) needs { std.sys.Fs } fails { DbError } {
+    let rebuilds = ensure_vector_indexes_loaded(mut col, data_dir)?
+    if col.vector_indexes.is_empty() {
+        fail DbError.InvalidQuery { msg: "No vector index defined on collection '${col.name}'" }
+    }
+    let idx_pos: u64 = 0u64
+    if spec.get("index") is .Some(.Str(want_name)) {
+        let found = false
+        let i: u64 = 0u64
+        while i < col.vector_indexes.len() {
+            if col.vector_indexes[i].name == want_name {
+                idx_pos = i
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !found {
+            fail DbError.NotFound { msg: "Vector index '${want_name}' not found on '${col.name}'" }
+        }
+    }
+    let qvec = match spec.get("queryVector") {
+        .Some(v) => match parse_vec_f64(v) {
+            .Some(fv) => fv
+            .None => fail DbError.InvalidQuery { msg: "vectorSearch requires numeric array 'queryVector'" }
+        }
+        .None => fail DbError.InvalidQuery { msg: "vectorSearch requires 'queryVector'" }
+    }
+    let limit = match (spec.get("limit") ?? DocValue.Int(10i64)).as_i64() {
+        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() }
+        .None => 10u64
+    }
+    let score_field = (spec.get("scoreField") ?? DocValue.Str("score")).as_str() ?? "score"
+    let allowed: Option<std.Set<str>> = if spec.get("filter") is .Some(pf) {
+        validate_query_filter_syntax(pf, false)?
+        let regex_cache = RegexCache.new()
+        let set: std.Set<str> = std.Set.new<str>()
+        let all = col_all_docs_entries(mut col, data_dir)?
+        let ai: u64 = 0u64
+        while ai < all.len() {
+            if ai >= MAX_QUERY_SCAN_DOCS {
+                fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+            }
+            let (idk, _, d) = all[ai]
+            if matches_filter_cached(d, pf, mut regex_cache)? {
+                let _ = set.insert(idk.clone())
+            }
+            ai = ai + 1u64
+        }
+        .Some(set)
+    } else {
+        .None
+    }
+    let hits = col.vector_indexes[idx_pos].search(qvec, limit, allowed)?
+    let out: Vec<DocValue> = []
+    let hi: u64 = 0u64
+    while hi < hits.len() {
+        let (idk, sc) = hits[hi]
+        if col_get_doc(mut col, data_dir, idk)? is .Some(doc) {
+            set_field(mut doc, score_field, DocValue.Float(sc))
+            out.push(move doc)
+        }
+        hi = hi + 1u64
+    }
+    (out, rebuilds)
+}
+
+priv fn single_stage_op(stage: DocValue) -> Option<(str, DocValue)> {
+    if stage is .Obj(fields) {
+        if fields.len() == 1u64 {
+            return .Some((fields[0].key.clone(), fields[0].val.clone()))
+        }
+    }
+    .None
+}
+
+priv fn distinct_bucket_key(v: DocValue) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "b:1" } else { "b:0" }
+        .Int(n) => {
+            let f = n.to_f64()
+            "num:${std.f64.to_bits(if f == 0.0 { 0.0 } else { f })}"
+        }
+        .Float(f) => {
+            if f != f {
+                "num:nan"
+            } else if f == (1.0 / 0.0) {
+                "num:inf"
+            } else if f == (-1.0 / 0.0) {
+                "num:-inf"
+            } else {
+                "num:${std.f64.to_bits(if f == 0.0 { 0.0 } else { f })}"
+            }
+        }
+        .Decimal(d) => {
+            let f = d.to_f64()
+            if f != f {
+                "num:nan"
+            } else if f == (1.0 / 0.0) {
+                "num:inf"
+            } else if f == (-1.0 / 0.0) {
+                "num:-inf"
+            } else {
+                "num:${std.f64.to_bits(if f == 0.0 { 0.0 } else { f })}"
+            }
+        }
+        .Str(s) => "s:${encode_doc(DocValue.Str(s.clone()))}"
+        .DateTime(ms) => "d:${ms}"
+        .Bytes(bs) => "bin:${hex_encode(bs.view_of())}"
+        .Arr(items) => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str(distinct_bucket_key(items[i]))
+                i = i + 1u64
+            }
+            out.push_byte(93u8)
+            out.to_str() ?? "[]"
+        }
+        .Obj(fields) => {
+            let sorted = sort_doc_fields(fields)
+            let out = std.bytes.Bytes.new()
+            out.push_byte(123u8)
+            let i: u64 = 0u64
+            while i < sorted.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_str(mut out, sorted[i].key)
+                out.push_byte(58u8)
+                out.push_str(distinct_bucket_key(sorted[i].val))
+                i = i + 1u64
+            }
+            out.push_byte(125u8)
+            out.to_str() ?? "{}"
+        }
+    }
+}
+
+priv fn exec_list_collections(eng: Engine, principal: Principal) -> DocValue {
+    let names = eng.state.cols.keys_view()
+    let arr: Vec<DocValue> = []
+    let i: u64 = 0u64
+    while i < names.len() {
+        if principal_allows(principal, PermKind.Read, .Some(names[i].clone())) {
+            arr.push(DocValue.Str(names[i].clone()))
+        }
+        i = i + 1u64
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "collections", DocValue.Arr(arr))
+    r
+}
+
+priv fn parse_find_limits(action: str, req: DocValue) -> (u64, Option<u64>, Option<u64>) {
+    let skip = match (req.get("skip") ?? DocValue.Int(0i64)).as_i64() {
+        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() }
+        .None => 0u64
+    }
+    let limit: Option<u64> = if action == "findOne" {
+        .Some(1u64)
+    } else {
+        match req.get("limit") {
+            .Some(lv) => match lv.as_i64() {
+                .Some(n) => if n < 0i64 { .None } else { .Some(n.to_u64()) }
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let batch_size_opt: Option<u64> = match req.get("batchSize") {
+        .Some(bv) => match bv.as_i64() {
+            .Some(n) => if n > 0i64 { .Some(n.to_u64()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    (skip, limit, batch_size_opt)
+}
+
+priv fn exec_find_like(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    mut pending_cursors: Vec<PendingCursor>,
+    defer_cursors: bool,
+    tnow: i64,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if req.get("collation") is .Some(_) {
+        fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
+    }
+    let cname = req_col(req)?
+    let filter = req.get("filter") ?? doc_empty_obj()
+    let sort_spec = req.get("sort") ?? DocValue.Null
+    let proj = req.get("projection") ?? DocValue.Null
+    let (skip, limit, batch_size_opt) = parse_find_limits(action, req)
+    let read_lsn_opt = parse_read_lsn_opt(req)
+    let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
+        query_collection_at_lsn(mut eng, cname, rl, filter, sort_spec, proj, skip, limit)?
+    } else {
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let res_r = try {
+            if ws_opt is .Some(w) {
+                check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+            }
+            query_collection_paged(mut col, eng.data_dir, filter, sort_spec, proj, skip, limit)?
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        } else if res_r is .Ok(_) {
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            }
+        }
+        res_r?
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+    eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+    eng.state.metrics.observe_query_us(qstats.elapsed_us)
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        if qstats.did_full_scan {
+            nw.record_read_scan(cname)
+        } else {
+            let k: u64 = 0u64
+            while k < qstats.touched_keys.len() {
+                nw.record_read_key(cname, qstats.touched_keys[k])
+                k = k + 1u64
+            }
+        }
+        ws_opt = .Some(nw)
+    }
+    if action == "explain" {
+        return qstats.to_doc()
+    }
+    let r = doc_empty_obj()
+    if action == "findOne" {
+        let one = if docs.is_empty() { DocValue.Null } else { docs[0].clone() }
+        set_field(mut r, "document", move one)
+    } else {
+        let pin_lsn = read_lsn_opt ?? eng.state.last_lsn
+        let in_stateful_tx = ws_opt is .Some(_) && !defer_cursors
+        let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, "bloodb.${cname}", [cname.clone()], pin_lsn, batch_size_opt, docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
+        set_field(mut r, "documents", DocValue.Arr(batch))
+        set_field(mut r, "hasMore", DocValue.Bool(has_more))
+        if cid_opt is .Some(cid) && !in_stateful_tx {
+            set_field(mut r, "cursorId", DocValue.Str(cid))
+        }
+    }
+    set_field(mut r, "plan", DocValue.Str(qstats.plan.clone()))
+    set_field(mut r, "stats", qstats.to_doc())
+    r
+}
+
+priv fn exec_vector_search(
+    mut eng: Engine,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    capture_tx_vecs: bool,
+    mut tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    let cname = req_col(req)?
+    let read_lsn_opt = parse_read_lsn_opt(req)
+    let use_mvcc_snap = match read_lsn_opt {
+        .Some(rl) => ws_opt is .None && rl < eng.state.last_lsn
+        .None => false
+    }
+    let (hits, v_rebuilds) = if use_mvcc_snap && read_lsn_opt is .Some(rl) {
+        let snap_col = snapshot_collection_at_lsn(mut eng, cname, rl, true)?
+        if snap_col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, rl) {
+            fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${rl}; retry transaction" }
+        }
+        run_vector_search_on_col(mut snap_col, eng.data_dir, req)?
+    } else {
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let res_r = try {
+            if ws_opt is .Some(w) {
+                if col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, w.read_lsn) {
+                    fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${w.read_lsn}; retry transaction" }
+                }
+            }
+            run_vector_search_on_col(mut col, eng.data_dir, req)?
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        } else if res_r is .Ok(_) {
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                if capture_tx_vecs && w.read_lsn == eng.state.last_lsn && !col.vector_indexes.is_empty() {
+                    tx_prebuilt_vecs.insert(cname.clone(), move col.vector_indexes)
+                }
+            }
+        }
+        res_r?
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + v_rebuilds
+    eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        nw.record_read_scan(cname)
+        ws_opt = .Some(nw)
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "documents", DocValue.Arr(hits))
+    set_field(mut r, "plan", DocValue.Str("VECTOR_SEARCH"))
+    r
+}
+
+priv fn exec_count(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if req.get("collation") is .Some(_) {
+        fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
+    }
+    let cname = req_col(req)?
+    let filter = req.get("filter") ?? doc_empty_obj()
+    let read_lsn_opt = parse_read_lsn_opt(req)
+    let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
+        query_collection_at_lsn(mut eng, cname, rl, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+    } else {
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let res_r = try {
+            if ws_opt is .Some(w) {
+                check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+            }
+            query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        } else if res_r is .Ok(_) {
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            }
+        }
+        res_r?
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+    eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        if qstats.did_full_scan {
+            nw.record_read_scan(cname)
+        } else {
+            let k: u64 = 0u64
+            while k < qstats.touched_keys.len() {
+                nw.record_read_key(cname, qstats.touched_keys[k])
+                k = k + 1u64
+            }
+        }
+        ws_opt = .Some(nw)
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "count", DocValue.Int(docs.len().to_i64()))
+    set_field(mut r, "plan", DocValue.Str(qstats.plan))
+    r
+}
+
+priv fn distinct_add_value(
+    v: DocValue,
+    mut buckets: std.Map<str, Vec<DocValue>>,
+    mut vals: Vec<DocValue>,
+) {
+    let bk = distinct_bucket_key(v)
+    let dup = false
+    if buckets.get_view(bk) is .Some(bvals) {
+        let p: u64 = 0u64
+        while p < bvals.len() {
+            if doc_eq(bvals[p], v) { dup = true; break }
+            p = p + 1u64
+        }
+    }
+    if !dup {
+        let bvec = buckets.lookup(bk) ?? []
+        bvec.push(v.clone())
+        buckets.insert(bk, move bvec)
+        vals.push(v.clone())
+    }
+}
+
+priv fn exec_distinct(
+    mut eng: Engine,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if req.get("collation") is .Some(_) {
+        fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in distinct request" }
+    }
+    let cname = req_col(req)?
+    let field = match req.get("field") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.InvalidQuery { msg: "distinct requires string 'field'" }
+    }
+    let filter = req.get("filter") ?? doc_empty_obj()
+    let read_lsn_opt = parse_read_lsn_opt(req)
+    let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
+        query_collection_at_lsn(mut eng, cname, rl, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+    } else {
+        let (existed, col) = match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+        let res_r = try {
+            if ws_opt is .Some(w) {
+                check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+            }
+            query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, .None)?
+        }
+        if existed {
+            eng.state.cols.insert(cname.clone(), move col)
+        } else if res_r is .Ok(_) {
+            if ws_opt is .Some(w) {
+                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            }
+        }
+        res_r?
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+    eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        if qstats.did_full_scan { nw.record_read_scan(cname) }
+        else {
+            let k: u64 = 0u64
+            while k < qstats.touched_keys.len() {
+                nw.record_read_key(cname, qstats.touched_keys[k])
+                k = k + 1u64
+            }
+        }
+        ws_opt = .Some(nw)
+    }
+    let vals: Vec<DocValue> = []
+    let buckets: std.Map<str, Vec<DocValue>> = std.Map.new<str, Vec<DocValue>>()
+    let i: u64 = 0u64
+    while i < docs.len() {
+        let extracted = get_path_values(docs[i], field)
+        let j: u64 = 0u64
+        while j < extracted.len() {
+            let ev = extracted[j]
+            if ev is .Arr(sub) {
+                let m: u64 = 0u64
+                while m < sub.len() {
+                    distinct_add_value(sub[m], mut buckets, mut vals)
+                    m = m + 1u64
+                }
+            } else {
+                distinct_add_value(ev, mut buckets, mut vals)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let r = doc_empty_obj()
+    set_field(mut r, "values", DocValue.Arr(vals))
+    r
+}
+
+priv fn load_aggregate_vector_pushdown(
+    mut eng: Engine,
+    mut col: Collection,
+    cname: str,
+    spec0: DocValue,
+    ws_opt: Option<TxWorkspace>,
+    use_hist_read: bool,
+    read_lsn_opt: Option<u64>,
+) -> Vec<DocValue> needs { std.sys.Fs } fails { DbError } {
+    let (vhits, v_rb) = if use_hist_read && read_lsn_opt is .Some(rl) {
+        let snap_col = snapshot_collection_at_lsn(mut eng, cname, rl, true)?
+        if snap_col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, rl) {
+            fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${rl}; retry transaction" }
+        }
+        run_vector_search_on_col(mut snap_col, eng.data_dir, spec0)?
+    } else {
+        if ws_opt is .Some(w) {
+            if col.vector_indexes.is_empty() && col_ddl_changed_since(eng.state, cname, w.read_lsn) {
+                fail DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${w.read_lsn}; retry transaction" }
+            }
+        }
+        run_vector_search_on_col(mut col, eng.data_dir, spec0)?
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + v_rb
+    vhits
+}
+
+priv fn load_aggregate_match_pushdown(
+    mut eng: Engine,
+    mut col: Collection,
+    cname: str,
+    pipeline: Vec<DocValue>,
+    spec0: DocValue,
+    use_hist_read: bool,
+    read_lsn_opt: Option<u64>,
+) -> (Vec<DocValue>, str, Vec<DocValue>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    validate_query_filter_syntax(spec0, true)?
+    let consume: u64 = 1u64
+    let push_sort = DocValue.Null
+    let push_lim: Option<u64> = .None
+    if pipeline.len() > 1u64 {
+        if single_stage_op(pipeline[1]) is .Some((op1, spec1)) {
+            if op1 == r"$sort" {
+                push_sort = spec1
+                consume = 2u64
+                if pipeline.len() > 2u64 {
+                    if single_stage_op(pipeline[2]) is .Some((op2, spec2)) {
+                        if op2 == r"$limit" {
+                            if spec2.as_i64() is .Some(n) {
+                                if n >= 0i64 {
+                                    push_lim = .Some(n.to_u64())
+                                    consume = 3u64
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if op1 == r"$limit" {
+                if spec1.as_i64() is .Some(n) {
+                    if n >= 0i64 {
+                        push_lim = .Some(n.to_u64())
+                        consume = 2u64
+                    }
+                }
+            }
+        }
+    }
+    let (pdocs, qstats) = if use_hist_read && read_lsn_opt is .Some(rl) {
+        query_collection_at_lsn(mut eng, cname, rl, spec0, push_sort, DocValue.Null, 0u64, push_lim)?
+    } else {
+        query_collection_paged(mut col, eng.data_dir, spec0, push_sort, DocValue.Null, 0u64, push_lim)?
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+    (pdocs, qstats.plan, pipeline.slice(consume, pipeline.len()))
+}
+
+priv fn load_aggregate_input(
+    mut eng: Engine,
+    cname: str,
+    pipeline: Vec<DocValue>,
+    ws_opt: Option<TxWorkspace>,
+    use_hist_read: bool,
+    read_lsn_opt: Option<u64>,
+    capture_tx_vecs: bool,
+    mut tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
+) -> (Vec<DocValue>, Vec<DocValue>, str) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let input_docs: Vec<DocValue> = []
+    let rem_pipe: Vec<DocValue> = pipeline.clone()
+    let plan_label = "COLLSCAN"
+    let loaded_input = false
+    let agg_ran_vec = false
+    let (existed, col) = if use_hist_read {
+        (false, Collection.new(cname))
+    } else {
+        match ws_opt {
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .None => match eng.state.cols.remove(cname) {
+                .Some(c) => (true, c)
+                .None => (false, Collection.new(cname))
+            }
+        }
+    }
+    let agg_load_res = try {
+        // Pushdown leading $vectorSearch OR leading $match (+ optional $sort + $limit)
+        if !pipeline.is_empty() {
+            if single_stage_op(pipeline[0]) is .Some((op0, spec0)) {
+                if op0 == r"$vectorSearch" {
+                    input_docs = load_aggregate_vector_pushdown(mut eng, mut col, cname, spec0, ws_opt, use_hist_read, read_lsn_opt)?
+                    rem_pipe = pipeline.slice(1u64, pipeline.len())
+                    plan_label = "VECTOR_SEARCH"
+                    loaded_input = true
+                    agg_ran_vec = true
+                } else if op0 == r"$match" && ws_opt is .None {
+                    let (pdocs, pl, rp) = load_aggregate_match_pushdown(mut eng, mut col, cname, pipeline, spec0, use_hist_read, read_lsn_opt)?
+                    input_docs = pdocs
+                    plan_label = pl
+                    rem_pipe = rp
+                    loaded_input = true
+                }
+            }
+        }
+        if !loaded_input {
+            if use_hist_read && read_lsn_opt is .Some(rl) {
+                let (pdocs, qstats) = query_collection_at_lsn(mut eng, cname, rl, doc_empty_obj(), DocValue.Null, DocValue.Null, 0u64, .None)?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
+                input_docs = pdocs
+            } else {
+                let all = col_all_docs_entries(mut col, eng.data_dir)?
+                let ai: u64 = 0u64
+                while ai < all.len() {
+                    let (_, _, d) = all[ai]
+                    input_docs.push(d.clone())
+                    ai = ai + 1u64
+                }
+            }
+        }
+    }
+    if existed {
+        eng.state.cols.insert(cname.clone(), move col)
+    } else if !use_hist_read && agg_load_res is .Ok(_) {
+        if ws_opt is .Some(w) {
+            sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            if capture_tx_vecs && agg_ran_vec && w.read_lsn == eng.state.last_lsn && !col.vector_indexes.is_empty() {
+                tx_prebuilt_vecs.insert(cname.clone(), move col.vector_indexes)
+            }
+        }
+    }
+    if agg_load_res is .Err(e) { fail e }
+    (input_docs, rem_pipe, plan_label)
+}
+
+priv fn exec_aggregate(
+    mut eng: Engine,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    mut pending_cursors: Vec<PendingCursor>,
+    defer_cursors: bool,
+    tnow: i64,
+    capture_tx_vecs: bool,
+    mut tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if req.get("collation") is .Some(_) {
+        fail DbError.InvalidQuery { msg: "Unsupported option 'collation' in aggregate request" }
+    }
+    let cname = req_col(req)?
+    let pipeline = match req.get("pipeline") {
+        .Some(.Arr(p)) => p
+        _ => fail DbError.InvalidQuery { msg: "aggregate requires 'pipeline' array" }
+    }
+    let batch_size_opt: Option<u64> = match req.get("batchSize") {
+        .Some(bv) => match bv.as_i64() {
+            .Some(n) => if n > 0i64 { .Some(n.to_u64()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let read_lsn_opt = parse_read_lsn_opt(req)
+    let use_hist_read = match read_lsn_opt {
+        .Some(rl) => ws_opt is .None && rl < eng.state.last_lsn
+        .None => false
+    }
+    let (input_docs, rem_pipe, plan_label) = load_aggregate_input(
+        mut eng,
+        cname,
+        pipeline,
+        ws_opt,
+        use_hist_read,
+        read_lsn_opt,
+        capture_tx_vecs,
+        mut tx_prebuilt_vecs,
+    )?
+    let targets = collect_pipeline_read_cols(rem_pipe)
+    let lookup_tables = if use_hist_read && read_lsn_opt is .Some(rl) {
+        load_lookup_tables_at_lsn(mut eng, rl, targets)?
+    } else {
+        load_lookup_tables_paged(mut eng, ws_opt, targets)?
+    }
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        nw.record_read_scan(cname)
+        let t: u64 = 0u64
+        while t < targets.len() {
+            nw.record_read_scan(targets[t])
+            t = t + 1u64
+        }
+        ws_opt = .Some(nw)
+    }
+    let out_docs = run_pipeline(move input_docs, rem_pipe, lookup_tables)?
+    eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
+    let pin_lsn = read_lsn_opt ?? eng.state.last_lsn
+    let read_cols: Vec<str> = [cname.clone()]
+    let all_targets = collect_pipeline_read_cols(pipeline)
+    let rti: u64 = 0u64
+    while rti < all_targets.len() {
+        push_unique_col(mut read_cols, all_targets[rti])
+        rti = rti + 1u64
+    }
+    let in_stateful_tx = ws_opt is .Some(_) && !defer_cursors
+    let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, "bloodb.${cname}", read_cols, pin_lsn, batch_size_opt, out_docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
+    let r = doc_empty_obj()
+    set_field(mut r, "documents", DocValue.Arr(batch))
+    set_field(mut r, "plan", DocValue.Str(plan_label))
+    set_field(mut r, "hasMore", DocValue.Bool(has_more))
+    if cid_opt is .Some(cid) && !in_stateful_tx {
+        set_field(mut r, "cursorId", DocValue.Str(cid))
+    }
+    r
+}

@@ -1,0 +1,439 @@
+namespace bloodb
+
+/// Reject writes if this engine instance has been halted after an indeterminate WAL write/rollback failure.
+pub fn check_wal_not_halted(state: DbState) fails { DbError } {
+    if state.wal_write_halted {
+        let reason = state.wal_halt_reason ?? "indeterminate WAL durability failure; restart required"
+        fail DbError.WriteIndeterminate { msg: "Writes halted: ${reason}" }
+    }
+}
+
+/// Mark this engine instance halted when WAL append fails with `DbError.WriteIndeterminate`.
+pub fn record_wal_halt_if_indeterminate(mut state: DbState, e: DbError) {
+    if e is DbError.WriteIndeterminate { msg } {
+        state.wal_write_halted = true
+        state.wal_halt_reason = .Some(msg.clone())
+    }
+}
+
+/// Earliest LSN safely readable given retained MVCC entries and any whole-LSN truncation floor.
+pub fn mvcc_effective_min_lsn(state: DbState) -> u64 {
+    let m = mvcc_min_lsn(state.mvcc_log, state.last_lsn)
+    if state.mvcc_dropped_lsn > m { state.mvcc_dropped_lsn } else { m }
+}
+
+/// Append all MVCC pre-images for one frame and prune on whole-LSN boundaries once per frame using both count and byte caps.
+pub fn flush_mvcc_frame(
+    mut state: DbState,
+    frame_lsn: u64,
+    move entries: Vec<MvccEntry>,
+) {
+    if entries.is_empty() || frame_lsn <= state.mvcc_dropped_lsn { return }
+    for entry in move entries {
+        mvcc_push_raw_entry_tracked(mut state.mvcc_log, mut state.mvcc_bytes, move entry)
+    }
+    if mvcc_prune_with_budget(mut state.mvcc_log, mut state.mvcc_bytes, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES) is .Some(dropped_lsn) {
+        if dropped_lsn > state.mvcc_dropped_lsn {
+            state.mvcc_dropped_lsn = dropped_lsn
+        }
+    }
+}
+
+/// Append committed change events into the bounded ring buffer while maintaining `change_ring_bytes` and `change_ring_floor_lsn`.
+pub fn flush_change_events(
+    mut state: DbState,
+    move events: Vec<ChangeEvent>,
+) {
+    for ev in move events {
+        record_change_event_with_budget(
+            mut state.change_ring,
+            mut state.change_ring_bytes,
+            mut state.change_ring_floor_lsn,
+            move ev,
+            MAX_CHANGE_EVENTS,
+            MAX_CHANGE_RING_BYTES,
+        )
+    }
+}
+
+/// Return true if `state.change_ring` is guaranteed to contain every event strictly after `(since_lsn, since_op)`.
+pub fn change_ring_covers(state: DbState, since_lsn: u64, since_op: Option<u64>) -> bool {
+    if state.last_lsn == 0u64 { return true }
+    if since_lsn > state.change_ring_floor_lsn { return true }
+    since_lsn == state.change_ring_floor_lsn && since_op is .None
+}
+
+/// Serve change events from the hot in-memory `change_ring` when covered, otherwise fall back to WAL segments.
+pub fn load_change_events_hot(
+    state: DbState,
+    data_dir: str,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { DbError } {
+    if change_ring_covers(state, since_lsn, since_op) {
+        return read_change_events_from_ring(state.change_ring, since_lsn, since_op, col_filter, limit)
+    }
+    load_change_events_from_wal_at(data_dir, since_lsn, since_op, col_filter, limit)?
+}
+
+/// Capture MVCC undo pre-images (including all docs of a `DropCol`) and change events from `cols`
+/// immediately BEFORE applying `op` to `cols`, returning `.Some(prev)` for `PutDoc`/`DelDoc` so callers avoid re-reading.
+/// `pending_changes` must be scoped per WAL frame so `op_index` is the 0-based event index within `lsn`.
+pub fn capture_op_mvcc_and_change_prev(
+    mut cols: std.Map<str, Collection>,
+    data_dir: str,
+    lsn: u64,
+    now_ms: i64,
+    op: TxOp,
+    mut pending_mvcc: Vec<MvccEntry>,
+    mut pending_changes: Vec<ChangeEvent>,
+) -> Option<Option<DocValue>> needs { std.sys.Fs } fails { DbError } {
+    let op_index = pending_changes.len()
+    match op {
+        .PutDoc { col, id_key, doc, .. } => {
+            let prev: Option<DocValue> = if cols.remove(col) is .Some(old_col) {
+                let r = try { col_get_doc(mut old_col, data_dir, id_key)? }
+                cols.insert(col.clone(), move old_col)
+                r?
+            } else {
+                .None
+            }
+            pending_mvcc.push(MvccEntry {
+                lsn,
+                col: col.clone(),
+                id_key: id_key.clone(),
+                prev_doc: prev.clone(),
+            })
+            pending_changes.push(ChangeEvent {
+                lsn,
+                op_index,
+                timestamp_ms: now_ms,
+                op_type: "upsert",
+                collection: col.clone(),
+                document_key: id_key.clone(),
+                full_document: .Some(doc.clone()),
+            })
+            return .Some(prev)
+        }
+        .DelDoc { col, id_key, .. } => {
+            let prev: Option<DocValue> = if cols.remove(col) is .Some(old_col) {
+                let r = try { col_get_doc(mut old_col, data_dir, id_key)? }
+                cols.insert(col.clone(), move old_col)
+                r?
+            } else {
+                .None
+            }
+            pending_mvcc.push(MvccEntry {
+                lsn,
+                col: col.clone(),
+                id_key: id_key.clone(),
+                prev_doc: prev.clone(),
+            })
+            pending_changes.push(ChangeEvent {
+                lsn,
+                op_index,
+                timestamp_ms: now_ms,
+                op_type: "delete",
+                collection: col.clone(),
+                document_key: id_key.clone(),
+                full_document: .None,
+            })
+            return .Some(prev)
+        }
+        .DropCol { col } => {
+            if cols.remove(col) is .Some(old_col) {
+                let r = try { col_all_docs_entries(mut old_col, data_dir)? }
+                cols.insert(col.clone(), move old_col)
+                let entries = r?
+                let ei: u64 = 0u64
+                while ei < entries.len() {
+                    let (ek, _, edoc) = entries[ei]
+                    pending_mvcc.push(MvccEntry {
+                        lsn,
+                        col: col.clone(),
+                        id_key: ek.clone(),
+                        prev_doc: .Some(edoc.clone()),
+                    })
+                    ei = ei + 1u64
+                }
+            }
+            pending_changes.push(ChangeEvent {
+                lsn,
+                op_index,
+                timestamp_ms: now_ms,
+                op_type: "drop",
+                collection: col.clone(),
+                document_key: "",
+                full_document: .None,
+            })
+            return .None
+        }
+        _ => .None
+    }
+}
+
+/// Capture MVCC undo pre-images and change events from `cols` immediately BEFORE applying `op`.
+pub fn capture_op_mvcc_and_change(
+    mut cols: std.Map<str, Collection>,
+    data_dir: str,
+    lsn: u64,
+    now_ms: i64,
+    op: TxOp,
+    mut pending_mvcc: Vec<MvccEntry>,
+    mut pending_changes: Vec<ChangeEvent>,
+) needs { std.sys.Fs } fails { DbError } {
+    let _ = capture_op_mvcc_and_change_prev(mut cols, data_dir, lsn, now_ms, op, mut pending_mvcc, mut pending_changes)?
+}
+
+pub fn record_op_mvcc_and_changes(
+    mut eng: Engine,
+    lsn: u64,
+    now_ms: i64,
+    op: TxOp,
+) needs { std.sys.Fs } {
+    let pm: Vec<MvccEntry> = []
+    let pc: Vec<ChangeEvent> = []
+    let _ = try { capture_op_mvcc_and_change(mut eng.state.cols, eng.data_dir, lsn, now_ms, op, mut pm, mut pc)? }
+    flush_mvcc_frame(mut eng.state, lsn, move pm)
+    flush_change_events(mut eng.state, move pc)
+}
+
+priv fn validate_tx_op_storable(op: TxOp) fails { DbError } {
+    match op {
+        .PutDoc { doc, .. } => validate_storable_doc(doc)?
+        .SetSchema { schema, .. } => validate_storable_schema(schema)?
+        .CreateIndex { def, .. } => validate_storable_index_def(def.to_doc())?
+        .CreateTextIndex { def, .. } => validate_storable_index_def(def)?
+        .CreateVectorIndex { def, .. } => validate_storable_index_def(def)?
+        _ => {}
+    }
+}
+
+/// Atomically validate, WAL-log (`fsync`), record MVCC/ChangeStreams, and commit `ops` (caller holds `LOCK_EX`).
+pub fn commit_ops_locked(mut eng: Engine, ops: Vec<TxOp>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let now_ms = wall_now_ms()
+    commit_ops_locked_ts(mut eng, ops, now_ms)?
+}
+
+/// Same as `commit_ops_locked` with explicit `now_ms` (for deterministic tests / replication).
+pub fn commit_ops_locked_ts(mut eng: Engine, ops: Vec<TxOp>, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let empty_pb: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    commit_ops_locked_ts_with_vecs(mut eng, ops, now_ms, mut empty_pb)?
+}
+
+/// Commit variant reusing already-rebuilt `VectorIndex` graphs from a `transaction` batch on `shadow`
+/// (never mutating `eng.state.cols` on failure).
+pub fn commit_ops_locked_ts_with_vecs(
+    mut eng: Engine,
+    ops: Vec<TxOp>,
+    now_ms: i64,
+    mut prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    if ops.is_empty() {
+        return eng.state.last_lsn
+    }
+    let new_lsn = eng.state.last_lsn + 1u64
+    let new_tx_num = eng.state.next_tx_num + 1u64
+    let touched = ops_touched_cols(ops)
+    let shadow: std.Map<str, Collection> = std.Map.new<str, Collection>()
+    let shadow_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
+    let t: u64 = 0u64
+    while t < touched.len() {
+        let cn = touched[t].clone()
+        if eng.state.cols.get_view(cn) is .Some(c) {
+            shadow.insert(cn.clone(), c.to_owned())
+        }
+        if eng.state.col_ddl_lsns.lookup(cn) is .Some(dl) {
+            shadow_ddl.insert(cn, dl)
+        }
+        t = t + 1u64
+    }
+    let stamped_ops: Vec<TxOp> = []
+    let pending_mvcc: Vec<MvccEntry> = []
+    let pending_changes: Vec<ChangeEvent> = []
+    let warn_count: u64 = 0u64
+    let rebuilds: u64 = 0u64
+    let defer_vec = ops.len() >= 16u64
+    let dirty_vec: std.Map<str, u64> = std.Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let sop = stamp_tx_op_lsn(ops[i], new_lsn)
+        validate_tx_op_storable(sop)?
+        // Capture pre-image from shadow immediately BEFORE applying this op.
+        let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, new_lsn, now_ms, sop, mut pending_mvcc, mut pending_changes)?
+        let (warned, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, sop, Option.Some(new_lsn), prev_opt, defer_vec, mut dirty_vec)?
+        if warned {
+            warn_count = warn_count + 1u64
+        }
+        rebuilds = rebuilds + rb
+        stamped_ops.push(move sop)
+        i = i + 1u64
+    }
+    if defer_vec {
+        flush_deferred_vec_graphs_with_prebuilt(mut shadow, mut dirty_vec, mut prebuilt_vecs)
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rebuilds
+    // Durable BSON+Zstd WAL append BEFORE mutating live memory, MVCC, or DDL tombstones
+    let appended = try { append_wal_frame(eng.wal_path(), new_lsn, new_tx_num, now_ms, stamped_ops)? } catch {
+        e => {
+            record_wal_halt_if_indeterminate(mut eng.state, e)
+            fail e
+        }
+    }
+    flush_mvcc_frame(mut eng.state, new_lsn, move pending_mvcc)
+    flush_change_events(mut eng.state, move pending_changes)
+    let u: u64 = 0u64
+    while u < touched.len() {
+        let cn = touched[u].clone()
+        if shadow.remove(cn) is .Some(updated) {
+            eng.state.cols.insert(cn.clone(), move updated)
+        } else {
+            let _ = eng.state.cols.remove(cn)
+        }
+        if shadow_ddl.lookup(cn) is .Some(dl) {
+            record_col_ddl_lsn(mut eng.state.col_ddl_lsns, cn, dl)
+        }
+        u = u + 1u64
+    }
+    eng.state.last_lsn = new_lsn
+    eng.state.next_tx_num = new_tx_num
+    eng.state.wal_valid_bytes = eng.state.wal_valid_bytes + appended
+    eng.state.wal_frames = eng.state.wal_frames + 1u64
+    eng.state.metrics.writes_total = eng.state.metrics.writes_total + 1u64
+    eng.state.metrics.validation_warnings_total = eng.state.metrics.validation_warnings_total + warn_count
+    if eng.state.wal_valid_bytes >= eng.checkpoint_bytes || eng.state.wal_frames >= eng.checkpoint_frames {
+        let _ = try_auto_checkpoint(mut eng)
+    }
+    new_lsn
+}
+
+/// Group-Commit: atomically validate multiple independent op batches and coalesce them into ONE `fsync`.
+pub fn commit_ops_group_locked(
+    mut eng: Engine,
+    batches: Vec<Vec<TxOp>>,
+    now_ms: i64,
+) -> Vec<u64> needs { std.sys.Fs } fails { DbError } {
+    let empty_pb: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    commit_ops_group_locked_with_vecs(mut eng, batches, now_ms, mut empty_pb)?
+}
+
+/// Group-Commit variant reusing already-rebuilt `VectorIndex` graphs from `gc_eng` on `shadow`
+/// (never mutating `eng.state.cols` on failure).
+pub fn commit_ops_group_locked_with_vecs(
+    mut eng: Engine,
+    batches: Vec<Vec<TxOp>>,
+    now_ms: i64,
+    mut prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
+) -> Vec<u64> needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    if batches.is_empty() { return [] }
+    let shadow: std.Map<str, Collection> = std.Map.new<str, Collection>()
+    let shadow_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
+    let touched_all: Vec<str> = []
+    let total_ops: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < batches.len() {
+        total_ops = total_ops + batches[bi].len()
+        let tc = ops_touched_cols(batches[bi])
+        let ti: u64 = 0u64
+        while ti < tc.len() {
+            let cn = tc[ti].clone()
+            if !touched_all.contains(cn) {
+                touched_all.push(cn.clone())
+                if eng.state.cols.get_view(cn) is .Some(c) {
+                    shadow.insert(cn.clone(), c.to_owned())
+                }
+                if eng.state.col_ddl_lsns.lookup(cn) is .Some(dl) {
+                    shadow_ddl.insert(cn, dl)
+                }
+            }
+            ti = ti + 1u64
+        }
+        bi = bi + 1u64
+    }
+    let next_lsn = eng.state.last_lsn
+    let next_tx = eng.state.next_tx_num
+    let frames: Vec<(u64, u64, i64, Vec<TxOp>)> = []
+    let pending_mvcc_frames: Vec<(u64, Vec<MvccEntry>)> = []
+    let pending_change_frames: Vec<Vec<ChangeEvent>> = []
+    let out_lsns: Vec<u64> = []
+    let warn_count: u64 = 0u64
+    let rebuilds: u64 = 0u64
+    let defer_vec = total_ops >= 16u64
+    let dirty_vec: std.Map<str, u64> = std.Map.new<str, u64>()
+    let b: u64 = 0u64
+    while b < batches.len() {
+        let ops = batches[b]
+        if !ops.is_empty() {
+            next_lsn = next_lsn + 1u64
+            next_tx = next_tx + 1u64
+            let stamped: Vec<TxOp> = []
+            let frame_mvcc: Vec<MvccEntry> = []
+            let frame_changes: Vec<ChangeEvent> = []
+            let i: u64 = 0u64
+            while i < ops.len() {
+                let sop = stamp_tx_op_lsn(ops[i], next_lsn)
+                validate_tx_op_storable(sop)?
+                // Capture pre-image from progressing shadow immediately BEFORE applying this op.
+                let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, next_lsn, now_ms, sop, mut frame_mvcc, mut frame_changes)?
+                let (warned, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, sop, Option.Some(next_lsn), prev_opt, defer_vec, mut dirty_vec)?
+                if warned {
+                    warn_count = warn_count + 1u64
+                }
+                rebuilds = rebuilds + rb
+                stamped.push(move sop)
+                i = i + 1u64
+            }
+            frames.push((next_lsn, next_tx, now_ms, move stamped))
+            pending_mvcc_frames.push((next_lsn, move frame_mvcc))
+            pending_change_frames.push(move frame_changes)
+            out_lsns.push(next_lsn)
+        }
+        b = b + 1u64
+    }
+    if defer_vec {
+        flush_deferred_vec_graphs_with_prebuilt(mut shadow, mut dirty_vec, mut prebuilt_vecs)
+    }
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rebuilds
+    if frames.is_empty() { return [] }
+    let appended = try { append_wal_frames_batch(eng.wal_path(), frames)? } catch {
+        e => {
+            record_wal_halt_if_indeterminate(mut eng.state, e)
+            fail e
+        }
+    }
+    for (flsn, f_mvcc) in move pending_mvcc_frames {
+        flush_mvcc_frame(mut eng.state, flsn, move f_mvcc)
+    }
+    for f_changes in move pending_change_frames {
+        flush_change_events(mut eng.state, move f_changes)
+    }
+    let u: u64 = 0u64
+    while u < touched_all.len() {
+        let cn = touched_all[u].clone()
+        if shadow.remove(cn) is .Some(updated) {
+            eng.state.cols.insert(cn.clone(), move updated)
+        } else {
+            let _ = eng.state.cols.remove(cn)
+        }
+        if shadow_ddl.lookup(cn) is .Some(dl) {
+            record_col_ddl_lsn(mut eng.state.col_ddl_lsns, cn, dl)
+        }
+        u = u + 1u64
+    }
+    eng.state.last_lsn = next_lsn
+    eng.state.next_tx_num = next_tx
+    eng.state.wal_valid_bytes = eng.state.wal_valid_bytes + appended
+    eng.state.wal_frames = eng.state.wal_frames + frames.len()
+    eng.state.metrics.group_commits_total = eng.state.metrics.group_commits_total + 1u64
+    eng.state.metrics.batched_frames_total = eng.state.metrics.batched_frames_total + frames.len()
+    eng.state.metrics.writes_total = eng.state.metrics.writes_total + frames.len()
+    eng.state.metrics.validation_warnings_total = eng.state.metrics.validation_warnings_total + warn_count
+    if eng.state.wal_valid_bytes >= eng.checkpoint_bytes || eng.state.wal_frames >= eng.checkpoint_frames {
+        let _ = try_auto_checkpoint(mut eng)
+    }
+    out_lsns
+}

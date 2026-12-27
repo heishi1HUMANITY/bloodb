@@ -1,0 +1,778 @@
+namespace bloodb
+
+/// Fetch one document from hot RAM overlay or lazily from `<col>.pages` via the LRU page cache.
+pub fn col_get_doc(mut col: Collection, data_dir: str, id_key: str) -> Option<DocValue> needs { std.sys.Fs } fails { DbError } {
+    if col.docs.get_view(id_key) is .Some(d) {
+        return .Some(d.to_owned())
+    }
+    if col.doc_locs.lookup(id_key) is .Some(loc) {
+        let p_idx = loc.page_id.to_u64()
+        if p_idx < col.page_spans.len() {
+            let span = col.page_spans[p_idx]
+            return pager_get_doc_in_page(data_dir, col.name, col.pages_gen, span, loc.page_id, loc.slot, id_key, mut col.page_cache)?
+        }
+    }
+    .None
+}
+
+/// Materialize all live `(id_key, lsn, doc)` entries from RAM + on-disk pages (reading each page at most once).
+pub fn col_all_docs_entries(mut col: Collection, data_dir: str) -> Vec<(str, u64, DocValue)> needs { std.sys.Fs } fails { DbError } {
+    let out: Vec<(str, u64, DocValue)> = []
+    let seen: std.Set<str> = std.Set.new<str>()
+    // 1. Hot resident docs first (newest uncommitted/post-checkpoint values)
+    let hkeys = col.docs.keys_view()
+    let hi: u64 = 0u64
+    while hi < hkeys.len() {
+        let dk = hkeys[hi].clone()
+        if col.docs.get_view(dk) is .Some(dv) {
+            let lsn = col.doc_lsns.lookup(dk) ?? 0u64
+            let _ = seen.insert(dk.clone())
+            out.push((dk, lsn, dv.to_owned()))
+        }
+        hi = hi + 1u64
+    }
+    // 2. Remaining paged docs grouped naturally by page_id
+    let p_count = col.page_spans.len()
+    let pid: u64 = 0u64
+    while pid < p_count {
+        // Check if we already covered everything
+        if seen.len() >= col.doc_lsns.len() {
+            break
+        }
+        let span = col.page_spans[pid]
+        let entries = pager_read_page(data_dir, col.name, col.pages_gen, span, pid.to_u32(), mut col.page_cache)?
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let (ek, ev) = entries[ei]
+            if col.doc_locs.lookup(ek) is .Some(_) {
+                if seen.insert(ek.clone()) {
+                    let lsn = col.doc_lsns.lookup(ek) ?? 0u64
+                    out.push((ek.clone(), lsn, ev.clone()))
+                }
+            }
+            ei = ei + 1u64
+        }
+        pid = pid + 1u64
+    }
+    out
+}
+
+/// Materialize all live docs of `col` into a map `id_key -> DocValue`.
+pub fn col_all_docs_map(mut col: Collection, data_dir: str) -> std.Map<str, DocValue> needs { std.sys.Fs } fails { DbError } {
+    let entries = col_all_docs_entries(mut col, data_dir)?
+    let out: std.Map<str, DocValue> = std.Map.new<str, DocValue>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (k, _, d) = entries[i]
+        out.insert(k.clone(), d.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Validate a single document against secondary unique/key rules and vector dimensions without mutating `col`.
+/// When `record_batch` is true, records extracted unique keys into `batch_unique` after all checks pass.
+pub fn col_validate_put_doc_batch(
+    col: Collection,
+    doc: DocValue,
+    id_key: str,
+    mut batch_unique: Vec<std.Map<str, str>>,
+    record_batch: bool,
+) fails { DbError } {
+    let to_record: Vec<(u64, str)> = []
+    let i: u64 = 0u64
+    while i < col.indexes.len() {
+        let idx = col.indexes[i]
+        idx.check_unique(doc, id_key)?
+        let is_uniq_partial = idx.def.unique && doc_matches_partial(idx.def, doc)
+        let keys = extract_index_keys(idx.def, doc, id_key)?
+        if record_batch && is_uniq_partial && i < batch_unique.len() {
+            let k: u64 = 0u64
+            while k < keys.len() {
+                let tk = unique_tuple_key(keys[k].parts)
+                if batch_unique[i].lookup(tk) is .Some(existing_id) {
+                    if existing_id != id_key {
+                        fail DbError.DuplicateKey { msg: "Duplicate key violation on unique index '${idx.def.name}'" }
+                    }
+                }
+                to_record.push((i, tk))
+                k = k + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < col.vector_indexes.len() {
+        validate_doc_vector(doc, col.vector_indexes[vi])?
+        vi = vi + 1u64
+    }
+    if record_batch && !to_record.is_empty() {
+        let r: u64 = 0u64
+        while r < to_record.len() {
+            let (idx_pos, tk) = to_record[r]
+            let m_opt: Option<std.Map<str, str>> = try std.Vec.replace<std.Map<str, str>>(mut batch_unique, idx_pos, std.Map.new<str, str>())
+            if m_opt is .Some(m) {
+                m.insert(tk.clone(), id_key.clone())
+                let _ = try std.Vec.replace<std.Map<str, str>>(mut batch_unique, idx_pos, move m)
+            }
+            r = r + 1u64
+        }
+    }
+}
+
+/// Validate a single document against already-loaded indexes on `col` without mutating `col`.
+pub fn col_validate_put_doc_in_mem(col: Collection, doc: DocValue, id_key: str) fails { DbError } {
+    let empty_batch: Vec<std.Map<str, str>> = []
+    col_validate_put_doc_batch(col, doc, id_key, mut empty_batch, false)?
+}
+
+/// Pure in-memory `PutDoc` (for unit tests without disk).
+pub fn col_put_doc(mut col: Collection, id_key: str, lsn: u64, move doc: DocValue) fails { DbError } {
+    // 1. Validate all secondary indexes and vector dimensions before mutating anything
+    col_validate_put_doc_in_mem(col, doc, id_key)?
+    // 2. Remove old document keys if overwriting
+    let old_opt = col.docs.lookup(id_key)
+    if old_opt is .Some(old_doc) {
+        let j: u64 = 0u64
+        while j < col.indexes.len() {
+            btree_idx_remove_doc_at(mut col, j, old_doc, id_key)
+            j = j + 1u64
+        }
+    }
+    // 3. Insert new keys (O(1) move-out/mutate/move-back)
+    let k: u64 = 0u64
+    while k < col.indexes.len() {
+        btree_idx_insert_doc_at(mut col, k, doc, id_key)?
+        k = k + 1u64
+    }
+    let tk: u64 = 0u64
+    while tk < col.text_indexes.len() {
+        text_idx_insert_doc_at(mut col, tk, doc, id_key)
+        tk = tk + 1u64
+    }
+    let vk: u64 = 0u64
+    while vk < col.vector_indexes.len() {
+        vec_idx_insert_doc_at(mut col, vk, doc, id_key)?
+        vk = vk + 1u64
+    }
+    id_tree_put_doc(mut col, id_key, old_opt, doc)
+    col.docs.insert(id_key.clone(), doc)
+    let _ = col.doc_locs.remove(id_key)
+    col.doc_lsns.insert(id_key.clone(), lsn)
+    col.key_lsns.insert(id_key.clone(), lsn)
+    col.pages_dirty = true
+    if lsn > col.max_doc_lsn { col.max_doc_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+}
+
+priv fn doc_exact_eq(a: DocValue, b: DocValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool(x), .Bool(y)) => x == y
+        (.Int(x), .Int(y)) => x == y
+        (.Float(x), .Float(y)) => std.f64.to_bits(x) == std.f64.to_bits(y)
+        (.Decimal(x), .Decimal(y)) => x.unscaled == y.unscaled && x.scale == y.scale
+        (.Str(x), .Str(y)) => x == y
+        (.DateTime(x), .DateTime(y)) => x == y
+        (.Bytes(x), .Bytes(y)) => bytes_equal(x.view_of(), y.view_of())
+        (.Arr(xs), .Arr(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if !doc_exact_eq(xs[i], ys[i]) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        (.Obj(xs), .Obj(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if xs[i].key != ys[i].key || !doc_exact_eq(xs[i].val, ys[i].val) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn vec_field_unchanged(old_doc: DocValue, new_doc: DocValue, path: str) -> bool {
+    match (get_path(old_doc, path), get_path(new_doc, path)) {
+        (.None, .None) => true
+        (.Some(ov), .Some(nv)) => match (parse_vec_f64(ov), parse_vec_f64(nv)) {
+            (.Some(oa), .Some(na)) => {
+                if oa.len() != na.len() { return false }
+                let i: u64 = 0u64
+                while i < oa.len() {
+                    if std.f64.to_bits(oa[i]) != std.f64.to_bits(na[i]) { return false }
+                    i = i + 1u64
+                }
+                true
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn text_fields_unchanged(old_doc: DocValue, new_doc: DocValue, fields: Vec<(str, f64)>) -> bool {
+    let fi: u64 = 0u64
+    while fi < fields.len() {
+        let (fpath, _) = fields[fi]
+        let ov = get_path_values(old_doc, fpath)
+        let nv = get_path_values(new_doc, fpath)
+        if ov.len() != nv.len() { return false }
+        let j: u64 = 0u64
+        while j < ov.len() {
+            if !doc_exact_eq(ov[j], nv[j]) { return false }
+            j = j + 1u64
+        }
+        fi = fi + 1u64
+    }
+    true
+}
+
+/// Paged `PutDoc` reusing caller-fetched `known_old`, optionally deferring NSW graph edge maintenance
+/// into `dirty_vec` (caller must invoke `flush_deferred_vec_graphs` before searching or persisting).
+priv fn col_put_doc_paged_counted_known_defer(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+    move doc: DocValue,
+    known_old: Option<Option<DocValue>>,
+    update_search_indexes: bool,
+    defer_vec: bool,
+    mut dirty_vec: std.Map<str, u64>,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let rebuilds = ensure_indexes_loaded_counted(mut col, data_dir)?
+    let old_opt = match known_old {
+        .Some(o) => o
+        .None => col_get_doc(mut col, data_dir, id_key)?
+    }
+    col_validate_put_doc_in_mem(col, doc, id_key)?
+    if old_opt is .Some(old_doc) {
+        let j: u64 = 0u64
+        while j < col.indexes.len() {
+            btree_idx_remove_doc_at(mut col, j, old_doc, id_key)
+            j = j + 1u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < col.indexes.len() {
+        btree_idx_insert_doc_at(mut col, k, doc, id_key)?
+        k = k + 1u64
+    }
+    if update_search_indexes {
+        let tk: u64 = 0u64
+        while tk < col.text_indexes.len() {
+            let skip_t = match old_opt {
+                .Some(old_doc) => text_fields_unchanged(old_doc, doc, col.text_indexes[tk].fields)
+                .None => false
+            }
+            if !skip_t {
+                text_idx_insert_doc_at_fast(mut col, tk, old_opt, doc, id_key)
+            }
+            tk = tk + 1u64
+        }
+        let vk: u64 = 0u64
+        while vk < col.vector_indexes.len() {
+            let skip_v = match old_opt {
+                .Some(old_doc) => vec_field_unchanged(old_doc, doc, col.vector_indexes[vk].path)
+                .None => false
+            }
+            if !skip_v {
+                if defer_vec {
+                    if vec_idx_stage_doc_at(mut col, vk, doc, id_key)? {
+                        mark_deferred_vec_slot(mut dirty_vec, col.name, vk)
+                    }
+                } else {
+                    vec_idx_insert_doc_at(mut col, vk, doc, id_key)?
+                }
+            }
+            vk = vk + 1u64
+        }
+    }
+    id_tree_put_doc(mut col, id_key, old_opt, doc)
+    col.docs.insert(id_key.clone(), doc)
+    let _ = col.doc_locs.remove(id_key)
+    col.doc_lsns.insert(id_key.clone(), lsn)
+    col.key_lsns.insert(id_key.clone(), lsn)
+    col.pages_dirty = true
+    if lsn > col.max_doc_lsn { col.max_doc_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+    rebuilds
+}
+
+/// Paged `PutDoc` reusing caller-fetched `known_old` (`.Some(old_opt)` skips `col_get_doc`) and skipping
+/// unchanged `TextIndex`/`VectorIndex` updates so non-indexed updates avoid graph rebuilds and false dirtying.
+pub fn col_put_doc_paged_counted_known(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+    move doc: DocValue,
+    known_old: Option<Option<DocValue>>,
+    update_search_indexes: bool,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let no_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
+    col_put_doc_paged_counted_known_defer(mut col, data_dir, id_key, lsn, move doc, known_old, update_search_indexes, false, mut no_dirty)?
+}
+
+/// Paged `PutDoc` with optional text/vector index mutation (allowing command staging to skip duplicate graph builds).
+pub fn col_put_doc_paged_counted_opt(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+    move doc: DocValue,
+    update_search_indexes: bool,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    col_put_doc_paged_counted_known(mut col, data_dir, id_key, lsn, move doc, .None, update_search_indexes)?
+}
+
+/// Paged `PutDoc` supporting lazy on-disk old-doc lookup and returning fallback index rebuild count.
+pub fn col_put_doc_paged_counted(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+    move doc: DocValue,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    col_put_doc_paged_counted_opt(mut col, data_dir, id_key, lsn, move doc, true)?
+}
+
+/// Paged `PutDoc` supporting lazy on-disk old-doc lookup before replacing index entries.
+pub fn col_put_doc_paged(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+    move doc: DocValue,
+) needs { std.sys.Fs } fails { DbError } {
+    let _ = col_put_doc_paged_counted(mut col, data_dir, id_key, lsn, move doc)?
+}
+
+/// Pure in-memory `DelDoc`.
+pub fn col_del_doc(mut col: Collection, id_key: str, lsn: u64) {
+    let had_hot = false
+    let old_hot_opt = col.docs.remove(id_key)
+    if old_hot_opt is .Some(old_doc) {
+        had_hot = true
+        let j: u64 = 0u64
+        while j < col.indexes.len() {
+            btree_idx_remove_doc_at(mut col, j, old_doc, id_key)
+            j = j + 1u64
+        }
+        let tj: u64 = 0u64
+        while tj < col.text_indexes.len() {
+            text_idx_remove_doc_at_fast(mut col, tj, old_doc, id_key)
+            tj = tj + 1u64
+        }
+    } else {
+        let tj: u64 = 0u64
+        while tj < col.text_indexes.len() {
+            text_idx_remove_doc_at(mut col, tj, id_key)
+            tj = tj + 1u64
+        }
+    }
+    let vj: u64 = 0u64
+    while vj < col.vector_indexes.len() {
+        vec_idx_remove_doc_at(mut col, vj, id_key)
+        vj = vj + 1u64
+    }
+    id_tree_del_doc(mut col, id_key, old_hot_opt)
+    let had_loc = col.doc_locs.remove(id_key) is .Some(_)
+    let _ = col.doc_lsns.remove(id_key)
+    if had_hot || had_loc {
+        col.pages_dirty = true
+    }
+    col.key_lsns.insert(id_key.clone(), lsn)
+    if lsn > col.max_doc_lsn { col.max_doc_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+}
+
+/// Paged `DelDoc` reusing caller-fetched `known_old`, optionally deferring NSW graph edge maintenance.
+priv fn col_del_doc_paged_counted_known_defer(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+    known_old: Option<Option<DocValue>>,
+    defer_vec: bool,
+    mut dirty_vec: std.Map<str, u64>,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let rebuilds = ensure_indexes_loaded_counted(mut col, data_dir)?
+    let old_opt = match known_old {
+        .Some(o) => o
+        .None => col_get_doc(mut col, data_dir, id_key)?
+    }
+    let had_hot = col.docs.remove(id_key) is .Some(_)
+    let had_loc = col.doc_locs.remove(id_key) is .Some(_)
+    if old_opt is .Some(old_doc) {
+        let j: u64 = 0u64
+        while j < col.indexes.len() {
+            btree_idx_remove_doc_at(mut col, j, old_doc, id_key)
+            j = j + 1u64
+        }
+        let tj: u64 = 0u64
+        while tj < col.text_indexes.len() {
+            text_idx_remove_doc_at_fast(mut col, tj, old_doc, id_key)
+            tj = tj + 1u64
+        }
+    } else {
+        let tj: u64 = 0u64
+        while tj < col.text_indexes.len() {
+            text_idx_remove_doc_at(mut col, tj, id_key)
+            tj = tj + 1u64
+        }
+    }
+    let vj: u64 = 0u64
+    while vj < col.vector_indexes.len() {
+        if defer_vec {
+            if vec_idx_remove_vec_only_at(mut col, vj, id_key) {
+                mark_deferred_vec_slot(mut dirty_vec, col.name, vj)
+            }
+        } else {
+            vec_idx_remove_doc_at(mut col, vj, id_key)
+        }
+        vj = vj + 1u64
+    }
+    id_tree_del_doc(mut col, id_key, old_opt)
+    let _ = col.doc_lsns.remove(id_key)
+    if had_hot || had_loc {
+        col.pages_dirty = true
+    }
+    col.key_lsns.insert(id_key.clone(), lsn)
+    if lsn > col.max_doc_lsn { col.max_doc_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+    rebuilds
+}
+
+/// Paged `DelDoc` reusing caller-fetched `known_old` (`.Some(old_opt)` skips `col_get_doc`).
+pub fn col_del_doc_paged_counted_known(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+    known_old: Option<Option<DocValue>>,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let no_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
+    col_del_doc_paged_counted_known_defer(mut col, data_dir, id_key, lsn, known_old, false, mut no_dirty)?
+}
+
+/// Paged `DelDoc` returning fallback index rebuild count.
+pub fn col_del_doc_paged_counted(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    col_del_doc_paged_counted_known(mut col, data_dir, id_key, lsn, .None)?
+}
+
+/// Paged `DelDoc` fetching the old document from `<col>.pages` if needed to clean secondary indexes.
+pub fn col_del_doc_paged(
+    mut col: Collection,
+    data_dir: str,
+    id_key: str,
+    lsn: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    let _ = col_del_doc_paged_counted(mut col, data_dir, id_key, lsn)?
+}
+
+/// Pure in-memory index creation (for unit tests).
+pub fn col_create_index(mut col: Collection, move def: IndexDef, lsn: u64) fails { DbError } {
+    if def.name == "_id_" {
+        fail DbError.ValidationFailed { msg: "Index '_id_' is built-in" }
+    }
+    let i: u64 = 0u64
+    while i < col.indexes.len() {
+        if col.indexes[i].def.name == def.name {
+            fail DbError.DuplicateKey { msg: "Index '${def.name}' already exists" }
+        }
+        i = i + 1u64
+    }
+    let mem_idx = MemIndex.new(def)
+    let keys = col.docs.keys_view()
+    let k: u64 = 0u64
+    while k < keys.len() {
+        let idk = keys[k].clone()
+        if col.docs.get_view(idk) is .Some(d) {
+            mem_idx.check_unique(d, idk)?
+            mem_idx.insert_doc(d, idk)?
+        }
+        k = k + 1u64
+    }
+    col.indexes.push(move mem_idx)
+    if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+}
+
+/// Paged index creation reading all live documents across RAM + `<col>.pages`.
+pub fn col_create_index_paged(mut col: Collection, data_dir: str, move def: IndexDef, lsn: u64) needs { std.sys.Fs } fails { DbError } {
+    if def.name == "_id_" {
+        fail DbError.ValidationFailed { msg: "Index '_id_' is built-in" }
+    }
+    let i: u64 = 0u64
+    while i < col.indexes.len() {
+        if col.indexes[i].def.name == def.name {
+            fail DbError.DuplicateKey { msg: "Index '${def.name}' already exists" }
+        }
+        i = i + 1u64
+    }
+    let mem_idx = MemIndex.new(def)
+    let all = col_all_docs_entries(mut col, data_dir)?
+    let k: u64 = 0u64
+    while k < all.len() {
+        let (idk, _, d) = all[k]
+        mem_idx.check_unique(d, idk)?
+        mem_idx.insert_doc(d, idk)?
+        k = k + 1u64
+    }
+    mem_idx.loaded = true
+    mem_idx.sidecar_dirty = true
+    col.indexes.push(move mem_idx)
+    sync_col_indexes_ready(mut col)
+    if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+}
+
+/// Paged BM25 text index creation.
+pub fn col_create_text_index_paged(mut col: Collection, data_dir: str, move tidx_in: TextIndex, lsn: u64) needs { std.sys.Fs } fails { DbError } {
+    let i: u64 = 0u64
+    while i < col.text_indexes.len() {
+        if col.text_indexes[i].name == tidx_in.name {
+            fail DbError.DuplicateKey { msg: "Text index '${tidx_in.name}' already exists" }
+        }
+        i = i + 1u64
+    }
+    let tidx = tidx_in
+    let all = col_all_docs_entries(mut col, data_dir)?
+    let k: u64 = 0u64
+    while k < all.len() {
+        let (idk, _, d) = all[k]
+        tidx.insert_doc(d, idk)
+        k = k + 1u64
+    }
+    tidx.loaded = true
+    tidx.sidecar_dirty = true
+    col.text_indexes.push(move tidx)
+    sync_col_indexes_ready(mut col)
+    if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+}
+
+/// Validate a vector index definition and all existing doc vector fields without building the NSW graph.
+pub fn col_validate_vector_index_paged(mut col: Collection, data_dir: str, vidx_in: VectorIndex) needs { std.sys.Fs } fails { DbError } {
+    let i: u64 = 0u64
+    while i < col.vector_indexes.len() {
+        if col.vector_indexes[i].name == vidx_in.name {
+            fail DbError.DuplicateKey { msg: "Vector index '${vidx_in.name}' already exists" }
+        }
+        i = i + 1u64
+    }
+    if col.doc_lsns.is_empty() { return }
+    let all = col_all_docs_entries(mut col, data_dir)?
+    let k: u64 = 0u64
+    while k < all.len() {
+        let (_, _, d) = all[k]
+        validate_doc_vector(d, vidx_in)?
+        k = k + 1u64
+    }
+}
+
+/// Paged vector NSW index creation.
+pub fn col_create_vector_index_paged(mut col: Collection, data_dir: str, move vidx_in: VectorIndex, lsn: u64) needs { std.sys.Fs } fails { DbError } {
+    let i: u64 = 0u64
+    while i < col.vector_indexes.len() {
+        if col.vector_indexes[i].name == vidx_in.name {
+            fail DbError.DuplicateKey { msg: "Vector index '${vidx_in.name}' already exists" }
+        }
+        i = i + 1u64
+    }
+    let vidx = vidx_in
+    let all = col_all_docs_entries(mut col, data_dir)?
+    let order = sorted_vec_order_entries(all)
+    vidx.bulk_build_from_docs(all, order)?
+    vidx.loaded = true
+    vidx.sidecar_dirty = true
+    col.vector_indexes.push(move vidx)
+    sync_col_indexes_ready(mut col)
+    if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
+}
+
+/// Return true if `col` has a secondary B-Tree, text, or vector index named `name` (metadata-only, zero sidecar loads).
+pub fn col_has_index_name(col: view Collection, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < col.indexes.len() {
+        if col.indexes[i].def.name == name { return true }
+        i = i + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < col.text_indexes.len() {
+        if col.text_indexes[ti].name == name { return true }
+        ti = ti + 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < col.vector_indexes.len() {
+        if col.vector_indexes[vi].name == name { return true }
+        vi = vi + 1u64
+    }
+    false
+}
+
+/// Drop a secondary, text, or vector index from `col`.
+pub fn col_drop_index(mut col: Collection, name: str, lsn: u64) -> bool {
+    let i: u64 = 0u64
+    while i < col.indexes.len() {
+        if col.indexes[i].def.name == name {
+            let _ = try col.indexes.remove(i)
+            sync_col_indexes_ready(mut col)
+            if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
+            if lsn > col.max_lsn { col.max_lsn = lsn }
+            return true
+        }
+        i = i + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < col.text_indexes.len() {
+        if col.text_indexes[ti].name == name {
+            let _ = try col.text_indexes.remove(ti)
+            sync_col_indexes_ready(mut col)
+            if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
+            if lsn > col.max_lsn { col.max_lsn = lsn }
+            return true
+        }
+        ti = ti + 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < col.vector_indexes.len() {
+        if col.vector_indexes[vi].name == name {
+            let _ = try col.vector_indexes.remove(vi)
+            sync_col_indexes_ready(mut col)
+            if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
+            if lsn > col.max_lsn { col.max_lsn = lsn }
+            return true
+        }
+        vi = vi + 1u64
+    }
+    false
+}
+
+/// Validate a document against `col.schema` (returns `true` if a `warn`-level violation occurred).
+pub fn col_check_schema(col: Collection, old_doc: Option<DocValue>, new_doc: DocValue) -> bool fails { DbError } {
+    let cfg = match col.schema {
+        .Some(c) => c
+        .None => return false
+    }
+    if cfg.schema is .Null { return false }
+    match validate_against_schema(new_doc, cfg.schema, "$") {
+        .None => false
+        .Some(err_msg) => {
+            if cfg.level == "warn" {
+                return true
+            }
+            if cfg.level == "moderate" {
+                if old_doc is .Some(prev) {
+                    if validate_against_schema(prev, cfg.schema, "$") is .Some(_) {
+                        // Existing document was already invalid under moderate mode
+                        return true
+                    }
+                }
+            }
+            fail DbError.ValidationFailed { msg: "Schema validation failed on '${col.name}': ${err_msg}" }
+        }
+    }
+}
+
+/// Return true if any collection in `state` has at least one TTL index (zero-clone check via `get_view`).
+pub fn has_any_ttl_index(state: DbState) -> bool {
+    let cnames = state.cols.keys_view()
+    let ci: u64 = 0u64
+    while ci < cnames.len() {
+        if state.cols.get_view(cnames[ci]) is .Some(col) {
+            let i: u64 = 0u64
+            while i < col.indexes.len() {
+                if col.indexes[i].def.expire_after_seconds is .Some(_) {
+                    return true
+                }
+                i = i + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    false
+}
+
+/// Sweep all TTL indexes using B-Tree range scans (`expired_ttl_ids`) with checked cutoff math
+/// and `doc_matches_partial` enforcement, WAL-deleting expired matching documents.
+pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    if eng.state.is_replica { return 0u64 }
+    let ttl_cols: Vec<str> = []
+    let cnames_v = eng.state.cols.keys_view()
+    let cni: u64 = 0u64
+    while cni < cnames_v.len() {
+        if eng.state.cols.get_view(cnames_v[cni]) is .Some(col) {
+            let i: u64 = 0u64
+            while i < col.indexes.len() {
+                if col.indexes[i].def.expire_after_seconds is .Some(_) {
+                    ttl_cols.push(cnames_v[cni].clone())
+                    break
+                }
+                i = i + 1u64
+            }
+        }
+        cni = cni + 1u64
+    }
+    if ttl_cols.is_empty() { return 0u64 }
+    let del_ops: Vec<TxOp> = []
+    let seen_del: std.Set<str> = std.Set.new<str>()
+    let ci: u64 = 0u64
+    while ci < ttl_cols.len() {
+        let cn = ttl_cols[ci].clone()
+        if eng.state.cols.remove(cn) is .Some(col) {
+            let col_rebuilds: u64 = 0u64
+            let res = try {
+                col_rebuilds = ensure_btree_indexes_loaded(mut col, eng.data_dir)?
+                let j: u64 = 0u64
+                while j < col.indexes.len() {
+                    if col.indexes[j].def.expire_after_seconds is .Some(ttl_sec) {
+                        if !col.indexes[j].def.keys.is_empty() {
+                            if ttl_cutoff_ms(now_ms, ttl_sec) is .Some(cutoff_ms) {
+                                let cand_ids = col.indexes[j].expired_ttl_ids(cutoff_ms)
+                                let k: u64 = 0u64
+                                while k < cand_ids.len() {
+                                    let idk = cand_ids[k].clone()
+                                    let tag = "${cn}\u{0}${idk}"
+                                    if !seen_del.contains(tag) {
+                                        if col_get_doc(mut col, eng.data_dir, idk)? is .Some(doc) {
+                                            if doc_matches_partial(col.indexes[j].def, doc) {
+                                                let _ = seen_del.insert(tag)
+                                                del_ops.push(TxOp.DelDoc { col: cn.clone(), id_key: idk, lsn: 0u64 })
+                                            }
+                                        }
+                                    }
+                                    k = k + 1u64
+                                }
+                            }
+                        }
+                    }
+                    j = j + 1u64
+                }
+            }
+            eng.state.cols.insert(cn, move col)
+            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + col_rebuilds
+            if res is .Err(e) { fail e }
+        }
+        ci = ci + 1u64
+    }
+    if del_ops.is_empty() { return 0u64 }
+    let count = del_ops.len()
+    let _ = commit_ops_locked_ts(mut eng, del_ops, now_ms)?
+    eng.state.metrics.ttl_deleted_total = eng.state.metrics.ttl_deleted_total + count
+    count
+}

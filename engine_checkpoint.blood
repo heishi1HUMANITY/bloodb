@@ -1,0 +1,808 @@
+namespace bloodb
+
+priv struct StagedSidecarRef {
+    pub file: str,
+    pub gen: u64,
+    pub lsn: u64,
+}
+
+priv struct StagedColSidecars {
+    pub btree: Vec<StagedSidecarRef>,
+    pub text: Vec<StagedSidecarRef>,
+    pub vector: Vec<StagedSidecarRef>,
+}
+
+priv struct StagedColPages {
+    pub spans: Vec<PageSpan>,
+    pub locs: std.Map<str, PageLoc>,
+    pub pages_gen: u64,
+}
+
+priv fn stamp_sidecar_doc(
+    mut d: DocValue,
+    staged_opt: Option<StagedSidecarRef>,
+    cur_file: Option<str>,
+    cur_gen: u64,
+    cur_lsn: u64,
+) {
+    match staged_opt {
+        .Some(sr) => {
+            if !sr.file.is_empty() && sr.gen > 0u64 {
+                set_field(mut d, "sidecar", DocValue.Str(sr.file.clone()))
+                set_field(mut d, "sidecarGen", DocValue.Int(sr.gen.to_i64()))
+                set_field(mut d, "sidecarLsn", DocValue.Int(sr.lsn.to_i64()))
+                return
+            }
+        }
+        .None => {}
+    }
+    if cur_file is .Some(f) {
+        if !f.is_empty() && cur_gen > 0u64 {
+            set_field(mut d, "sidecar", DocValue.Str(f.clone()))
+            set_field(mut d, "sidecarGen", DocValue.Int(cur_gen.to_i64()))
+            set_field(mut d, "sidecarLsn", DocValue.Int(cur_lsn.to_i64()))
+        }
+    }
+}
+
+priv fn serialize_col_meta_with(
+    col: view Collection,
+    spans: [PageSpan],
+    locs: view std.Map<str, PageLoc>,
+    pages_gen: u64,
+    sidecars_opt: Option<view StagedColSidecars>,
+) -> DocValue {
+    let cobj = doc_empty_obj()
+    set_field(mut cobj, "name", DocValue.Str(col.name.clone()))
+    set_field(mut cobj, "ddlLsn", DocValue.Int(col.ddl_lsn.to_i64()))
+    set_field(mut cobj, "maxLsn", DocValue.Int(col.max_lsn.to_i64()))
+    set_field(mut cobj, "pagesGen", DocValue.Int(pages_gen.to_i64()))
+    let idx_arr: Vec<DocValue> = []
+    let j: u64 = 0u64
+    while j < col.indexes.len() {
+        let d = col.indexes[j].def.to_doc()
+        let sr_opt: Option<StagedSidecarRef> = match sidecars_opt {
+            .Some(scs) => if j < scs.btree.len() { .Some(scs.btree[j].clone()) } else { .None }
+            .None => .None
+        }
+        stamp_sidecar_doc(mut d, sr_opt, col.indexes[j].sidecar_file, col.indexes[j].sidecar_gen, col.indexes[j].sidecar_lsn)
+        idx_arr.push(move d)
+        j = j + 1u64
+    }
+    set_field(mut cobj, "indexes", DocValue.Arr(idx_arr))
+    let tidx_arr: Vec<DocValue> = []
+    let tj: u64 = 0u64
+    while tj < col.text_indexes.len() {
+        let d = col.text_indexes[tj].to_def_doc()
+        let sr_opt: Option<StagedSidecarRef> = match sidecars_opt {
+            .Some(scs) => if tj < scs.text.len() { .Some(scs.text[tj].clone()) } else { .None }
+            .None => .None
+        }
+        stamp_sidecar_doc(mut d, sr_opt, col.text_indexes[tj].sidecar_file, col.text_indexes[tj].sidecar_gen, col.text_indexes[tj].sidecar_lsn)
+        tidx_arr.push(move d)
+        tj = tj + 1u64
+    }
+    set_field(mut cobj, "textIndexes", DocValue.Arr(tidx_arr))
+    let vidx_arr: Vec<DocValue> = []
+    let vj: u64 = 0u64
+    while vj < col.vector_indexes.len() {
+        let d = col.vector_indexes[vj].to_def_doc()
+        let sr_opt: Option<StagedSidecarRef> = match sidecars_opt {
+            .Some(scs) => if vj < scs.vector.len() { .Some(scs.vector[vj].clone()) } else { .None }
+            .None => .None
+        }
+        stamp_sidecar_doc(mut d, sr_opt, col.vector_indexes[vj].sidecar_file, col.vector_indexes[vj].sidecar_gen, col.vector_indexes[vj].sidecar_lsn)
+        vidx_arr.push(move d)
+        vj = vj + 1u64
+    }
+    set_field(mut cobj, "vectorIndexes", DocValue.Arr(vidx_arr))
+    if col.schema is .Some(sc) {
+        let so = doc_empty_obj()
+        set_field(mut so, "schema", sc.schema.clone())
+        set_field(mut so, "level", DocValue.Str(sc.level.clone()))
+        set_field(mut cobj, "schema", move so)
+    }
+    // Slotted page directory (no document bodies!)
+    let sp_arr: Vec<DocValue> = []
+    let si: u64 = 0u64
+    while si < spans.len {
+        let s = spans[si]
+        let so = doc_empty_obj()
+        set_field(mut so, "off", DocValue.Int(s.offset.to_i64()))
+        set_field(mut so, "len", DocValue.Int(s.length.to_i64()))
+        sp_arr.push(move so)
+        si = si + 1u64
+    }
+    set_field(mut cobj, "pageSpans", DocValue.Arr(sp_arr))
+    let loc_arr: Vec<DocValue> = []
+    locs.for_each({ lk, pl =>
+        let lo = doc_empty_obj()
+        set_field(mut lo, "k", DocValue.Str(lk.clone()))
+        set_field(mut lo, "p", DocValue.Int(pl.page_id.to_i64()))
+        set_field(mut lo, "s", DocValue.Int(pl.slot.to_i64()))
+        set_field(mut lo, "l", DocValue.Int(pl.lsn.to_i64()))
+        loc_arr.push(move lo)
+    })
+    set_field(mut cobj, "docLocs", DocValue.Arr(loc_arr))
+    let kl_obj = doc_empty_obj()
+    col.key_lsns.for_each({ kk, lv =>
+        set_field(mut kl_obj, kk, DocValue.Int(lv.to_i64()))
+    })
+    set_field(mut cobj, "keyLsns", move kl_obj)
+    cobj
+}
+
+/// Serialize `DbState` lightweight manifest using optional staged generational page and sidecar metadata.
+priv fn serialize_state_snapshot_staged(
+    state: DbState,
+    staged: std.Map<str, StagedColPages>,
+    staged_sidecars: std.Map<str, StagedColSidecars>,
+) -> DocValue {
+    let col_arr: Vec<DocValue> = []
+    let cnames = state.cols.keys_view()
+    let i: u64 = 0u64
+    while i < cnames.len() {
+        let cname = cnames[i].clone()
+        if state.cols.get_view(cname) is .Some(col) {
+            let sc_opt = staged_sidecars.get_view(cname)
+            if staged.get_view(cname) is .Some(sc) {
+                col_arr.push(serialize_col_meta_with(col, sc.spans.view_of(), sc.locs, sc.pages_gen, sc_opt))
+            } else {
+                col_arr.push(serialize_col_meta_with(col, col.page_spans.view_of(), col.doc_locs, col.pages_gen, sc_opt))
+            }
+        }
+        i = i + 1u64
+    }
+    let root = doc_empty_obj()
+    set_field(mut root, "cols", DocValue.Arr(col_arr))
+    let ddl_obj = doc_empty_obj()
+    state.col_ddl_lsns.for_each({ dk, dl =>
+        if dl > 0u64 {
+            set_field(mut ddl_obj, dk, DocValue.Int(dl.to_i64()))
+        }
+    })
+    set_field(mut root, "colDdlLsns", move ddl_obj)
+    root
+}
+
+/// Serialize `DbState` lightweight manifest (metadata + page/sidecar pointers only; bodies live in generational `.pages`/`.idx`).
+pub fn serialize_state_snapshot(state: DbState) -> DocValue {
+    let empty_staged: std.Map<str, StagedColPages> = std.Map.new<str, StagedColPages>()
+    let empty_sidecars: std.Map<str, StagedColSidecars> = std.Map.new<str, StagedColSidecars>()
+    serialize_state_snapshot_staged(state, empty_staged, empty_sidecars)
+}
+
+priv fn nonneg_u64(v: Option<DocValue>) -> u64 {
+    let n = (v ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+priv fn parse_index_sidecar_meta(d: DocValue) -> (Option<str>, u64, u64) {
+    let sf: Option<str> = match d.get("sidecar") {
+        .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+        _ => .None
+    }
+    let sg = nonneg_u64(d.get("sidecarGen"))
+    let sl = nonneg_u64(d.get("sidecarLsn"))
+    if sf is .Some(_) && sg > 0u64 {
+        (sf, sg, sl)
+    } else {
+        (.None, 0u64, 0u64)
+    }
+}
+
+/// Deserialize a `snapshot.bdb` manifest into lazy `Collection` handles and persistent `col_ddl_lsns` tombstones.
+pub fn deserialize_state_snapshot_full(doc: DocValue) -> (std.Map<str, Collection>, std.Map<str, u64>) fails { DbError } {
+    let cols: std.Map<str, Collection> = std.Map.new<str, Collection>()
+    let col_ddl_lsns: std.Map<str, u64> = std.Map.new<str, u64>()
+    if doc.get("colDdlLsns") is .Some(.Obj(dfields)) {
+        let di: u64 = 0u64
+        while di < dfields.len() {
+            let dl_i = dfields[di].val.as_i64() ?? 0i64
+            let dl = if dl_i < 0i64 { 0u64 } else { dl_i.to_u64() }
+            if dl > 0u64 {
+                record_col_ddl_lsn(mut col_ddl_lsns, dfields[di].key, dl)
+            }
+            di = di + 1u64
+        }
+    }
+    if doc.get("cols") is .Some(.Arr(col_arr)) {
+        let i: u64 = 0u64
+        while i < col_arr.len() {
+            let cobj = col_arr[i]
+            let cname = match cobj.get("name") {
+                .Some(.Str(s)) => s
+                _ => fail DbError.Corrupt { msg: "Snapshot collection missing name" }
+            }
+            let c = Collection.new(cname)
+            c.ddl_lsn = nonneg_u64(cobj.get("ddlLsn"))
+            c.max_lsn = nonneg_u64(cobj.get("maxLsn"))
+            let tomb = col_ddl_lsns.lookup(cname) ?? 0u64
+            if tomb > c.ddl_lsn { c.ddl_lsn = tomb }
+            if c.ddl_lsn > tomb {
+                record_col_ddl_lsn(mut col_ddl_lsns, cname, c.ddl_lsn)
+            }
+            c.pages_gen = nonneg_u64(cobj.get("pagesGen"))
+            c.pages_dirty = false
+            c.page_cache.gen = c.pages_gen
+            if cobj.get("schema") is .Some(so) {
+                if so is .Obj(_) {
+                    let sc = so.get("schema") ?? DocValue.Null
+                    let lvl = (so.get("level") ?? DocValue.Str("strict")).as_str() ?? "strict"
+                    if !(sc is .Null) {
+                        c.schema = .Some(SchemaConfig { schema: sc, level: lvl })
+                    }
+                }
+            }
+            if cobj.get("pageSpans") is .Some(.Arr(sp_arr)) {
+                let si: u64 = 0u64
+                while si < sp_arr.len() {
+                    let so = sp_arr[si]
+                    let off = nonneg_u64(so.get("off"))
+                    let len = nonneg_u64(so.get("len")).to_u32()
+                    c.page_spans.push(PageSpan { offset: off, length: len })
+                    si = si + 1u64
+                }
+            }
+            if cobj.get("docLocs") is .Some(.Arr(loc_arr)) {
+                let li: u64 = 0u64
+                while li < loc_arr.len() {
+                    let lo = loc_arr[li]
+                    if lo.get("k") is .Some(.Str(lk)) {
+                        let pid = nonneg_u64(lo.get("p")).to_u32()
+                        let slot = nonneg_u64(lo.get("s")).to_u16()
+                        let lsn = nonneg_u64(lo.get("l"))
+                        if lsn > c.max_doc_lsn { c.max_doc_lsn = lsn }
+                        c.doc_locs.insert(lk.clone(), PageLoc { page_id: pid, slot, lsn })
+                        c.doc_lsns.insert(lk, lsn)
+                    }
+                    li = li + 1u64
+                }
+            }
+            if cobj.get("keyLsns") is .Some(.Obj(kfields)) {
+                let k: u64 = 0u64
+                while k < kfields.len() {
+                    let lv_i = kfields[k].val.as_i64() ?? 0i64
+                    let lv = if lv_i < 0i64 { 0u64 } else { lv_i.to_u64() }
+                    let prev = c.key_lsns.lookup(kfields[k].key) ?? 0u64
+                    if lv > prev {
+                        c.key_lsns.insert(kfields[k].key.clone(), lv)
+                    }
+                    k = k + 1u64
+                }
+            }
+            if cobj.get("indexes") is .Some(.Arr(idx_arr)) {
+                let j: u64 = 0u64
+                while j < idx_arr.len() {
+                    let def = index_def_from_doc(idx_arr[j])?
+                    let idx = MemIndex.new(def)
+                    let (sf, sg, sl) = parse_index_sidecar_meta(idx_arr[j])
+                    let has_sf = sf.is_some()
+                    let needs_load = has_sf || !c.doc_locs.is_empty()
+                    idx.sidecar_file = sf
+                    idx.sidecar_gen = sg
+                    idx.sidecar_lsn = sl
+                    idx.loaded = !needs_load
+                    idx.sidecar_dirty = !has_sf
+                    c.indexes.push(move idx)
+                    j = j + 1u64
+                }
+            }
+            if cobj.get("textIndexes") is .Some(.Arr(tidx_arr)) {
+                let tj: u64 = 0u64
+                while tj < tidx_arr.len() {
+                    let tidx = text_index_from_def_doc(tidx_arr[tj])?
+                    let (sf, sg, sl) = parse_index_sidecar_meta(tidx_arr[tj])
+                    let has_sf = sf.is_some()
+                    let needs_load = has_sf || !c.doc_locs.is_empty()
+                    tidx.sidecar_file = sf
+                    tidx.sidecar_gen = sg
+                    tidx.sidecar_lsn = sl
+                    tidx.loaded = !needs_load
+                    tidx.sidecar_dirty = !has_sf
+                    c.text_indexes.push(move tidx)
+                    tj = tj + 1u64
+                }
+            }
+            if cobj.get("vectorIndexes") is .Some(.Arr(vidx_arr)) {
+                let vj: u64 = 0u64
+                while vj < vidx_arr.len() {
+                    let vidx = vector_index_from_def_doc(vidx_arr[vj])?
+                    let (sf, sg, sl) = parse_index_sidecar_meta(vidx_arr[vj])
+                    let has_sf = sf.is_some()
+                    let needs_load = has_sf || !c.doc_locs.is_empty()
+                    vidx.sidecar_file = sf
+                    vidx.sidecar_gen = sg
+                    vidx.sidecar_lsn = sl
+                    vidx.loaded = !needs_load
+                    vidx.sidecar_dirty = !has_sf
+                    c.vector_indexes.push(move vidx)
+                    vj = vj + 1u64
+                }
+            }
+            sync_col_indexes_ready(mut c)
+            cols.insert(cname, move c)
+            i = i + 1u64
+        }
+    }
+    (cols, col_ddl_lsns)
+}
+
+/// Deserialize a `snapshot.bdb` manifest into lazy `Collection` handles (zero `.pages` / `.idx` reads on cold start!).
+pub fn deserialize_state_snapshot(doc: DocValue) -> std.Map<str, Collection> fails { DbError } {
+    let (cols, _) = deserialize_state_snapshot_full(doc)?
+    cols
+}
+
+/// Build the map of active `(col_name -> pages_gen)` for orphan page file GC.
+pub fn collect_active_page_gens(cols: std.Map<str, Collection>) -> std.Map<str, u64> {
+    let out: std.Map<str, u64> = std.Map.new<str, u64>()
+    cols.for_each({ _, c =>
+        if c.pages_gen > 0u64 || !c.page_spans.is_empty() || !c.doc_locs.is_empty() {
+            out.insert(c.name.clone(), c.pages_gen)
+        }
+    })
+    out
+}
+
+/// Build the set of active `.idx` sidecar filenames referenced by `cols` (snapshot manifest).
+pub fn collect_active_sidecars(cols: std.Map<str, Collection>) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new<str>()
+    cols.for_each({ _, c =>
+        let i: u64 = 0u64
+        while i < c.indexes.len() {
+            if c.indexes[i].sidecar_file is .Some(f) {
+                if !f.is_empty() { let _ = out.insert(f.clone()) }
+            }
+            i = i + 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < c.text_indexes.len() {
+            if c.text_indexes[ti].sidecar_file is .Some(f) {
+                if !f.is_empty() { let _ = out.insert(f.clone()) }
+            }
+            ti = ti + 1u64
+        }
+        let vi: u64 = 0u64
+        while vi < c.vector_indexes.len() {
+            if c.vector_indexes[vi].sidecar_file is .Some(f) {
+                if !f.is_empty() { let _ = out.insert(f.clone()) }
+            }
+            vi = vi + 1u64
+        }
+    })
+    out
+}
+
+priv fn col_needs_sidecar_stage(data_dir: str, col: view Collection) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < col.indexes.len() {
+        let idx = col.indexes[i]
+        let ok_carry = !idx.sidecar_dirty && idx.sidecar_lsn >= col.max_doc_lsn && match idx.sidecar_file {
+            .Some(f) => !f.is_empty() && idx.sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
+            .None => false
+        }
+        if !ok_carry { return true }
+        i = i + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < col.text_indexes.len() {
+        let idx = col.text_indexes[ti]
+        let ok_carry = !idx.sidecar_dirty && idx.sidecar_lsn >= col.max_doc_lsn && match idx.sidecar_file {
+            .Some(f) => !f.is_empty() && idx.sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
+            .None => false
+        }
+        if !ok_carry { return true }
+        ti = ti + 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < col.vector_indexes.len() {
+        let idx = col.vector_indexes[vi]
+        let ok_carry = !idx.sidecar_dirty && idx.sidecar_lsn >= col.max_doc_lsn && match idx.sidecar_file {
+            .Some(f) => !f.is_empty() && idx.sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
+            .None => false
+        }
+        if !ok_carry { return true }
+        vi = vi + 1u64
+    }
+    false
+}
+
+priv fn verify_checkpoint_preconditions(eng: Engine) needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    if eng.state.checkpoint_gen == 18446744073709551615u64 {
+        fail DbError.Corrupt { msg: "Snapshot checkpoint generation overflow (u64::MAX)" }
+    }
+    if eng.state.checkpoint_gen > 0u64 {
+        match read_snapshot_header(eng.snap_path())? {
+            .Some((dg, dl)) => {
+                if dg != eng.state.checkpoint_gen || dl != eng.state.snap_last_lsn {
+                    fail DbError.Corrupt { msg: "On-disk snapshot.bdb out of sync before checkpoint (expected gen=${eng.state.checkpoint_gen}, lsn=${eng.state.snap_last_lsn}; got gen=${dg}, lsn=${dl})" }
+                }
+            }
+            .None => fail DbError.Corrupt { msg: "On-disk snapshot.bdb missing before checkpoint" }
+        }
+    }
+}
+
+priv fn stage_col_pages_for_checkpoint(
+    data_dir: str,
+    cn: str,
+    next_gen: u64,
+    mut col: Collection,
+) -> StagedColPages needs { std.sys.Fs } fails { DbError } {
+    let entries = col_all_docs_entries(mut col, data_dir)?
+    let (spans, locs, new_col_gen) = if entries.is_empty() {
+        let empty_spans: Vec<PageSpan> = []
+        let empty_locs: std.Map<str, PageLoc> = std.Map.new<str, PageLoc>()
+        (empty_spans, empty_locs, 0u64)
+    } else {
+        let (sp, lc) = pager_write_collection_pages_gen(data_dir, cn, next_gen, entries)?
+        (sp, lc, next_gen)
+    }
+    StagedColPages { spans, locs, pages_gen: new_col_gen }
+}
+
+priv fn stage_btree_sidecars_for_checkpoint(
+    data_dir: str,
+    cn: str,
+    next_gen: u64,
+    last_lsn: u64,
+    mut col: Collection,
+    mut stage_rebuilds: u64,
+) -> Vec<StagedSidecarRef> needs { std.sys.Fs } fails { DbError } {
+    // Bug A fix: if any slot in an index family cannot be carried forward and is !loaded,
+    // load/verify the whole family upfront so any corrupt sibling rebuilt during loading
+    // is freshly persisted to next_gen instead of carried forward with sidecar_dirty=false.
+    let btree_need_load = false
+    let bi0: u64 = 0u64
+    while bi0 < col.indexes.len() {
+        let ok_c = !col.indexes[bi0].sidecar_dirty && col.indexes[bi0].sidecar_lsn >= col.max_doc_lsn && match col.indexes[bi0].sidecar_file {
+            .Some(f) => !f.is_empty() && col.indexes[bi0].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
+            .None => false
+        }
+        if !ok_c && !col.indexes[bi0].loaded { btree_need_load = true; break }
+        bi0 = bi0 + 1u64
+    }
+    if btree_need_load {
+        stage_rebuilds = stage_rebuilds + ensure_btree_indexes_loaded(mut col, data_dir)?
+    }
+    let brefs: Vec<StagedSidecarRef> = []
+    let j: u64 = 0u64
+    while j < col.indexes.len() {
+        let carry_f: Option<str> = if !col.indexes[j].sidecar_dirty && col.indexes[j].sidecar_lsn >= col.max_doc_lsn {
+            match col.indexes[j].sidecar_file {
+                .Some(f) => if !f.is_empty() && col.indexes[j].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f)) {
+                    Option.Some(f.clone())
+                } else { Option.None }
+                .None => Option.None
+            }
+        } else { Option.None }
+        match carry_f {
+            .Some(cf) => brefs.push(StagedSidecarRef { file: cf, gen: col.indexes[j].sidecar_gen, lsn: col.indexes[j].sidecar_lsn })
+            .None => {
+                if !col.indexes[j].loaded {
+                    stage_rebuilds = stage_rebuilds + ensure_btree_indexes_loaded(mut col, data_dir)?
+                }
+                let fnm = save_btree_index_sidecar(data_dir, cn, j, next_gen, last_lsn, col.indexes[j])?
+                brefs.push(StagedSidecarRef { file: fnm, gen: next_gen, lsn: last_lsn })
+            }
+        }
+        j = j + 1u64
+    }
+    brefs
+}
+
+priv fn stage_text_sidecars_for_checkpoint(
+    data_dir: str,
+    cn: str,
+    next_gen: u64,
+    last_lsn: u64,
+    mut col: Collection,
+    mut stage_rebuilds: u64,
+) -> Vec<StagedSidecarRef> needs { std.sys.Fs } fails { DbError } {
+    let text_need_load = false
+    let ti0: u64 = 0u64
+    while ti0 < col.text_indexes.len() {
+        let ok_c = !col.text_indexes[ti0].sidecar_dirty && col.text_indexes[ti0].sidecar_lsn >= col.max_doc_lsn && match col.text_indexes[ti0].sidecar_file {
+            .Some(f) => !f.is_empty() && col.text_indexes[ti0].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
+            .None => false
+        }
+        if !ok_c && !col.text_indexes[ti0].loaded { text_need_load = true; break }
+        ti0 = ti0 + 1u64
+    }
+    if text_need_load {
+        stage_rebuilds = stage_rebuilds + ensure_text_indexes_loaded(mut col, data_dir)?
+    }
+    let trefs: Vec<StagedSidecarRef> = []
+    let tj: u64 = 0u64
+    while tj < col.text_indexes.len() {
+        let carry_f: Option<str> = if !col.text_indexes[tj].sidecar_dirty && col.text_indexes[tj].sidecar_lsn >= col.max_doc_lsn {
+            match col.text_indexes[tj].sidecar_file {
+                .Some(f) => if !f.is_empty() && col.text_indexes[tj].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f)) {
+                    Option.Some(f.clone())
+                } else { Option.None }
+                .None => Option.None
+            }
+        } else { Option.None }
+        match carry_f {
+            .Some(cf) => trefs.push(StagedSidecarRef { file: cf, gen: col.text_indexes[tj].sidecar_gen, lsn: col.text_indexes[tj].sidecar_lsn })
+            .None => {
+                if !col.text_indexes[tj].loaded {
+                    stage_rebuilds = stage_rebuilds + ensure_text_indexes_loaded(mut col, data_dir)?
+                }
+                let fnm = save_text_index_sidecar(data_dir, cn, tj, next_gen, last_lsn, col.text_indexes[tj])?
+                trefs.push(StagedSidecarRef { file: fnm, gen: next_gen, lsn: last_lsn })
+            }
+        }
+        tj = tj + 1u64
+    }
+    trefs
+}
+
+priv fn stage_vector_sidecars_for_checkpoint(
+    data_dir: str,
+    cn: str,
+    next_gen: u64,
+    last_lsn: u64,
+    mut col: Collection,
+    mut stage_rebuilds: u64,
+) -> Vec<StagedSidecarRef> needs { std.sys.Fs } fails { DbError } {
+    let vec_need_load = false
+    let vi0: u64 = 0u64
+    while vi0 < col.vector_indexes.len() {
+        let ok_c = !col.vector_indexes[vi0].sidecar_dirty && col.vector_indexes[vi0].sidecar_lsn >= col.max_doc_lsn && match col.vector_indexes[vi0].sidecar_file {
+            .Some(f) => !f.is_empty() && col.vector_indexes[vi0].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
+            .None => false
+        }
+        if !ok_c && !col.vector_indexes[vi0].loaded { vec_need_load = true; break }
+        vi0 = vi0 + 1u64
+    }
+    if vec_need_load {
+        stage_rebuilds = stage_rebuilds + ensure_vector_indexes_loaded(mut col, data_dir)?
+    }
+    let vrefs: Vec<StagedSidecarRef> = []
+    let vj: u64 = 0u64
+    while vj < col.vector_indexes.len() {
+        let carry_f: Option<str> = if !col.vector_indexes[vj].sidecar_dirty && col.vector_indexes[vj].sidecar_lsn >= col.max_doc_lsn {
+            match col.vector_indexes[vj].sidecar_file {
+                .Some(f) => if !f.is_empty() && col.vector_indexes[vj].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f)) {
+                    Option.Some(f.clone())
+                } else { Option.None }
+                .None => Option.None
+            }
+        } else { Option.None }
+        match carry_f {
+            .Some(cf) => vrefs.push(StagedSidecarRef { file: cf, gen: col.vector_indexes[vj].sidecar_gen, lsn: col.vector_indexes[vj].sidecar_lsn })
+            .None => {
+                if !col.vector_indexes[vj].loaded {
+                    stage_rebuilds = stage_rebuilds + ensure_vector_indexes_loaded(mut col, data_dir)?
+                }
+                let fnm = save_vector_index_sidecar(data_dir, cn, vj, next_gen, last_lsn, col.vector_indexes[vj])?
+                vrefs.push(StagedSidecarRef { file: fnm, gen: next_gen, lsn: last_lsn })
+            }
+        }
+        vj = vj + 1u64
+    }
+    vrefs
+}
+
+priv fn stage_dirty_collections_for_checkpoint(
+    mut eng: Engine,
+    next_gen: u64,
+    mut staged: std.Map<str, StagedColPages>,
+    mut staged_sidecars: std.Map<str, StagedColSidecars>,
+    mut staged_names: Vec<str>,
+    mut staged_sc_names: Vec<str>,
+) needs { std.sys.Fs } fails { DbError } {
+    let cnames_v = eng.state.cols.keys_view()
+    let cnames: Vec<str> = []
+    let cni: u64 = 0u64
+    while cni < cnames_v.len() {
+        cnames.push(cnames_v[cni].clone())
+        cni = cni + 1u64
+    }
+    // Stage dirty or legacy (gen == 0 with paged docs) collections and dirty index sidecars WITHOUT mutating eng.state.cols
+    let ci: u64 = 0u64
+    while ci < cnames.len() {
+        let cn = cnames[ci].clone()
+        let needs_flush = false
+        let needs_sc = false
+        if eng.state.cols.get_view(cn) is .Some(cv) {
+            needs_flush = cv.pages_dirty || !cv.docs.is_empty() || (cv.pages_gen == 0u64 && !cv.doc_locs.is_empty())
+            needs_sc = col_needs_sidecar_stage(eng.data_dir, cv)
+        }
+        if needs_flush || needs_sc {
+            if eng.state.cols.remove(cn) is .Some(col) {
+                let stage_rebuilds: u64 = 0u64
+                let stage_res = try {
+                    if needs_flush {
+                        let sp_rec = stage_col_pages_for_checkpoint(eng.data_dir, cn, next_gen, mut col)?
+                        staged.insert(cn.clone(), sp_rec)
+                        staged_names.push(cn.clone())
+                    }
+                    if needs_sc {
+                        let brefs = stage_btree_sidecars_for_checkpoint(eng.data_dir, cn, next_gen, eng.state.last_lsn, mut col, mut stage_rebuilds)?
+                        let trefs = stage_text_sidecars_for_checkpoint(eng.data_dir, cn, next_gen, eng.state.last_lsn, mut col, mut stage_rebuilds)?
+                        let vrefs = stage_vector_sidecars_for_checkpoint(eng.data_dir, cn, next_gen, eng.state.last_lsn, mut col, mut stage_rebuilds)?
+                        staged_sidecars.insert(cn.clone(), StagedColSidecars { btree: brefs, text: trefs, vector: vrefs })
+                        staged_sc_names.push(cn.clone())
+                    }
+                }
+                eng.state.cols.insert(cn, move col)
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + stage_rebuilds
+                if stage_res is .Err(e) { fail e }
+            }
+        }
+        ci = ci + 1u64
+    }
+}
+
+priv fn apply_staged_checkpoint_pages(
+    mut eng: Engine,
+    mut staged: std.Map<str, StagedColPages>,
+    staged_names: Vec<str>,
+) {
+    let si: u64 = 0u64
+    while si < staged_names.len() {
+        let sn = staged_names[si].clone()
+        if staged.remove(sn) is .Some(sc) {
+            if eng.state.cols.remove(sn) is .Some(col) {
+                col.page_spans = sc.spans
+                col.doc_locs = sc.locs
+                col.docs.clear()
+                col.pages_gen = sc.pages_gen
+                col.pages_dirty = false
+                col.page_cache.invalidate(sc.pages_gen)
+                eng.state.cols.insert(sn, move col)
+            }
+        }
+        si = si + 1u64
+    }
+}
+
+priv fn apply_staged_checkpoint_sidecars(
+    mut eng: Engine,
+    mut staged_sidecars: std.Map<str, StagedColSidecars>,
+    staged_sc_names: Vec<str>,
+) {
+    let sci: u64 = 0u64
+    while sci < staged_sc_names.len() {
+        let sn = staged_sc_names[sci].clone()
+        if staged_sidecars.remove(sn) is .Some(scs) {
+            if eng.state.cols.remove(sn) is .Some(col) {
+                let j: u64 = 0u64
+                while j < col.indexes.len() && j < scs.btree.len() {
+                    col.indexes[j].sidecar_file = .Some(scs.btree[j].file.clone())
+                    col.indexes[j].sidecar_gen = scs.btree[j].gen
+                    col.indexes[j].sidecar_lsn = scs.btree[j].lsn
+                    col.indexes[j].sidecar_dirty = false
+                    j = j + 1u64
+                }
+                let tj: u64 = 0u64
+                while tj < col.text_indexes.len() && tj < scs.text.len() {
+                    col.text_indexes[tj].sidecar_file = .Some(scs.text[tj].file.clone())
+                    col.text_indexes[tj].sidecar_gen = scs.text[tj].gen
+                    col.text_indexes[tj].sidecar_lsn = scs.text[tj].lsn
+                    col.text_indexes[tj].sidecar_dirty = false
+                    tj = tj + 1u64
+                }
+                let vj: u64 = 0u64
+                while vj < col.vector_indexes.len() && vj < scs.vector.len() {
+                    col.vector_indexes[vj].sidecar_file = .Some(scs.vector[vj].file.clone())
+                    col.vector_indexes[vj].sidecar_gen = scs.vector[vj].gen
+                    col.vector_indexes[vj].sidecar_lsn = scs.vector[vj].lsn
+                    col.vector_indexes[vj].sidecar_dirty = false
+                    vj = vj + 1u64
+                }
+                eng.state.cols.insert(sn, move col)
+            }
+        }
+        sci = sci + 1u64
+    }
+}
+
+priv fn reset_wal_after_checkpoint(
+    mut eng: Engine,
+    archived_valid_bytes: u64,
+    archived_frames: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    // Truncate WAL; if this fails, keep committed snapshot intact and never advance wal_valid_bytes past torn bytes
+    match (try { reset_wal_file(eng.wal_path())? }) {
+        .Ok(_) => {
+            eng.state.wal_valid_bytes = 0u64
+            eng.state.wal_frames = 0u64
+            eng.state.last_checkpoint_error = .None
+            .None
+        }
+        .Err(e) => {
+            let msg = e.message()
+            eng.state.metrics.checkpoint_errors_total = eng.state.metrics.checkpoint_errors_total + 1u64
+            eng.state.last_checkpoint_error = .Some(msg.clone())
+            eng.state.wal_valid_bytes = archived_valid_bytes
+            eng.state.wal_frames = archived_frames
+            eng.state.has_cp_fail = true
+            eng.state.last_cp_fail_wal_frames = archived_frames
+            eng.state.last_cp_fail_wal_bytes = archived_valid_bytes
+            .Some(msg)
+        }
+    }
+}
+
+/// Stage dirty collections into flat generational `.pages` files and dirty indexes into `BIDX` v1 `.idx` sidecars
+/// without mutating live state, archive active WAL strictly after staging succeeds and before switching `snapshot.bdb`,
+/// apply staged metadata + invalidate page caches, reset `wal.log`, and GC orphans.
+pub fn checkpoint_locked(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    verify_checkpoint_preconditions(eng)?
+    let next_gen = eng.state.checkpoint_gen + 1u64
+    let staged: std.Map<str, StagedColPages> = std.Map.new<str, StagedColPages>()
+    let staged_sidecars: std.Map<str, StagedColSidecars> = std.Map.new<str, StagedColSidecars>()
+    let staged_names: Vec<str> = []
+    let staged_sc_names: Vec<str> = []
+    stage_dirty_collections_for_checkpoint(mut eng, next_gen, mut staged, mut staged_sidecars, mut staged_names, mut staged_sc_names)?
+    // Build snapshot payload and archive active WAL AFTER page & sidecar staging succeeds,
+    // yet strictly BEFORE switching snapshot.bdb and truncating WAL.
+    let payload = serialize_state_snapshot_staged(eng.state, staged, staged_sidecars)
+    let (archived_valid_bytes, archived_frames) = archive_wal_file(eng.data_dir, eng.wal_path())?
+    // Atomic commit point: switch snapshot.bdb BEFORE mutating in-memory collections or truncating WAL
+    write_snapshot_atomic(eng.snap_path(), next_gen, eng.state.last_lsn, payload)?
+
+    // Commit succeeded durably on disk: apply staged pages, staged sidecars, and invalidate page caches
+    apply_staged_checkpoint_pages(mut eng, mut staged, staged_names)
+    apply_staged_checkpoint_sidecars(mut eng, mut staged_sidecars, staged_sc_names)
+    set_cols_snap_meta(mut eng.state.cols, next_gen, eng.state.last_lsn)
+    eng.state.checkpoint_gen = next_gen
+    eng.state.ever_had_snapshot = true
+    eng.state.snap_last_lsn = eng.state.last_lsn
+    eng.state.snap_active_gens = collect_active_page_gens(eng.state.cols)
+    eng.state.snap_active_sidecars = collect_active_sidecars(eng.state.cols)
+    eng.state.has_cp_fail = false
+    eng.state.last_cp_fail_wal_frames = 0u64
+    eng.state.last_cp_fail_wal_bytes = 0u64
+
+    let wal_reset_warn = reset_wal_after_checkpoint(mut eng, archived_valid_bytes, archived_frames)
+
+    // Remove obsolete generation files, obsolete .idx sidecars, stale temp files, and any legacy .pdir files
+    cleanup_stale_blood_tmp_files(eng.data_dir)
+    gc_orphan_page_and_index_files(eng.data_dir, eng.state.snap_active_gens, eng.state.snap_active_sidecars)
+
+    let out = doc_empty_obj()
+    set_field(mut out, "checkpointGen", DocValue.Int(next_gen.to_i64()))
+    set_field(mut out, "lastLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
+    set_field(mut out, "walBytes", DocValue.Int(file_size_or_zero(eng.wal_path()).to_i64()))
+    if wal_reset_warn is .Some(w) {
+        set_field(mut out, "walResetWarning", DocValue.Str(w))
+    }
+    out
+}
+
+/// Attempt an automatic checkpoint without failing an already-committed write.
+/// Applies retry backoff after a failure until WAL advances by 64 frames or 1 MiB (cleared on success or explicit checkpoint).
+pub fn try_auto_checkpoint(mut eng: Engine) -> bool needs { std.sys.Fs } {
+    if eng.state.has_cp_fail {
+        if eng.state.wal_frames < eng.state.last_cp_fail_wal_frames || eng.state.wal_valid_bytes < eng.state.last_cp_fail_wal_bytes {
+            eng.state.has_cp_fail = false
+            eng.state.last_cp_fail_wal_frames = 0u64
+            eng.state.last_cp_fail_wal_bytes = 0u64
+        } else {
+            let frames_adv = eng.state.wal_frames - eng.state.last_cp_fail_wal_frames
+            let bytes_adv = eng.state.wal_valid_bytes - eng.state.last_cp_fail_wal_bytes
+            if frames_adv < 64u64 && bytes_adv < 1_048_576u64 {
+                return false
+            }
+        }
+    }
+    try {
+        let _ = checkpoint_locked(mut eng)?
+        true
+    } catch {
+        e => {
+            eng.state.metrics.checkpoint_errors_total = eng.state.metrics.checkpoint_errors_total + 1u64
+            eng.state.last_checkpoint_error = .Some(e.message())
+            eng.state.has_cp_fail = true
+            eng.state.last_cp_fail_wal_frames = eng.state.wal_frames
+            eng.state.last_cp_fail_wal_bytes = eng.state.wal_valid_bytes
+            false
+        }
+    }
+}
