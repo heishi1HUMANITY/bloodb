@@ -298,3 +298,177 @@ test "step9 MemIndex fallback removal and BIDX sidecar preserve exact multikey a
         assert leg_idx.tree.len() == 2u64 && leg_idx.multikey_count == 1u64
     }
 }
+
+test "step10 strict-subset array removal partial-filter flip and BTX2 dollar-field staging" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Strict-subset array removal (`a: [1,2]` removed with `a: [1]`) in-memory and across BIDX sidecar
+        let dir_ix = "/s10_subset_ix"
+        std.sys.Fs.make_dir_all(pages_dir(dir_ix))?
+        let def = index_def_from_doc(parse_doc(r#"{"name":"a_1","key":{"a":1}}"#)?)?
+        let idx = MemIndex.new(def.clone())
+        idx.insert_doc(parse_doc(r#"{"_id":1,"a":[1,2]}"#)?, "1")?
+        idx.insert_doc(parse_doc(r#"{"_id":2,"a":10}"#)?, "2")?
+        assert idx.tree.len() == 3u64 && idx.multikey_count == 1u64
+
+        let sf = save_btree_index_sidecar(dir_ix, "c", 0u64, 1u64, 2u64, idx)?
+        let idx_bidx = load_btree_index_sidecar(dir_ix, sf, "c", 1u64, 2u64, def)?
+
+        idx.remove_doc(parse_doc(r#"{"_id":1,"a":[1]}"#)?, "1")
+        assert idx.multikey_count == 0u64 && idx.tree.len() == 1u64
+
+        idx_bidx.remove_doc(parse_doc(r#"{"_id":1,"a":[1]}"#)?, "1")
+        assert idx_bidx.multikey_count == 0u64 && idx_bidx.tree.len() == 1u64
+
+        // Partial-indexed scalar doc still cleans up if caller passes a doc that no longer matches partial filter
+        let pdef = index_def_from_doc(parse_doc(r#"{"name":"pa","key":{"a":1},"partialFilterExpression":{"active":true}}"#)?)?
+        let pidx = MemIndex.new(pdef)
+        pidx.insert_doc(parse_doc(r#"{"_id":1,"active":true,"a":10}"#)?, "1")?
+        assert pidx.tree.len() == 1u64
+        pidx.remove_doc(parse_doc(r#"{"_id":1,"active":false,"a":10}"#)?, "1")
+        assert pidx.tree.is_empty()
+
+        // Legacy sidecar (doc_meta_exact == false) 1-element multikey removal decrements multikey_count,
+        // and repeated direct insert_doc for same doc_id_key does not double-count ttl_str_count
+        let leg1_idx = MemIndex.new(index_def_from_doc(parse_doc(r#"{"name":"a_1","key":{"a":1}}"#)?)?)
+        leg1_idx.insert_doc(parse_doc(r#"{"_id":1,"a":[1]}"#)?, "1")?
+        leg1_idx.insert_doc(parse_doc(r#"{"_id":2,"a":10}"#)?, "2")?
+        leg1_idx.doc_meta_exact = false
+        leg1_idx.multikey_docs.clear()
+        leg1_idx.remove_doc(parse_doc(r#"{"_id":1,"a":[1]}"#)?, "1")
+        assert leg1_idx.tree.len() == 1u64 && leg1_idx.multikey_count == 0u64
+
+        let ttl2 = MemIndex.new(index_def_from_doc(parse_doc(r#"{"name":"ts_1","key":{"ts":1},"expireAfterSeconds":60}"#)?)?)
+        ttl2.insert_doc(parse_doc(r#"{"_id":1,"ts":"2020-01-01T00:00:00Z"}"#)?, "1")?
+        ttl2.insert_doc(parse_doc(r#"{"_id":1,"ts":"2020-01-01T00:00:00Z"}"#)?, "1")?
+        assert ttl2.tree.len() == 1u64 && ttl2.ttl_str_count == 1u64 && (ttl2.doc_key_counts.lookup("1") ?? 0u64) == 1u64
+
+        // 2. Multi-request BTX2 staged transaction with non-ExtJSON `meta.$date` and `meta.$binary`
+        let dir_tx = "/s10_btx2_tx"
+        let eng = Engine.new(dir_tx, .None)
+        let tx1 = (assert_s9_ok(mut eng, r#"{"action":"beginTransaction"}"#)?.get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let _ = assert_s9_ok(
+            mut eng,
+            "{\"action\":\"updateOne\",\"collection\":\"c\",\"txId\":\"${tx1}\",\"filter\":{\"_id\":\"b\"},\"update\":{\"$$set\":{\"meta.$$date\":\"42\"}},\"upsert\":true}",
+        )?
+        let raw_tx_txt = std.sys.Fs.read_text(tx_staging_path(dir_tx, tx1))?
+        let raw_tx_doc = parse_doc(raw_tx_txt)?
+        assert (raw_tx_doc.get("formatVersion") ?? DocValue.Int(0i64)) == DocValue.Int(2i64)
+        assert (raw_tx_doc.get("stagedOpsBson") ?? DocValue.Null) is .Bytes(_)
+        // Downgrade safety: old v1 binary calling decode_tx_ops(doc.get("stagedOps")) fails closed instead of empty []
+        let leg_staged = raw_tx_doc.get("stagedOps") ?? DocValue.Null
+        assert (try { decode_tx_ops(leg_staged)? }) is .Err(DbError.Corrupt { .. })
+        // Forward-version safety: formatVersion: 3 fails closed even when stagedOpsBson is present
+        let fv3_doc = raw_tx_doc.clone()
+        set_field(mut fv3_doc, "formatVersion", DocValue.Int(3i64))
+        std.sys.Fs.write_durable(tx_staging_path(dir_tx, tx1), std.bytes.of_str(encode_doc(fv3_doc)).view_of(), std.os.SyncMode.Stable)?
+        assert (try { load_tx_workspace(dir_tx, tx1)? }) is .Err(DbError.Corrupt { .. })
+        std.sys.Fs.write_durable(tx_staging_path(dir_tx, tx1), std.bytes.of_str(raw_tx_txt).view_of(), std.os.SyncMode.Stable)?
+        let _ = assert_s9_ok(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx1}\"}")?
+
+        let tx2 = (assert_s9_ok(mut eng, r#"{"action":"beginTransaction"}"#)?.get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let _ = assert_s9_ok(
+            mut eng,
+            "{\"action\":\"updateOne\",\"collection\":\"c\",\"txId\":\"${tx2}\",\"filter\":{\"_id\":\"z\"},\"update\":{\"$$set\":{\"meta.$$binary\":\"zz\"}},\"upsert\":true}",
+        )?
+        let _ = assert_s9_ok(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx2}\"}")?
+
+        let find_rep = execute_command(mut eng, parse_doc(r#"{"action":"find","collection":"c","sort":{"_id":1}}"#)?, .None)
+        assert find_rep.status == 200u16
+        assert find_rep.body_json.contains(r#"{"_id":"b","meta":{"$date":"42"}}"#)
+        assert find_rep.body_json.contains(r#"{"_id":"z","meta":{"$binary":"zz"}}"#)
+    }
+}
+
+test "step10 legacy staged-tx coerced _id loads safely rejects strict new mismatch and migrates with conflict detection" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Strict encode_wal_frame rejects new legacy-coerced mismatch, while legacy WAL/pages load and migrate cleanly
+        let legacy_op = TxOp.PutDoc {
+            col: "c",
+            id_key: r#"{"$numberLong":"42"}"#,
+            lsn: 1u64,
+            doc: parse_doc(r#"{"_id":42,"a":1}"#)?,
+        }
+        assert (try { encode_wal_frame(1u64, 1u64, 1000i64, [legacy_op.clone()])? }) is .Err(DbError.ValidationFailed { .. })
+
+        // Non-colliding legacy DB: readable before migration, rekey migration normalizes storage key to "42"
+        let dir1 = "/s10_mig_clean"
+        std.sys.Fs.make_dir_all(dir1)?
+        let leg_frame = encode_wal_frame_opts(1u64, 1u64, 1000i64, [legacy_op], true)?
+        std.sys.Fs.write_durable(std.path.join(dir1, "wal.log"), leg_frame.view_of(), std.os.SyncMode.Stable)?
+
+        let dry1 = migrate_legacy_ids_locked(dir1, true, false, 2000i64)?
+        assert (dry1.get("legacyCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        assert (dry1.get("conflictCount") ?? DocValue.Int(0i64)) == DocValue.Int(0i64)
+
+        let mig1 = migrate_legacy_ids_locked(dir1, false, false, 2000i64)?
+        assert (mig1.get("migratedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let verify1 = migrate_legacy_ids_locked(dir1, true, false, 3000i64)?
+        assert (verify1.get("legacyCount") ?? DocValue.Int(0i64)) == DocValue.Int(0i64)
+
+        // 2. Colliding legacy DB (separate integer 42 exists alongside legacy-tx coerced {"$numberLong":"42"} -> 42)
+        let dir2 = "/s10_mig_conflict"
+        std.sys.Fs.make_dir_all(dir2)?
+        let native_op = TxOp.PutDoc {
+            col: "c",
+            id_key: "42",
+            lsn: 1u64,
+            doc: parse_doc(r#"{"_id":42,"tag":"native"}"#)?,
+        }
+        let legacy_op2 = TxOp.PutDoc {
+            col: "c",
+            id_key: r#"{"$numberLong":"42"}"#,
+            lsn: 2u64,
+            doc: parse_doc(r#"{"_id":42,"tag":"coerced"}"#)?,
+        }
+        let f1 = encode_wal_frame(1u64, 1u64, 1000i64, [native_op])?
+        let f2 = encode_wal_frame_opts(2u64, 2u64, 2000i64, [legacy_op2], true)?
+        let both = std.bytes.Bytes.new()
+        both.push_bytes(f1.view_of())
+        both.push_bytes(f2.view_of())
+        std.sys.Fs.write_durable(std.path.join(dir2, "wal.log"), both.view_of(), std.os.SyncMode.Stable)?
+
+        // Both documents survive read without overwriting each other
+        let eng2 = Engine.new(dir2, .None)
+        let r_both = assert_s9_ok(mut eng2, r#"{"action":"find","collection":"c"}"#)?
+        let d_both = match r_both.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_both.len() == 2u64
+        let r_id42 = assert_s9_ok(mut eng2, r#"{"action":"find","collection":"c","filter":{"_id":42}}"#)?
+        let d_id42 = match r_id42.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_id42.len() == 2u64
+
+        // Pre-migration delete/update on colliding _id:42 fails closed instead of mutating ambiguous record
+        assert execute_command(mut eng2, parse_doc(r#"{"action":"deleteOne","collection":"c","filter":{"_id":42}}"#)?, .None).status == 409u16
+
+        // Rekey migration refuses to overwrite colliding integer 42
+        let dry2 = migrate_legacy_ids_locked(dir2, true, false, 3000i64)?
+        assert (dry2.get("conflictCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        assert (try { migrate_legacy_ids_locked(dir2, false, false, 3000i64)? }) is .Err(DbError.DuplicateKey { .. })
+
+        // restore-key-object mode resolves the collision losslessly
+        let restored = migrate_legacy_ids_locked(dir2, false, true, 3000i64)?
+        assert (restored.get("migratedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let verify2 = migrate_legacy_ids_locked(dir2, true, false, 4000i64)?
+        assert (verify2.get("legacyCount") ?? DocValue.Int(0i64)) == DocValue.Int(0i64)
+
+        let eng2_after = Engine.new(dir2, .None)
+        let r_nat = assert_s9_ok(mut eng2_after, r#"{"action":"find","collection":"c","filter":{"_id":42}}"#)?
+        let d_nat = match r_nat.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_nat.len() == 1u64 && (d_nat[0].get("tag") ?? DocValue.Null) == DocValue.Str("native")
+
+        let r_obj = assert_s9_ok(mut eng2_after, r#"{"action":"find","collection":"c","filter":{"_id.$numberLong":"42"}}"#)?
+        let d_obj = match r_obj.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_obj.len() == 1u64 && (d_obj[0].get("tag") ?? DocValue.Null) == DocValue.Str("coerced")
+    }
+}

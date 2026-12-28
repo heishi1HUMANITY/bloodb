@@ -2339,7 +2339,7 @@ pub fn stored_id_val_is_ambiguous(v: DocValue) -> bool {
         .Obj(fields) => {
             let i: u64 = 0u64
             while i < fields.len() {
-                if stored_id_val_is_ambiguous(fields[i].val) { return true }
+                if fields[i].key.starts_with(r"$") || stored_id_val_is_ambiguous(fields[i].val) { return true }
                 i = i + 1u64
             }
             false
@@ -2367,9 +2367,7 @@ pub fn parse_stored_id_key(id_key: str) -> DocValue fails { DbError } {
     parsed
 }
 
-/// Validate that a stored BSON `doc` is an object containing a single `"_id"` field whose canonical
-/// `encode_doc` matches `id_key`, failing `DbError.Corrupt` on missing, duplicate, or mismatched `_id`.
-pub fn verify_stored_doc_id_key(id_key: str, doc: DocValue, ctx: str) fails { DbError } {
+priv fn extract_single_stored_doc_id(id_key: str, doc: DocValue, ctx: str) -> DocValue fails { DbError } {
     if id_key.is_empty() {
         fail DbError.Corrupt { msg: "${ctx} has empty document id key" }
     }
@@ -2388,13 +2386,40 @@ pub fn verify_stored_doc_id_key(id_key: str, doc: DocValue, ctx: str) fails { Db
         }
         i = i + 1u64
     }
-    let doc_id = match found_id {
+    match found_id {
         .Some(v) => v
         .None => fail DbError.Corrupt { msg: "${ctx} document missing '_id'" }
     }
+}
+
+/// Return true if `(id_key, doc_id)` matches the exact discrepancy produced by v0.2.1's JSON-based
+/// staged transaction reload (`id_key = encode_doc(orig_obj)` while `doc_id = parse_doc(id_key)`).
+pub fn is_legacy_tx_coerced_id_mismatch(id_key: str, doc_id: DocValue) -> bool {
+    if encode_doc(doc_id) == id_key { return false }
+    if (try parse_stored_id_key(id_key)) is .Err(_) { return false }
+    match try parse_doc(id_key) {
+        .Ok(coerced_id) => strict_doc_key(doc_id) == strict_doc_key(coerced_id)
+        .Err(_) => false
+    }
+}
+
+/// Strictly validate that a BSON `doc` is an object containing a single `"_id"` field whose canonical
+/// `encode_doc` equals `id_key` (enforced on all new writes).
+pub fn verify_stored_doc_id_key(id_key: str, doc: DocValue, ctx: str) fails { DbError } {
+    let doc_id = extract_single_stored_doc_id(id_key, doc, ctx)?
     if encode_doc(doc_id) != id_key {
         fail DbError.Corrupt { msg: "${ctx} document '_id' does not match stored key" }
     }
+}
+
+/// Validate a stored `(id_key, doc)` pair when opening existing WAL/page files: requires single `"_id"`
+/// field and `encode_doc(doc_id) == id_key`, additionally permitting legacy v0.2.1 staged-transaction
+/// Extended-JSON `_id` coercions while rejecting all genuine key/body mismatches.
+pub fn verify_stored_doc_id_key_on_read(id_key: str, doc: DocValue, ctx: str) fails { DbError } {
+    let doc_id = extract_single_stored_doc_id(id_key, doc, ctx)?
+    if encode_doc(doc_id) == id_key { return }
+    if is_legacy_tx_coerced_id_mismatch(id_key, doc_id) { return }
+    fail DbError.Corrupt { msg: "${ctx} document '_id' does not match stored key" }
 }
 
 priv const HEX_DIGITS: [u8; 16] = [

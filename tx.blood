@@ -152,14 +152,24 @@ priv fn decode_strs(v: Option<DocValue>) -> Vec<str> {
     out
 }
 
-/// Atomically persist a transaction workspace into `data_dir/tx_staging/<tx_id>.json`.
+priv const TX_STAGING_V2_SENTINEL: str = "v2-bson-only"
+
+/// Atomically persist a transaction workspace into `data_dir/tx_staging/<tx_id>.json` using formatVersion 2
+/// (valid UTF-8 JSON where user operations are stored solely in `stagedOpsBson` binary BSON so arbitrary
+/// dollar-prefixed user fields never undergo Extended-JSON coercion, while `stagedOps` carries a non-array
+/// sentinel string so older v1 binaries fail closed instead of committing an empty transaction on rollback).
 pub fn save_tx_workspace(data_dir: str, ws: TxWorkspace) needs { std.sys.Fs } fails { DbError } {
     validate_tx_id(ws.tx_id)?
+    verify_tx_ops_strict_for_write(ws.staged_ops)?
     let dir = std.path.join(data_dir, "tx_staging")
     try { std.sys.Fs.make_dir_all(dir)? } catch {
         e => fail io_err("create tx_staging dir", e)
     }
+    let ops_wrap = doc_empty_obj()
+    set_field(mut ops_wrap, "ops", encode_tx_ops(ws.staged_ops))
+    let ops_bson = encode_bson(ops_wrap)?
     let obj = doc_empty_obj()
+    set_field(mut obj, "formatVersion", DocValue.Int(2i64))
     set_field(mut obj, "txId", DocValue.Str(ws.tx_id.clone()))
     set_field(mut obj, "owner", DocValue.Str(ws.owner.clone()))
     set_field(mut obj, "readLsn", DocValue.Int(ws.read_lsn.to_i64()))
@@ -168,36 +178,48 @@ pub fn save_tx_workspace(data_dir: str, ws: TxWorkspace) needs { std.sys.Fs } fa
     set_field(mut obj, "readScans", encode_strs(ws.read_scans))
     set_field(mut obj, "writtenKeys", encode_pairs(ws.written_keys))
     set_field(mut obj, "writtenCols", encode_strs(ws.written_cols))
-    let ops_arr = encode_tx_ops(ws.staged_ops)
-    set_field(mut obj, "stagedOps", ops_arr.clone())
-    let ops_wrap = doc_empty_obj()
-    set_field(mut ops_wrap, "ops", move ops_arr)
-    set_field(mut obj, "stagedOpsBson", DocValue.Bytes(encode_bson(ops_wrap)?))
-    let raw = std.bytes.of_str(encode_doc(obj))
+    set_field(mut obj, "stagedOps", DocValue.Str(TX_STAGING_V2_SENTINEL))
+    set_field(mut obj, "stagedOpsBson", DocValue.Bytes(ops_bson))
+    let json = encode_doc(obj)
     let p = tx_staging_path(data_dir, ws.tx_id)
-    try { std.sys.Fs.write_durable(p, raw.view_of(), std.os.SyncMode.Stable)? } catch {
+    try { std.sys.Fs.write_durable(p, std.bytes.of_str(json).view_of(), std.os.SyncMode.Stable)? } catch {
         e => fail io_err("persist tx workspace", e)
     }
 }
 
-priv fn decode_staged_tx_ops(doc: DocValue) -> Vec<TxOp> fails { DbError } {
-    match doc.get("stagedOpsBson") {
-        .Some(.Bytes(bs)) => {
-            let wrap = decode_bson(bs.view_of())?
-            match wrap.get("ops") {
-                .Some(v) => decode_tx_ops(v)?
-                .None => fail DbError.Corrupt { msg: "Staged tx BSON missing 'ops'" }
-            }
-        }
-        .Some(_) => fail DbError.Corrupt { msg: "Invalid 'stagedOpsBson' in staged transaction" }
-        .None => match doc.get("stagedOps") {
-            .Some(v) => decode_tx_ops(v)?
-            .None => []
-        }
+priv fn decode_v2_staged_ops_bson(doc: DocValue) -> Vec<TxOp> fails { DbError } {
+    let bs = match doc.get("stagedOpsBson") {
+        .Some(.Bytes(b)) => b
+        _ => fail DbError.Corrupt { msg: "v2 staged transaction missing binary 'stagedOpsBson'" }
+    }
+    let wrap = decode_bson(bs.view_of())?
+    let ops = match wrap.get("ops") {
+        .Some(v) => decode_tx_ops(v)?
+        .None => fail DbError.Corrupt { msg: "Staged tx BSON missing 'ops'" }
+    }
+    verify_tx_ops_strict_for_write(ops)?
+    ops
+}
+
+priv fn decode_staged_tx_ops_by_version(doc: DocValue) -> Vec<TxOp> fails { DbError } {
+    let fv = match doc.get("formatVersion") {
+        .None => 1i64
+        .Some(.Int(n)) => n
+        .Some(_) => fail DbError.Corrupt { msg: "Invalid 'formatVersion' in staged transaction" }
+    }
+    if fv != 1i64 && fv != 2i64 {
+        fail DbError.Corrupt { msg: "Unsupported staged transaction formatVersion ${fv}" }
+    }
+    if fv == 2i64 || doc.get("stagedOpsBson").is_some() {
+        return decode_v2_staged_ops_bson(doc)?
+    }
+    match doc.get("stagedOps") {
+        .Some(v) => decode_tx_ops(v)?
+        .None => []
     }
 }
 
-/// Load a staged transaction workspace from disk.
+/// Load a staged transaction workspace from disk (`formatVersion: 2` BSON-ops JSON or legacy v1 JSON).
 pub fn load_tx_workspace(data_dir: str, tx_id: str) -> TxWorkspace needs { std.sys.Fs } fails { DbError } {
     validate_tx_id(tx_id)?
     let p = tx_staging_path(data_dir, tx_id)
@@ -208,11 +230,11 @@ pub fn load_tx_workspace(data_dir: str, tx_id: str) -> TxWorkspace needs { std.s
         _ => fail DbError.TxNotFound { msg: "Transaction '${tx_id}' unreadable" }
     }
     let doc = parse_doc(txt)?
+    let ops = decode_staged_tx_ops_by_version(doc)?
     let owner = (doc.get("owner") ?? DocValue.Str("")).as_str() ?? ""
     let read_lsn_i = (doc.get("readLsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
     let read_lsn = if read_lsn_i < 0i64 { 0u64 } else { read_lsn_i.to_u64() }
     let expires_at_ms = (doc.get("expiresAtMs") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
-    let ops = decode_staged_tx_ops(doc)?
     TxWorkspace {
         tx_id: tx_id.clone(),
         owner,

@@ -152,6 +152,94 @@ priv fn validate_req_keys_and_filter(req: DocValue, action: str, allowed: Vec<st
     }
 }
 
+priv fn is_canonical_oid_key_str(lk: str) -> bool {
+    if lk.len() != 35u64 || !lk.starts_with(r#"{"$oid":""#) || !lk.ends_with(r#""}"#) {
+        return false
+    }
+    let raw = std.bytes.of_str(lk)
+    let b = raw.view_of()
+    let hi: u64 = 9u64
+    while hi < 33u64 {
+        let c = b[hi]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+        hi = hi + 1u64
+    }
+    true
+}
+
+priv fn collect_candidate_legacy_keys_from_list(
+    keys: [str],
+    canonical_k: str,
+    mut seen: std.Set<str>,
+    mut out: Vec<str>,
+) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let lk = keys[i]
+        if lk != canonical_k && lk.contains(r#""$"#) && !is_canonical_oid_key_str(lk) && !seen.contains(lk) {
+            if (try parse_doc(lk)) is .Ok(coerced) {
+                if encode_doc(coerced) == canonical_k {
+                    let _ = seen.insert(lk.clone())
+                    out.push(lk.clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn find_verified_legacy_coerced_keys(
+    mut col: Collection,
+    data_dir: str,
+    canonical_k: str,
+) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
+    let seen: std.Set<str> = std.Set.new<str>()
+    let cands: Vec<str> = []
+    collect_candidate_legacy_keys_from_list(col.docs.keys_view(), canonical_k, mut seen, mut cands)
+    collect_candidate_legacy_keys_from_list(col.doc_locs.keys_view(), canonical_k, mut seen, mut cands)
+    let verified: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if col_get_doc(mut col, data_dir, cands[i])? is .Some(d) {
+            let did = d.get("_id") ?? DocValue.Null
+            if encode_doc(did) == canonical_k {
+                verified.push(cands[i].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    verified
+}
+
+priv fn col_has_id_or_legacy_coerced(
+    mut col: Collection,
+    data_dir: str,
+    idk: str,
+) -> bool needs { std.sys.Fs } fails { DbError } {
+    if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+        return true
+    }
+    !find_verified_legacy_coerced_keys(mut col, data_dir, idk)?.is_empty()
+}
+
+priv fn resolve_matched_storage_key(
+    mut col: Collection,
+    data_dir: str,
+    cname: str,
+    canonical_k: str,
+) -> str needs { std.sys.Fs } fails { DbError } {
+    let has_canonical = col.docs.contains(canonical_k) || col.doc_locs.contains(canonical_k)
+    let legacy_ks = find_verified_legacy_coerced_keys(mut col, data_dir, canonical_k)?
+    if legacy_ks.is_empty() {
+        return canonical_k.clone()
+    }
+    if has_canonical || legacy_ks.len() > 1u64 {
+        fail DbError.DuplicateKey { msg: "Collection '${cname}' has colliding legacy staged-tx _id for ${canonical_k}; run 'bloodb migrate-legacy-ids' first" }
+    }
+    legacy_ks[0].clone()
+}
+
 priv fn stage_put_ops_into_ws(
     mut ws_opt: Option<TxWorkspace>,
     cname: str,
@@ -161,8 +249,10 @@ priv fn stage_put_ops_into_ws(
         let nw = w.clone()
         let si: u64 = 0u64
         while si < ops_out.len() {
-            if ops_out[si] is .PutDoc { id_key, .. } {
-                nw.record_write_key(cname, id_key)
+            match ops_out[si] {
+                .PutDoc { id_key, .. } => nw.record_write_key(cname, id_key)
+                .DelDoc { id_key, .. } => nw.record_write_key(cname, id_key)
+                _ => {}
             }
             nw.staged_ops.push(ops_out[si].clone())
             si = si + 1u64
@@ -212,7 +302,7 @@ priv fn exec_insert_one(
         }
     }
     let val_res = try {
-        if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+        if col_has_id_or_legacy_coerced(mut col, eng.data_dir, idk)? {
             fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
         }
         let _ = col_check_schema(col, .None, doc)?
@@ -293,7 +383,7 @@ priv fn exec_insert_many(
         while i < docs_val.len() {
             let doc = docs_val[i].clone()
             let (idk, id_val) = ensure_doc_id(mut eng, mut doc)?
-            if batch_ids.contains(idk) || col.docs.contains(idk) || col.doc_locs.contains(idk) {
+            if batch_ids.contains(idk) || col_has_id_or_legacy_coerced(mut col, eng.data_dir, idk)? {
                 fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
             }
             let _ = col_check_schema(col, .None, doc)?
@@ -329,7 +419,7 @@ priv fn exec_update_upsert(
     seed_upsert_base(filter, mut base)?
     let _ = apply_update(mut base, update, true, tnow)?
     let (idk, id_val) = ensure_doc_id(mut eng, mut base)?
-    if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+    if col_has_id_or_legacy_coerced(mut col, eng.data_dir, idk)? {
         fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
     }
     let _ = col_check_schema(col, .None, base)?
@@ -398,8 +488,18 @@ priv fn exec_update_matched_docs(
                 }
                 synced_tx_base = true
             }
-            let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, updated.clone(), .Some(move old_opt), false)?
-            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+            let stored_orig_k = resolve_matched_storage_key(mut col, eng.data_dir, cname, orig_key)?
+            if stored_orig_k != idk {
+                let dummy_vec: std.Map<str, u64> = std.Map.new<str, u64>()
+                let drb = col_del_doc_paged_counted_known_defer(mut col, eng.data_dir, stored_orig_k, eng.state.last_lsn, .Some(old_opt), false, mut dummy_vec)?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + drb
+                ops_out.push(TxOp.DelDoc { col: cname.clone(), id_key: stored_orig_k, lsn: 0u64 })
+                let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, updated.clone(), .Some(.None), false)?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+            } else {
+                let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, updated.clone(), .Some(move old_opt), false)?
+                eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
+            }
             ops_out.push(TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc: updated })
             modified_count = modified_count + 1i64
         }
@@ -560,7 +660,15 @@ priv fn exec_delete_action(
             check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
         }
         let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
-        query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, lim)?
+        let (m, qs) = query_collection_paged(mut col, eng.data_dir, filter, DocValue.Null, DocValue.Null, 0u64, lim)?
+        let dkeys: Vec<str> = Vec.with_capacity<str>(m.len())
+        let di: u64 = 0u64
+        while di < m.len() {
+            let ck = id_to_key(m[di].get("_id") ?? DocValue.Null)
+            dkeys.push(resolve_matched_storage_key(mut col, eng.data_dir, cname, ck)?)
+            di = di + 1u64
+        }
+        (dkeys, qs)
     }
     if !existed {
         if res_r is .Ok(_) {
@@ -571,14 +679,12 @@ priv fn exec_delete_action(
     } else {
         eng.state.cols.insert(cname.clone(), move col)
     }
-    let (matched, qstats) = res_r?
+    let (del_keys, qstats) = res_r?
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
-    record_tx_mutation_reads(mut ws_opt, cname, qstats, matched.is_empty())
+    record_tx_mutation_reads(mut ws_opt, cname, qstats, del_keys.is_empty())
     let i: u64 = 0u64
-    while i < matched.len() {
-        let id_v = matched[i].get("_id") ?? DocValue.Null
-        let idk = id_to_key(id_v)
-        ops_out.push(TxOp.DelDoc { col: cname.clone(), id_key: idk, lsn: 0u64 })
+    while i < del_keys.len() {
+        ops_out.push(TxOp.DelDoc { col: cname.clone(), id_key: del_keys[i].clone(), lsn: 0u64 })
         i = i + 1u64
     }
     if ws_opt is .Some(w) && !ops_out.is_empty() {
@@ -594,6 +700,6 @@ priv fn exec_delete_action(
         ws_opt = .Some(nw)
     }
     let r = doc_empty_obj()
-    set_field(mut r, "deletedCount", DocValue.Int(matched.len().to_i64()))
+    set_field(mut r, "deletedCount", DocValue.Int(del_keys.len().to_i64()))
     r
 }

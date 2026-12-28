@@ -692,6 +692,7 @@ pub struct MemIndex {
     pub def: IndexDef,
     pub tree: std.BTreeMap<IndexKey, str>,
     pub unique_map: std.Map<str, str>,
+    pub doc_key_counts: std.Map<str, u64>,
     pub multikey_docs: std.Map<str, bool>,
     pub missing_field_docs: std.Map<str, bool>,
     pub doc_meta_exact: bool,
@@ -711,6 +712,7 @@ pub fn MemIndex.new(move def: IndexDef) -> MemIndex {
         def,
         tree: std.BTreeMap.new<IndexKey, str>(),
         unique_map: std.Map.new<str, str>(),
+        doc_key_counts: std.Map.new<str, u64>(),
         multikey_docs: std.Map.new<str, bool>(),
         missing_field_docs: std.Map.new<str, bool>(),
         doc_meta_exact: true,
@@ -775,11 +777,11 @@ priv fn record_insert_doc_meta(mut idx: MemIndex, doc: DocValue, doc_id_key: str
     }
 }
 
-priv fn record_remove_doc_meta(mut idx: MemIndex, doc: DocValue, doc_id_key: str) {
+priv fn record_remove_doc_meta(mut idx: MemIndex, doc: DocValue, doc_id_key: str, expected_n: u64) {
     let was_mk = idx.multikey_docs.remove(doc_id_key).is_some()
     if idx.doc_meta_exact {
         idx.multikey_count = idx.multikey_docs.len()
-    } else if (was_mk || doc_is_multikey_for_def(idx.def, doc)) && idx.multikey_count > 0u64 {
+    } else if (was_mk || expected_n > 1u64 || doc_is_multikey_for_def(idx.def, doc)) && idx.multikey_count > 0u64 {
         idx.multikey_count = idx.multikey_count - 1u64
     }
     let was_miss = idx.missing_field_docs.remove(doc_id_key).is_some()
@@ -792,13 +794,22 @@ priv fn record_remove_doc_meta(mut idx: MemIndex, doc: DocValue, doc_id_key: str
 
 /// Insert a document's keys into the index.
 pub fn MemIndex.insert_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) fails { DbError } {
-    if !doc_matches_partial(idx.def, doc) { return }
+    if !doc_matches_partial(idx.def, doc) {
+        if idx.doc_key_counts.contains(doc_id_key) {
+            remove_doc_by_id_scan(mut idx, doc_id_key)
+        }
+        return
+    }
     let keys = extract_index_keys(idx.def, doc, doc_id_key)?
+    if idx.doc_key_counts.contains(doc_id_key) {
+        remove_doc_by_id_scan(mut idx, doc_id_key)
+    }
     if !keys.is_empty() {
         record_insert_doc_meta(mut idx, doc, doc_id_key)
         idx.ttl_str_count = idx.ttl_str_count + count_ttl_str_keys(idx.def, keys)
         idx.sidecar_dirty = true
     }
+    let added_n: u64 = 0u64
     let i: u64 = 0u64
     while i < keys.len() {
         if idx.def.unique {
@@ -806,8 +817,15 @@ pub fn MemIndex.insert_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) fa
             idx.unique_map.insert(tk, doc_id_key.clone())
         }
         let k = keys[i].clone()
+        if !idx.tree.contains(k) {
+            added_n = added_n + 1u64
+        }
         idx.tree.insert(move k, doc_id_key.clone())
         i = i + 1u64
+    }
+    if added_n > 0u64 {
+        let prev_n = idx.doc_key_counts.lookup(doc_id_key) ?? 0u64
+        idx.doc_key_counts.insert(doc_id_key.clone(), prev_n + added_n)
     }
 }
 
@@ -857,6 +875,7 @@ priv fn sync_scan_removed_doc_meta(mut idx: MemIndex, doc_id_key: str, removed_k
 
 priv fn clear_empty_index_meta(mut idx: MemIndex) {
     if idx.tree.is_empty() {
+        idx.doc_key_counts.clear()
         idx.multikey_docs.clear()
         idx.missing_field_docs.clear()
         idx.doc_meta_exact = true
@@ -867,6 +886,7 @@ priv fn clear_empty_index_meta(mut idx: MemIndex) {
 }
 
 priv fn remove_doc_with_pre_removed(mut idx: MemIndex, doc_id_key: str, pre_removed: Vec<IndexKey>) {
+    let _ = idx.doc_key_counts.remove(doc_id_key)
     let extra_rm: Vec<IndexKey> = []
     idx.tree.for_each({ ek, val_id =>
         if val_id == doc_id_key {
@@ -893,9 +913,13 @@ priv fn remove_doc_by_id_scan(mut idx: MemIndex, doc_id_key: str) {
     remove_doc_with_pre_removed(mut idx, doc_id_key, empty_pre)
 }
 
-/// Remove a document's keys from the index.
+/// Remove a document's keys from the index, reconciling against `doc_key_counts` so any mismatched,
+/// partial-filter-flipped, or strict-subset caller `doc` never leaves orphan entries in `idx.tree`.
 pub fn MemIndex.remove_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) {
-    if !doc_matches_partial(idx.def, doc) && !idx.multikey_docs.contains(doc_id_key) && !idx.missing_field_docs.contains(doc_id_key) {
+    let expected_n = idx.doc_key_counts.lookup(doc_id_key) ?? 0u64
+    if expected_n == 0u64 { return }
+    if !doc_matches_partial(idx.def, doc) {
+        remove_doc_by_id_scan(mut idx, doc_id_key)
         return
     }
     let keys = match (try { extract_index_keys(idx.def, doc, doc_id_key)? }) {
@@ -906,9 +930,7 @@ pub fn MemIndex.remove_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) {
         }
     }
     if keys.is_empty() {
-        if idx.multikey_docs.contains(doc_id_key) || idx.missing_field_docs.contains(doc_id_key) {
-            remove_doc_by_id_scan(mut idx, doc_id_key)
-        }
+        remove_doc_by_id_scan(mut idx, doc_id_key)
         return
     }
     let removed_keys: Vec<IndexKey> = []
@@ -920,12 +942,13 @@ pub fn MemIndex.remove_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) {
         }
         i = i + 1u64
     }
-    if removed_keys.len() < keys.len() || (idx.multikey_docs.contains(doc_id_key) && !doc_is_multikey_for_def(idx.def, doc)) {
+    if removed_keys.len() < expected_n {
         remove_doc_with_pre_removed(mut idx, doc_id_key, removed_keys)
         return
     }
-    record_remove_doc_meta(mut idx, doc, doc_id_key)
-    let sc = count_ttl_str_keys(idx.def, keys)
+    let _ = idx.doc_key_counts.remove(doc_id_key)
+    record_remove_doc_meta(mut idx, doc, doc_id_key, expected_n)
+    let sc = count_ttl_str_keys(idx.def, removed_keys)
     idx.ttl_str_count = if sc >= idx.ttl_str_count { 0u64 } else { idx.ttl_str_count - sc }
     idx.sidecar_dirty = true
     clear_empty_index_meta(mut idx)

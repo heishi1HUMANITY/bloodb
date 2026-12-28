@@ -478,7 +478,16 @@ priv fn bidx_read_doc_set(
     out
 }
 
+priv fn bidx_rebuild_doc_key_counts(mut idx: MemIndex) {
+    idx.doc_key_counts.clear()
+    idx.tree.for_each({ _, dk =>
+        let prev = idx.doc_key_counts.lookup(dk) ?? 0u64
+        idx.doc_key_counts.insert(dk.clone(), prev + 1u64)
+    })
+}
+
 priv fn bidx_restore_btree_doc_meta(meta: DocValue, mut idx: MemIndex) fails { DbError } {
+    bidx_rebuild_doc_key_counts(mut idx)
     match meta.get("docMetaZ") {
         .None => {
             idx.doc_meta_exact = idx.multikey_count == 0u64 && idx.missing_field_count == 0u64
@@ -488,7 +497,12 @@ priv fn bidx_restore_btree_doc_meta(meta: DocValue, mut idx: MemIndex) fails { D
             let rview = raw.view_of()
             let rpos: u64 = 0u64
             let present: std.Map<str, bool> = std.Map.new<str, bool>()
-            idx.tree.for_each({ _, dk => present.insert(dk.clone(), true) })
+            let ckeys = idx.doc_key_counts.keys_view()
+            let ci: u64 = 0u64
+            while ci < ckeys.len() {
+                present.insert(ckeys[ci].clone(), true)
+                ci = ci + 1u64
+            }
             let mk_docs = bidx_read_doc_set(rview, mut rpos, idx.multikey_count, present)?
             let miss_docs = bidx_read_doc_set(rview, mut rpos, idx.missing_field_count, present)?
             if rpos != rview.len {

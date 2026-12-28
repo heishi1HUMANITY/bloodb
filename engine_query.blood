@@ -295,7 +295,8 @@ priv fn exec_id_lookup_paged(
         if matches_filter_cached(d, filter, mut regex_cache)? {
             matched.push(d)
         }
-    } else if id_val_needs_id_tree(id_val) {
+    }
+    if id_val_needs_id_tree(id_val) {
         ensure_id_tree_loaded(mut col, data_dir)?
         let alt_ks = id_tree_lookup_exact(col.id_tree, id_val)
         let ai: u64 = 0u64

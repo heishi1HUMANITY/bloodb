@@ -241,7 +241,7 @@ priv fn decode_page_frame(data: [u8], expected_page_id: u32) -> Vec<(str, DocVal
             .Some(v) => v
             .None => fail DbError.Corrupt { msg: "Page ${pid} slot ${i} missing 'd'" }
         }
-        verify_stored_doc_id_key(k, d, "Page ${pid} slot ${i}")?
+        verify_stored_doc_id_key_on_read(k, d, "Page ${pid} slot ${i}")?
         out.push((k, d))
         i = i + 1u64
     }
