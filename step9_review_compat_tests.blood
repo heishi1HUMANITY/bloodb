@@ -610,3 +610,170 @@ test "step11 legacy date and binary _id lookups cross-numeric deleteMany and zer
         assert col_n.legacy_aliases_ready && col_n.legacy_key_probes == 0u64 && col_n.legacy_id_aliases.is_empty()
     }
 }
+
+test "step12 exact Float-Decimal rational total order transitivity and 2^53 boundary" {
+    let vals: Vec<DocValue> = [
+        DocValue.Float(0.0 / 0.0),
+        DocValue.Float(-1.0 / 0.0),
+        DocValue.Float(-18446744073709551616.0),
+        DocValue.Int(-9223372036854775808i64),
+        DocValue.Float(-9223372036854775808.0),
+        DocValue.Decimal(Decimal128 { unscaled: -9223372036854775808i64, scale: 0i32 }),
+        parse_doc(r#"{"$numberDecimal":"-9223372036854775807"}"#)?,
+        parse_doc(r#"{"$numberDecimal":"-9007199254740993"}"#)?,
+        DocValue.Int(-9007199254740992i64),
+        DocValue.Float(-9007199254740992.0),
+        parse_doc(r#"{"$numberDecimal":"-9007199254740992"}"#)?,
+        DocValue.Int(-9007199254740991i64),
+        DocValue.Float(-9007199254740991.0),
+        DocValue.Float(-2.5),
+        parse_doc(r#"{"$numberDecimal":"-2.50"}"#)?,
+        DocValue.Float(-0.1),
+        parse_doc(r#"{"$numberDecimal":"-0.1"}"#)?,
+        DocValue.Int(0i64),
+        DocValue.Float(0.0),
+        DocValue.Float(-0.0),
+        parse_doc(r#"{"$numberDecimal":"-0.00"}"#)?,
+        DocValue.Float(std.f64.from_bits(1u64)),
+        parse_doc(r#"{"$numberDecimal":"0.00000000000000000000000000000000000001"}"#)?,
+        parse_doc(r#"{"$numberDecimal":"0.09223372036854775807"}"#)?,
+        parse_doc(r#"{"$numberDecimal":"0.092233720368547759"}"#)?,
+        parse_doc(r#"{"$numberDecimal":"0.1"}"#)?,
+        DocValue.Float(0.1),
+        DocValue.Float(0.5),
+        parse_doc(r#"{"$numberDecimal":"0.500"}"#)?,
+        DocValue.Float(2.5),
+        parse_doc(r#"{"$numberDecimal":"2.50"}"#)?,
+        DocValue.Int(42i64),
+        DocValue.Float(42.0),
+        parse_doc(r#"{"$numberDecimal":"42.00"}"#)?,
+        DocValue.Float(42.5),
+        DocValue.Int(9007199254740991i64),
+        DocValue.Float(9007199254740991.0),
+        DocValue.Int(9007199254740992i64),
+        DocValue.Float(9007199254740992.0),
+        parse_doc(r#"{"$numberDecimal":"9007199254740992"}"#)?,
+        parse_doc(r#"{"$numberDecimal":"9007199254740992.5"}"#)?,
+        DocValue.Int(9007199254740993i64),
+        parse_doc(r#"{"$numberDecimal":"9007199254740993"}"#)?,
+        DocValue.Int(4611686018427387904i64),
+        DocValue.Float(4611686018427387904.0),
+        parse_doc(r#"{"$numberDecimal":"4611686018427387905"}"#)?,
+        DocValue.Int(9223372036854775807i64),
+        parse_doc(r#"{"$numberDecimal":"9223372036854775807"}"#)?,
+        DocValue.Float(9223372036854775808.0),
+        DocValue.Float(1.0 / 0.0),
+    ]
+    let n = vals.len()
+    let i: u64 = 0u64
+    while i < n {
+        assert cmp_numbers(vals[i], vals[i]) is .Equal
+        let j: u64 = i + 1u64
+        while j < n {
+            let cij = cmp_numbers(vals[i], vals[j])
+            let cji = cmp_numbers(vals[j], vals[i])
+            assert !(cij is .Greater)
+            if cij is .Equal {
+                assert cji is .Equal
+                assert doc_eq(vals[i], vals[j])
+                assert canonical_scalar_key(vals[i]) == canonical_scalar_key(vals[j])
+            } else {
+                assert (cij is .Less) && (cji is .Greater)
+                assert !doc_eq(vals[i], vals[j])
+                assert canonical_scalar_key(vals[i]) != canonical_scalar_key(vals[j])
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    assert cmp_numbers(DocValue.Float(9007199254740992.0), parse_doc(r#"{"$numberDecimal":"9007199254740993"}"#)?) is .Less
+    assert cmp_numbers(parse_doc(r#"{"$numberDecimal":"9007199254740993"}"#)?, DocValue.Float(9007199254740992.0)) is .Greater
+}
+
+test "step12 adjacent 2^53 deleteOne deleteMany OR surviving rows and alias scan counters" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Both insertion orders x WAL & cold checkpoint: deleteOne($or) targeting 2^53+1 keeps 2^53
+        let case_idx: u64 = 0u64
+        while case_idx < 4u64 {
+            let do_cp = (case_idx & 1u64) != 0u64
+            let rev = (case_idx & 2u64) != 0u64
+            let dir = "/s12_del_one_${case_idx}"
+            let eng = Engine.new(dir, .None)
+            let ins_json = if rev {
+                r#"{"action":"insertMany","collection":"c","documents":[{"_id":{"$numberDecimal":"9007199254740993"},"tag":"target"},{"_id":9007199254740992.0,"tag":"keep"}]}"#
+            } else {
+                r#"{"action":"insertMany","collection":"c","documents":[{"_id":9007199254740992.0,"tag":"keep"},{"_id":{"$numberDecimal":"9007199254740993"},"tag":"target"}]}"#
+            }
+            let _ = assert_s9_ok(mut eng, ins_json)?
+            if do_cp {
+                let _ = assert_s9_ok(mut eng, r#"{"action":"checkpoint"}"#)?
+            }
+            let reader = Engine.new(dir, .None)
+            let found = assert_s9_ok(mut reader, r#"{"action":"find","collection":"c","filter":{"$or":[{"_id":{"$numberDecimal":"9007199254740993"}},{"_id":-1}]}}"#)?
+            let fdocs = match found.get("documents") {
+                .Some(.Arr(ds)) => ds
+                _ => []
+            }
+            assert fdocs.len() == 1u64 && (fdocs[0].get("tag") ?? DocValue.Null) == DocValue.Str("target")
+            let del = assert_s9_ok(mut reader, r#"{"action":"deleteOne","collection":"c","filter":{"$or":[{"_id":{"$numberDecimal":"9007199254740993"}},{"_id":-1}]}}"#)?
+            assert (del.get("deletedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+            let reopen = Engine.new(dir, .None)
+            let rem = assert_s9_ok(mut reopen, r#"{"action":"find","collection":"c"}"#)?
+            let rdocs = match rem.get("documents") {
+                .Some(.Arr(ds)) => ds
+                _ => []
+            }
+            assert rdocs.len() == 1u64 && (rdocs[0].get("tag") ?? DocValue.Null) == DocValue.Str("keep")
+            case_idx = case_idx + 1u64
+        }
+
+        // 2. deleteMany($or) and distinct/$group targeting 2^53.0 keeps 2^53+1 intact
+        let dir2 = "/s12_del_many_double"
+        let eng2 = Engine.new(dir2, .None)
+        let _ = assert_s9_ok(mut eng2, r#"{"action":"insertMany","collection":"c","documents":[{"_id":9007199254740992.0,"tag":"double"},{"_id":{"$numberDecimal":"9007199254740993"},"tag":"adjacent"}]}"#)?
+        let _ = assert_s9_ok(mut eng2, r#"{"action":"checkpoint"}"#)?
+        let cold2 = Engine.new(dir2, .None)
+        let dist = assert_s9_ok(mut cold2, r#"{"action":"distinct","collection":"c","field":"_id"}"#)?
+        let dvals = match dist.get("values") {
+            .Some(.Arr(vs)) => vs
+            _ => []
+        }
+        assert dvals.len() == 2u64
+        let grp = assert_s9_ok(mut cold2, r#"{"action":"aggregate","collection":"c","pipeline":[{"$group":{"_id":"$_id","n":{"$sum":1}}}]}"#)?
+        let gdocs = match grp.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert gdocs.len() == 2u64
+        let dm = assert_s9_ok(mut cold2, r#"{"action":"deleteMany","collection":"c","filter":{"$or":[{"_id":9007199254740992.0},{"_id":-1}]}}"#)?
+        assert (dm.get("deletedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let rem2 = assert_s9_ok(mut cold2, r#"{"action":"find","collection":"c"}"#)?
+        let rdocs2 = match rem2.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert rdocs2.len() == 1u64 && (rdocs2[0].get("tag") ?? DocValue.Null) == DocValue.Str("adjacent")
+
+        // 3. Plain-string $or skips id_tree, and numeric batch writes scan existing keys once (1*N, not M*N)
+        let dir3 = "/s12_scan_invariance"
+        let eng3 = Engine.new(dir3, .None)
+        let _ = assert_s9_ok(mut eng3, r#"{"action":"insertMany","collection":"str_c","documents":[{"_id":"k1"},{"_id":"k2"},{"_id":"k3"}]}"#)?
+        let _ = assert_s9_ok(mut eng3, r#"{"action":"insertMany","collection":"int_c","documents":[{"_id":1},{"_id":2},{"_id":3},{"_id":4},{"_id":5}]}"#)?
+        let _ = assert_s9_ok(mut eng3, r#"{"action":"checkpoint"}"#)?
+
+        let cold3 = Engine.new(dir3, .None)
+        let or_str = assert_s9_ok(mut cold3, r#"{"action":"find","collection":"str_c","filter":{"$or":[{"_id":"k1"},{"_id":"k3"}]}}"#)?
+        let sdocs = match or_str.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert sdocs.len() == 2u64
+        let col_str = cold3.state.cols.lookup("str_c") ?? Collection.new("str_c")
+        assert !col_str.id_tree_ready && col_str.legacy_alias_builds == 0u64 && col_str.legacy_key_scans == 0u64
+
+        let _ = assert_s9_ok(mut cold3, r#"{"action":"insertMany","collection":"int_c","documents":[{"_id":6},{"_id":7},{"_id":8},{"_id":9},{"_id":10}]}"#)?
+        let _ = assert_s9_ok(mut cold3, r#"{"action":"insertMany","collection":"int_c","documents":[{"_id":11},{"_id":12},{"_id":13}]}"#)?
+        let col_int = cold3.state.cols.lookup("int_c") ?? Collection.new("int_c")
+        assert col_int.legacy_alias_builds == 1u64 && col_int.legacy_key_scans == 5u64 && col_int.legacy_key_probes == 0u64
+    }
+}

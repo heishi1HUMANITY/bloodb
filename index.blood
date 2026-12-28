@@ -559,19 +559,10 @@ pub fn canonical_scalar_key(v: DocValue) -> str {
         .Float(f) => {
             if f != f {
                 "f:nan"
-            } else if f == (1.0 / 0.0) {
-                "f:inf"
-            } else if f == (-1.0 / 0.0) {
-                "f:-inf"
-            } else if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-                let fi = f.to_i64()
-                if fi.to_f64() == f {
-                    "n:${decimal_from_i64(fi).to_str()}"
-                } else {
-                    encode_doc(DocValue.Float(f))
-                }
+            } else if exact_decimal_from_f64(f) is .Some(ed) {
+                "n:${ed.to_str()}"
             } else {
-                encode_doc(DocValue.Float(f))
+                "f:${std.f64.to_bits(f)}"
             }
         }
         .Decimal(d) => "n:${normalize_decimal(d.unscaled, d.scale).to_str()}"

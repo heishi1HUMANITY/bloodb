@@ -166,11 +166,13 @@ priv fn remove_legacy_alias_entry(mut aliases: std.Map<str, Vec<str>>, ck: str, 
 /// in a single zero-I/O pass over in-memory key tables (probing `parse_doc` only on non-canonical dollar-keyed entries).
 pub fn ensure_legacy_id_aliases(mut col: Collection) {
     if col.legacy_aliases_ready { return }
+    col.legacy_alias_builds = col.legacy_alias_builds + 1u64
     col.legacy_id_aliases.clear()
     col.has_alt_numeric_or_obj_keys = false
     let dkeys = col.docs.keys_view()
     let di: u64 = 0u64
     while di < dkeys.len() {
+        col.legacy_key_scans = col.legacy_key_scans + 1u64
         let dk = dkeys[di]
         if !col.has_alt_numeric_or_obj_keys && key_str_is_alt_numeric_or_obj(dk) {
             col.has_alt_numeric_or_obj_keys = true
@@ -191,6 +193,7 @@ pub fn ensure_legacy_id_aliases(mut col: Collection) {
     while li < lkeys.len() {
         let lk = lkeys[li]
         if !col.docs.contains(lk) {
+            col.legacy_key_scans = col.legacy_key_scans + 1u64
             if !col.has_alt_numeric_or_obj_keys && key_str_is_alt_numeric_or_obj(lk) {
                 col.has_alt_numeric_or_obj_keys = true
             }

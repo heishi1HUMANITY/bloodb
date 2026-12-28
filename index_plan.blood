@@ -941,13 +941,35 @@ pub fn filter_has_id_range(filter: DocValue) -> bool {
     fb.type_conflict || fb.lo.is_some() || fb.hi.is_some()
 }
 
-/// Return true if `filter` contains a top-level `$or` where any branch uses `_id` range/equality/`$in`.
+priv fn id_vals_any_coercible(vals: Vec<DocValue>) -> bool {
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if id_val_can_be_legacy_coerced(vals[i]) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn or_branch_needs_id_tree(branch: DocValue) -> bool {
+    if filter_has_id_range(branch) || filter_or_needs_id_tree(branch) {
+        return true
+    }
+    if extract_id_lookup(branch) is .Some(iv) {
+        return id_val_can_be_legacy_coerced(iv)
+    }
+    if extract_id_in_lookup(branch) is .Some(ivs) {
+        return id_vals_any_coercible(ivs)
+    }
+    false
+}
+
+/// Return true if `filter` contains a top-level `$or` where any branch uses `_id` range or coercible/numeric `_id` equality/`$in`.
 pub fn filter_or_needs_id_tree(filter: DocValue) -> bool {
     if filter is .Obj(_) {
         if filter.get(r"$or") is .Some(.Arr(branches)) {
             let i: u64 = 0u64
             while i < branches.len() {
-                if filter_has_id_range(branches[i]) || extract_id_lookup(branches[i]).is_some() || extract_id_in_lookup(branches[i]).is_some() || filter_or_needs_id_tree(branches[i]) {
+                if or_branch_needs_id_tree(branches[i]) {
                     return true
                 }
                 i = i + 1u64

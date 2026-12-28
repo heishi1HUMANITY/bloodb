@@ -94,6 +94,8 @@ priv fn materialize_pitr_base_cols(
             col.legacy_aliases_ready = false
             col.has_alt_numeric_or_obj_keys = false
             col.legacy_key_probes = 0u64
+            col.legacy_alias_builds = 0u64
+            col.legacy_key_scans = 0u64
             col.pages_gen = 0u64
             col.pages_dirty = true
             col.page_cache.invalidate(0u64)

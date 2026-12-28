@@ -50,16 +50,91 @@ pub fn normalize_decimal(unscaled_in: i64, scale_in: i32) -> Decimal128 {
     Decimal128 { unscaled: u, scale: s }
 }
 
-/// Compute `10^exp` if it fits in `i64`.
-priv fn pow10_i64(exp: i32) -> Option<i64> {
-    if exp < 0i32 || exp > 18i32 { return .None }
-    let r: i64 = 1i64
-    let i: i32 = 0i32
+/// Compute `10^exp` if it fits in `u64` (`exp <= 19`).
+priv fn pow10_u64(exp: u64) -> Option<u64> {
+    if exp > 19u64 { return .None }
+    let r: u64 = 1u64
+    let i: u64 = 0u64
     while i < exp {
-        r = r * 10i64
-        i = i + 1i32
+        r = r * 10u64
+        i = i + 1u64
     }
     .Some(r)
+}
+
+/// Multiply a `BigInt` by `base_u^exp_in` using binary exponentiation.
+priv fn bigint_mul_pow_u64(x: std.bigint.BigInt, base_u: u64, exp_in: u64) -> std.bigint.BigInt {
+    if exp_in == 0u64 { return x.clone() }
+    let res = x.clone()
+    let base = std.bigint.BigInt.from_u64(base_u)
+    let e = exp_in
+    while e > 0u64 {
+        if (e & 1u64) != 0u64 {
+            res = res.mul(base)
+        }
+        e = e >> 1u64
+        if e > 0u64 {
+            base = base.mul(base)
+        }
+    }
+    res
+}
+
+priv fn abs_i64_to_u64(n: i64) -> u64 {
+    if n >= 0i64 {
+        n.to_u64()
+    } else if n == -9223372036854775808i64 {
+        9223372036854775808u64
+    } else {
+        (0i64 - n).to_u64()
+    }
+}
+
+priv fn u64_dec_digits(v: u64) -> i64 {
+    let n: i64 = 1i64
+    let cur = v
+    while cur >= 10u64 {
+        cur = cur / 10u64
+        n = n + 1i64
+    }
+    n
+}
+
+priv fn u64_bit_len(v: u64) -> u64 {
+    let n: u64 = 0u64
+    let cur = v
+    while cur > 0u64 {
+        cur = cur >> 1u64
+        n = n + 1u64
+    }
+    n
+}
+
+priv fn checked_signed_i64(neg: bool, mag: u64) -> Option<i64> {
+    if !neg {
+        if mag <= 9223372036854775807u64 { .Some(mag.to_i64()) } else { .None }
+    } else if mag == 9223372036854775808u64 {
+        .Some(-9223372036854775808i64)
+    } else if mag <= 9223372036854775807u64 {
+        .Some(0i64 - mag.to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Decompose a finite, non-zero IEEE-754 `f64` into `(mant, exp2)` with odd `1 <= mant < 2^53`
+/// such that `|f| == mant * 2^exp2` exactly.
+priv fn decompose_finite_nonzero_f64(f: f64) -> (u64, i64) {
+    let bits = std.f64.to_bits(f)
+    let biased_exp = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+    let mant: u64 = if biased_exp == 0i64 { frac } else { (1u64 << 52u64) | frac }
+    let exp2: i64 = if biased_exp == 0i64 { -1074i64 } else { biased_exp - 1075i64 }
+    while mant != 0u64 && (mant & 1u64) == 0u64 {
+        mant = mant >> 1u64
+        exp2 = exp2 + 1i64
+    }
+    (mant, exp2)
 }
 
 /// Multiply a `BigInt` by `10^exp` (`exp >= 0`).
@@ -326,33 +401,76 @@ pub fn decimal_from_f64(f: f64) -> Option<Decimal128> {
     }
 }
 
-/// Compare two `Decimal128` values exactly when scales align within `i64`.
-pub fn decimal_cmp(a: Decimal128, b: Decimal128) -> Ordering {
-    let na = normalize_decimal(a.unscaled, a.scale)
-    let nb = normalize_decimal(b.unscaled, b.scale)
-    if na.scale == nb.scale {
-        return na.unscaled.cmp(nb.unscaled)
+/// Convert a finite IEEE-754 `f64` to a normalized `Decimal128` if and only if its exact binary64 rational value
+/// (`mant * 2^exp2`) is representable without rounding in `Decimal128` (`0 <= scale <= MAX_DECIMAL_SCALE`).
+pub fn exact_decimal_from_f64(f: f64) -> Option<Decimal128> {
+    if !std.f64.is_finite(f) { return .None }
+    if f == 0.0 { return .Some(Decimal128 { unscaled: 0i64, scale: 0i32 }) }
+    let neg = f < 0.0
+    let (mant, exp2) = decompose_finite_nonzero_f64(f)
+    if exp2 >= 0i64 {
+        let bf = u64_bit_len(mant)
+        if bf + exp2.to_u64() > 64u64 { return .None }
+        let mag = mant << exp2.to_u64()
+        return match checked_signed_i64(neg, mag) {
+            .Some(u) => .Some(Decimal128 { unscaled: u, scale: 0i32 })
+            .None => .None
+        }
     }
-    if na.unscaled == 0i64 && nb.unscaled == 0i64 { return .Equal }
-    let target_scale: i64 = if na.scale.to_i64() > nb.scale.to_i64() { na.scale.to_i64() } else { nb.scale.to_i64() }
-    let diff_a = target_scale - na.scale.to_i64()
-    let diff_b = target_scale - nb.scale.to_i64()
-    if diff_a >= 0i64 && diff_a <= 18i64 && diff_b >= 0i64 && diff_b <= 18i64 {
-        let fa_opt = pow10_i64(diff_a.to_i32())
-        let fb_opt = pow10_i64(diff_b.to_i32())
-        if fa_opt is .Some(fa) {
-            if fb_opt is .Some(fb) {
-                let ma_opt: Option<i64> = try na.unscaled.checked_mul(fa)
-                let mb_opt: Option<i64> = try nb.unscaled.checked_mul(fb)
-                if ma_opt is .Some(ma) {
-                    if mb_opt is .Some(mb) {
-                        return ma.cmp(mb)
-                    }
+    let k = 0i64 - exp2
+    if k > 27i64 { return .None }
+    let mag = mant
+    let i: i64 = 0i64
+    while i < k {
+        let next_opt: Option<u64> = try mag.checked_mul(5u64)
+        match next_opt {
+            .Some(nv) => mag = nv
+            .None => return .None
+        }
+        i = i + 1i64
+    }
+    match checked_signed_i64(neg, mag) {
+        .Some(u) => .Some(normalize_decimal(u, k.to_i32()))
+        .None => .None
+    }
+}
+
+priv fn cmp_same_sign_decimals(ua: u64, sa: i64, ub: u64, sb: i64) -> Ordering {
+    let ea = (u64_dec_digits(ua) - 1i64) - sa
+    let eb = (u64_dec_digits(ub) - 1i64) - sb
+    if ea != eb { return ea.cmp(eb) }
+    let target = if sa > sb { sa } else { sb }
+    let da = (target - sa).to_u64()
+    let db = (target - sb).to_u64()
+    if pow10_u64(da) is .Some(fa) {
+        if pow10_u64(db) is .Some(fb) {
+            let ma_opt: Option<u64> = try ua.checked_mul(fa)
+            let mb_opt: Option<u64> = try ub.checked_mul(fb)
+            if ma_opt is .Some(ma) {
+                if mb_opt is .Some(mb) {
+                    return ma.cmp(mb)
                 }
             }
         }
     }
-    cmp_f64_total(na.to_f64(), nb.to_f64())
+    let ba = bigint_mul_pow_u64(std.bigint.BigInt.from_u64(ua), 10u64, da)
+    let bb = bigint_mul_pow_u64(std.bigint.BigInt.from_u64(ub), 10u64, db)
+    ba.cmp(bb)
+}
+
+/// Compare two `Decimal128` values with exact rational precision in bounded O(1) steps.
+pub fn decimal_cmp(a: Decimal128, b: Decimal128) -> Ordering {
+    let na = normalize_decimal(a.unscaled, a.scale)
+    let nb = normalize_decimal(b.unscaled, b.scale)
+    if na.scale == nb.scale || na.unscaled == 0i64 || nb.unscaled == 0i64 {
+        return na.unscaled.cmp(nb.unscaled)
+    }
+    let a_neg = na.unscaled < 0i64
+    if a_neg != (nb.unscaled < 0i64) {
+        return na.unscaled.cmp(nb.unscaled)
+    }
+    let mag_ord = cmp_same_sign_decimals(abs_i64_to_u64(na.unscaled), na.scale.to_i64(), abs_i64_to_u64(nb.unscaled), nb.scale.to_i64())
+    if a_neg { flip_ord(mag_ord) } else { mag_ord }
 }
 
 /// Add two `Decimal128` values exactly using arbitrary-precision intermediates.
@@ -661,6 +779,62 @@ priv fn flip_ord(c: Ordering) -> Ordering {
     }
 }
 
+priv fn cmp_pos_f64_decimal_scale_zero(mant_f: u64, exp2: i64, mant_d: u64) -> Ordering {
+    if exp2 >= 0i64 {
+        let bf = u64_bit_len(mant_f)
+        if bf + exp2.to_u64() > 64u64 { return .Greater }
+        return (mant_f << exp2.to_u64()).cmp(mant_d)
+    }
+    let shift = (0i64 - exp2).to_u64()
+    let floor_f: u64 = if shift >= 64u64 { 0u64 } else { mant_f >> shift }
+    if floor_f < mant_d { .Less } else { .Greater }
+}
+
+priv fn cmp_pos_f64_decimal_mag(mant_f: u64, exp2: i64, mant_d: u64, scale: i64) -> Ordering {
+    if scale == 0i64 {
+        return cmp_pos_f64_decimal_scale_zero(mant_f, exp2, mant_d)
+    }
+    if scale < -310i64 { return .Less }
+    if scale > 345i64 { return .Greater }
+    if scale > 0i64 {
+        let lhs_base = bigint_mul_pow_u64(std.bigint.BigInt.from_u64(mant_f), 5u64, scale.to_u64())
+        let rhs_base = std.bigint.BigInt.from_u64(mant_d)
+        let p = exp2 + scale
+        if p >= 0i64 {
+            bigint_mul_pow_u64(lhs_base, 2u64, p.to_u64()).cmp(rhs_base)
+        } else {
+            lhs_base.cmp(bigint_mul_pow_u64(rhs_base, 2u64, (0i64 - p).to_u64()))
+        }
+    } else {
+        let t = 0i64 - scale
+        let lhs_base = std.bigint.BigInt.from_u64(mant_f)
+        let rhs_base = bigint_mul_pow_u64(std.bigint.BigInt.from_u64(mant_d), 5u64, t.to_u64())
+        let p = exp2 - t
+        if p >= 0i64 {
+            bigint_mul_pow_u64(lhs_base, 2u64, p.to_u64()).cmp(rhs_base)
+        } else {
+            lhs_base.cmp(bigint_mul_pow_u64(rhs_base, 2u64, (0i64 - p).to_u64()))
+        }
+    }
+}
+
+/// Compare an IEEE-754 `f64` against a `Decimal128` using exact rational ordering (`NaN < -Inf < Q < +Inf`, `-0.0 == 0`).
+priv fn cmp_f64_decimal(f: f64, d_in: Decimal128) -> Ordering {
+    if f != f { return .Less }
+    let d = normalize_decimal(d_in.unscaled, d_in.scale)
+    if f == 0.0 { return 0i64.cmp(d.unscaled) }
+    if !std.f64.is_finite(f) {
+        return if f < 0.0 { .Less } else { .Greater }
+    }
+    let f_neg = f < 0.0
+    if d.unscaled == 0i64 || f_neg != (d.unscaled < 0i64) {
+        return if f_neg { .Less } else { .Greater }
+    }
+    let (mant_f, exp2) = decompose_finite_nonzero_f64(f)
+    let mag_ord = cmp_pos_f64_decimal_mag(mant_f, exp2, abs_i64_to_u64(d.unscaled), d.scale.to_i64())
+    if f_neg { flip_ord(mag_ord) } else { mag_ord }
+}
+
 /// Compare two `DocValue` numbers (`Int`, `Float`, `Decimal`).
 pub fn cmp_numbers(a: DocValue, b: DocValue) -> Ordering {
     match (a, b) {
@@ -671,8 +845,8 @@ pub fn cmp_numbers(a: DocValue, b: DocValue) -> Ordering {
         (.Decimal(x), .Decimal(y)) => decimal_cmp(x, y)
         (.Decimal(x), .Int(y)) => decimal_cmp(x, decimal_from_i64(y))
         (.Int(x), .Decimal(y)) => decimal_cmp(decimal_from_i64(x), y)
-        (.Decimal(x), .Float(y)) => cmp_f64_total(x.to_f64(), y)
-        (.Float(x), .Decimal(y)) => cmp_f64_total(x, y.to_f64())
+        (.Decimal(x), .Float(y)) => flip_ord(cmp_f64_decimal(y, x))
+        (.Float(x), .Decimal(y)) => cmp_f64_decimal(x, y)
         _ => .Equal
     }
 }
