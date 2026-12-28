@@ -162,19 +162,6 @@ pub fn cursor_save_cols(
     }
 }
 
-/// Create a server-side cursor holding `remaining` docs pinned at `read_lsn`.
-pub fn cursor_save(
-    data_dir: str,
-    cid: str,
-    ns: str,
-    read_lsn: u64,
-    remaining: Vec<DocValue>,
-    now_ms: i64,
-    timeout_ms: i64,
-) needs { std.sys.Fs } fails { DbError } {
-    cursor_save_cols(data_dir, cid, ns, [], read_lsn, remaining, now_ms, timeout_ms)?
-}
-
 /// Fetch up to `batch_size` next documents from `cid`, deleting the cursor once drained or expired.
 pub fn cursor_get_more(
     data_dir: str,

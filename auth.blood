@@ -776,17 +776,6 @@ pub fn AuthCache.refresh_if_needed(mut cache: AuthCache) needs { std.sys.Fs } fa
     }
 }
 
-/// Update `cache` immediately after an in-process mutation to `auth.bdb`.
-pub fn AuthCache.update(mut cache: AuthCache, store: AuthStore) needs { std.sys.Fs } {
-    cache.store = store.clone()
-    cache.loaded = true
-    if (try stat_auth_file_sig(cache.data_dir)) is .Ok(sig) {
-        cache.sig = sig
-    } else {
-        cache.loaded = false
-    }
-}
-
 /// Force the next `refresh_if_needed` to re-read `auth.bdb` from disk.
 pub fn AuthCache.invalidate(mut cache: AuthCache) {
     cache.loaded = false
@@ -904,18 +893,6 @@ pub fn LoginRateLimiter.check(
         }
     }
     best_retry
-}
-
-/// Fail `DbError.RateLimited` if `(username, client_ip)` currently exceeds failed-login rate limits.
-pub fn LoginRateLimiter.check_or_fail(
-    mut rl: LoginRateLimiter,
-    username: str,
-    client_ip: Option<str>,
-    now_ms: i64,
-) fails { DbError } {
-    if rl.check(username, client_ip, now_ms) is .Some(secs) {
-        fail DbError.RateLimited { msg: "Too many failed login attempts; retry after ${secs}s" }
-    }
 }
 
 /// Record a failed login attempt for `(username, client_ip)` at `now_ms`.

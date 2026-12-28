@@ -251,7 +251,7 @@ test "p1_6 replication dbId lineage replica marker raw WAL infinity depth61 unkn
         let er = Engine.new(r_dir, .None)
         er.state.is_replica = true
         write_replica_marker(r_dir, "http://primary-a")?
-        let pull_a1 = repl_pull_doc(p_a, 0u64, 100u64)?
+        let pull_a1 = repl_pull_doc_opts(p_a, 0u64, 100u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
         let (app1, more1) = repl_apply_pull_doc_at(mut er, pull_a1, 1700000001000i64)?
         assert app1 == 1u64 && !more1
         assert er.state.replica_lag_lsn is .Some(0u64)
@@ -260,7 +260,7 @@ test "p1_6 replication dbId lineage replica marker raw WAL infinity depth61 unkn
 
         // 2. Divergent Primary B rejected by BOTH repl_pull_doc_opts and repl_apply_pull_doc_at; lag becomes unknown (.None) while preserving last_successful_sync_ms
         assert (try { repl_pull_doc_opts(p_b, 1u64, 100u64, 4_194_304u64, .Some(id_a.clone()), .None)? }) is .Err(DbError.Corrupt { .. })
-        let pull_b = repl_pull_doc(p_b, 0u64, 100u64)?
+        let pull_b = repl_pull_doc_opts(p_b, 0u64, 100u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
         assert (try { repl_apply_pull_doc_at(mut er, pull_b, 1700000002000i64)? }) is .Err(DbError.Corrupt { .. })
         assert er.state.replica_lag_lsn is .None
         assert er.state.last_successful_sync_ms is .Some(1700000001000i64)

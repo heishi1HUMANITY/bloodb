@@ -703,10 +703,73 @@ pub fn MemIndex.insert_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) fa
     }
 }
 
+priv fn remove_unique_map_if_owner(mut idx: MemIndex, parts: Vec<KeyAtom>, doc_id_key: str) {
+    if !idx.def.unique { return }
+    let tk = unique_tuple_key(parts)
+    if idx.unique_map.lookup(tk) is .Some(cur_id) {
+        if cur_id == doc_id_key {
+            let _ = idx.unique_map.remove(tk)
+        }
+    }
+}
+
+priv fn tree_has_null_atom(tree: std.BTreeMap<IndexKey, str>) -> bool {
+    let found = false
+    tree.for_each({ ek, _ =>
+        if !found {
+            let j: u64 = 0u64
+            while j < ek.parts.len() {
+                if ek.parts[j] is .Val(.Null) {
+                    found = true
+                    break
+                }
+                j = j + 1u64
+            }
+        }
+    })
+    found
+}
+
+priv fn remove_doc_by_id_scan(mut idx: MemIndex, doc_id_key: str) {
+    let to_rm: Vec<IndexKey> = []
+    idx.tree.for_each({ ek, val_id =>
+        if val_id == doc_id_key {
+            to_rm.push(ek.clone())
+        }
+    })
+    if to_rm.is_empty() { return }
+    idx.sidecar_dirty = true
+    if to_rm.len() > 1u64 && idx.multikey_count > 0u64 {
+        idx.multikey_count = idx.multikey_count - 1u64
+    }
+    let sc = count_ttl_str_keys(idx.def, to_rm)
+    idx.ttl_str_count = if sc >= idx.ttl_str_count { 0u64 } else { idx.ttl_str_count - sc }
+    let i: u64 = 0u64
+    while i < to_rm.len() {
+        remove_unique_map_if_owner(mut idx, to_rm[i].parts, doc_id_key)
+        let _ = idx.tree.remove(to_rm[i])
+        i = i + 1u64
+    }
+    if idx.missing_field_count > 0u64 && !tree_has_null_atom(idx.tree) {
+        idx.missing_field_count = 0u64
+    }
+    if idx.tree.is_empty() {
+        idx.multikey_count = 0u64
+        idx.missing_field_count = 0u64
+        idx.ttl_str_count = 0u64
+    }
+}
+
 /// Remove a document's keys from the index.
 pub fn MemIndex.remove_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) {
     if !doc_matches_partial(idx.def, doc) { return }
-    let keys = try { extract_index_keys(idx.def, doc, doc_id_key)? } catch { _ => [] }
+    let keys = match (try { extract_index_keys(idx.def, doc, doc_id_key)? }) {
+        .Ok(ks) => ks
+        .Err(_) => {
+            remove_doc_by_id_scan(mut idx, doc_id_key)
+            return
+        }
+    }
     if !keys.is_empty() {
         if doc_is_multikey_for_def(idx.def, doc) && idx.multikey_count > 0u64 {
             idx.multikey_count = idx.multikey_count - 1u64
@@ -720,10 +783,7 @@ pub fn MemIndex.remove_doc(mut idx: MemIndex, doc: DocValue, doc_id_key: str) {
     }
     let i: u64 = 0u64
     while i < keys.len() {
-        if idx.def.unique {
-            let tk = unique_tuple_key(keys[i].parts)
-            let _ = idx.unique_map.remove(tk)
-        }
+        remove_unique_map_if_owner(mut idx, keys[i].parts, doc_id_key)
         let _ = idx.tree.remove(keys[i])
         i = i + 1u64
     }
@@ -2078,22 +2138,6 @@ pub fn plan_query_with_id_and_opts(
         covered: is_covered,
         covered_docs,
     }
-}
-
-/// Choose the best physical plan for `filter`, `sort_spec`, and `projection` across secondary indexes.
-pub fn plan_query_with_opts(
-    filter: DocValue,
-    sort_spec: DocValue,
-    projection: DocValue,
-    indexes: Vec<MemIndex>,
-) -> QueryPlan {
-    let empty_id_tree: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
-    plan_query_with_id_and_opts(filter, sort_spec, projection, indexes, empty_id_tree, false)
-}
-
-/// Backward-compatible planner wrapper without sort/projection pushdown hints.
-pub fn plan_query(filter: DocValue, indexes: Vec<MemIndex>) -> QueryPlan {
-    plan_query_with_opts(filter, doc_empty_obj(), doc_empty_obj(), indexes)
 }
 
 /// Serialize `IndexDef` to `DocValue` for `listIndexes` and WAL/snapshot persistence.

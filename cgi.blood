@@ -176,11 +176,6 @@ pub fn resolve_cgi_data_dir_with_argv0(argv0: str) -> str needs { std.sys.Env, s
     )?
 }
 
-/// Resolve and validate the required CGI data directory using `std.os.argv0_bytes()`.
-pub fn resolve_cgi_data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { DbError } {
-    resolve_cgi_data_dir_with_argv0(cgi_argv0_from_env())?
-}
-
 /// Extract optional API credential from CGI environment headers.
 priv fn extract_cgi_key() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("HTTP_X_API_KEY") is .Some(k) {

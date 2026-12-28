@@ -26,18 +26,6 @@ pub fn estimate_change_event_bytes(ev: ChangeEvent) -> u64 {
     }
 }
 
-/// Compute total estimated bytes across a change event ring buffer.
-pub fn change_ring_total_bytes(ring: Vec<ChangeEvent>) -> u64 {
-    let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < ring.len() {
-        let eb = if ring[i].approx_bytes > 0u64 { ring[i].approx_bytes } else { estimate_change_event_bytes(ring[i]) }
-        total = total + eb
-        i = i + 1u64
-    }
-    total
-}
-
 /// Format a change stream resume token as `"<lsn>:<opIndex>"` when mid-frame, or `"<lsn>"` at end-of-frame.
 pub fn format_resume_token(lsn: u64, op_index: Option<u64>) -> str {
     match op_index {
@@ -155,18 +143,6 @@ pub fn record_change_event_with_budget(
             }
         }
     }
-}
-
-/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries on whole-LSN boundaries.
-pub fn record_change_event_with_floor(mut ring: Vec<ChangeEvent>, mut floor_lsn: u64, move ev: ChangeEvent) {
-    let total = change_ring_total_bytes(ring)
-    record_change_event_with_budget(mut ring, mut total, mut floor_lsn, move ev, MAX_CHANGE_EVENTS, MAX_CHANGE_RING_BYTES)
-}
-
-/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries past count/byte budgets.
-pub fn record_change_event(mut ring: Vec<ChangeEvent>, move ev: ChangeEvent) {
-    let ignored_floor: u64 = 0u64
-    record_change_event_with_floor(mut ring, mut ignored_floor, move ev)
 }
 
 /// Read change events from the in-memory ring buffer strictly after `(since_lsn, since_op)`.
@@ -357,16 +333,6 @@ pub fn load_change_events_from_wal_at(
     out
 }
 
-/// Reconstruct change events directly from WAL frames strictly after `since_lsn` (end-of-frame cursor).
-pub fn load_change_events_from_wal(
-    data_dir: str,
-    since_lsn: u64,
-    col_filter: Option<str>,
-    limit: u64,
-) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { DbError } {
-    load_change_events_from_wal_at(data_dir, since_lsn, .None, col_filter, limit)?
-}
-
 /// Format change events as standard WHATWG `text/event-stream` (SSE) payload with `lsn:opIndex` event IDs.
 pub fn format_change_stream_sse_token(
     events: Vec<ChangeEvent>,
@@ -393,7 +359,3 @@ pub fn format_change_stream_sse_token(
     out.to_str() ?? ""
 }
 
-/// Backward-compatible SSE formatter using an end-of-frame LSN cursor for empty heartbeats.
-pub fn format_change_stream_sse(events: Vec<ChangeEvent>, resume_lsn: u64) -> str {
-    format_change_stream_sse_token(events, resume_lsn, .None)
-}

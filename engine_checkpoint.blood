@@ -165,11 +165,37 @@ priv fn serialize_state_snapshot_staged(
     root
 }
 
-/// Serialize `DbState` lightweight manifest (metadata + page/sidecar pointers only; bodies live in generational `.pages`/`.idx`).
-pub fn serialize_state_snapshot(state: DbState) -> DocValue {
-    let empty_staged: std.Map<str, StagedColPages> = std.Map.new<str, StagedColPages>()
-    let empty_sidecars: std.Map<str, StagedColSidecars> = std.Map.new<str, StagedColSidecars>()
-    serialize_state_snapshot_staged(state, empty_staged, empty_sidecars)
+priv fn deserialize_col_doc_locs(mut c: Collection, loc_arr: Vec<DocValue>) fails { DbError } {
+    let li: u64 = 0u64
+    while li < loc_arr.len() {
+        let lo = loc_arr[li]
+        let lk = match lo.get("k") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.Corrupt { msg: "Snapshot docLocs entry missing string 'k' in collection '${c.name}'" }
+        }
+        let _ = parse_stored_id_key(lk)?
+        let pid = nonneg_u64(lo.get("p")).to_u32()
+        let slot = nonneg_u64(lo.get("s")).to_u16()
+        let lsn = nonneg_u64(lo.get("l"))
+        if lsn > c.max_doc_lsn { c.max_doc_lsn = lsn }
+        c.doc_locs.insert(lk.clone(), PageLoc { page_id: pid, slot, lsn })
+        c.doc_lsns.insert(lk, lsn)
+        li = li + 1u64
+    }
+}
+
+priv fn deserialize_col_key_lsns(mut c: Collection, kfields: Vec<DocField>) fails { DbError } {
+    let k: u64 = 0u64
+    while k < kfields.len() {
+        let _ = parse_stored_id_key(kfields[k].key)?
+        let lv_i = kfields[k].val.as_i64() ?? 0i64
+        let lv = if lv_i < 0i64 { 0u64 } else { lv_i.to_u64() }
+        let prev = c.key_lsns.lookup(kfields[k].key) ?? 0u64
+        if lv > prev {
+            c.key_lsns.insert(kfields[k].key.clone(), lv)
+        }
+        k = k + 1u64
+    }
 }
 
 priv fn nonneg_u64(v: Option<DocValue>) -> u64 {
@@ -245,31 +271,10 @@ pub fn deserialize_state_snapshot_full(doc: DocValue) -> (std.Map<str, Collectio
                 }
             }
             if cobj.get("docLocs") is .Some(.Arr(loc_arr)) {
-                let li: u64 = 0u64
-                while li < loc_arr.len() {
-                    let lo = loc_arr[li]
-                    if lo.get("k") is .Some(.Str(lk)) {
-                        let pid = nonneg_u64(lo.get("p")).to_u32()
-                        let slot = nonneg_u64(lo.get("s")).to_u16()
-                        let lsn = nonneg_u64(lo.get("l"))
-                        if lsn > c.max_doc_lsn { c.max_doc_lsn = lsn }
-                        c.doc_locs.insert(lk.clone(), PageLoc { page_id: pid, slot, lsn })
-                        c.doc_lsns.insert(lk, lsn)
-                    }
-                    li = li + 1u64
-                }
+                deserialize_col_doc_locs(mut c, loc_arr)?
             }
             if cobj.get("keyLsns") is .Some(.Obj(kfields)) {
-                let k: u64 = 0u64
-                while k < kfields.len() {
-                    let lv_i = kfields[k].val.as_i64() ?? 0i64
-                    let lv = if lv_i < 0i64 { 0u64 } else { lv_i.to_u64() }
-                    let prev = c.key_lsns.lookup(kfields[k].key) ?? 0u64
-                    if lv > prev {
-                        c.key_lsns.insert(kfields[k].key.clone(), lv)
-                    }
-                    k = k + 1u64
-                }
+                deserialize_col_key_lsns(mut c, kfields)?
             }
             if cobj.get("indexes") is .Some(.Arr(idx_arr)) {
                 let j: u64 = 0u64
@@ -326,12 +331,6 @@ pub fn deserialize_state_snapshot_full(doc: DocValue) -> (std.Map<str, Collectio
         }
     }
     (cols, col_ddl_lsns)
-}
-
-/// Deserialize a `snapshot.bdb` manifest into lazy `Collection` handles (zero `.pages` / `.idx` reads on cold start!).
-pub fn deserialize_state_snapshot(doc: DocValue) -> std.Map<str, Collection> fails { DbError } {
-    let (cols, _) = deserialize_state_snapshot_full(doc)?
-    cols
 }
 
 /// Build the map of active `(col_name -> pages_gen)` for orphan page file GC.

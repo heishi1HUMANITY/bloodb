@@ -1,5 +1,9 @@
 namespace bloodb
 
+priv fn doc_strict_eq(a: DocValue, b: DocValue) -> bool {
+    strict_doc_key(a) == strict_doc_key(b)
+}
+
 test "mql filters comparison logical array regex and expr" {
     let doc = parse_doc(r#"{"_id":"u1","name":"Ada Lovelace","age":36,"spent":150,"budget":120,"tags":["rust","blood","db"],"items":[{"sku":"A","qty":5},{"sku":"B","qty":1}]}"#)?
     assert matches_filter(doc, parse_doc(r#"{"age":{"$gte":30,"$lt":40}}"#)?)?

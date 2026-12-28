@@ -329,18 +329,6 @@ pub fn normalize_nfkc_cps(input: str) -> Vec<u32> {
     out
 }
 
-/// Normalize UTF-8 text to an NFKC string.
-pub fn normalize_nfkc(input: str) -> str {
-    let cps = normalize_nfkc_cps(input)
-    let out = std.bytes.Bytes.with_capacity(input.len())
-    let i: u64 = 0u64
-    while i < cps.len() {
-        push_cp_utf8(mut out, cps[i])
-        i = i + 1u64
-    }
-    out.to_str() ?? ""
-}
-
 priv fn fold_non_ascii_cp(cp: u32) -> u32 {
     if cp < 1114112u32 && (cp < 55296u32 || cp > 57343u32) {
         std.text.lower_char(std.text.Char(cp))
@@ -462,11 +450,6 @@ pub fn tokenize_text_index(input: str) -> Vec<str> {
 /// for single-character CJK runs, and overlapping bigrams for multi-character runs.
 pub fn tokenize_text_query(input: str) -> Vec<str> {
     tokenize_text_mode(input, false)
-}
-
-/// Hybrid tokenizer (query mode): NFKC-normalized ASCII words + CJK unigram(len=1)/bigrams(len>=2).
-pub fn tokenize_text(input: str) -> Vec<str> {
-    tokenize_text_query(input)
 }
 
 /// Inverted BM25 full-text index across one or more weighted document fields.
@@ -895,15 +878,6 @@ pub fn vec_id_hash(id: str) -> u64 {
     h = h ^ (h >> 27u64)
     h = std.u64.wrapping_mul(h, 0x94d049bb133111ebu64)
     h ^ (h >> 31u64)
-}
-
-/// Canonical deterministic ordering on document `id_key` values using `(vec_id_hash(id), id)`.
-pub fn vec_id_hash_cmp(a: str, b: str) -> Ordering {
-    let ha = vec_id_hash(a)
-    let hb = vec_id_hash(b)
-    if ha < hb { .Less }
-    else if ha > hb { .Greater }
-    else { std.bytes.cmp(a, b) }
 }
 
 priv fn vec_bridge_target(h: u64, slot: u64) -> u64 {

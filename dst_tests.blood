@@ -1,5 +1,9 @@
 namespace bloodb
 
+priv fn dst_col_pdir_path(data_dir: str, col_name: str) -> str {
+    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pdir")
+}
+
 /// Simple deterministic xorshift64 PRNG for reproducible simulation testing.
 priv fn dst_next_u64(mut s: u64) -> u64 {
     let x = s
@@ -111,10 +115,10 @@ priv fn run_dst_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { DbEr
     }
 
     // 3. Verify WAL pull replication converges replica bit-for-bit with primary
-    let pull = repl_pull_doc(p_dir, 0u64, 1000u64)?
+    let pull = repl_pull_doc_opts(p_dir, 0u64, 1000u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
     let rep_eng = Engine.new(r_dir, .None)
     rep_eng.state.is_replica = true
-    let _ = repl_apply_pull_doc(mut rep_eng, pull)?
+    let _ = repl_apply_pull_doc_at(mut rep_eng, pull, 0i64)?
     assert rep_eng.state.last_lsn == eng.state.last_lsn
     assert rep_eng.state.replica_lag_lsn is .Some(0u64)
     let r_col = rep_eng.state.cols.lookup("kv") ?? Collection.new("kv")
@@ -443,7 +447,7 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
     // Force final checkpoint and verify clean sidecar reload with zero rebuilds
     let _ = dst_checkpoint_locked(mut eng)?
     let p_col = eng.state.cols.lookup("items") ?? Collection.new("items")
-    ensure_indexes_loaded(mut p_col, p_dir)?
+    let _ = ensure_indexes_loaded_counted(mut p_col, p_dir)?
     assert p_col.vector_indexes.len() == 1u64
     dst_assert_rev_graph_eq(p_col.vector_indexes[0])
     assert eng.state.metrics.index_rebuilds_total == 0u64
@@ -475,7 +479,7 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
     assert b0 + b1 == expected_acct_sum
     assert cn == expected_cnt
     let l_col = eng.state.cols.lookup("ledger") ?? Collection.new("ledger")
-    assert col_doc_count(l_col) == expected_ledger
+    assert l_col.doc_lsns.len() == expected_ledger
 
     // 4. Cold reopen verifies persistent BIDX sidecars load cleanly (index_rebuilds_total == 0)
     let cold = Engine.new(p_dir, .None)
@@ -501,10 +505,10 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
     assert mb0 + mb1 == mid_acct_sum
 
     // 6. Replication from LSN 0 converges replica identically
-    let pull = repl_pull_doc(p_dir, 0u64, 5000u64)?
+    let pull = repl_pull_doc_opts(p_dir, 0u64, 5000u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
     let rep_eng = Engine.new(r_dir, .None)
     rep_eng.state.is_replica = true
-    let _ = repl_apply_pull_doc(mut rep_eng, pull)?
+    let _ = repl_apply_pull_doc_at(mut rep_eng, pull, 0i64)?
     assert rep_eng.state.last_lsn == eng.state.last_lsn
     assert rep_eng.state.replica_lag_lsn is .Some(0u64)
     let r_col = rep_eng.state.cols.lookup("items") ?? Collection.new("items")
@@ -652,14 +656,14 @@ test "dst pre-switch and post-switch checkpoint crash recovery orphan GC and tra
             dst_copy_dir_files(pages_cp1, pages_dir(post_no_trail))?
             dst_copy_dir_files(pages_cp2, pages_dir(post_no_trail))?
             let pdir_dummy: Vec<u8> = [1u8, 2u8, 3u8]
-            try { std.sys.Fs.write(col_pdir_path(post_no_trail, "c1"), pdir_dummy)? } catch { e => fail io_err("w pdir", e) }
+            try { std.sys.Fs.write(dst_col_pdir_path(post_no_trail, "c1"), pdir_dummy)? } catch { e => fail io_err("w pdir", e) }
             let ec = Engine.new(post_no_trail, .None)
             sync_state_locked(mut ec, true)?
             if seed % 2u64 == 0u64 {
                 assert ec.state.recovered_torn_bytes == 9u64
             }
             let cc = ec.state.cols.lookup("c1") ?? Collection.new("c1")
-            ensure_indexes_loaded(mut cc, post_no_trail)?
+            let _ = ensure_indexes_loaded_counted(mut cc, post_no_trail)?
             dst_assert_rev_graph_eq(cc.vector_indexes[0])
             dst_assert_doc_map_eq(col_all_docs_map(mut cc, post_no_trail)?, oracle_cp2, "val")
             assert ec.state.metrics.index_rebuilds_total == 0u64
@@ -668,7 +672,7 @@ test "dst pre-switch and post-switch checkpoint crash recovery orphan GC and tra
             assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "b", 0u64)))
             assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "t", 0u64)))
             assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "v", 0u64)))
-            assert !path_exists(col_pdir_path(post_no_trail, "c1"))
+            assert !path_exists(dst_col_pdir_path(post_no_trail, "c1"))
             assert path_exists(col_pages_path_for_gen(post_no_trail, "c1", 2u64))
             assert path_exists(col_pages_path_for_gen(post_no_trail, "c2", 1u64))
 
@@ -688,7 +692,7 @@ test "dst pre-switch and post-switch checkpoint crash recovery orphan GC and tra
             sync_state_locked(mut ed, true)?
             assert ed.state.recovered_torn_bytes == 12u64
             let cd = ed.state.cols.lookup("c1") ?? Collection.new("c1")
-            ensure_indexes_loaded(mut cd, post_trail)?
+            let _ = ensure_indexes_loaded_counted(mut cd, post_trail)?
             dst_assert_rev_graph_eq(cd.vector_indexes[0])
             dst_assert_doc_map_eq(col_all_docs_map(mut cd, post_trail)?, oracle_fin, "val")
             assert !path_exists(col_pages_path_for_gen(post_trail, "c1", 1u64))
@@ -745,11 +749,11 @@ test "dst fail-closed corrupt final WAL frame BW4L header bit-flip PITR missing 
             try { std.sys.Fs.write(eng.wal_path(), base_wal)? } catch { e => fail io_err("restore wal", e) }
 
             // 3. Replica LSN gap rejection: replica at lsn 0 receives frames starting at lsn 2
-            let gap_pull = repl_pull_doc(dir, 1u64, 100u64)?
+            let gap_pull = repl_pull_doc_opts(dir, 1u64, 100u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
             let rep = Engine.new("/dst_fc_rep_${seed}", .None)
             rep.state.is_replica = true
             rep.state.replica_lag_lsn = .Some(lsn3)
-            let r_gap = try { repl_apply_pull_doc(mut rep, gap_pull)? }
+            let r_gap = try { repl_apply_pull_doc_at(mut rep, gap_pull, 0i64)? }
             assert r_gap is .Err(DbError.Corrupt { .. })
             assert rep.state.last_lsn == 0u64
             assert rep.state.replica_lag_lsn is .None

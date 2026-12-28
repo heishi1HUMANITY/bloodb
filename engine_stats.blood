@@ -86,12 +86,16 @@ pub fn build_stats_doc(eng: Engine) -> DocValue needs { std.sys.Fs } {
     set_field(mut out, "recoveredTornBytes", DocValue.Int(eng.state.recovered_torn_bytes.to_i64()))
     set_field(mut out, "checkpointErrorsTotal", DocValue.Int(eng.state.metrics.checkpoint_errors_total.to_i64()))
     set_field(mut out, "replErrorsTotal", DocValue.Int(eng.state.metrics.repl_errors_total.to_i64()))
+    set_field(mut out, "tickerErrorsTotal", DocValue.Int(eng.state.metrics.ticker_errors_total.to_i64()))
     set_field(mut out, "indexRebuildsTotal", DocValue.Int(eng.state.metrics.index_rebuilds_total.to_i64()))
     if eng.state.last_checkpoint_error is .Some(ce) {
         set_field(mut out, "lastCheckpointError", DocValue.Str(ce.clone()))
     }
     if eng.state.last_repl_error is .Some(re) {
         set_field(mut out, "lastReplError", DocValue.Str(re.clone()))
+    }
+    if eng.state.last_ticker_error is .Some(te) {
+        set_field(mut out, "lastTickerError", DocValue.Str(te.clone()))
     }
     set_field(mut out, "mvccEntries", DocValue.Int(eng.state.mvcc_log.len().to_i64()))
     set_field(mut out, "mvccBytes", DocValue.Int(eng.state.mvcc_bytes.to_i64()))

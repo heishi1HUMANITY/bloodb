@@ -119,6 +119,15 @@ pub fn encode_tx_ops(ops: Vec<TxOp>) -> DocValue {
     DocValue.Arr(arr)
 }
 
+priv fn decode_wal_id_key(it: DocValue, op_name: str) -> str fails { DbError } {
+    let s = match it.get("idKey") {
+        .Some(.Str(k)) => k
+        _ => fail DbError.Corrupt { msg: "WAL ${op_name} missing 'idKey'" }
+    }
+    let _ = parse_stored_id_key(s)?
+    s
+}
+
 /// Deserialize a `DocValue.Arr` back into `Vec<TxOp>`.
 pub fn decode_tx_ops(v: DocValue) -> Vec<TxOp> fails { DbError } {
     match v {
@@ -136,10 +145,7 @@ pub fn decode_tx_ops(v: DocValue) -> Vec<TxOp> fails { DbError } {
                     _ => fail DbError.Corrupt { msg: "WAL op missing string 'col'" }
                 }
                 if kind == "putDoc" {
-                    let id_key = match it.get("idKey") {
-                        .Some(.Str(s)) => s
-                        _ => fail DbError.Corrupt { msg: "WAL putDoc missing 'idKey'" }
-                    }
+                    let id_key = decode_wal_id_key(it, "putDoc")?
                     let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
                     let doc = match it.get("doc") {
                         .Some(d) => d
@@ -147,10 +153,7 @@ pub fn decode_tx_ops(v: DocValue) -> Vec<TxOp> fails { DbError } {
                     }
                     out.push(TxOp.PutDoc { col, id_key, lsn: lsn.to_u64(), doc })
                 } else if kind == "delDoc" {
-                    let id_key = match it.get("idKey") {
-                        .Some(.Str(s)) => s
-                        _ => fail DbError.Corrupt { msg: "WAL delDoc missing 'idKey'" }
-                    }
+                    let id_key = decode_wal_id_key(it, "delDoc")?
                     let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
                     out.push(TxOp.DelDoc { col, id_key, lsn: lsn.to_u64() })
                 } else if kind == "createIndex" {
@@ -524,84 +527,6 @@ pub fn scan_wal_from_with_digests(
     scan_wal_bytes_inner(wal_path, raw.view_of(), start_off, base_lsn, recover_torn_tail, true, .None)?
 }
 
-/// Scan `wal_path` verifying headers/checksums/LSN contiguity on all frames while decoding payloads
-/// only for frames with `lsn > base_lsn` up to `max_decode_frames`.
-/// Returns `(scan_result, decoded_digests, skipped_lsns_and_digests)`.
-pub fn scan_wal_from_streaming(
-    wal_path: str,
-    base_lsn: u64,
-    max_decode_frames: Option<u64>,
-) -> (WalScanResult, Vec<Vec<u8>>, Vec<(u64, Vec<u8>)>) needs { std.sys.Fs } fails { DbError } {
-    let raw = match (try { std.sys.Fs.read(wal_path)? }) {
-        .Ok(r) => r
-        .Err(e) => {
-            if e.kind is .NotFound {
-                return (WalScanResult { frames: [], valid_bytes: 0u64, torn_bytes: 0u64 }, [], [])
-            }
-            fail io_err("read wal.log", e)
-        }
-    }
-    let data = raw.view_of()
-    let total_len = data.len
-    let frames: Vec<WalFrame> = []
-    let digests: Vec<Vec<u8>> = []
-    let skipped_digests: Vec<(u64, Vec<u8>)> = []
-    let pos: u64 = 0u64
-    let last_lsn = base_lsn
-    let file_prev_lsn: u64 = 0u64
-    let torn_bytes: u64 = 0u64
-    while pos < total_len {
-        let decode_limit_hit = match max_decode_frames {
-            .Some(lim) => frames.len() >= lim
-            .None => false
-        }
-        // Pass skip_min_lsn = u64::MAX once decode limit is hit so remaining frames still undergo
-        // header/SHA-256/LSN verification without Zstd/BSON decompression.
-        let parse_min_lsn = if decode_limit_hit { 18446744073709551615u64 } else { base_lsn }
-        match try_parse_wal_frame(data, pos, parse_min_lsn, true) {
-            .Frame { frame, next_off, conflict_digest } => {
-                if file_prev_lsn > 0u64 && frame.lsn != file_prev_lsn + 1u64 {
-                    if frame.lsn <= file_prev_lsn {
-                        fail DbError.Corrupt { msg: "Duplicate/conflicting intra-file WAL frame at LSN=${frame.lsn} at byte ${pos}" }
-                    }
-                    fail DbError.Corrupt { msg: "Intra-file WAL LSN gap: expected ${file_prev_lsn + 1u64}, got ${frame.lsn} at byte ${pos}" }
-                }
-                if last_lsn > 0u64 && frame.lsn != last_lsn + 1u64 {
-                    if frame.lsn <= last_lsn {
-                        fail DbError.Corrupt { msg: "Duplicate/conflicting intra-file WAL frame at LSN=${frame.lsn} at byte ${pos}" }
-                    }
-                    fail DbError.Corrupt { msg: "Intra-file WAL LSN gap: expected ${last_lsn + 1u64}, got ${frame.lsn} at byte ${pos}" }
-                }
-                last_lsn = frame.lsn
-                file_prev_lsn = frame.lsn
-                frames.push(move frame)
-                digests.push(move conflict_digest)
-                pos = next_off
-            }
-            .SkipOld { lsn, next_off, conflict_digest } => {
-                if file_prev_lsn > 0u64 && lsn != file_prev_lsn + 1u64 {
-                    if lsn <= file_prev_lsn {
-                        fail DbError.Corrupt { msg: "Duplicate/conflicting intra-file WAL frame at LSN=${lsn} at byte ${pos}" }
-                    }
-                    fail DbError.Corrupt { msg: "Intra-file WAL LSN gap: expected ${file_prev_lsn + 1u64}, got ${lsn} at byte ${pos}" }
-                }
-                file_prev_lsn = lsn
-                skipped_digests.push((lsn, move conflict_digest))
-                pos = next_off
-            }
-            .Corrupt { msg } => fail DbError.Corrupt { msg }
-            .Truncated => {
-                if has_valid_frame_after(data, pos, file_prev_lsn) {
-                    fail DbError.Corrupt { msg: "Interior WAL truncation detected at byte ${pos}" }
-                }
-                torn_bytes = total_len - pos
-                break
-            }
-        }
-    }
-    (WalScanResult { frames, valid_bytes: pos, torn_bytes }, digests, skipped_digests)
-}
-
 /// Durably truncate `wal_path` to `valid_bytes` and `fsync`.
 pub fn truncate_wal_file(wal_path: str, valid_bytes: u64) needs { std.sys.Fs } fails { DbError } {
     let fd = try { std.sys.Fs.open(wal_path, std.sys.OpenHow.ReadWrite)? } catch {
@@ -831,47 +756,6 @@ priv fn check_digest_conflict(
     }
 }
 
-priv fn append_contiguous_frames(
-    src_frames: Vec<WalFrame>,
-    src_digests: Vec<Vec<u8>>,
-    source_label: str,
-    require_from_exact: bool,
-    mut last_seen: u64,
-    mut seen_digests: std.Map<u64, Vec<u8>>,
-    mut out: Vec<WalFrame>,
-    limit_opt: Option<u64>,
-) -> bool fails { DbError } {
-    let k: u64 = 0u64
-    while k < src_frames.len() {
-        let f = src_frames[k]
-        let fdig = src_digests[k]
-        check_digest_conflict(f.lsn, fdig, source_label, mut seen_digests)?
-        if f.lsn > last_seen {
-            if last_seen == 0u64 {
-                if f.lsn != 1u64 {
-                    fail DbError.Corrupt { msg: "WAL sequence gap at start: expected LSN=1, got LSN=${f.lsn} in '${source_label}'" }
-                }
-            } else if out.is_empty() && !require_from_exact {
-                // Caller explicitly permitted jumping past from_lsn
-            } else {
-                let expected = last_seen + 1u64
-                if f.lsn != expected {
-                    fail DbError.Corrupt { msg: "WAL sequence gap: expected LSN=${expected}, got LSN=${f.lsn} in '${source_label}'" }
-                }
-            }
-            last_seen = f.lsn
-            out.push(f.clone())
-            if limit_opt is .Some(lim) {
-                if out.len() >= lim {
-                    return true
-                }
-            }
-        }
-        k = k + 1u64
-    }
-    false
-}
-
 /// Return sorted `(seg_name, is_archive)` WAL segment paths covering LSNs strictly greater than `from_lsn`.
 pub fn list_wal_segments_since(data_dir: str, from_lsn: u64) -> Vec<(str, bool)> needs { std.sys.Fs } fails { DbError } {
     let segs: Vec<(str, bool)> = []
@@ -916,62 +800,6 @@ pub fn list_wal_segments_since(data_dir: str, from_lsn: u64) -> Vec<(str, bool)>
     }
     segs.push(("wal.log", false))
     segs
-}
-
-/// Load committed frames from `wal_archive/*.wal` and active `wal.log` with `lsn > from_lsn`.
-/// Prunes archive segments whose `last_lsn <= from_lsn`, sorts numerically by `(first_lsn, last_lsn)`,
-/// fails closed on sealed archive torn bytes / empty files / conflicting overlapping frames, enforces
-/// strict contiguous LSNs, and stops decoding payloads once `limit_opt` is met.
-pub fn read_all_wal_frames_since_opts(
-    data_dir: str,
-    from_lsn: u64,
-    limit_opt: Option<u64>,
-    require_from_exact: bool,
-) -> Vec<WalFrame> needs { std.sys.Fs } fails { DbError } {
-    let out: Vec<WalFrame> = []
-    if limit_opt is .Some(lim) {
-        if lim == 0u64 { return out }
-    }
-    let last_seen = from_lsn
-    let seen_digests: std.Map<u64, Vec<u8>> = std.Map.new<u64, Vec<u8>>()
-    let arch_dir = wal_archive_dir(data_dir)
-    let segs = list_wal_segments_since(data_dir, from_lsn)?
-    let j: u64 = 0u64
-    while j < segs.len() {
-        let (seg_name, is_arch) = segs[j]
-        let p = if is_arch { std.path.join(arch_dir, seg_name) } else { std.path.join(data_dir, "wal.log") }
-        let rem_lim: Option<u64> = match limit_opt {
-            .Some(lim) => if out.len() >= lim { .Some(0u64) } else { .Some(lim - out.len()) }
-            .None => .None
-        }
-        let (scan, digests, skipped) = scan_wal_from_streaming(p, last_seen, rem_lim)?
-        if is_arch {
-            if scan.torn_bytes > 0u64 {
-                fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' has ${scan.torn_bytes} torn/trailing bytes" }
-            }
-            if scan.frames.is_empty() && skipped.is_empty() {
-                fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' is empty" }
-            }
-        }
-        let si: u64 = 0u64
-        while si < skipped.len() {
-            let (slsn, sdig) = skipped[si]
-            check_digest_conflict(slsn, sdig, seg_name, mut seen_digests)?
-            si = si + 1u64
-        }
-        if !scan.frames.is_empty() {
-            if append_contiguous_frames(scan.frames, digests, seg_name, require_from_exact, mut last_seen, mut seen_digests, mut out, limit_opt)? {
-                return out
-            }
-        }
-        j = j + 1u64
-    }
-    out
-}
-
-/// Backward-compatible wrapper loading all contiguous frames strictly after `from_lsn`.
-pub fn read_all_wal_frames_since(data_dir: str, from_lsn: u64) -> Vec<WalFrame> needs { std.sys.Fs } fails { DbError } {
-    read_all_wal_frames_since_opts(data_dir, from_lsn, .None, true)?
 }
 
 /// Compute highest known committed LSN using snapshot header, archive filename bounds, and active `wal.log` only (no archive reads).

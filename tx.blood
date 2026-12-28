@@ -39,11 +39,6 @@ pub fn TxWorkspace.new_with_owner(tx_id: str, read_lsn: u64, now_ms: i64, ttl_ms
     }
 }
 
-/// Create a new empty transaction workspace anchored at `read_lsn`.
-pub fn TxWorkspace.new(tx_id: str, read_lsn: u64, now_ms: i64, ttl_ms: i64) -> TxWorkspace {
-    TxWorkspace.new_with_owner(tx_id, read_lsn, now_ms, ttl_ms, "")
-}
-
 priv fn vec_contains_pair(list: Vec<(str, str)>, a: str, b: str) -> bool {
     let i: u64 = 0u64
     while i < list.len() {

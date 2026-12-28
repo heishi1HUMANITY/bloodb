@@ -117,19 +117,9 @@ pub fn col_pages_filename_for_gen(col_name: str, col_gen: u64) -> str {
     }
 }
 
-/// Legacy path to `<data_dir>/pages/<fs_col>.pages` (used when `col_gen == 0`).
-pub fn col_pages_path(data_dir: str, col_name: str) -> str {
-    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pages")
-}
-
 /// Path to `<data_dir>/pages/<fs_col>.<pad12(col_gen)>.pages` (falls back to `<fs_col>.pages` when `col_gen == 0`).
 pub fn col_pages_path_for_gen(data_dir: str, col_name: str, col_gen: u64) -> str {
     std.path.join(pages_dir(data_dir), col_pages_filename_for_gen(col_name, col_gen))
-}
-
-/// Legacy path to `<data_dir>/pages/<fs_col>.pdir` (no longer written; kept for cleanup/tests).
-pub fn col_pdir_path(data_dir: str, col_name: str) -> str {
-    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pdir")
 }
 
 priv fn lru_touch(mut cache: PageCache, page_id: u32) {
@@ -222,18 +212,25 @@ priv fn decode_page_frame(data: [u8], expected_page_id: u32) -> Vec<(str, DocVal
     }
     let raw_bson = decompress_block(payload)?
     let root = decode_bson(raw_bson.view_of())?
-    let out: Vec<(str, DocValue)> = []
-    if root.get("entries") is .Some(.Arr(rows)) {
-        let i: u64 = 0u64
-        while i < rows.len() {
-            let row = rows[i]
-            if row.get("k") is .Some(.Str(k)) {
-                if row.get("d") is .Some(d) {
-                    out.push((k, d))
-                }
-            }
-            i = i + 1u64
+    let rows = match root.get("entries") {
+        .Some(.Arr(rs)) => rs
+        _ => fail DbError.Corrupt { msg: "Page ${pid} missing 'entries' array" }
+    }
+    let out: Vec<(str, DocValue)> = Vec.with_capacity<(str, DocValue)>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        let k = match row.get("k") {
+            .Some(.Str(s)) => s
+            _ => fail DbError.Corrupt { msg: "Page ${pid} slot ${i} missing string 'k'" }
         }
+        let _ = parse_stored_id_key(k)?
+        let d = match row.get("d") {
+            .Some(v) => v
+            .None => fail DbError.Corrupt { msg: "Page ${pid} slot ${i} missing 'd'" }
+        }
+        out.push((k, d))
+        i = i + 1u64
     }
     out
 }
@@ -465,7 +462,7 @@ pub fn rfind_byte(s: str, target: u8) -> Option<u64> {
 priv fn gc_orphan_pages_inner(
     data_dir: str,
     active_gens: std.Map<str, u64>,
-    active_sidecars_opt: Option<view std.Set<str>>,
+    active_sidecars: std.Set<str>,
 ) needs { std.sys.Fs } {
     // Defense-in-depth: never treat on-disk pages/sidecars as orphans when snapshot.bdb is missing/unreadable.
     if active_gens.is_empty() && (try std.sys.Fs.lstat(std.path.join(data_dir, "snapshot.bdb"))) is .Err(_) {
@@ -484,10 +481,8 @@ priv fn gc_orphan_pages_inner(
             if ename.ends_with(".pdir") && ename.len() > 5u64 {
                 let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
             } else if ename.ends_with(".idx") && ename.len() > 4u64 {
-                if active_sidecars_opt is .Some(active_sidecars) {
-                    if !active_sidecars.contains(ename) {
-                        let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
-                    }
+                if !active_sidecars.contains(ename) {
+                    let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
                 }
             } else if ename.ends_with(".pages") && ename.len() > 6u64 {
                 let stem = ename[0u64..ename.len() - 6u64]
@@ -539,26 +534,13 @@ priv fn gc_orphan_pages_inner(
     }
 }
 
-/// Remove orphaned `.pages` files and obsolete legacy `.pdir` files not referenced by `active_gens` (leaves `.idx` untouched).
-pub fn gc_orphan_page_files(data_dir: str, active_gens: std.Map<str, u64>) needs { std.sys.Fs } {
-    gc_orphan_pages_inner(data_dir, active_gens, .None)
-}
-
 /// Remove orphaned `.pages` files, obsolete legacy `.pdir` files, and `.idx` sidecars not in `active_sidecars`.
 pub fn gc_orphan_page_and_index_files(
     data_dir: str,
     active_gens: std.Map<str, u64>,
     active_sidecars: std.Set<str>,
 ) needs { std.sys.Fs } {
-    gc_orphan_pages_inner(data_dir, active_gens, .Some(active_sidecars))
-}
-
-/// Remove legacy `<col>.pages` and `<col>.pdir` when a collection is dropped.
-pub fn remove_col_page_files(data_dir: str, col_name: str) needs { std.sys.Fs } {
-    let pp = col_pages_path(data_dir, col_name)
-    let dp = col_pdir_path(data_dir, col_name)
-    if path_exists(pp) { let _ = try std.sys.Fs.remove(pp) }
-    if path_exists(dp) { let _ = try std.sys.Fs.remove(dp) }
+    gc_orphan_pages_inner(data_dir, active_gens, active_sidecars)
 }
 
 /// Return true if `name` matches Blood's `write_durable` staging file format `.<leaf>.blood-tmp-<pid>-<n>`.

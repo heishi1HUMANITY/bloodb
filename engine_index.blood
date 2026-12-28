@@ -1,7 +1,7 @@
 namespace bloodb
 
 /// Lazily build `col.id_tree` purely in RAM from `col.docs` and `col.doc_locs` (zero disk I/O).
-pub fn ensure_id_tree_loaded(mut col: Collection) {
+pub fn ensure_id_tree_loaded(mut col: Collection) fails { DbError } {
     if col.id_tree_ready { return }
     col.id_tree.clear()
     let dkeys = col.docs.keys_view()
@@ -19,27 +19,18 @@ pub fn ensure_id_tree_loaded(mut col: Collection) {
     while li < lkeys.len() {
         let lk = lkeys[li].clone()
         if !col.docs.contains(lk) {
-            let id_v = try { parse_doc(lk)? } catch { _ => DocValue.Null }
+            let id_v = match (try { parse_stored_id_key(lk)? }) {
+                .Ok(v) => v
+                .Err(e) => {
+                    col.id_tree.clear()
+                    fail e
+                }
+            }
             col.id_tree.insert(IdIndexKey { val: KeyAtom.Val(id_v), doc_id_key: lk.clone() }, lk)
         }
         li = li + 1u64
     }
     col.id_tree_ready = true
-}
-
-priv fn build_local_id_tree_from_docs(docs: std.Map<str, DocValue>) -> std.BTreeMap<IdIndexKey, str> {
-    let out: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
-    let dkeys = docs.keys_view()
-    let di: u64 = 0u64
-    while di < dkeys.len() {
-        let dk = dkeys[di].clone()
-        if docs.get_view(dk) is .Some(d) {
-            let id_v = d.get("_id") ?? DocValue.Null
-            out.insert(IdIndexKey { val: KeyAtom.Val(id_v), doc_id_key: dk.clone() }, dk)
-        }
-        di = di + 1u64
-    }
-    out
 }
 
 priv fn id_tree_put_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>, new_doc: DocValue) {
@@ -52,13 +43,34 @@ priv fn id_tree_put_doc(mut col: Collection, id_key: str, old_opt: Option<DocVal
     col.id_tree.insert(IdIndexKey { val: KeyAtom.Val(new_id), doc_id_key: id_key.clone() }, id_key.clone())
 }
 
+priv fn remove_id_tree_by_doc_key(mut id_tree: std.BTreeMap<IdIndexKey, str>, id_key: str) {
+    let to_rm: Vec<IdIndexKey> = []
+    id_tree.for_each({ ik, dk =>
+        if dk == id_key || ik.doc_id_key == id_key {
+            to_rm.push(ik.clone())
+        }
+    })
+    let i: u64 = 0u64
+    while i < to_rm.len() {
+        let _ = id_tree.remove(to_rm[i])
+        i = i + 1u64
+    }
+}
+
 priv fn id_tree_del_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>) {
     if !col.id_tree_ready { return }
-    let old_id = match old_opt {
-        .Some(old_doc) => old_doc.get("_id") ?? DocValue.Null
-        .None => try { parse_doc(id_key)? } catch { _ => DocValue.Null }
+    match old_opt {
+        .Some(old_doc) => {
+            let old_id = old_doc.get("_id") ?? DocValue.Null
+            let _ = col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id), doc_id_key: id_key.clone() })
+        }
+        .None => match (try { parse_stored_id_key(id_key)? }) {
+            .Ok(old_id) => {
+                let _ = col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id), doc_id_key: id_key.clone() })
+            }
+            .Err(_) => remove_id_tree_by_doc_key(mut col.id_tree, id_key)
+        }
     }
-    let _ = col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id), doc_id_key: id_key.clone() })
 }
 
 priv fn id_val_needs_id_tree(v: DocValue) -> bool {
@@ -113,14 +125,6 @@ priv fn btree_idx_remove_doc_at(mut col: Collection, pos: u64, doc: DocValue, id
     if idx_opt is .Some(idx) {
         idx.remove_doc(doc, id_key)
         let _ = try std.Vec.replace<MemIndex>(mut col.indexes, pos, move idx)
-    }
-}
-
-priv fn text_idx_insert_doc_at(mut col: Collection, pos: u64, doc: DocValue, id_key: str) {
-    let idx_opt: Option<TextIndex> = try std.Vec.replace<TextIndex>(mut col.text_indexes, pos, TextIndex.empty_slot())
-    if idx_opt is .Some(idx) {
-        idx.insert_doc(doc, id_key)
-        let _ = try std.Vec.replace<TextIndex>(mut col.text_indexes, pos, move idx)
     }
 }
 
@@ -553,31 +557,6 @@ priv fn sorted_vec_order_entries(entries: Vec<(str, u64, DocValue)>) -> Vec<u64>
     order
 }
 
-/// Return keys sorted canonically by `(vec_id_hash(id_key), id_key)`.
-priv fn sorted_vec_order_keys(keys: [str]) -> Vec<str> {
-    let keyed: Vec<(u64, str)> = Vec.with_capacity<(u64, str)>(keys.len())
-    let i: u64 = 0u64
-    while i < keys.len() {
-        let k = keys[i]
-        keyed.push((vec_id_hash(k), k.clone()))
-        i = i + 1u64
-    }
-    keyed.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering =>
-        let (ha, ka) = a
-        let (hb, kb) = b
-        if ha < hb { .Less }
-        else if ha > hb { .Greater }
-        else { std.bytes.cmp(ka, kb) }
-    })
-    let out: Vec<str> = Vec.with_capacity<str>(keyed.len())
-    let j: u64 = 0u64
-    while j < keyed.len() {
-        out.push(keyed[j].1.clone())
-        j = j + 1u64
-    }
-    out
-}
-
 /// Lazily load NSW vector indexes from `BIDX` v1 sidecars, falling back cleanly to `.pages` rebuild.
 pub fn ensure_vector_indexes_loaded(mut col: Collection, data_dir: str) -> u64 needs { std.sys.Fs } fails { DbError } {
     let rebuild_slots: Vec<u64> = []
@@ -646,11 +625,6 @@ pub fn ensure_indexes_loaded_counted(mut col: Collection, data_dir: str) -> u64 
     let r3 = ensure_vector_indexes_loaded(mut col, data_dir)?
     col.indexes_ready = true
     r1 + r2 + r3
-}
-
-/// Lazily populate secondary, text, and vector indexes from sidecars or `<col>.pages` after a cold start.
-pub fn ensure_indexes_loaded(mut col: Collection, data_dir: str) needs { std.sys.Fs } fails { DbError } {
-    let _ = ensure_indexes_loaded_counted(mut col, data_dir)?
 }
 
 /// Pre-load only fresh, valid `BIDX` sidecars into `col` without ever falling back to `.pages`

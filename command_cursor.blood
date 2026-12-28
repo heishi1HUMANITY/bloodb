@@ -98,10 +98,6 @@ priv fn clear_pending_cursor_flags_from(mut results: Vec<DocValue>, pending: Vec
     }
 }
 
-priv fn clear_pending_cursor_flags(mut results: Vec<DocValue>, pending: Vec<PendingCursor>) {
-    clear_pending_cursor_flags_from(mut results, pending, 0u64)
-}
-
 priv fn alloc_cursor_id_decimal(
     mut eng: Engine,
     pending: Vec<PendingCursor>,

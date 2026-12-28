@@ -2402,16 +2402,108 @@ priv fn merge_sort_indices(
     }
 }
 
+priv fn select_sorted_doc_indices(
+    extracted: Vec<Vec<DocValue>>,
+    keys: Vec<(str, i32)>,
+    top_k_opt: Option<u64>,
+) -> Vec<u64> fails { DbError } {
+    let n = extracted.len()
+    let cmp_count: u64 = 0u64
+    let use_heap = match top_k_opt {
+        .Some(k) => k < n
+        .None => false
+    }
+    if use_heap {
+        let k = top_k_opt ?? n
+        let heap: Vec<u64> = Vec.with_capacity<u64>(k)
+        let hi: u64 = 0u64
+        while hi < k {
+            heap.push(hi)
+            hi = hi + 1u64
+        }
+        let start = k / 2u64
+        while start > 0u64 {
+            start = start - 1u64
+            sift_down_max_heap(mut heap, start, k, extracted, keys, mut cmp_count)?
+        }
+        let idx = k
+        while idx < n {
+            if (cmp_sort_indices(extracted, keys, idx, heap[0], mut cmp_count)?) is .Less {
+                heap[0] = idx
+                sift_down_max_heap(mut heap, 0u64, k, extracted, keys, mut cmp_count)?
+            }
+            idx = idx + 1u64
+        }
+        let end = k
+        while end > 1u64 {
+            end = end - 1u64
+            let top = heap[0]
+            heap[0] = heap[end]
+            heap[end] = top
+            sift_down_max_heap(mut heap, 0u64, end, extracted, keys, mut cmp_count)?
+        }
+        return heap
+    }
+    let selected: Vec<u64> = Vec.with_capacity<u64>(n)
+    let idx: u64 = 0u64
+    while idx < n {
+        selected.push(idx)
+        idx = idx + 1u64
+    }
+    merge_sort_indices(mut selected, extracted, keys, mut cmp_count)?
+    selected
+}
+
+priv fn take_selected_docs(mut docs: Vec<DocValue>, selected: Vec<u64>) -> Vec<DocValue> fails { DbError } {
+    let n = docs.len()
+    let taken: Vec<bool> = Vec.with_capacity<bool>(n)
+    let ti: u64 = 0u64
+    while ti < n {
+        taken.push(false)
+        ti = ti + 1u64
+    }
+    let out: Vec<DocValue> = Vec.with_capacity<DocValue>(selected.len())
+    let oi: u64 = 0u64
+    while oi < selected.len() {
+        let pos = selected[oi]
+        if pos >= n || taken[pos] {
+            fail DbError.Corrupt { msg: "Invalid or duplicate sort selection index ${pos} (len=${n})" }
+        }
+        taken[pos] = true
+        let moved_doc = match (try { std.Vec.replace<DocValue>(mut docs, pos, DocValue.Null)? }) {
+            .Ok(d) => move d
+            .Err(_) => fail DbError.Corrupt { msg: "Sort selection index ${pos} out of bounds" }
+        }
+        out.push(move moved_doc)
+        oi = oi + 1u64
+    }
+    out
+}
+
 /// Sort `docs` in place according to `sort_spec`, keeping only the first `top_k_opt` documents when specified.
 /// Pre-extracts sort keys once (`O(N * K)`), bounds comparisons by `MAX_QUERY_COMPARISONS`, and uses a
 /// deterministic max-heap when `top_k < docs.len()`.
 pub fn sort_docs_limit(mut docs: Vec<DocValue>, sort_spec: DocValue, top_k_opt: Option<u64>) fails { DbError } {
     let keys = parse_sort_spec(sort_spec)?
-    if keys.is_empty() || docs.len() <= 1u64 { return }
     if top_k_opt is .Some(0u64) {
         docs.clear()
         return
     }
+    if keys.is_empty() {
+        if top_k_opt is .Some(k) {
+            if k < docs.len() {
+                let prefix: Vec<u64> = Vec.with_capacity<u64>(k)
+                let pi: u64 = 0u64
+                while pi < k {
+                    prefix.push(pi)
+                    pi = pi + 1u64
+                }
+                docs = take_selected_docs(mut docs, prefix)?
+            }
+        }
+        return
+    }
+    if docs.len() <= 1u64 { return }
     let n = docs.len()
     let extracted: Vec<Vec<DocValue>> = Vec.with_capacity<Vec<DocValue>>(n)
     let di: u64 = 0u64
@@ -2426,68 +2518,8 @@ pub fn sort_docs_limit(mut docs: Vec<DocValue>, sort_spec: DocValue, top_k_opt: 
         extracted.push(move kv)
         di = di + 1u64
     }
-    let cmp_count: u64 = 0u64
-    let selected: Vec<u64> = []
-    match top_k_opt {
-        .Some(k) => {
-            if k < n {
-                let heap: Vec<u64> = Vec.with_capacity<u64>(k)
-                let hi: u64 = 0u64
-                while hi < k {
-                    heap.push(hi)
-                    hi = hi + 1u64
-                }
-                let start = k / 2u64
-                while start > 0u64 {
-                    start = start - 1u64
-                    sift_down_max_heap(mut heap, start, k, extracted, keys, mut cmp_count)?
-                }
-                let idx = k
-                while idx < n {
-                    if (cmp_sort_indices(extracted, keys, idx, heap[0], mut cmp_count)?) is .Less {
-                        heap[0] = idx
-                        sift_down_max_heap(mut heap, 0u64, k, extracted, keys, mut cmp_count)?
-                    }
-                    idx = idx + 1u64
-                }
-                // Heapsort extraction yields ascending order in place.
-                let end = k
-                while end > 1u64 {
-                    end = end - 1u64
-                    let top = heap[0]
-                    heap[0] = heap[end]
-                    heap[end] = top
-                    sift_down_max_heap(mut heap, 0u64, end, extracted, keys, mut cmp_count)?
-                }
-                selected = heap
-            } else {
-                let idx: u64 = 0u64
-                while idx < n {
-                    selected.push(idx)
-                    idx = idx + 1u64
-                }
-                merge_sort_indices(mut selected, extracted, keys, mut cmp_count)?
-            }
-        }
-        .None => {
-            let idx: u64 = 0u64
-            while idx < n {
-                selected.push(idx)
-                idx = idx + 1u64
-            }
-            merge_sort_indices(mut selected, extracted, keys, mut cmp_count)?
-        }
-    }
-    let out: Vec<DocValue> = Vec.with_capacity<DocValue>(selected.len())
-    let oi: u64 = 0u64
-    while oi < selected.len() {
-        let moved_doc = try { std.Vec.replace<DocValue>(mut docs, selected[oi], DocValue.Null)? } catch {
-            _ => DocValue.Null
-        }
-        out.push(move moved_doc)
-        oi = oi + 1u64
-    }
-    docs = out
+    let selected = select_sorted_doc_indices(extracted, keys, top_k_opt)?
+    docs = take_selected_docs(mut docs, selected)?
 }
 
 /// Sort `docs` in place according to a MongoDB sort object `{a: 1, b: -1}`.

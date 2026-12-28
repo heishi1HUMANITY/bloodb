@@ -14,6 +14,7 @@ pub struct Metrics {
     pub auth_failures_total: u64,
     pub checkpoint_errors_total: u64,
     pub repl_errors_total: u64,
+    pub ticker_errors_total: u64,
     pub index_rebuilds_total: u64,
     pub lat_le_100: u64,
     pub lat_le_500: u64,
@@ -38,6 +39,7 @@ pub fn Metrics.new() -> Metrics {
         auth_failures_total: 0u64,
         checkpoint_errors_total: 0u64,
         repl_errors_total: 0u64,
+        ticker_errors_total: 0u64,
         index_rebuilds_total: 0u64,
         lat_le_100: 0u64,
         lat_le_500: 0u64,
@@ -108,6 +110,8 @@ pub fn render_prometheus_full(m: Metrics, snap: RuntimeMetricsSnapshot) -> str {
     out.push("bloodb_checkpoint_errors_total ${m.checkpoint_errors_total}\n")
     out.push("# TYPE bloodb_repl_errors_total counter\n")
     out.push("bloodb_repl_errors_total ${m.repl_errors_total}\n")
+    out.push("# TYPE bloodb_ticker_errors_total counter\n")
+    out.push("bloodb_ticker_errors_total ${m.ticker_errors_total}\n")
     out.push("# TYPE bloodb_index_rebuilds_total counter\n")
     out.push("bloodb_index_rebuilds_total ${m.index_rebuilds_total}\n")
     out.push("# TYPE bloodb_last_lsn gauge\n")
@@ -150,27 +154,6 @@ pub fn render_prometheus_full(m: Metrics, snap: RuntimeMetricsSnapshot) -> str {
     out
 }
 
-/// Render standard Prometheus exposition text (`text/plain; version=0.0.4`).
-pub fn render_prometheus(
-    m: Metrics,
-    last_lsn: u64,
-    wal_bytes: u64,
-    page_hits: u64,
-    page_misses: u64,
-    page_evictions: u64,
-    replica_lag_lsn: u64,
-) -> str {
-    render_prometheus_full(m, RuntimeMetricsSnapshot {
-        last_lsn,
-        wal_bytes,
-        page_hits,
-        page_misses,
-        page_evictions,
-        is_replica: false,
-        replica_lag_lsn: .Some(replica_lag_lsn),
-    })
-}
-
 /// Convert metrics snapshot to JSON `DocValue` including MVCC/changefeed memory and replica sync status.
 pub fn Metrics.to_doc_full(m: Metrics, snap: RuntimeMetricsSnapshot) -> DocValue {
     let o = doc_empty_obj()
@@ -189,6 +172,7 @@ pub fn Metrics.to_doc_full(m: Metrics, snap: RuntimeMetricsSnapshot) -> DocValue
     set_field(mut o, "authFailuresTotal", DocValue.Int(m.auth_failures_total.to_i64()))
     set_field(mut o, "checkpointErrorsTotal", DocValue.Int(m.checkpoint_errors_total.to_i64()))
     set_field(mut o, "replErrorsTotal", DocValue.Int(m.repl_errors_total.to_i64()))
+    set_field(mut o, "tickerErrorsTotal", DocValue.Int(m.ticker_errors_total.to_i64()))
     set_field(mut o, "indexRebuildsTotal", DocValue.Int(m.index_rebuilds_total.to_i64()))
     set_field(mut o, "lastLsn", DocValue.Int(snap.last_lsn.to_i64()))
     set_field(mut o, "walBytes", DocValue.Int(snap.wal_bytes.to_i64()))
@@ -218,23 +202,3 @@ pub fn Metrics.to_doc_full(m: Metrics, snap: RuntimeMetricsSnapshot) -> DocValue
     o
 }
 
-/// Convert metrics snapshot to JSON `DocValue`.
-pub fn Metrics.to_doc(
-    m: Metrics,
-    last_lsn: u64,
-    wal_bytes: u64,
-    page_hits: u64,
-    page_misses: u64,
-    page_evictions: u64,
-    replica_lag_lsn: u64,
-) -> DocValue {
-    m.to_doc_full(RuntimeMetricsSnapshot {
-        last_lsn,
-        wal_bytes,
-        page_hits,
-        page_misses,
-        page_evictions,
-        is_replica: false,
-        replica_lag_lsn: .Some(replica_lag_lsn),
-    })
-}

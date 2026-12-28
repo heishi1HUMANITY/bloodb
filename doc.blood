@@ -516,16 +516,6 @@ pub fn doc_empty_obj() -> DocValue {
     DocValue.Obj([])
 }
 
-/// Create an empty document array `[]`.
-pub fn doc_empty_arr() -> DocValue {
-    DocValue.Arr([])
-}
-
-/// Create a document field pair.
-pub fn doc_field(key: str, move val: DocValue) -> DocField {
-    DocField { key: key.clone(), val }
-}
-
 /// Return MongoDB-style `$type` string name for `v`.
 pub fn DocValue.type_name(v: DocValue) -> str {
     match v {
@@ -608,37 +598,12 @@ pub fn DocValue.as_f64(v: DocValue) -> Option<f64> {
     }
 }
 
-/// Read epoch ms if `v` is `DateTime` or `Int`.
-pub fn DocValue.as_datetime_ms(v: DocValue) -> Option<i64> {
-    match v {
-        .DateTime(ms) => .Some(ms)
-        .Int(ms) => .Some(ms)
-        _ => .None
-    }
-}
-
 /// Check whether `v` is a numeric value (`Int`, `Float`, or `Decimal`).
 pub fn DocValue.is_number(v: DocValue) -> bool {
     match v {
         .Int(_) => true
         .Float(_) => true
         .Decimal(_) => true
-        _ => false
-    }
-}
-
-/// Check whether `v` is a `DocValue.Obj`.
-pub fn DocValue.is_obj(v: DocValue) -> bool {
-    match v {
-        .Obj(_) => true
-        _ => false
-    }
-}
-
-/// Check whether `v` is a `DocValue.Arr`.
-pub fn DocValue.is_arr(v: DocValue) -> bool {
-    match v {
-        .Arr(_) => true
         _ => false
     }
 }
@@ -2047,11 +2012,6 @@ pub fn encode_doc_into_checked_opts(v: DocValue, mut out: std.bytes.Bytes, max_b
     }
 }
 
-/// Encode `DocValue` compactly into `out` (`safe_int64 = true`), failing `INVALID_QUERY` if `out.len()` exceeds `max_bytes`.
-pub fn encode_doc_into_checked(v: DocValue, mut out: std.bytes.Bytes, max_bytes: u64) fails { DbError } {
-    encode_doc_into_checked_opts(v, mut out, max_bytes, true)?
-}
-
 /// Encode `DocValue` as compact JSON string.
 pub fn encode_doc(v: DocValue) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
@@ -2149,9 +2109,18 @@ pub fn strict_doc_key(v: DocValue) -> str {
     out.to_str() ?? "null"
 }
 
-/// Strict structural equality distinguishing every variant, object key order, and non-finite float (`NaN == NaN`).
-pub fn doc_strict_eq(a: DocValue, b: DocValue) -> bool {
-    strict_doc_key(a) == strict_doc_key(b)
+/// Parse and validate a stored canonical document `_id` key, failing `DbError.Corrupt` on empty, malformed, or non-canonical JSON.
+pub fn parse_stored_id_key(id_key: str) -> DocValue fails { DbError } {
+    if id_key.is_empty() {
+        fail DbError.Corrupt { msg: "Stored document id key is empty" }
+    }
+    let parsed = try { parse_doc(id_key)? } catch {
+        _ => fail DbError.Corrupt { msg: "Corrupt stored document id key" }
+    }
+    if encode_doc(parsed) != id_key {
+        fail DbError.Corrupt { msg: "Non-canonical stored document id key" }
+    }
+    parsed
 }
 
 priv const HEX_DIGITS: [u8; 16] = [

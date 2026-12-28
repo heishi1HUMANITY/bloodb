@@ -1,0 +1,582 @@
+namespace bloodb
+
+priv layer FailMongoNonblockingNet(fail_port: u16): std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.socket(family, kind)?
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.listen(addr, options)?
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.accept(listener)?
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(addr, timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        let lp = std.sys.Net.local_port(fd)?
+        if lp == fail_port {
+            fail std.sys.io_of(std.os.EIO, "injected set_nonblocking failure on mongo port")
+        }
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        std.sys.Net.local_port(fd)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, r#from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        std.sys.Net.native_fd(fd)
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.readable(fd)?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.shutdown_write(fd)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sys.Net.bind(fd, addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        std.sys.Net.local_addrs()?
+    }
+    fn join_multicast_v4(fd: std.os.Fd, multiaddr: std.sys.Ipv4Addr, interface: std.sys.Ipv4Addr) fails { std.sys.IoError } {
+        std.sys.Net.join_multicast_v4(fd, multiaddr, interface)?
+    }
+    fn set_mark(fd: std.os.Fd, mark: u32) fails { std.sys.IoError } {
+        std.sys.Net.set_mark(fd, mark)?
+    }
+    fn set_broadcast(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sys.Net.set_broadcast(fd, on)?
+    }
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sys.Net.connect_fd(fd, addr)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+    }
+}
+
+priv fn reserve_ephemeral_port(addr: u32) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = http.listen_on(addr, 0u16)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+test "step1 server mongo set_nonblocking failure aborts startup and closes HTTP TLS and Mongo sockets" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_s1_mfd_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let addr = parse_bind_addr("127.0.0.1")?
+        let http_port = reserve_ephemeral_port(addr)?
+        let mongo_port = reserve_ephemeral_port(addr)?
+        assert http_port != mongo_port
+
+        let startup_res = provide { FailMongoNonblockingNet(mongo_port) } {
+            try {
+                run_http_server_opts(ServeOpts {
+                    data_dir: tmp.path(),
+                    host: "127.0.0.1",
+                    port: http_port,
+                    api_key: .None,
+                    tls_cert: .None,
+                    tls_key: .None,
+                    mongo_port: .Some(mongo_port),
+                    replica_of: .None,
+                })?
+            }
+        }
+        assert startup_res is .Err(DbError.Io { .. })
+
+        // Both the HTTP listener and the Mongo Wire listener must have been closed on startup failure.
+        let rebind_http = http.listen_on(addr, http_port)?
+        std.sys.Net.close_quiet(move rebind_http)
+        let rebind_mongo = http.listen_on(addr, mongo_port)?
+        std.sys.Net.close_quiet(move rebind_mongo)
+
+        // Also verify TLS + Mongo Wire startup failure cleans up TlsServer, HTTPS listener, and Mongo listener.
+        let cert_path = std.path.join(tmp.path(), "server.crt")
+        let key_path = std.path.join(tmp.path(), "server.key")
+        std.sys.Fs.write(cert_path, std.bytes.of_str(r#"-----BEGIN CERTIFICATE-----
+MIIBvTCCAWOgAwIBAgIUCu/IAxRkkRIslQwOU/yIJ8zGRE0wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyODA0MTc1NFoXDTM2MTIyNTA0
+MTc1NFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAELZ2+065JGMODwcVHLs0MLFDQ8RpmpgjU1BoYill514VvSSzyrKcwuSYW
+aZmZ3eAHjgjKYx3+SPln6FDhVf8F8aOBkjCBjzAdBgNVHQ4EFgQUOKZgh3AEFTCO
+545OP8wSRkQH2bcwHwYDVR0jBBgwFoAUOKZgh3AEFTCO545OP8wSRkQH2bcwDAYD
+VR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEw
+GgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUCIBFs
+MhekI+Ot3ggZMrfnBL0RBARcUMVILjJYGlM8r1hbAiEAswe9r6/X1W5U839d4mqb
+41clwGDsQh3IrNXiiLVTbfc=
+-----END CERTIFICATE-----"#))?
+        std.sys.Fs.write(key_path, std.bytes.of_str(r#"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWmZg0LIeH9NdOcPd
+VL1dXJJRv75BzBevb//vX/5OarahRANCAAQtnb7TrkkYw4PBxUcuzQwsUNDxGmam
+CNTUGhiKWXnXhW9JLPKspzC5JhZpmZnd4AeOCMpjHf5I+WfoUOFV/wXx
+-----END PRIVATE KEY-----"#))?
+        let tls_port = reserve_ephemeral_port(addr)?
+        let mongo_port2 = reserve_ephemeral_port(addr)?
+        assert tls_port != mongo_port2
+        let tls_startup_res = provide { FailMongoNonblockingNet(mongo_port2) } {
+            try {
+                run_http_server_opts(ServeOpts {
+                    data_dir: tmp.path(),
+                    host: "127.0.0.1",
+                    port: tls_port,
+                    api_key: .None,
+                    tls_cert: .Some(cert_path),
+                    tls_key: .Some(key_path),
+                    mongo_port: .Some(mongo_port2),
+                    replica_of: .None,
+                })?
+            }
+        }
+        assert tls_startup_res is .Err(DbError.Io { .. })
+        let rebind_tls = http.listen_on(addr, tls_port)?
+        std.sys.Net.close_quiet(move rebind_tls)
+        let rebind_mongo2 = http.listen_on(addr, mongo_port2)?
+        std.sys.Net.close_quiet(move rebind_mongo2)
+    }
+}
+
+test "step1 server ticker sync and TTL sweep failures are observable via stats and metrics" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_s1_tick_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let dir = tmp.path()
+        let eng = Engine.new(dir, .None)
+
+        // Create TTL index with an already-expired document
+        let r_idx = execute_command(mut eng, parse_doc(r#"{"action":"createIndex","collection":"sessions","key":{"exp":1},"expireAfterSeconds":1}"#)?, .None)
+        assert r_idx.status == 200u16
+        let r_ins = execute_command(mut eng, parse_doc(r#"{"action":"insertOne","collection":"sessions","document":{"_id":"s1","exp":{"$date":1000}}}"#)?, .None)
+        assert r_ins.status == 200u16
+
+        // 1. Halted WAL causes TTL sweep failure inside ticker -> observable in stats, JSON metrics, and Prometheus
+        eng.state.wal_write_halted = true
+        eng.state.wal_halt_reason = .Some("simulated fsync halt")
+        run_primary_ticker_sweep(mut eng)
+        assert eng.state.metrics.ticker_errors_total == 1u64
+        assert eng.state.last_ticker_error is .Some(msg1) && msg1.contains("Writes halted")
+
+        let st_doc = build_stats_doc(eng)
+        assert (st_doc.get("tickerErrorsTotal") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (st_doc.get("lastTickerError") ?? DocValue.Null) is .Str(_)
+        let snap = build_runtime_metrics_snapshot(eng)
+        let m_doc = eng.state.metrics.to_doc_full(snap)
+        assert (m_doc.get("tickerErrorsTotal") ?? DocValue.Null) == DocValue.Int(1i64)
+        let prom = render_prometheus_full(eng.state.metrics, snap)
+        assert prom.contains("bloodb_ticker_errors_total 1\n")
+
+        // 2. Clear halt -> clean ticker sweep expires s1 and clears lastTickerError while preserving counter
+        eng.state.wal_write_halted = false
+        eng.state.wal_halt_reason = .None
+        run_primary_ticker_sweep(mut eng)
+        assert eng.state.metrics.ticker_errors_total == 1u64
+        assert eng.state.last_ticker_error is .None
+        let cnt_rep = execute_command(mut eng, parse_doc(r#"{"action":"count","collection":"sessions"}"#)?, .None)
+        assert cnt_rep.body_json.contains("\"count\":0")
+
+        // 3. Corrupt external WAL frame (LSN gap) triggers sync_state_locked failure in live BloodbTicker reactor tick
+        let bad_frame = encode_wal_frame(99u64, 99u64, 5000i64, [TxOp.PutDoc { col: "sessions", id_key: "\"s2\"", lsn: 99u64, doc: parse_doc(r#"{"_id":"s2"}"#)? }])?
+        let wal_bytes = std.sys.Fs.read(eng.wal_path())?
+        let bvec = bad_frame.into_vec()
+        let bi: u64 = 0u64
+        while bi < bvec.len() {
+            wal_bytes.push(bvec[bi])
+            bi = bi + 1u64
+        }
+        std.sys.Fs.write(eng.wal_path(), wal_bytes)?
+
+        let eng_shared: std.sync.Shared<std.sync.Mutex<Engine>> = std.sync.Shared.new_mutex<Engine>(move eng)
+        defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
+        provide { BloodbTicker(eng_shared) } {
+            let act = http.Ticker.on_tick(1000u64)
+            assert act is .Continue
+        }
+        let (errs_after, has_last_err) = std.sync.Shared.with_mutex<Engine, (u64, bool)>(eng_shared, { mut e =>
+            (e.state.metrics.ticker_errors_total, e.state.last_ticker_error is .Some(_))
+        })
+        assert errs_after == 2u64
+        assert has_last_err
+    }
+}
+
+test "step1 index remove_doc fallback partial validation and multi-index update atomicity match COLLSCAN" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Defensive fallback in MemIndex.remove_doc purges tree, unique_map, multikey_count, and missing_field_count
+        //    even when non-empty index has another doc AND corrupted doc hides the missing field!
+        let c_def = index_def_from_doc(parse_doc(r#"{"name":"ab_u","key":{"a":1,"b":1},"unique":true}"#)?)?
+        let idx = MemIndex.new(c_def)
+        let d_mk_miss = parse_doc(r#"{"_id":"d1","a":[1,2]}"#)?
+        let d_plain = parse_doc(r#"{"_id":"d2","a":10,"b":20}"#)?
+        idx.check_unique(d_mk_miss, "\"d1\"")?
+        idx.insert_doc(d_mk_miss, "\"d1\"")?
+        idx.check_unique(d_plain, "\"d2\"")?
+        idx.insert_doc(d_plain, "\"d2\"")?
+        assert idx.tree.len() == 3u64
+        assert idx.unique_map.len() == 3u64
+        assert idx.multikey_count == 1u64
+        assert idx.missing_field_count == 1u64
+
+        // Corrupted doc for "d1" has parallel arrays (triggering extract_index_keys Err) AND non-missing "b"
+        let unextractable_doc = parse_doc(r#"{"_id":"d1","a":[1,2],"b":[3,4]}"#)?
+        assert (try { extract_index_keys(idx.def, unextractable_doc, "\"d1\"")? }) is .Err(DbError.ValidationFailed { .. })
+        idx.remove_doc(unextractable_doc, "\"d1\"")
+        assert idx.tree.len() == 1u64
+        assert idx.unique_map.len() == 1u64
+        assert idx.multikey_count == 0u64
+        assert idx.missing_field_count == 0u64
+
+        // Verify planner restores sort_pushdown + covered projection once multikey/missing doc is removed
+        let empty_id_tree: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
+        let plan_after = plan_query_with_id_and_opts(
+            parse_doc(r#"{"a":{"$gte":1}}"#)?,
+            parse_doc(r#"{"a":1,"b":1}"#)?,
+            parse_doc(r#"{"_id":0,"a":1,"b":1}"#)?,
+            [idx],
+            empty_id_tree,
+            false,
+        )
+        assert plan_after is .IxScan { sort_pushdown: true, covered: true, .. }
+
+        // 1b. Removing a clean doc via a corrupted parallel-array/missing-field doc must NEVER over-decrement
+        //     multikey_count or missing_field_count while another multikey/missing-field doc remains in the index!
+        let c3_def = index_def_from_doc(parse_doc(r#"{"name":"abc_1","key":{"a":1,"b":1,"c":1}}"#)?)?
+        let idx3 = MemIndex.new(c3_def)
+        idx3.insert_doc(parse_doc(r#"{"_id":"clean","a":1,"b":2,"c":3}"#)?, "\"clean\"")?
+        idx3.insert_doc(parse_doc(r#"{"_id":"mk_miss","a":[10,20],"b":4}"#)?, "\"mk_miss\"")?
+        assert idx3.multikey_count == 1u64 && idx3.missing_field_count == 1u64
+        let corrupt_caller_doc = parse_doc(r#"{"_id":"clean","a":[1,2],"b":[3,4]}"#)?
+        idx3.remove_doc(corrupt_caller_doc, "\"clean\"")
+        assert idx3.tree.len() == 2u64
+        assert idx3.multikey_count == 1u64
+        assert idx3.missing_field_count == 1u64
+        let plan_still_guarded = plan_query_with_id_and_opts(
+            parse_doc(r#"{"a":{"$gte":0}}"#)?,
+            parse_doc(r#"{"a":1,"b":1,"c":1}"#)?,
+            parse_doc(r#"{"_id":0,"a":1,"b":1,"c":1}"#)?,
+            [idx3],
+            empty_id_tree,
+            false,
+        )
+        assert plan_still_guarded is .IxScan { sort_pushdown: false, covered: false, .. }
+
+        // 2. Partial compound index skips non-matching parallel-array docs during unrelated updates
+        let dir_part = "/s1_idx_partial"
+        let eng_p = Engine.new(dir_part, .None)
+        assert execute_command(mut eng_p, parse_doc(r#"{"action":"insertOne","collection":"p","document":{"_id":"1","status":"archived","a":[1,2],"b":[3,4]}}"#)?, .None).status == 200u16
+        assert execute_command(mut eng_p, parse_doc(r#"{"action":"createIndex","collection":"p","name":"ab_act","key":{"a":1,"b":1},"partialFilterExpression":{"status":"active"}}"#)?, .None).status == 200u16
+        assert execute_command(mut eng_p, parse_doc(r#"{"action":"updateOne","collection":"p","filter":{"_id":"1"},"update":{"$set":{"note":"ok"}}}"#)?, .None).status == 200u16
+        // Flipping status -> "active" while keeping parallel arrays MUST still fail 400 ValidationFailed
+        assert execute_command(mut eng_p, parse_doc(r#"{"action":"updateOne","collection":"p","filter":{"_id":"1"},"update":{"$set":{"status":"active"}}}"#)?, .None).status == 400u16
+
+        // 3. End-to-end multi-index update atomicity & COLLSCAN parity when second/third index rejects update
+        let dir = "/s1_idx_atomic"
+        let eng = Engine.new(dir, .None)
+        assert execute_command(mut eng, parse_doc(r#"{"action":"createIndex","collection":"items","name":"tag_1","key":{"tag":1}}"#)?, .None).status == 200u16
+        assert execute_command(mut eng, parse_doc(r#"{"action":"createIndex","collection":"items","name":"code_u","key":{"code":1},"unique":true}"#)?, .None).status == 200u16
+        assert execute_command(mut eng, parse_doc(r#"{"action":"createIndex","collection":"items","name":"xy_1","key":{"x":1,"y":1}}"#)?, .None).status == 200u16
+
+        assert execute_command(mut eng, parse_doc(r#"{"action":"insertMany","collection":"items","documents":[
+            {"_id":"1","tag":"alpha","code":"C1","x":[1,2],"y":10},
+            {"_id":"2","tag":"beta","code":"C2","x":5,"y":[20,30]}
+        ]}"#)?, .None).status == 200u16
+
+        let fail_uniq = execute_command(mut eng, parse_doc(r#"{"action":"updateOne","collection":"items","filter":{"_id":"1"},"update":{"$set":{"tag":"moved","code":"C2"}}}"#)?, .None)
+        assert fail_uniq.status == 409u16
+        let fail_par = execute_command(mut eng, parse_doc(r#"{"action":"updateOne","collection":"items","filter":{"_id":"1"},"update":{"$set":{"tag":"moved2","y":[9,8]}}}"#)?, .None)
+        assert fail_par.status == 400u16
+
+        let col = eng.state.cols.lookup("items") ?? Collection.new("items")
+        let (ix_tag, st_tag) = query_collection_paged(mut col, dir, parse_doc(r#"{"tag":"alpha"}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert st_tag.plan == "IXSCAN(tag_1)" && ix_tag.len() == 1u64 && (ix_tag[0].get("_id") ?? DocValue.Null) == DocValue.Str("1")
+        let (ix_moved, _) = query_collection_paged(mut col, dir, parse_doc(r#"{"tag":{"$in":["moved","moved2"]}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert ix_moved.is_empty()
+        let (ix_code, st_code) = query_collection_paged(mut col, dir, parse_doc(r#"{"code":"C1"}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert st_code.plan == "IXSCAN(code_u)" && ix_code.len() == 1u64 && (ix_code[0].get("_id") ?? DocValue.Null) == DocValue.Str("1")
+        let (ix_xy, st_xy) = query_collection_paged(mut col, dir, parse_doc(r#"{"x":2,"y":10}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert st_xy.plan == "IXSCAN(xy_1)" && ix_xy.len() == 1u64 && (ix_xy[0].get("_id") ?? DocValue.Null) == DocValue.Str("1")
+        let (all_cs, st_cs) = query_collection_paged(mut col, dir, doc_empty_obj(), parse_doc(r#"{"_id":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert st_cs.plan == "COLLSCAN" && all_cs.len() == 2u64
+        assert (all_cs[0].get("tag") ?? DocValue.Null) == DocValue.Str("alpha")
+        assert (all_cs[1].get("tag") ?? DocValue.Null) == DocValue.Str("beta")
+    }
+}
+
+test "step1 corrupt stored id keys fail closed across all storage boundaries and IdIndexKey preserves null and BSON ordering" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 0. parse_stored_id_key rejects empty, malformed, and non-canonical JSON strings
+        assert (try { parse_stored_id_key("")? }) is .Err(DbError.Corrupt { .. })
+        assert (try { parse_stored_id_key("{bad")? }) is .Err(DbError.Corrupt { .. })
+        assert (try { parse_stored_id_key(" 1 ")? }) is .Err(DbError.Corrupt { .. })
+        assert parse_stored_id_key("null")? is .Null
+
+        // 1. Corrupt docLocs and keyLsns keys in snapshot.bdb are rejected fail-closed on load
+        let bad_snap_doc = parse_doc(r#"{"cols":[{"name":"c","ddlLsn":0,"maxLsn":1,"pagesGen":1,"pageSpans":[{"off":0,"len":64}],"docLocs":[{"k":"{corrupt_id","p":0,"s":0,"l":1}]}],"colDdlLsns":{}}"#)?
+        assert (try { deserialize_state_snapshot_full(bad_snap_doc)? }) is .Err(DbError.Corrupt { .. })
+        let bad_kl_doc = parse_doc(r#"{"cols":[{"name":"c","ddlLsn":0,"maxLsn":1,"pagesGen":0,"pageSpans":[],"docLocs":[],"keyLsns":{" 1 ":1}}],"colDdlLsns":{}}"#)?
+        assert (try { deserialize_state_snapshot_full(bad_kl_doc)? }) is .Err(DbError.Corrupt { .. })
+
+        let dir_bad = "/s1_corrupt_snap_id"
+        std.sys.Fs.make_dir_all(pages_dir(dir_bad))?
+        std.sys.Fs.write(col_pages_path_for_gen(dir_bad, "c", 1u64), [0u8])?
+        write_snapshot_atomic(std.path.join(dir_bad, "snapshot.bdb"), 1u64, 1u64, bad_snap_doc)?
+        let eng_bad = Engine.new(dir_bad, .None)
+        assert (try { sync_state_locked(mut eng_bad, false)? }) is .Err(DbError.Corrupt { .. })
+
+        // 2. Corrupt slot key or malformed entry row inside BPAG page frame (even with valid SHA-256) fails closed
+        let dir_pg = "/s1_corrupt_page_id"
+        std.sys.Fs.make_dir_all(pages_dir(dir_pg))?
+        let (spans_bad, _) = pager_write_collection_pages_gen(dir_pg, "c", 1u64, [("{not_valid_json", 1u64, parse_doc(r#"{"_id":"x"}"#)? )])?
+        assert spans_bad.len() == 1u64
+        let cache = PageCache.new(16u64)
+        cache.gen = 1u64
+        assert (try { pager_read_page(dir_pg, "c", 1u64, spans_bad[0], 0u32, mut cache)? }) is .Err(DbError.Corrupt { .. })
+
+        // Malformed BPAG payload with non-string "k" or missing "d" also fails closed instead of silently dropping rows
+        let bad_page_root = parse_doc(r#"{"entries":[{"k":123,"d":{"_id":123}}]}"#)?
+        let bad_page_bson = encode_bson(bad_page_root)?
+        let bad_page_packed = compress_block_checked(bad_page_bson.view_of())?
+        let bad_page_dig = std.crypto.sha256(bad_page_packed.view_of())
+        let bad_page_buf = std.bytes.Bytes.with_capacity(PAGE_HDR_LEN + bad_page_packed.len())
+        bad_page_buf.push_bytes(PAGE_MAGIC)
+        bad_page_buf.push_u32_le(0u32)
+        bad_page_buf.push_u32_le(bad_page_packed.len().to_u32())
+        bad_page_buf.push_bytes(bad_page_dig)
+        bad_page_buf.push_bytes(bad_page_packed.view_of())
+        let bad_page_vec = bad_page_buf.into_vec()
+        std.sys.Fs.write(col_pages_path_for_gen(dir_pg, "c", 2u64), bad_page_vec)?
+        let cache2 = PageCache.new(16u64)
+        cache2.gen = 2u64
+        assert (try { pager_read_page(dir_pg, "c", 2u64, PageSpan { offset: 0u64, length: bad_page_vec.len().to_u32() }, 0u32, mut cache2)? }) is .Err(DbError.Corrupt { .. })
+
+        // 2b. Corrupt idKey in WAL decode_tx_ops / mid-WAL replay fails closed and never enters col.docs
+        let bad_ops_doc = encode_tx_ops([TxOp.PutDoc { col: "c", id_key: "{bad_wal_id", lsn: 1u64, doc: parse_doc(r#"{"_id":"x"}"#)? }])
+        assert (try { decode_tx_ops(bad_ops_doc)? }) is .Err(DbError.Corrupt { .. })
+        let bad_del_doc = encode_tx_ops([TxOp.DelDoc { col: "c", id_key: " 1 ", lsn: 2u64 }])
+        assert (try { decode_tx_ops(bad_del_doc)? }) is .Err(DbError.Corrupt { .. })
+        // Write-side self-check in encode_wal_frame refuses corrupt idKey before touching disk
+        assert (try { encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "{bad_wal_id", lsn: 1u64, doc: parse_doc(r#"{"_id":"x"}"#)? }])? }) is .Err(DbError.ValidationFailed { .. })
+        // Forged on-disk BW4L frame with valid SHA-256 and corrupt idKey also fails closed on replay
+        let forged_wrap = doc_empty_obj()
+        set_field(mut forged_wrap, "ops", bad_ops_doc)
+        let forged_packed = compress_block_checked(encode_bson(forged_wrap)?.view_of())?
+        let hdr32 = std.bytes.Bytes.with_capacity(32u64)
+        hdr32.push_bytes(WAL_MAGIC_V4)
+        hdr32.push_u64_le(1u64)
+        hdr32.push_u64_le(1u64)
+        hdr32.push_u64_le(1000u64)
+        hdr32.push_u32_le(forged_packed.len().to_u32())
+        let forged_dig = compute_wal_digest_v3(hdr32.view_of(), forged_packed.view_of())
+        let forged_hh = std.crypto.sha256(hdr32.view_of())
+        let wf_ok2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"ok\"", lsn: 2u64, doc: parse_doc(r#"{"_id":"ok"}"#)? }])?
+        let wal_cat = std.bytes.Bytes.new()
+        wal_cat.push_bytes(hdr32.view_of())
+        wal_cat.push_bytes(forged_dig)
+        wal_cat.push_bytes(forged_hh[0u64..4u64])
+        wal_cat.push_bytes(forged_packed.view_of())
+        wal_cat.push_bytes(wf_ok2.view_of())
+        let dir_wal = "/s1_corrupt_wal_id"
+        std.sys.Fs.make_dir_all(dir_wal)?
+        std.sys.Fs.write(std.path.join(dir_wal, "wal.log"), wal_cat.into_vec())?
+        let eng_wal = Engine.new(dir_wal, .None)
+        assert (try { sync_state_locked(mut eng_wal, false)? }) is .Err(DbError.Corrupt { .. })
+
+        // 3. ensure_id_tree_loaded fails closed on corrupt doc_locs key instead of mapping to Null
+        let col_mem = Collection.new("c")
+        col_mem.docs.insert("null", parse_doc(r#"{"_id":null,"v":"real_null"}"#)?)
+        col_mem.doc_locs.insert("{bad_loc_key", PageLoc { page_id: 0u32, slot: 0u16, lsn: 1u64 })
+        assert (try { ensure_id_tree_loaded(mut col_mem)? }) is .Err(DbError.Corrupt { .. })
+        assert !col_mem.id_tree_ready && col_mem.id_tree.len() == 0u64
+
+        // 4. Legitimate null _id coexists with mixed BSON _id types in exact BSON order and is untouched by unrelated deletes
+        let dir_ord = "/s1_id_order"
+        let eng = Engine.new(dir_ord, .None)
+        assert execute_command(mut eng, parse_doc(r#"{"action":"insertMany","collection":"ord","documents":[
+            {"_id":"alpha","seq":5},
+            {"_id":10,"seq":4},
+            {"_id":null,"seq":1},
+            {"_id":{"$numberDecimal":"1.0"},"seq":3},
+            {"_id":1,"seq":2},
+            {"_id":{"k":1},"seq":6}
+        ]}"#)?, .None).status == 200u16
+        assert execute_command(mut eng, parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
+
+        let cold = Engine.new(dir_ord, .None)
+        sync_state_locked(mut cold, false)?
+        let c_ord = cold.state.cols.lookup("ord") ?? Collection.new("ord")
+        ensure_id_tree_loaded(mut c_ord)?
+        assert c_ord.id_tree.len() == 6u64
+
+        // Deleting a non-JSON key when old_opt is .None must NOT touch the legitimate "_id": null entry
+        id_tree_del_doc(mut c_ord, "{corrupt_nonexistent", .None)
+        assert c_ord.id_tree.len() == 6u64
+
+        let (gt_null_ix, st_gt) = query_collection_paged(mut c_ord, dir_ord, parse_doc(r#"{"_id":{"$gt":null}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert st_gt.plan == "IXSCAN(_id_)"
+        assert gt_null_ix.is_empty()
+
+        let (num_ix, st_num) = query_collection_paged(mut c_ord, dir_ord, parse_doc(r#"{"_id":{"$gte":0,"$lte":20}}"#)?, parse_doc(r#"{"_id":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert st_num.plan == "IXSCAN_SORT_LIMIT(_id_)"
+        assert num_ix.len() == 3u64
+        assert (num_ix[0].get("seq") ?? DocValue.Null) == DocValue.Int(2i64)
+        assert (num_ix[1].get("seq") ?? DocValue.Null) == DocValue.Int(3i64)
+        assert (num_ix[2].get("seq") ?? DocValue.Null) == DocValue.Int(4i64)
+
+        let null_exact_keys = id_tree_lookup_exact(c_ord.id_tree, DocValue.Null)
+        assert null_exact_keys.len() == 1u64 && null_exact_keys[0] == "null"
+
+        let (in_null_docs, st_in_null) = query_collection_paged(mut c_ord, dir_ord, parse_doc(r#"{"_id":{"$in":[null,10]}}"#)?, parse_doc(r#"{"seq":1}"#)?, DocValue.Null, 0u64, .None)?
+        assert st_in_null.plan == "IXSCAN(_id_)" && in_null_docs.len() == 2u64
+        assert (in_null_docs[0].get("seq") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (in_null_docs[1].get("seq") ?? DocValue.Null) == DocValue.Int(4i64)
+
+        let (null_doc, st_null) = query_collection_paged(mut c_ord, dir_ord, parse_doc(r#"{"_id":null}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        assert st_null.plan == "COLLSCAN" && null_doc.len() == 1u64
+        assert (null_doc[0].get("seq") ?? DocValue.Null) == DocValue.Int(1i64)
+    }
+}
+
+test "step1 sort_docs_limit selected indices are non-empty in-bounds duplicate-free and honor zero or empty-sort limits" {
+    let raw_docs: Vec<DocValue> = [
+        parse_doc(r#"{"_id":0,"g":3,"sub":10}"#)?,
+        parse_doc(r#"{"_id":1,"g":1,"sub":20}"#)?,
+        parse_doc(r#"{"_id":2,"g":2,"sub":15}"#)?,
+        parse_doc(r#"{"_id":3,"g":1,"sub":20}"#)?,
+        parse_doc(r#"{"_id":4,"g":"s","sub":1}"#)?,
+        parse_doc(r#"{"_id":5,"g":0,"sub":99}"#)?,
+        parse_doc(r#"{"_id":6,"g":1,"sub":5}"#)?,
+        parse_doc(r#"{"_id":7,"g":2,"sub":15}"#)?,
+        parse_doc(r#"{"_id":8,"g":-4,"sub":0}"#)?,
+        parse_doc(r#"{"_id":9,"g":3,"sub":2}"#)?,
+        parse_doc(r#"{"_id":10,"g":1,"sub":30}"#)?,
+        parse_doc(r#"{"_id":11,"g":true,"sub":7}"#)?,
+        parse_doc(r#"{"_id":12,"g":0,"sub":1}"#)?,
+        parse_doc(r#"{"_id":13,"g":2,"sub":9}"#)?,
+        parse_doc(r#"{"_id":14,"g":1,"sub":20}"#)?,
+        parse_doc(r#"{"_id":15,"g":4,"sub":8}"#)?,
+        parse_doc(r#"{"_id":16,"g":-4,"sub":50}"#)?,
+        parse_doc(r#"{"_id":17,"g":2,"sub":15}"#)?,
+        parse_doc(r#"{"_id":18,"g":0,"sub":50}"#)?,
+    ]
+    let n = raw_docs.len()
+    assert n == 19u64
+
+    let sort_spec = parse_doc(r#"{"g":1,"sub":-1}"#)?
+    let keys = parse_sort_spec(sort_spec)?
+    assert keys.len() == 2u64
+
+    let extracted: Vec<Vec<DocValue>> = Vec.with_capacity<Vec<DocValue>>(n)
+    let di: u64 = 0u64
+    while di < n {
+        extracted.push([
+            get_path(raw_docs[di], "g") ?? DocValue.Null,
+            get_path(raw_docs[di], "sub") ?? DocValue.Null,
+        ])
+        di = di + 1u64
+    }
+    assert extracted.len() == 19u64
+
+    let cases: Vec<(Option<u64>, u64)> = [
+        (.Some(1u64), 1u64),
+        (.Some(5u64), 5u64),
+        (.Some(18u64), 18u64),
+        (.Some(19u64), 19u64),
+        (.Some(25u64), 19u64),
+        (.None, 19u64),
+    ]
+    assert cases.len() == 6u64
+
+    let full_docs = raw_docs.clone()
+    sort_docs_limit(mut full_docs, sort_spec, .None)?
+    assert full_docs.len() == 19u64
+
+    let ci: u64 = 0u64
+    while ci < cases.len() {
+        let (top_k_opt, want_len) = cases[ci]
+        assert want_len > 0u64
+        let sel = select_sorted_doc_indices(extracted, keys, top_k_opt)?
+        assert sel.len() == want_len
+
+        let seen: std.Set<u64> = std.Set.new<u64>()
+        let si: u64 = 0u64
+        while si < sel.len() {
+            let idx = sel[si]
+            assert idx < n
+            assert seen.insert(idx)
+            si = si + 1u64
+        }
+        assert seen.len() == want_len
+
+        let docs_copy = raw_docs.clone()
+        assert docs_copy.len() == 19u64
+        sort_docs_limit(mut docs_copy, sort_spec, top_k_opt)?
+        assert docs_copy.len() == want_len
+
+        let ri: u64 = 0u64
+        while ri < want_len {
+            assert !(docs_copy[ri] is .Null)
+            assert doc_eq(docs_copy[ri].get("g") ?? DocValue.Null, full_docs[ri].get("g") ?? DocValue.Null)
+            assert doc_eq(docs_copy[ri].get("sub") ?? DocValue.Null, full_docs[ri].get("sub") ?? DocValue.Null)
+            ri = ri + 1u64
+        }
+        ci = ci + 1u64
+    }
+
+    // Verify take_selected_docs fails closed (Corrupt) on duplicate or out-of-bounds index instead of emitting Null
+    let dup_in: Vec<DocValue> = [parse_doc(r#"{"_id":1}"#)?, parse_doc(r#"{"_id":2}"#)?]
+    assert dup_in.len() == 2u64
+    assert (try { take_selected_docs(mut dup_in, [0u64, 0u64])? }) is .Err(DbError.Corrupt { .. })
+
+    let oob_in: Vec<DocValue> = [parse_doc(r#"{"_id":1}"#)?, parse_doc(r#"{"_id":2}"#)?]
+    assert oob_in.len() == 2u64
+    assert (try { take_selected_docs(mut oob_in, [0u64, 2u64])? }) is .Err(DbError.Corrupt { .. })
+
+    // Boundary checks: len==1 with top_k=0 must empty docs; empty sort_spec must still enforce top_k
+    let single_doc: Vec<DocValue> = [parse_doc(r#"{"_id":1,"g":10}"#)?]
+    sort_docs_limit(mut single_doc, sort_spec, .Some(0u64))?
+    assert single_doc.is_empty()
+
+    let empty_sort_zero: Vec<DocValue> = [parse_doc(r#"{"_id":1}"#)?, parse_doc(r#"{"_id":2}"#)?]
+    sort_docs_limit(mut empty_sort_zero, doc_empty_obj(), .Some(0u64))?
+    assert empty_sort_zero.is_empty()
+
+    let empty_sort_two: Vec<DocValue> = [
+        parse_doc(r#"{"_id":1}"#)?,
+        parse_doc(r#"{"_id":2}"#)?,
+        parse_doc(r#"{"_id":3}"#)?,
+    ]
+    sort_docs_limit(mut empty_sort_two, doc_empty_obj(), .Some(2u64))?
+    assert empty_sort_two.len() == 2u64
+    assert (empty_sort_two[0].get("_id") ?? DocValue.Null) == DocValue.Int(1i64)
+    assert (empty_sort_two[1].get("_id") ?? DocValue.Null) == DocValue.Int(2i64)
+}

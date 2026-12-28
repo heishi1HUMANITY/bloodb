@@ -174,32 +174,6 @@ pub fn capture_op_mvcc_and_change_prev(
     }
 }
 
-/// Capture MVCC undo pre-images and change events from `cols` immediately BEFORE applying `op`.
-pub fn capture_op_mvcc_and_change(
-    mut cols: std.Map<str, Collection>,
-    data_dir: str,
-    lsn: u64,
-    now_ms: i64,
-    op: TxOp,
-    mut pending_mvcc: Vec<MvccEntry>,
-    mut pending_changes: Vec<ChangeEvent>,
-) needs { std.sys.Fs } fails { DbError } {
-    let _ = capture_op_mvcc_and_change_prev(mut cols, data_dir, lsn, now_ms, op, mut pending_mvcc, mut pending_changes)?
-}
-
-pub fn record_op_mvcc_and_changes(
-    mut eng: Engine,
-    lsn: u64,
-    now_ms: i64,
-    op: TxOp,
-) needs { std.sys.Fs } {
-    let pm: Vec<MvccEntry> = []
-    let pc: Vec<ChangeEvent> = []
-    let _ = try { capture_op_mvcc_and_change(mut eng.state.cols, eng.data_dir, lsn, now_ms, op, mut pm, mut pc)? }
-    flush_mvcc_frame(mut eng.state, lsn, move pm)
-    flush_change_events(mut eng.state, move pc)
-}
-
 priv fn validate_tx_op_storable(op: TxOp) fails { DbError } {
     match op {
         .PutDoc { doc, .. } => validate_storable_doc(doc)?
@@ -209,12 +183,6 @@ priv fn validate_tx_op_storable(op: TxOp) fails { DbError } {
         .CreateVectorIndex { def, .. } => validate_storable_index_def(def)?
         _ => {}
     }
-}
-
-/// Atomically validate, WAL-log (`fsync`), record MVCC/ChangeStreams, and commit `ops` (caller holds `LOCK_EX`).
-pub fn commit_ops_locked(mut eng: Engine, ops: Vec<TxOp>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
-    let now_ms = wall_now_ms()
-    commit_ops_locked_ts(mut eng, ops, now_ms)?
 }
 
 /// Same as `commit_ops_locked` with explicit `now_ms` (for deterministic tests / replication).
@@ -308,16 +276,6 @@ pub fn commit_ops_locked_ts_with_vecs(
         let _ = try_auto_checkpoint(mut eng)
     }
     new_lsn
-}
-
-/// Group-Commit: atomically validate multiple independent op batches and coalesce them into ONE `fsync`.
-pub fn commit_ops_group_locked(
-    mut eng: Engine,
-    batches: Vec<Vec<TxOp>>,
-    now_ms: i64,
-) -> Vec<u64> needs { std.sys.Fs } fails { DbError } {
-    let empty_pb: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
-    commit_ops_group_locked_with_vecs(mut eng, batches, now_ms, mut empty_pb)?
 }
 
 /// Group-Commit variant reusing already-rebuilt `VectorIndex` graphs from `gc_eng` on `shadow`
