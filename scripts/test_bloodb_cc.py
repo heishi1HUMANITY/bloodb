@@ -1,0 +1,251 @@
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bloodb_cc as cc
+
+
+def row(name, score, file="index.blood"):
+    return dict(file=file, name="bloodb." + name, cc=score)
+
+
+class QualityChecks(unittest.TestCase):
+    def setUp(self):
+        self.old = row("planner", 144)
+        self.parts = [row("candidates", 35), row("sort", 28)]
+        self.group = {cc.key(self.old): list(map(cc.key, self.parts))}
+
+    def test_refactor_must_be_declared(self):
+        self.assertEqual(len(cc.compare([self.old], self.parts, {}, 20, 40)[1]), 2)
+
+    def test_refactor(self):
+        self.assertEqual(cc.compare([self.old], self.parts, self.group, 20, 40)[1:], ([], []))
+
+    def test_preserve_original_name(self):
+        parts = [row("planner", 110), row("sort", 28)]
+        changes = {cc.key(self.old): list(map(cc.key, parts))}
+        self.assertEqual(cc.compare([self.old], parts, changes, 20, 40)[1:], ([], []))
+
+    def test_unrelated_increase(self):
+        other = row("other", 21)
+        bad = cc.compare([self.old], self.parts + [other], self.group, 20, 40)[1]
+        self.assertEqual(bad, [dict(other, previous_cc=None)])
+
+    def test_rename_across_files(self):
+        moved = row("new", 144, "other.blood")
+        changes = {cc.key(self.old): [cc.key(moved)]}
+        self.assertEqual(cc.compare([self.old], [moved], changes, 20, 40)[1:], ([], []))
+        moved["cc"] += 1
+        self.assertTrue(cc.compare([self.old], [moved], changes, 20, 40)[2])
+
+    def test_cap(self):
+        self.assertTrue(cc.compare([self.old], self.parts, self.group, 20, 34)[2])
+
+    def test_local_excess_must_drop(self):
+        self.assertTrue(cc.compare([row("planner", 42)], self.parts, self.group, 20, 40)[2])
+
+    def test_duplicate_names(self):
+        self.assertEqual(len(cc.index([self.old, row("planner", 2, "other.blood")])), 2)
+        with self.assertRaises(ValueError):
+            cc.index([self.old, self.old])
+
+    def test_threshold(self):
+        self.assertFalse(cc.compare([self.old], [row("a", 20)], {}, 20, 40)[1])
+        self.assertTrue(cc.compare([self.old], [row("planner", 145)], {}, 20, 40)[1])
+
+    def test_dirty_rejection(self):
+        with patch.object(cc, "source_state", return_value=("revision", True)), \
+             patch("sys.argv", ["cc", "--gate", "--base", "unused"]), \
+             patch("sys.stderr"), self.assertRaises(SystemExit) as err:
+            cc.main()
+        self.assertEqual(err.exception.code, 2)
+
+    def test_zero_gate_dirty_rejection(self):
+        with patch.object(cc, "source_state", return_value=("revision", True)), \
+             patch("sys.argv", ["cc", "--zero-gate"]), \
+             patch("sys.stderr"), self.assertRaises(SystemExit) as err:
+            cc.main()
+        self.assertEqual(err.exception.code, 2)
+
+    def test_lint_status(self):
+        raw = dict(count=1, warnings=1, advice=0, findings=[dict(severity="warning")],
+                   dead=dict(dead=[], test_only=[], dead_count=0, test_only_count=0))
+        for code in (1, 2):
+            result = subprocess.CompletedProcess(["blood"], code, json.dumps(raw))
+            with patch("subprocess.run", return_value=result):
+                if code == 1:
+                    self.assertEqual(cc.read_lint(), raw)
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        cc.read_lint()
+
+    def test_lint_error_severity_and_null_file_reachability(self):
+        raw = dict(count=1, errors=1, warnings=0, advice=0,
+                   findings=[dict(severity="error", def_name="bloodb.broken")],
+                   dead=dict(dead=[dict(name="bloodb.orphan", file=None, kind="const")],
+                             test_only=[], dead_count=1, test_only_count=0))
+        self.assertEqual(self.lint(1, json.dumps(raw)), raw)
+        clean_report = dict(threshold=20, above_threshold=0, excess_cc=0, rows=[row("ok", 20)])
+        lint = dict(counts=dict(production={"error": 1}, unknown={}), reachability=dict(dead=[], test_only=[]))
+        errs = cc.check_zero_gate(clean_report, lint, raw)
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(any("bloodb.orphan" in e for e in errs))
+
+    def test_explicit_move_and_extract(self):
+        old = cc.key(self.old)
+        parts = [row("planner", 85, "plan.blood"), row("sort", 28, "plan.blood")]
+        keys = list(map(cc.key, parts))
+        group = dict(origins=[old], targets=keys, moves={old: keys[0]})
+        approved, bad, failed = cc.compare([self.old], parts, [group], 20, 40)
+        self.assertFalse(bad or failed)
+        self.assertEqual(approved[0]["excess"], 73)
+        self.assertTrue(cc.compare([self.old], parts, {old: keys}, 20, 40)[2])
+        parts[1]["cc"] = 41
+        self.assertTrue(cc.compare([self.old], parts, [group], 20, 40)[2])
+
+    def test_shared_extraction(self):
+        before = [row("a", 52), row("b", 44)]
+        after = [row("a", 36), row("b", 30), row("shared", 38)]
+        groups = [dict(origins=list(map(cc.key, before)), targets=list(map(cc.key, after)))]
+        ok, bad, failed = cc.compare(before, after, groups, 20, 40)
+        self.assertFalse(bad or failed)
+        self.assertEqual((ok[0]["previous_excess"], ok[0]["excess"]), (56, 44))
+
+    def test_survivor_cannot_grow(self):
+        before = [row("a", 100), row("b", 25)]
+        after = [row("a", 35), row("b", 26), row("new", 21)]
+        groups = [dict(origins=list(map(cc.key, before)), targets=list(map(cc.key, after)))]
+        self.assertTrue(cc.compare(before, after, groups, 20, 40)[2])
+
+    def test_overlap(self):
+        group = dict(origins=[cc.key(self.old)], targets=list(map(cc.key, self.parts)))
+        with self.assertRaises(ValueError):
+            cc.compare([self.old], self.parts, [group, group], 20, 40)
+
+    def test_invalid_move(self):
+        group = dict(origins=[cc.key(self.old)], targets=list(map(cc.key, self.parts)),
+                     moves={cc.key(self.old): "missing"})
+        with self.assertRaises(ValueError):
+            cc.compare([self.old], self.parts, [group], 20, 40)
+
+    def test_reject_duplicate_config(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "config.json")
+            path.write_text('{"src":[],"src":[]}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cc.load(path)
+
+    def test_scope_resolution(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a_tests.blood").write_text(
+                '  priv layer FakeFs {}\nstruct S {}\n enum E {}\npub service API {}\n'
+                '@budget(5) priv fn marked() {}\npriv fn same() {}\npriv fn both() {}\n',
+                encoding="utf-8")
+            (root / "b_tests.blood").write_text('priv fn same() {}', encoding="utf-8")
+            defs = [row("both", 2), row("dupe", 3), row("dupe", 4, "b.blood")]
+            names = ["FakeFs", "S", "E", "API", "marked", "same", "both", "dupe"]
+            raw = dict(findings=[dict(def_name="bloodb."+n, severity="warning", span=None)
+                                 for n in names], dead=dict(dead=[], test_only=[]))
+            buckets = cc.scoped_lint(raw, defs, defs, root)["findings"]
+            self.assertEqual(len(buckets["tests"]), 6)
+            self.assertIsNone(buckets["tests"][-1]["file"])
+            self.assertEqual(buckets["unknown"][0]["def_name"], "bloodb.both")
+            self.assertEqual(buckets["production"][0]["candidate_files"], ["b.blood", "index.blood"])
+
+    def test_gate_logging(self):
+        groups, bad, failures = cc.compare([self.old], self.parts + [row("z", 33)],
+                                           self.group, 20, 30)
+        report = dict(refactors=groups, regressions=bad, refactor_failures=failures)
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cc.emit_report(report, True), 1)
+        self.assertEqual(json.loads(out.getvalue()), report)
+        self.assertIn("bloodb.z", err.getvalue())
+        self.assertIn("planner", err.getvalue())
+
+    def test_zero_gate_checks_and_logging(self):
+        clean_report = dict(threshold=20, above_threshold=0, excess_cc=0, rows=[row("ok", 20)])
+        clean_lint = dict(
+            counts=dict(production={}, tests={"warning": 14, "advice": 85}, dependencies={}, other={}, unknown={}),
+            reachability=dict(dead=[], test_only=[]),
+        )
+        clean_raw = dict(dead=dict(
+            dead=[dict(name="http.unused", file=".blood/pkgs/http/http.blood", kind="fn"),
+                  dict(name="verify.helper", file="scripts/verify.blood", kind="fn")],
+            test_only=[dict(name="bloodb.t_helper", file="doc_tests.blood", kind="fn")],
+        ))
+        self.assertEqual(cc.check_zero_gate(clean_report, clean_lint, clean_raw), [])
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cc.emit_report(dict(clean_report, zero_gate_failures=[]), False, True), 0)
+        self.assertEqual(err.getvalue(), "")
+
+        # 1) CC > threshold
+        over_report = dict(threshold=20, above_threshold=1, excess_cc=1, rows=[row("hot", 21)])
+        errs_cc = cc.check_zero_gate(over_report, clean_lint, clean_raw)
+        self.assertTrue(any("bloodb.hot" in e for e in errs_cc))
+
+        # 2) Production & unknown lints
+        dirty_lint = dict(
+            counts=dict(production={"advice": 1}, tests={}, dependencies={}, other={}, unknown={"warning": 1}),
+            reachability=dict(dead=[], test_only=[]),
+        )
+        errs_lint = cc.check_zero_gate(clean_report, dirty_lint, clean_raw)
+        self.assertEqual(len(errs_lint), 2)
+
+        # 3) Local dead const and test_only fn (even non-fn local constants are caught)
+        dead_raw = dict(dead=dict(
+            dead=[dict(name="bloodb.OLD_CONST", file="doc.blood", kind="const")],
+            test_only=[dict(name="bloodb.SNAP_MAGIC", file="wal.blood", kind="const")],
+        ))
+        errs_dead = cc.check_zero_gate(clean_report, clean_lint, dead_raw)
+        self.assertEqual(len(errs_dead), 2)
+        out2, err2 = StringIO(), StringIO()
+        with redirect_stdout(out2), redirect_stderr(err2):
+            self.assertEqual(cc.emit_report(dict(clean_report, zero_gate_failures=errs_dead), False, True), 1)
+        self.assertIn("Zero-gate violation:", err2.getvalue())
+
+    def test_cli_measurement_error(self):
+        with patch.object(cc, "main", side_effect=ValueError("bad data")), redirect_stderr(StringIO()):
+            self.assertEqual(cc.cli(), 2)
+
+    def lint(self, code, text):
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess(["blood"], code, text)):
+            return cc.read_lint()
+
+    def test_dead_only(self):
+        raw = dict(count=0, warnings=0, advice=0, findings=[],
+                   dead=dict(dead=[{"name": "probe.unused"}], test_only=[], dead_count=1, test_only_count=0))
+        self.assertEqual(self.lint(1, json.dumps(raw)), raw)
+        raw["dead"]["dead_count"] = 0
+        with self.assertRaises(ValueError):
+            self.lint(1, json.dumps(raw))
+
+    def test_empty_lint(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.lint(1, "")
+        with self.assertRaises(ValueError):
+            self.lint(0, " ")
+
+    def test_failed_lint(self):
+        with self.assertRaises(ValueError):
+            self.lint(1, '{"ok":false,"error":"invalid"}')
+
+    def test_no_unexplained_exit_one(self):
+        raw = dict(count=0, warnings=0, advice=0, findings=[],
+                   dead=dict(dead=[], test_only=[], dead_count=0, test_only_count=0))
+        self.assertEqual(self.lint(0, json.dumps(raw)), raw)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.lint(1, json.dumps(raw))
+
+
+if __name__ == "__main__":
+    unittest.main()

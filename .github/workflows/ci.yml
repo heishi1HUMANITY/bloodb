@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'refactor/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    name: Quality V3 Zero-Gate, 6-Gate Verify & E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Ensure required system tools
+        run: |
+          set -euo pipefail
+          missing=()
+          command -v clang >/dev/null 2>&1 || missing+=(clang)
+          command -v openssl >/dev/null 2>&1 || missing+=(openssl)
+          command -v node >/dev/null 2>&1 || missing+=(nodejs)
+          command -v python3 >/dev/null 2>&1 || missing+=(python3)
+          command -v curl >/dev/null 2>&1 || missing+=(curl)
+          command -v tar >/dev/null 2>&1 || missing+=(tar)
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+          clang --version | head -n 1
+          openssl version
+          node --version
+          python3 --version
+
+      - name: Cache verified Blood release archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/blood-ci-archives
+          key: blood-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.blood') }}
+
+      - name: Install pinned Blood toolchain
+        run: |
+          set -euo pipefail
+          bash scripts/install_blood_ci.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch locked Blood dependencies
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            echo "ERROR: blood pkg fetch modified tracked files (package.lock out of sync)" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+      - name: Run Quality V3 measurement unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Run Quality V3 Zero-Gate (CC <= 20, 0 prod lints, 0 dead/test-only)
+        run: |
+          set -euo pipefail
+          python3 scripts/bloodb_cc.py \
+            --zero-gate \
+            --lint-out "$RUNNER_TEMP/bloodb-lint.json" \
+            > "$RUNNER_TEMP/bloodb-cc.json"
+
+      - name: Run PR base CC regression gate
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          TARGET_REV="$BASE_SHA"
+          if ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+            echo "Direct fetch of $BASE_SHA unavailable; falling back to base branch '$BASE_REF'..."
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --no-tags --depth=1 origin "$BASE_REF"
+            TARGET_REV="FETCH_HEAD"
+          fi
+          BASE_WT="$RUNNER_TEMP/base-worktree"
+          cleanup_wt() {
+            git worktree remove --force "$BASE_WT" >/dev/null 2>&1 || rm -rf -- "$BASE_WT"
+            git worktree prune >/dev/null 2>&1 || true
+          }
+          trap cleanup_wt EXIT
+          git worktree add --detach "$BASE_WT" "$TARGET_REV"
+
+          CUR_PIN="$(python3 -c 'import pathlib,re,sys; pins=re.findall(r"(?m)^\s*toolchain:\s*\"([^\"]+)\"", pathlib.Path(sys.argv[1]).read_text()); print(pins[0] if len(pins)==1 else "")' "package.blood")"
+          BASE_PIN="$(python3 -c 'import pathlib,re,sys; pins=re.findall(r"(?m)^\s*toolchain:\s*\"([^\"]+)\"", pathlib.Path(sys.argv[1]).read_text()); print(pins[0] if len(pins)==1 else "")' "$BASE_WT/package.blood")"
+
+          if [[ -z "$CUR_PIN" || "$BASE_PIN" != "$CUR_PIN" ]]; then
+            echo "Base revision pins Blood '$BASE_PIN' != current '$CUR_PIN'; skipping cross-toolchain --base diff (standalone --zero-gate already enforced)."
+            exit 0
+          fi
+
+          (
+            cd "$BASE_WT"
+            blood pkg fetch
+            python3 "$GITHUB_WORKSPACE/scripts/bloodb_cc.py" > "$RUNNER_TEMP/bloodb-base-cc.json"
+          )
+          cleanup_wt
+          trap - EXIT
+
+          python3 scripts/bloodb_cc.py \
+            --base "$RUNNER_TEMP/bloodb-base-cc.json" \
+            --gate \
+            --zero-gate \
+            > "$RUNNER_TEMP/bloodb-comparison.json"
+
+      - name: Run 6-Gate verification & release binary build (verify.blood)
+        run: blood run scripts/verify.blood
+
+      - name: Run toolchain & artifact doctor
+        run: blood run .agents/skills/verify-bloodb/scripts/doctor.blood
+
+      - name: Run hermetic E2E review suite
+        run: python3 scripts/e2e_review_suite.py dist/bloodb
+
+      - name: Upload Quality V3 CC & Lint reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bloodb-quality-reports
+          path: ${{ runner.temp }}/bloodb-*.json
+          if-no-files-found: ignore

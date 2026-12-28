@@ -3,3 +3,5 @@
 dist/
 bloodb_data/
 *.log
+__pycache__/
+*.py[cod]
