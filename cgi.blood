@@ -117,7 +117,7 @@ pub fn cgi_validate_data_dir(
     if raw.is_empty() {
         fail DbError.Forbidden { msg: "CGI mode requires BLOODB_DATA_DIR environment variable pointing outside the webroot" }
     }
-    let trimmed = cgi_trim_slashes(raw.clone())
+    let trimmed = cgi_trim_slashes(raw)
     let resolved_data = match (try { std.sys.Fs.resolve(trimmed)? }) {
         .Ok(r) => cgi_trim_slashes(r)
         .Err(e) => fail DbError.Forbidden { msg: "Invalid CGI BLOODB_DATA_DIR '${raw}': ${e.kind.message()}" }
@@ -204,7 +204,7 @@ priv fn write_cgi_response(status: u16, reason: str, content_type: str, body: st
     out.push_str("Content-Length: ${body.len()}\r\n")
     out.push_str("\r\n")
     out.push_str(body)
-    let _ = try std.sys.Stdio.write_out(out.view_of())
+    std.sys.Stdio.write_out(out.view_of()) ?? ()
 }
 
 priv fn status_reason(code: u16) -> str {
@@ -259,15 +259,22 @@ priv fn read_cgi_body() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Stdio } 
     buf
 }
 
-priv fn cgi_policy_allows_unauth_action(action: str) -> bool {
+priv fn cgi_is_unauth_meta_action(action: str) -> bool {
     action == "ping" || action == "health" || action == "login"
         || action == "stats" || action == "metrics"
         || action == "listCollections" || action == "listIndexes" || action == "getSchema"
-        || action == "find" || action == "findOne" || action == "explain"
+        || action == "whoami" || action == "listUsers" || action == "watch" || action == "replPull"
+}
+
+priv fn cgi_is_unauth_query_action(action: str) -> bool {
+    action == "find" || action == "findOne" || action == "explain"
         || action == "count" || action == "countDocuments"
         || action == "distinct" || action == "aggregate" || action == "vectorSearch"
-        || action == "whoami" || action == "listUsers" || action == "watch" || action == "replPull"
         || action == "getMore" || action == "killCursors"
+}
+
+priv fn cgi_policy_allows_unauth_action(action: str) -> bool {
+    cgi_is_unauth_meta_action(action) || cgi_is_unauth_query_action(action)
 }
 
 /// Enforce CGI security policy before executing a command:
