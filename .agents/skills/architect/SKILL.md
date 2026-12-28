@@ -36,7 +36,7 @@ Choose the shape where:
 4. **Minimal Caller Load**: Callers pass the narrowest input and know the fewest internals.
 
 ### 4. Settle Empirical Forks by Running Code
-- If a choice hinges on Blood `0.0.22` borrow/capability rules, arena memory behavior, or algorithmic throughput, run a minimal prototype or micro-probe first rather than guessing.
+- If a choice hinges on Blood `0.0.25` borrow/capability rules, arena memory behavior, or algorithmic throughput, run a minimal prototype or micro-probe first rather than guessing.
 - Reserve `ask_question` strictly for genuine user-facing contract, CLI/API ergonomics, or durability/compatibility tradeoffs.
 
 ### 5. Stay in the Loop During Implementation
