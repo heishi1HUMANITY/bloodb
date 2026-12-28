@@ -145,6 +145,13 @@ pub fn record_change_event_with_budget(
     }
 }
 
+priv fn change_event_matches_col_filter(ev_col: str, col_filter: Option<str>) -> bool {
+    match col_filter {
+        .Some(cf) => cf.is_empty() || ev_col == cf
+        .None => true
+    }
+}
+
 /// Read change events from the in-memory ring buffer strictly after `(since_lsn, since_op)`.
 pub fn read_change_events_from_ring(
     ring: Vec<ChangeEvent>,
@@ -157,16 +164,12 @@ pub fn read_change_events_from_ring(
     let i: u64 = 0u64
     while i < ring.len() {
         let ev = ring[i]
-        if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op) {
-            let keep = match col_filter {
-                .Some(cf) => cf.is_empty() || ev.collection == cf
-                .None => true
-            }
-            if keep {
-                out.push(ev.clone())
-                if limit > 0u64 && out.len() >= limit {
-                    return out
-                }
+        if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op)
+            && change_event_matches_col_filter(ev.collection, col_filter)
+        {
+            out.push(ev.clone())
+            if limit > 0u64 && out.len() >= limit {
+                return out
             }
         }
         i = i + 1u64
@@ -195,6 +198,127 @@ pub fn compute_change_resume(
     (since_lsn, since_op)
 }
 
+priv fn tx_op_to_change_event(op: TxOp, lsn: u64, ev_idx: u64, timestamp_ms: i64) -> Option<ChangeEvent> {
+    match op {
+        .PutDoc { col, id_key, doc, .. } => .Some(ChangeEvent {
+            lsn,
+            op_index: ev_idx,
+            timestamp_ms,
+            op_type: "upsert",
+            collection: col.clone(),
+            document_key: id_key.clone(),
+            full_document: .Some(doc.clone()),
+        })
+        .DelDoc { col, id_key, .. } => .Some(ChangeEvent {
+            lsn,
+            op_index: ev_idx,
+            timestamp_ms,
+            op_type: "delete",
+            collection: col.clone(),
+            document_key: id_key.clone(),
+            full_document: .None,
+        })
+        .DropCol { col } => .Some(ChangeEvent {
+            lsn,
+            op_index: ev_idx,
+            timestamp_ms,
+            op_type: "drop",
+            collection: col.clone(),
+            document_key: "",
+            full_document: .None,
+        })
+        _ => .None
+    }
+}
+
+priv fn append_frame_change_events(
+    frame: WalFrame,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+    mut out: Vec<ChangeEvent>,
+) -> bool {
+    let ev_idx: u64 = 0u64
+    let j: u64 = 0u64
+    while j < frame.ops.len() {
+        if tx_op_to_change_event(frame.ops[j], frame.lsn, ev_idx, frame.timestamp_ms) is .Some(ev) {
+            ev_idx = ev_idx + 1u64
+            if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op)
+                && change_event_matches_col_filter(ev.collection, col_filter)
+            {
+                out.push(move ev)
+                if limit > 0u64 && out.len() >= limit {
+                    return true
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+priv fn verify_change_seg_frame_seq(
+    lsn: u64,
+    conflict_digest: Vec<u8>,
+    seg_name: str,
+    mut file_prev_lsn: u64,
+    mut seen_digests: std.Map<u64, Vec<u8>>,
+) fails { DbError } {
+    if file_prev_lsn > 0u64 && lsn != file_prev_lsn + 1u64 {
+        fail DbError.Corrupt { msg: "Intra-file WAL LSN gap in '${seg_name}': expected ${file_prev_lsn + 1u64}, got ${lsn}" }
+    }
+    file_prev_lsn = lsn
+    check_digest_conflict(lsn, conflict_digest, seg_name, mut seen_digests)?
+}
+
+priv fn scan_seg_change_events(
+    data: [u8],
+    seg: (str, bool),
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+    mut last_seen: u64,
+    mut seen_digests: std.Map<u64, Vec<u8>>,
+    mut out: Vec<ChangeEvent>,
+) -> bool fails { DbError } {
+    let (seg_name, is_arch) = seg
+    let pos: u64 = 0u64
+    let file_prev_lsn: u64 = 0u64
+    let saw_any = false
+    while pos < data.len {
+        match try_parse_wal_frame(data, pos, last_seen, true) {
+            .Frame { frame, next_off, conflict_digest } => {
+                saw_any = true
+                verify_change_seg_frame_seq(frame.lsn, conflict_digest, seg_name, mut file_prev_lsn, mut seen_digests)?
+                validate_global_next_lsn(frame.lsn, last_seen, seg_name)?
+                last_seen = frame.lsn
+                if append_frame_change_events(frame, since_lsn, since_op, col_filter, limit, mut out) {
+                    return true
+                }
+                pos = next_off
+            }
+            .SkipOld { lsn, next_off, conflict_digest } => {
+                saw_any = true
+                verify_change_seg_frame_seq(lsn, conflict_digest, seg_name, mut file_prev_lsn, mut seen_digests)?
+                pos = next_off
+            }
+            .Corrupt { msg } => fail DbError.Corrupt { msg }
+            .Truncated => {
+                if is_arch {
+                    fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' has ${data.len - pos} torn/trailing bytes" }
+                }
+                break
+            }
+        }
+    }
+    if is_arch && !saw_any {
+        fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' is empty" }
+    }
+    false
+}
+
 /// Reconstruct change events directly from WAL frames (`wal_archive` + active `wal.log`) strictly after `(since_lsn, since_op)`.
 /// `op_index` is the 0-based change-event index (`PutDoc`/`DelDoc`/`DropCol`) within each WAL frame, matching `change_ring`.
 pub fn load_change_events_from_wal_at(
@@ -212,120 +336,9 @@ pub fn load_change_events_from_wal_at(
     let seen_digests: std.Map<u64, Vec<u8>> = std.Map.new<u64, Vec<u8>>()
     let s: u64 = 0u64
     while s < segs.len() {
-        let (seg_name, is_arch) = segs[s]
-        let p = if is_arch { std.path.join(arch_dir, seg_name) } else { std.path.join(data_dir, "wal.log") }
-        let raw_opt: Option<Vec<u8>> = match (try { std.sys.Fs.read(p)? }) {
-            .Ok(r) => .Some(r)
-            .Err(e) => {
-                if !is_arch && (e.kind is .NotFound) { .None } else { fail io_err("read WAL segment '${seg_name}'", e) }
-            }
-        }
-        if raw_opt is .Some(raw) {
-            let data = raw.view_of()
-            let pos: u64 = 0u64
-            let file_prev_lsn: u64 = 0u64
-            let saw_any = false
-            while pos < data.len {
-                match try_parse_wal_frame(data, pos, last_seen, true) {
-                    .Frame { frame, next_off, conflict_digest } => {
-                        saw_any = true
-                        if file_prev_lsn > 0u64 && frame.lsn != file_prev_lsn + 1u64 {
-                            fail DbError.Corrupt { msg: "Intra-file WAL LSN gap in '${seg_name}': expected ${file_prev_lsn + 1u64}, got ${frame.lsn}" }
-                        }
-                        file_prev_lsn = frame.lsn
-                        if seen_digests.get_view(frame.lsn) is .Some(prev_dig) {
-                            if !std.crypto.ct_eq(prev_dig.view_of(), conflict_digest.view_of()) {
-                                fail DbError.Corrupt { msg: "Conflicting duplicate WAL frame at LSN=${frame.lsn} in '${seg_name}'" }
-                            }
-                        } else {
-                            seen_digests.insert(frame.lsn, conflict_digest.clone())
-                        }
-                        if last_seen == 0u64 {
-                            if frame.lsn != 1u64 {
-                                fail DbError.Corrupt { msg: "WAL sequence gap at start: expected LSN=1, got LSN=${frame.lsn} in '${seg_name}'" }
-                            }
-                        } else if frame.lsn != last_seen + 1u64 {
-                            fail DbError.Corrupt { msg: "WAL sequence gap: expected LSN=${last_seen + 1u64}, got LSN=${frame.lsn} in '${seg_name}'" }
-                        }
-                        last_seen = frame.lsn
-                        let ev_idx: u64 = 0u64
-                        let j: u64 = 0u64
-                        while j < frame.ops.len() {
-                            let maybe_ev: Option<ChangeEvent> = match frame.ops[j] {
-                                .PutDoc { col, id_key, doc, .. } => .Some(ChangeEvent {
-                                    lsn: frame.lsn,
-                                    op_index: ev_idx,
-                                    timestamp_ms: frame.timestamp_ms,
-                                    op_type: "upsert",
-                                    collection: col.clone(),
-                                    document_key: id_key.clone(),
-                                    full_document: .Some(doc.clone()),
-                                })
-                                .DelDoc { col, id_key, .. } => .Some(ChangeEvent {
-                                    lsn: frame.lsn,
-                                    op_index: ev_idx,
-                                    timestamp_ms: frame.timestamp_ms,
-                                    op_type: "delete",
-                                    collection: col.clone(),
-                                    document_key: id_key.clone(),
-                                    full_document: .None,
-                                })
-                                .DropCol { col } => .Some(ChangeEvent {
-                                    lsn: frame.lsn,
-                                    op_index: ev_idx,
-                                    timestamp_ms: frame.timestamp_ms,
-                                    op_type: "drop",
-                                    collection: col.clone(),
-                                    document_key: "",
-                                    full_document: .None,
-                                })
-                                _ => .None
-                            }
-                            if maybe_ev is .Some(ev) {
-                                ev_idx = ev_idx + 1u64
-                                if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op) {
-                                    let keep = match col_filter {
-                                        .Some(cf) => cf.is_empty() || ev.collection == cf
-                                        .None => true
-                                    }
-                                    if keep {
-                                        out.push(move ev)
-                                        if limit > 0u64 && out.len() >= limit {
-                                            return out
-                                        }
-                                    }
-                                }
-                            }
-                            j = j + 1u64
-                        }
-                        pos = next_off
-                    }
-                    .SkipOld { lsn, next_off, conflict_digest } => {
-                        saw_any = true
-                        if file_prev_lsn > 0u64 && lsn != file_prev_lsn + 1u64 {
-                            fail DbError.Corrupt { msg: "Intra-file WAL LSN gap in '${seg_name}': expected ${file_prev_lsn + 1u64}, got ${lsn}" }
-                        }
-                        file_prev_lsn = lsn
-                        if seen_digests.get_view(lsn) is .Some(prev_dig) {
-                            if !std.crypto.ct_eq(prev_dig.view_of(), conflict_digest.view_of()) {
-                                fail DbError.Corrupt { msg: "Conflicting duplicate WAL frame at LSN=${lsn} in '${seg_name}'" }
-                            }
-                        } else {
-                            seen_digests.insert(lsn, conflict_digest.clone())
-                        }
-                        pos = next_off
-                    }
-                    .Corrupt { msg } => fail DbError.Corrupt { msg }
-                    .Truncated => {
-                        if is_arch {
-                            fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' has ${data.len - pos} torn/trailing bytes" }
-                        }
-                        break
-                    }
-                }
-            }
-            if is_arch && !saw_any {
-                fail DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' is empty" }
+        if read_optional_wal_segment(data_dir, arch_dir, segs[s])? is .Some(raw) {
+            if scan_seg_change_events(raw.view_of(), segs[s], since_lsn, since_op, col_filter, limit, mut last_seen, mut seen_digests, mut out)? {
+                return out
             }
         }
         s = s + 1u64
@@ -358,4 +371,3 @@ pub fn format_change_stream_sse_token(
     }
     out.to_str() ?? ""
 }
-
