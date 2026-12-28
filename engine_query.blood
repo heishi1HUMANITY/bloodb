@@ -263,7 +263,7 @@ priv fn select_paged_query_plan(
                 .None => {
                     let want_id_tree = filter_has_id_range(filter) || filter_or_needs_id_tree(filter)
                     if want_id_tree {
-                        ensure_id_tree_loaded(mut col)?
+                        ensure_id_tree_loaded(mut col, data_dir)?
                     }
                     if !col.indexes.is_empty() {
                         index_rebuilds = ensure_btree_indexes_loaded(mut col, data_dir)?
@@ -296,7 +296,7 @@ priv fn exec_id_lookup_paged(
             matched.push(d)
         }
     } else if id_val_needs_id_tree(id_val) {
-        ensure_id_tree_loaded(mut col)?
+        ensure_id_tree_loaded(mut col, data_dir)?
         let alt_ks = id_tree_lookup_exact(col.id_tree, id_val)
         let ai: u64 = 0u64
         while ai < alt_ks.len() {
@@ -330,7 +330,7 @@ priv fn exec_id_in_lookup_paged(
         ci0 = ci0 + 1u64
     }
     if any_needs_tree {
-        ensure_id_tree_loaded(mut col)?
+        ensure_id_tree_loaded(mut col, data_dir)?
     }
     let matched: Vec<DocValue> = []
     let touched_keys: Vec<str> = []

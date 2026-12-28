@@ -415,7 +415,7 @@ test "step1 corrupt stored id keys fail closed across all storage boundaries and
         let col_mem = Collection.new("c")
         col_mem.docs.insert("null", parse_doc(r#"{"_id":null,"v":"real_null"}"#)?)
         col_mem.doc_locs.insert("{bad_loc_key", PageLoc { page_id: 0u32, slot: 0u16, lsn: 1u64 })
-        assert (try { ensure_id_tree_loaded(mut col_mem)? }) is .Err(DbError.Corrupt { .. })
+        assert (try { ensure_id_tree_loaded(mut col_mem, "")? }) is .Err(DbError.Corrupt { .. })
         assert !col_mem.id_tree_ready && col_mem.id_tree.len() == 0u64
 
         // 4. Legitimate null _id coexists with mixed BSON _id types in exact BSON order and is untouched by unrelated deletes
@@ -434,7 +434,7 @@ test "step1 corrupt stored id keys fail closed across all storage boundaries and
         let cold = Engine.new(dir_ord, .None)
         sync_state_locked(mut cold, false)?
         let c_ord = cold.state.cols.lookup("ord") ?? Collection.new("ord")
-        ensure_id_tree_loaded(mut c_ord)?
+        ensure_id_tree_loaded(mut c_ord, dir_ord)?
         assert c_ord.id_tree.len() == 6u64
 
         // Deleting a non-JSON key when old_opt is .None must NOT touch the legitimate "_id": null entry

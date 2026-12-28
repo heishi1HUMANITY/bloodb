@@ -168,11 +168,32 @@ pub fn save_tx_workspace(data_dir: str, ws: TxWorkspace) needs { std.sys.Fs } fa
     set_field(mut obj, "readScans", encode_strs(ws.read_scans))
     set_field(mut obj, "writtenKeys", encode_pairs(ws.written_keys))
     set_field(mut obj, "writtenCols", encode_strs(ws.written_cols))
-    set_field(mut obj, "stagedOps", encode_tx_ops(ws.staged_ops))
+    let ops_arr = encode_tx_ops(ws.staged_ops)
+    set_field(mut obj, "stagedOps", ops_arr.clone())
+    let ops_wrap = doc_empty_obj()
+    set_field(mut ops_wrap, "ops", move ops_arr)
+    set_field(mut obj, "stagedOpsBson", DocValue.Bytes(encode_bson(ops_wrap)?))
     let raw = std.bytes.of_str(encode_doc(obj))
     let p = tx_staging_path(data_dir, ws.tx_id)
     try { std.sys.Fs.write_durable(p, raw.view_of(), std.os.SyncMode.Stable)? } catch {
         e => fail io_err("persist tx workspace", e)
+    }
+}
+
+priv fn decode_staged_tx_ops(doc: DocValue) -> Vec<TxOp> fails { DbError } {
+    match doc.get("stagedOpsBson") {
+        .Some(.Bytes(bs)) => {
+            let wrap = decode_bson(bs.view_of())?
+            match wrap.get("ops") {
+                .Some(v) => decode_tx_ops(v)?
+                .None => fail DbError.Corrupt { msg: "Staged tx BSON missing 'ops'" }
+            }
+        }
+        .Some(_) => fail DbError.Corrupt { msg: "Invalid 'stagedOpsBson' in staged transaction" }
+        .None => match doc.get("stagedOps") {
+            .Some(v) => decode_tx_ops(v)?
+            .None => []
+        }
     }
 }
 
@@ -191,10 +212,7 @@ pub fn load_tx_workspace(data_dir: str, tx_id: str) -> TxWorkspace needs { std.s
     let read_lsn_i = (doc.get("readLsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
     let read_lsn = if read_lsn_i < 0i64 { 0u64 } else { read_lsn_i.to_u64() }
     let expires_at_ms = (doc.get("expiresAtMs") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
-    let ops = match doc.get("stagedOps") {
-        .Some(v) => decode_tx_ops(v)?
-        .None => []
-    }
+    let ops = decode_staged_tx_ops(doc)?
     TxWorkspace {
         tx_id: tx_id.clone(),
         owner,

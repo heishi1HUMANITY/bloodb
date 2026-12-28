@@ -128,6 +128,20 @@ priv fn decode_wal_id_key(it: DocValue, op_name: str) -> str fails { DbError } {
     s
 }
 
+priv fn decode_wal_put_doc_op(move col: str, it: DocValue) -> TxOp fails { DbError } {
+    let id_key = match it.get("idKey") {
+        .Some(.Str(k)) => k
+        _ => fail DbError.Corrupt { msg: "WAL putDoc missing 'idKey'" }
+    }
+    let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let doc = match it.get("doc") {
+        .Some(d) => d
+        .None => fail DbError.Corrupt { msg: "WAL putDoc missing 'doc'" }
+    }
+    verify_stored_doc_id_key(id_key, doc, "WAL putDoc")?
+    TxOp.PutDoc { col, id_key, lsn: lsn.to_u64(), doc }
+}
+
 /// Deserialize a `DocValue.Arr` back into `Vec<TxOp>`.
 pub fn decode_tx_ops(v: DocValue) -> Vec<TxOp> fails { DbError } {
     match v {
@@ -145,13 +159,7 @@ pub fn decode_tx_ops(v: DocValue) -> Vec<TxOp> fails { DbError } {
                     _ => fail DbError.Corrupt { msg: "WAL op missing string 'col'" }
                 }
                 if kind == "putDoc" {
-                    let id_key = decode_wal_id_key(it, "putDoc")?
-                    let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
-                    let doc = match it.get("doc") {
-                        .Some(d) => d
-                        .None => fail DbError.Corrupt { msg: "WAL putDoc missing 'doc'" }
-                    }
-                    out.push(TxOp.PutDoc { col, id_key, lsn: lsn.to_u64(), doc })
+                    out.push(decode_wal_put_doc_op(move col, it)?)
                 } else if kind == "delDoc" {
                     let id_key = decode_wal_id_key(it, "delDoc")?
                     let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64

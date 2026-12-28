@@ -2211,18 +2211,190 @@ pub fn strict_doc_key(v: DocValue) -> str {
     out.to_str() ?? "null"
 }
 
-/// Parse and validate a stored canonical document `_id` key, failing `DbError.Corrupt` on empty, malformed, or non-canonical JSON.
+priv fn decode_stored_id_ext_str(k: str, s: str) -> Option<DocValue> {
+    if k == r"$binary" {
+        if (try hex_decode(s)) is .Ok(bs) {
+            if hex_encode(bs.view_of()) == s { return .Some(DocValue.Bytes(bs)) }
+        }
+        return .None
+    }
+    if k == r"$numberDecimal" {
+        if (try parse_decimal(s)) is .Ok(d) {
+            if d.scale >= 0i32 && d.scale <= MAX_DECIMAL_SCALE && d.to_str() == s {
+                return .Some(DocValue.Decimal(d))
+            }
+        }
+        return .None
+    }
+    if k == r"$numberDouble" {
+        if s == "NaN" { return .Some(DocValue.Float(0.0 / 0.0)) }
+        if s == "Infinity" { return .Some(DocValue.Float(1.0 / 0.0)) }
+        if s == "-Infinity" { return .Some(DocValue.Float(-1.0 / 0.0)) }
+    }
+    .None
+}
+
+priv fn maybe_decode_stored_id_ext(move fields: Vec<DocField>) -> DocValue {
+    if fields.len() == 1u64 {
+        let k = fields[0].key
+        let v = fields[0].val
+        if k == r"$date" {
+            if v is .Int(ms) { return DocValue.DateTime(ms) }
+        } else if v is .Str(s) {
+            if decode_stored_id_ext_str(k, s) is .Some(decoded) {
+                return decoded
+            }
+        }
+    }
+    DocValue.Obj(fields)
+}
+
+priv fn parse_stored_key_arr(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
+    if depth > MAX_DOC_DEPTH {
+        fail DbError.InvalidJson { msg: "Stored key nesting depth exceeds ${MAX_DOC_DEPTH}" }
+    }
+    pos = pos + 1u64
+    let arr: Vec<DocValue> = []
+    if pos < data.len && data[pos] == 93u8 {
+        pos = pos + 1u64
+        return DocValue.Arr(arr)
+    }
+    loop {
+        let item = parse_stored_key_val(data, mut pos, depth + 1u64)?
+        arr.push(move item)
+        if pos >= data.len { fail DbError.InvalidJson { msg: "Unterminated stored key array" } }
+        if data[pos] == 44u8 { pos = pos + 1u64 }
+        else if data[pos] == 93u8 { pos = pos + 1u64; break }
+        else { fail DbError.InvalidJson { msg: "Expected ',' or ']' in stored key array" } }
+    }
+    DocValue.Arr(arr)
+}
+
+priv fn parse_stored_key_obj(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
+    if depth > MAX_DOC_DEPTH {
+        fail DbError.InvalidJson { msg: "Stored key nesting depth exceeds ${MAX_DOC_DEPTH}" }
+    }
+    pos = pos + 1u64
+    let fields: Vec<DocField> = []
+    if pos < data.len && data[pos] == 125u8 {
+        pos = pos + 1u64
+        return DocValue.Obj(fields)
+    }
+    loop {
+        if fields.len() >= MAX_OBJECT_KEYS {
+            fail DbError.InvalidJson { msg: "Stored key object exceeds maximum ${MAX_OBJECT_KEYS} keys" }
+        }
+        let key = parse_json_str(data, mut pos)?
+        if pos >= data.len || data[pos] != 58u8 {
+            fail DbError.InvalidJson { msg: "Expected ':' after stored key field" }
+        }
+        pos = pos + 1u64
+        let val = parse_stored_key_val(data, mut pos, depth + 1u64)?
+        fields.push(DocField { key, val })
+        if pos >= data.len { fail DbError.InvalidJson { msg: "Unterminated stored key object" } }
+        if data[pos] == 44u8 { pos = pos + 1u64 }
+        else if data[pos] == 125u8 { pos = pos + 1u64; break }
+        else { fail DbError.InvalidJson { msg: "Expected ',' or '}' in stored key object" } }
+    }
+    maybe_decode_stored_id_ext(move fields)
+}
+
+priv fn parse_stored_key_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
+    if pos >= data.len { fail DbError.InvalidJson { msg: "Unexpected end of stored key" } }
+    match data[pos] {
+        110u8 => {
+            if match_literal(data, mut pos, "null") { DocValue.Null }
+            else { fail DbError.InvalidJson { msg: "Invalid literal in stored key" } }
+        }
+        116u8 => {
+            if match_literal(data, mut pos, "true") { DocValue.Bool(true) }
+            else { fail DbError.InvalidJson { msg: "Invalid literal in stored key" } }
+        }
+        102u8 => {
+            if match_literal(data, mut pos, "false") { DocValue.Bool(false) }
+            else { fail DbError.InvalidJson { msg: "Invalid literal in stored key" } }
+        }
+        34u8 => DocValue.Str(parse_json_str(data, mut pos)?)
+        91u8 => parse_stored_key_arr(data, mut pos, depth)?
+        123u8 => parse_stored_key_obj(data, mut pos, depth)?
+        _ => parse_json_num(data, mut pos)?
+    }
+}
+
+/// Return true if `v` decoded from a stored `_id` key uses an Extended JSON wrapper shape
+/// (`$date`, `$binary`, `$numberDecimal`, or non-finite `$numberDouble`) that could also arise
+/// from a literal 1-field `DocValue.Obj` in BSON.
+pub fn stored_id_val_is_ambiguous(v: DocValue) -> bool {
+    match v {
+        .DateTime(_) | .Bytes(_) | .Decimal(_) => true
+        .Float(f) => !std.f64.is_finite(f)
+        .Arr(items) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if stored_id_val_is_ambiguous(items[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if stored_id_val_is_ambiguous(fields[i].val) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Parse and validate a stored canonical document `_id` key without coercing non-`encode_doc`
+/// Extended JSON wrappers (such as `{"$numberLong":"42"}`), failing `DbError.Corrupt` on empty,
+/// malformed, or non-canonical JSON.
 pub fn parse_stored_id_key(id_key: str) -> DocValue fails { DbError } {
     if id_key.is_empty() {
         fail DbError.Corrupt { msg: "Stored document id key is empty" }
     }
-    let parsed = try { parse_doc(id_key)? } catch {
+    let raw = std.bytes.of_str(id_key)
+    let data = raw.view_of()
+    let pos: u64 = 0u64
+    let parsed = try { parse_stored_key_val(data, mut pos, 0u64)? } catch {
         _ => fail DbError.Corrupt { msg: "Corrupt stored document id key" }
     }
-    if encode_doc(parsed) != id_key {
+    if pos != data.len || encode_doc(parsed) != id_key {
         fail DbError.Corrupt { msg: "Non-canonical stored document id key" }
     }
     parsed
+}
+
+/// Validate that a stored BSON `doc` is an object containing a single `"_id"` field whose canonical
+/// `encode_doc` matches `id_key`, failing `DbError.Corrupt` on missing, duplicate, or mismatched `_id`.
+pub fn verify_stored_doc_id_key(id_key: str, doc: DocValue, ctx: str) fails { DbError } {
+    if id_key.is_empty() {
+        fail DbError.Corrupt { msg: "${ctx} has empty document id key" }
+    }
+    let fields = match doc {
+        .Obj(fs) => fs
+        _ => fail DbError.Corrupt { msg: "${ctx} document is not an object" }
+    }
+    let found_id: Option<DocValue> = .None
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == "_id" {
+            if found_id.is_some() {
+                fail DbError.Corrupt { msg: "${ctx} document has duplicate '_id' fields" }
+            }
+            found_id = .Some(fields[i].val.clone())
+        }
+        i = i + 1u64
+    }
+    let doc_id = match found_id {
+        .Some(v) => v
+        .None => fail DbError.Corrupt { msg: "${ctx} document missing '_id'" }
+    }
+    if encode_doc(doc_id) != id_key {
+        fail DbError.Corrupt { msg: "${ctx} document '_id' does not match stored key" }
+    }
 }
 
 priv const HEX_DIGITS: [u8; 16] = [

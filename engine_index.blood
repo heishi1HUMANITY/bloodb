@@ -1,7 +1,18 @@
 namespace bloodb
 
-/// Lazily build `col.id_tree` purely in RAM from `col.docs` and `col.doc_locs` (zero disk I/O).
-pub fn ensure_id_tree_loaded(mut col: Collection) fails { DbError } {
+priv fn resolve_paged_id_tree_val(mut col: Collection, data_dir: str, lk: str) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    let parsed = parse_stored_id_key(lk)?
+    if stored_id_val_is_ambiguous(parsed) && !data_dir.is_empty() && !col.page_spans.is_empty() {
+        if col_get_doc(mut col, data_dir, lk)? is .Some(d) {
+            return d.get("_id") ?? parsed
+        }
+    }
+    parsed
+}
+
+/// Lazily build `col.id_tree` from `col.docs` and `col.doc_locs` (zero disk I/O for unambiguous keys;
+/// consults `.pages` only when a stored key matches an ambiguous Extended JSON wrapper shape).
+pub fn ensure_id_tree_loaded(mut col: Collection, data_dir: str) needs { std.sys.Fs } fails { DbError } {
     if col.id_tree_ready { return }
     col.id_tree.clear()
     let dkeys = col.docs.keys_view()
@@ -19,7 +30,7 @@ pub fn ensure_id_tree_loaded(mut col: Collection) fails { DbError } {
     while li < lkeys.len() {
         let lk = lkeys[li].clone()
         if !col.docs.contains(lk) {
-            let id_v = match (try { parse_stored_id_key(lk)? }) {
+            let id_v = match (try { resolve_paged_id_tree_val(mut col, data_dir, lk)? }) {
                 .Ok(v) => v
                 .Err(e) => {
                     col.id_tree.clear()
@@ -66,7 +77,11 @@ priv fn id_tree_del_doc(mut col: Collection, id_key: str, old_opt: Option<DocVal
         }
         .None => match (try { parse_stored_id_key(id_key)? }) {
             .Ok(old_id) => {
-                let _ = col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id), doc_id_key: id_key.clone() })
+                if col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id.clone()), doc_id_key: id_key.clone() }) is .None {
+                    if stored_id_val_is_ambiguous(old_id) {
+                        remove_id_tree_by_doc_key(mut col.id_tree, id_key)
+                    }
+                }
             }
             .Err(_) => remove_id_tree_by_doc_key(mut col.id_tree, id_key)
         }

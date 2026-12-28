@@ -1,0 +1,300 @@
+namespace bloodb
+
+priv fn assert_s9_ok(mut eng: Engine, cmd_json: str) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let req = parse_doc(cmd_json)?
+    let rep = execute_command(mut eng, req, .None)
+    assert rep.status == 200u16
+    let body = parse_doc(rep.body_json)?
+    assert (body.get("ok") ?? DocValue.Bool(false)) == DocValue.Bool(true)
+    body.get("result") ?? DocValue.Null
+}
+
+test "step9 legacy dollar-keyed object _id coexists with native int across WAL checkpoint delete and staged tx" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/s9_legacy_id_compat"
+        let eng = Engine.new(dir, .None)
+
+        // Store native Int(42) alongside literal 1-field $-prefixed object _ids created via dot-path upsert
+        let _ = assert_s9_ok(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":42,"tag":"native_int"}}"#)?
+        let _ = assert_s9_ok(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$numberLong":"42"},"update":{"$set":{"tag":"obj_nlong"}},"upsert":true}"#)?
+        let _ = assert_s9_ok(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$date":"2025-01-01T00:00:00Z"},"update":{"$set":{"tag":"obj_iso_date"}},"upsert":true}"#)?
+        let _ = assert_s9_ok(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$binary":"DEADBEEF"},"update":{"$set":{"tag":"obj_upper_bin"}},"upsert":true}"#)?
+        let _ = assert_s9_ok(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$numberDouble":"1.5"},"update":{"$set":{"tag":"obj_fin_dbl"}},"upsert":true}"#)?
+        let _ = assert_s9_ok(mut eng, r#"{"action":"createIndex","collection":"c","name":"tag_1","key":{"tag":1}}"#)?
+
+        // Duplicate-key BSON object _id (possible via Wire BSON) round-trips parse_stored_id_key without collapsing fields
+        let dup_id = DocValue.Obj([
+            DocField { key: "k", val: DocValue.Int(1i64) },
+            DocField { key: "k", val: DocValue.Int(2i64) },
+        ])
+        let dup_key = id_to_key(dup_id)
+        assert dup_key == r#"{"k":1,"k":2}"#
+        let parsed_dup = parse_stored_id_key(dup_key)?
+        assert encode_doc(parsed_dup) == dup_key
+
+        // 1. Cold WAL replay preserves all 5 documents distinctly without CORRUPT_STORAGE
+        let cold_wal = Engine.new(dir, .None)
+        let r_all_wal = assert_s9_ok(mut cold_wal, r#"{"action":"find","collection":"c"}"#)?
+        let docs_wal = match r_all_wal.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert docs_wal.len() == 5u64
+
+        // Numeric _id lookup & range match ONLY native Int(42), never {"$numberLong":"42"}
+        let r_int = assert_s9_ok(mut cold_wal, r#"{"action":"find","collection":"c","filter":{"_id":42}}"#)?
+        let d_int = match r_int.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_int.len() == 1u64 && (d_int[0].get("tag") ?? DocValue.Null) == DocValue.Str("native_int")
+
+        let r_nlong = assert_s9_ok(mut cold_wal, r#"{"action":"find","collection":"c","filter":{"_id.$numberLong":"42"}}"#)?
+        let d_nlong = match r_nlong.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_nlong.len() == 1u64 && (d_nlong[0].get("tag") ?? DocValue.Null) == DocValue.Str("obj_nlong")
+
+        // 2. Checkpoint (snapshot.bdb docLocs/keyLsns + .pages + BIDX sidecar) + cold load
+        let _ = assert_s9_ok(mut cold_wal, r#"{"action":"checkpoint"}"#)?
+        let cold_cp = Engine.new(dir, .None)
+        let r_num_rng = assert_s9_ok(mut cold_cp, r#"{"action":"find","collection":"c","filter":{"_id":{"$gte":0,"$lte":100}}}"#)?
+        assert (r_num_rng.get("plan") ?? DocValue.Null) == DocValue.Str("IXSCAN(_id_)")
+        let d_num_rng = match r_num_rng.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_num_rng.len() == 1u64 && (d_num_rng[0].get("tag") ?? DocValue.Null) == DocValue.Str("native_int")
+
+        let r_obj_rng = assert_s9_ok(mut cold_cp, r#"{"action":"find","collection":"c","filter":{"_id":{"$gte":{},"$lte":{"z":1}}}}"#)?
+        assert (r_obj_rng.get("plan") ?? DocValue.Null) == DocValue.Str("IXSCAN(_id_)")
+        let d_obj_rng = match r_obj_rng.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_obj_rng.len() == 4u64
+
+        // 3. Delete {"$numberLong":"42"} (WAL DelDoc + keyLsns persistence across checkpoint)
+        let del_res = assert_s9_ok(mut cold_cp, r#"{"action":"deleteOne","collection":"c","filter":{"_id.$numberLong":"42"}}"#)?
+        assert (del_res.get("deletedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let cold_after_del = Engine.new(dir, .None)
+        let r_rem = assert_s9_ok(mut cold_after_del, r#"{"action":"find","collection":"c"}"#)?
+        let d_rem = match r_rem.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_rem.len() == 4u64
+        let _ = assert_s9_ok(mut cold_after_del, r#"{"action":"checkpoint"}"#)?
+        let cold_cp2 = Engine.new(dir, .None)
+        let r_rem2 = assert_s9_ok(mut cold_cp2, r#"{"action":"find","collection":"c"}"#)?
+        let d_rem2 = match r_rem2.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_rem2.len() == 4u64
+
+        // 4. Staged transaction persistence (tx_staging/*.json with stagedOpsBson) preserves literal {"$numberLong":"99"} _id
+        let tx_res = assert_s9_ok(mut cold_cp2, r#"{"action":"beginTransaction"}"#)?
+        let tx_id = (tx_res.get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        assert !tx_id.is_empty()
+        let _ = assert_s9_ok(
+            mut cold_cp2,
+            "{\"action\":\"updateOne\",\"collection\":\"c\",\"txId\":\"${tx_id}\",\"filter\":{\"_id.$$numberLong\":\"99\"},\"update\":{\"$$set\":{\"tag\":\"tx_nlong\"}},\"upsert\":true}",
+        )?
+        let loaded_ws = load_tx_workspace(dir, tx_id)?
+        assert loaded_ws.staged_ops.len() == 1u64
+        let _ = assert_s9_ok(mut cold_cp2, "{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}")?
+        let cold_tx = Engine.new(dir, .None)
+        let r_tx = assert_s9_ok(mut cold_tx, r#"{"action":"find","collection":"c","filter":{"_id.$numberLong":"99"}}"#)?
+        let d_tx = match r_tx.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_tx.len() == 1u64 && (d_tx[0].get("tag") ?? DocValue.Null) == DocValue.Str("tx_nlong")
+    }
+}
+
+test "step9 ambiguous extended-json stored _id keys resolve exact BSON rank from pages on cold id_tree load" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/s9_ambig_id_tree"
+        let eng = Engine.new(dir, .None)
+
+        // Collection "obj_col" stores a literal 1-field object `_id: {"$date": 1700000000000}` (BSON Object, rank 4)
+        let _ = assert_s9_ok(mut eng, r#"{"action":"updateOne","collection":"obj_col","filter":{"_id.$date":1700000000000},"update":{"$set":{"kind":"literal_obj"}},"upsert":true}"#)?
+        // Collection "dt_col" stores a native DateTime `_id: {"$date": 1700000000000}` (BSON DateTime, rank 9)
+        let _ = assert_s9_ok(mut eng, r#"{"action":"insertOne","collection":"dt_col","document":{"_id":{"$date":1700000000000},"kind":"native_dt"}}"#)?
+        let _ = assert_s9_ok(mut eng, r#"{"action":"checkpoint"}"#)?
+
+        let cold = Engine.new(dir, .None)
+        // Object range query must match obj_col (rank 4) and NOT dt_col (rank 9)
+        let r_obj_hit = assert_s9_ok(mut cold, r#"{"action":"find","collection":"obj_col","filter":{"_id":{"$gte":{},"$lte":{"z":1}}}}"#)?
+        let d_obj_hit = match r_obj_hit.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_obj_hit.len() == 1u64 && (d_obj_hit[0].get("kind") ?? DocValue.Null) == DocValue.Str("literal_obj")
+
+        let r_obj_dt_miss = assert_s9_ok(mut cold, r#"{"action":"find","collection":"obj_col","filter":{"_id":{"$gte":{"$date":0}}}}"#)?
+        let d_obj_dt_miss = match r_obj_dt_miss.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_obj_dt_miss.is_empty()
+
+        // DateTime range query must match dt_col (rank 9) and NOT Object range
+        let r_dt_hit = assert_s9_ok(mut cold, r#"{"action":"find","collection":"dt_col","filter":{"_id":{"$gte":{"$date":0}}}}"#)?
+        let d_dt_hit = match r_dt_hit.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_dt_hit.len() == 1u64 && (d_dt_hit[0].get("kind") ?? DocValue.Null) == DocValue.Str("native_dt")
+
+        let r_dt_obj_miss = assert_s9_ok(mut cold, r#"{"action":"find","collection":"dt_col","filter":{"_id":{"$gte":{},"$lte":{"z":1}}}}"#)?
+        let d_dt_obj_miss = match r_dt_obj_miss.get("documents") {
+            .Some(.Arr(ds)) => ds
+            _ => []
+        }
+        assert d_dt_obj_miss.is_empty()
+
+        // Cold id_tree_del_doc with old_opt == .None removes the ambiguous Object entry cleanly
+        let c_obj = cold.state.cols.lookup("obj_col") ?? Collection.new("obj_col")
+        assert c_obj.id_tree_ready && c_obj.id_tree.len() == 1u64
+        id_tree_del_doc(mut c_obj, r#"{"$date":1700000000000}"#, .None)
+        assert c_obj.id_tree.is_empty()
+    }
+}
+
+test "step9 WAL and pager reject mismatched or missing document _id vs stored key" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. WAL encode_wal_frame & decode_tx_ops reject key/body _id value mismatch, type mismatch, and missing _id
+        let op_mismatch = TxOp.PutDoc { col: "docs", id_key: "1", lsn: 1u64, doc: parse_doc(r#"{"_id":2}"#)? }
+        assert (try { encode_wal_frame(1u64, 1u64, 1000i64, [op_mismatch.clone()])? }) is .Err(_)
+        assert (try { decode_tx_ops(encode_tx_ops([op_mismatch]))? }) is .Err(DbError.Corrupt { .. })
+
+        let nlong_obj_doc = DocValue.Obj([
+            DocField {
+                key: "_id",
+                val: DocValue.Obj([DocField { key: r"$numberLong", val: DocValue.Str("42") }]),
+            },
+        ])
+        let op_type_mismatch = TxOp.PutDoc { col: "docs", id_key: "42", lsn: 1u64, doc: nlong_obj_doc.clone() }
+        assert (try { decode_tx_ops(encode_tx_ops([op_type_mismatch]))? }) is .Err(DbError.Corrupt { .. })
+
+        let op_missing_id = TxOp.PutDoc { col: "docs", id_key: "null", lsn: 1u64, doc: parse_doc(r#"{"a":1}"#)? }
+        assert (try { decode_tx_ops(encode_tx_ops([op_missing_id]))? }) is .Err(DbError.Corrupt { .. })
+
+        let dup_id_doc = DocValue.Obj([
+            DocField { key: "_id", val: DocValue.Int(1i64) },
+            DocField { key: "_id", val: DocValue.Int(2i64) },
+        ])
+        assert (try { verify_stored_doc_id_key("1", dup_id_doc, "test")? }) is .Err(DbError.Corrupt { .. })
+        let op_dup_id = TxOp.PutDoc { col: "docs", id_key: "1", lsn: 1u64, doc: dup_id_doc }
+        assert (try { decode_tx_ops(encode_tx_ops([op_dup_id]))? }) is .Err(DbError.Corrupt { .. })
+
+        // 2. Pager read & verify reject mismatched key/body _id, type mismatch, and missing _id
+        let dir = "/s9_page_id_mismatch"
+        std.sys.Fs.make_dir_all(pages_dir(dir))?
+        let (spans1, _) = pager_write_collection_pages_gen(dir, "c", 1u64, [("1", 1u64, parse_doc(r#"{"_id":2}"#)?)])?
+        let cache1 = PageCache.new(16u64)
+        cache1.gen = 1u64
+        assert (try { pager_read_page(dir, "c", 1u64, spans1[0], 0u32, mut cache1)? }) is .Err(DbError.Corrupt { .. })
+        assert (try { pager_verify_and_read_all_entries(col_pages_path_for_gen(dir, "c", 1u64))? }) is .Err(DbError.Corrupt { .. })
+
+        let (spans2, _) = pager_write_collection_pages_gen(dir, "c", 2u64, [("42", 1u64, nlong_obj_doc)])?
+        let cache2 = PageCache.new(16u64)
+        cache2.gen = 2u64
+        assert (try { pager_read_page(dir, "c", 2u64, spans2[0], 0u32, mut cache2)? }) is .Err(DbError.Corrupt { .. })
+
+        let (spans3, _) = pager_write_collection_pages_gen(dir, "c", 3u64, [("null", 1u64, parse_doc(r#"{"x":1}"#)?)])?
+        let cache3 = PageCache.new(16u64)
+        cache3.gen = 3u64
+        assert (try { pager_read_page(dir, "c", 3u64, spans3[0], 0u32, mut cache3)? }) is .Err(DbError.Corrupt { .. })
+    }
+}
+
+test "step9 MemIndex fallback removal and BIDX sidecar preserve exact multikey and missing-field counts" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/s9_idx_meta"
+        std.sys.Fs.make_dir_all(pages_dir(dir))?
+        let def = index_def_from_doc(parse_doc(r#"{"name":"ab_1","key":{"a":1,"b":1}}"#)?)?
+
+        // 1. Single-element array multikey doc removed via fallback scan (in-memory & across BIDX sidecar)
+        let idx1 = MemIndex.new(def.clone())
+        idx1.insert_doc(parse_doc(r#"{"_id":1,"a":[1],"b":2}"#)?, "1")?
+        idx1.insert_doc(parse_doc(r#"{"_id":2,"a":10,"b":20}"#)?, "2")?
+        assert idx1.multikey_count == 1u64 && idx1.tree.len() == 2u64
+
+        let sf1 = save_btree_index_sidecar(dir, "c", 0u64, 1u64, 2u64, idx1)?
+        let idx1_loaded = load_btree_index_sidecar(dir, sf1, "c", 1u64, 2u64, def)?
+        assert idx1_loaded.doc_meta_exact && idx1_loaded.multikey_count == 1u64
+
+        idx1.remove_doc(parse_doc(r#"{"_id":1,"a":[1,2],"b":[3,4]}"#)?, "1")
+        assert idx1.tree.len() == 1u64 && idx1.multikey_count == 0u64
+
+        idx1_loaded.remove_doc(parse_doc(r#"{"_id":1,"a":[1,2],"b":[3,4]}"#)?, "1")
+        assert idx1_loaded.tree.len() == 1u64 && idx1_loaded.multikey_count == 0u64
+
+        let empty_id_tree: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
+        let plan1 = plan_query_with_id_and_opts(
+            parse_doc(r#"{"a":{"$gte":0}}"#)?,
+            parse_doc(r#"{"a":1,"b":1}"#)?,
+            parse_doc(r#"{"_id":0,"a":1,"b":1}"#)?,
+            [idx1_loaded],
+            empty_id_tree,
+            false,
+        )
+        assert plan1 is .IxScan { sort_pushdown: true, covered: true, .. }
+
+        // 2. Missing-field doc alongside explicit-null doc removed via fallback scan (in-memory & across BIDX sidecar)
+        let idx2 = MemIndex.new(def.clone())
+        idx2.insert_doc(parse_doc(r#"{"_id":1,"a":1}"#)?, "1")?
+        idx2.insert_doc(parse_doc(r#"{"_id":2,"a":10,"b":null}"#)?, "2")?
+        assert idx2.missing_field_count == 1u64
+
+        let sf2 = save_btree_index_sidecar(dir, "c", 1u64, 1u64, 2u64, idx2)?
+        let idx2_loaded = load_btree_index_sidecar(dir, sf2, "c", 1u64, 2u64, def)?
+        assert idx2_loaded.doc_meta_exact && idx2_loaded.missing_field_count == 1u64
+
+        idx2.remove_doc(parse_doc(r#"{"_id":1,"a":[1,2],"b":[3,4]}"#)?, "1")
+        assert idx2.tree.len() == 1u64 && idx2.missing_field_count == 0u64
+
+        idx2_loaded.remove_doc(parse_doc(r#"{"_id":1,"a":[1,2],"b":[3,4]}"#)?, "1")
+        assert idx2_loaded.tree.len() == 1u64 && idx2_loaded.missing_field_count == 0u64
+
+        let plan2 = plan_query_with_id_and_opts(
+            parse_doc(r#"{"a":{"$gte":0}}"#)?,
+            parse_doc(r#"{"a":1,"b":1}"#)?,
+            parse_doc(r#"{"_id":0,"a":1,"b":1}"#)?,
+            [idx2_loaded],
+            empty_id_tree,
+            false,
+        )
+        assert plan2 is .IxScan { sort_pushdown: true, covered: true, .. }
+
+        // 3. Mismatched / partially overlapping extractable docs preserve ttl_str_count and legacy multikey_count
+        let idx3 = MemIndex.new(def)
+        idx3.insert_doc(parse_doc(r#"{"_id":1,"a":[1],"b":2}"#)?, "1")?
+        idx3.insert_doc(parse_doc(r#"{"_id":2,"a":10,"b":null}"#)?, "2")?
+        idx3.remove_doc(parse_doc(r#"{"_id":1,"a":999,"b":999}"#)?, "1")
+        assert idx3.tree.len() == 1u64 && idx3.multikey_count == 0u64 && idx3.missing_field_count == 0u64
+
+        let ttl_def = index_def_from_doc(parse_doc(r#"{"name":"ts_ttl","key":{"ts":1},"expireAfterSeconds":60}"#)?)?
+        let ttl_idx = MemIndex.new(ttl_def)
+        ttl_idx.insert_doc(parse_doc(r#"{"_id":1,"ts":["2020-01-01T00:00:00Z","2020-01-02T00:00:00Z"]}"#)?, "1")?
+        ttl_idx.insert_doc(parse_doc(r#"{"_id":2,"ts":"2020-01-03T00:00:00Z"}"#)?, "2")?
+        assert ttl_idx.ttl_str_count == 3u64
+        ttl_idx.remove_doc(parse_doc(r#"{"_id":1,"ts":["2020-01-01T00:00:00Z","2021-05-05T00:00:00Z"]}"#)?, "1")
+        assert ttl_idx.tree.len() == 1u64 && ttl_idx.ttl_str_count == 1u64 && ttl_idx.multikey_count == 0u64
+
+        let leg_def = index_def_from_doc(parse_doc(r#"{"name":"a_1","key":{"a":1}}"#)?)?
+        let leg_idx = MemIndex.new(leg_def)
+        leg_idx.insert_doc(parse_doc(r#"{"_id":1,"a":[1,2,3]}"#)?, "1")?
+        leg_idx.insert_doc(parse_doc(r#"{"_id":2,"a":[10,20]}"#)?, "2")?
+        leg_idx.doc_meta_exact = false
+        leg_idx.multikey_docs.clear()
+        leg_idx.missing_field_docs.clear()
+        leg_idx.remove_doc(parse_doc(r#"{"_id":1,"a":[1,99]}"#)?, "1")
+        assert leg_idx.tree.len() == 2u64 && leg_idx.multikey_count == 1u64
+    }
+}

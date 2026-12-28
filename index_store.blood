@@ -420,6 +420,88 @@ priv fn bidx_check_text_field_order(meta: DocValue, expected_idx: TextIndex) fai
     }
 }
 
+priv fn bidx_push_sorted_doc_set(mut buf: std.bytes.Bytes, m: std.Map<str, bool>) fails { DbError } {
+    let kv = m.keys_view()
+    let sorted: Vec<str> = Vec.with_capacity<str>(kv.len())
+    let i: u64 = 0u64
+    while i < kv.len() {
+        sorted.push(kv[i].clone())
+        i = i + 1u64
+    }
+    sorted.sort_by({ (a: str, b: str) -> Ordering => std.text.cmp(a, b) })
+    if sorted.len() > MAX_U32_LEN {
+        fail DbError.Corrupt { msg: "BIDX doc set count exceeds u32 max" }
+    }
+    buf.push_u32_le(sorted.len().to_u32())
+    let j: u64 = 0u64
+    while j < sorted.len() {
+        bidx_push_str(mut buf, sorted[j])?
+        j = j + 1u64
+    }
+}
+
+priv fn bidx_attach_btree_doc_meta(mut meta: DocValue, idx: MemIndex) fails { DbError } {
+    if !idx.doc_meta_exact { return }
+    if idx.multikey_count == 0u64 && idx.missing_field_count == 0u64 { return }
+    let raw = std.bytes.Bytes.new()
+    bidx_push_sorted_doc_set(mut raw, idx.multikey_docs)?
+    bidx_push_sorted_doc_set(mut raw, idx.missing_field_docs)?
+    if raw.len() <= MAX_BLOCK_UNCOMPRESSED {
+        let packed = compress_block(raw.view_of())
+        if packed.len() <= MAX_BLOCK_UNCOMPRESSED {
+            set_field(mut meta, "docMetaZ", DocValue.Bytes(packed))
+        }
+    }
+}
+
+priv fn bidx_read_doc_set(
+    data: [u8],
+    mut pos: u64,
+    expected_len: u64,
+    present_docs: std.Map<str, bool>,
+) -> std.Map<str, bool> fails { DbError } {
+    let n = bidx_read_u32_checked(data, pos)?.to_u64()
+    pos = pos + 4u64
+    if n != expected_len {
+        fail DbError.Corrupt { msg: "BIDX docMetaZ count mismatch" }
+    }
+    let out: std.Map<str, bool> = std.Map.new<str, bool>()
+    let i: u64 = 0u64
+    while i < n {
+        let k = bidx_read_str(data, mut pos)?
+        if !present_docs.contains(k) || out.contains(k) {
+            fail DbError.Corrupt { msg: "Invalid or duplicate document key in BIDX docMetaZ" }
+        }
+        out.insert(k, true)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bidx_restore_btree_doc_meta(meta: DocValue, mut idx: MemIndex) fails { DbError } {
+    match meta.get("docMetaZ") {
+        .None => {
+            idx.doc_meta_exact = idx.multikey_count == 0u64 && idx.missing_field_count == 0u64
+        }
+        .Some(.Bytes(z)) => {
+            let raw = decompress_block(z.view_of())?
+            let rview = raw.view_of()
+            let rpos: u64 = 0u64
+            let present: std.Map<str, bool> = std.Map.new<str, bool>()
+            idx.tree.for_each({ _, dk => present.insert(dk.clone(), true) })
+            let mk_docs = bidx_read_doc_set(rview, mut rpos, idx.multikey_count, present)?
+            let miss_docs = bidx_read_doc_set(rview, mut rpos, idx.missing_field_count, present)?
+            if rpos != rview.len {
+                fail DbError.Corrupt { msg: "Trailing bytes in BIDX docMetaZ" }
+            }
+            idx.multikey_docs = move mk_docs
+            idx.missing_field_docs = move miss_docs
+            idx.doc_meta_exact = true
+        }
+        .Some(_) => fail DbError.Corrupt { msg: "Invalid docMetaZ field in btree BIDX sidecar" }
+    }
+}
+
 /// Persist a `MemIndex` to `pages/<col>.<pad12(gen)>.b<slot>.idx` and return its filename.
 pub fn save_btree_index_sidecar(
     data_dir: str,
@@ -437,6 +519,7 @@ pub fn save_btree_index_sidecar(
     set_field(mut meta, "ttlStrCount", DocValue.Int(idx.ttl_str_count.to_i64()))
     set_field(mut meta, "missingFieldCount", DocValue.Int(idx.missing_field_count.to_i64()))
     set_field(mut meta, "entryCount", DocValue.Int(idx.tree.len().to_i64()))
+    bidx_attach_btree_doc_meta(mut meta, idx)?
 
     let payload = std.bytes.Bytes.new()
     bidx_write_meta(mut payload, meta)?
@@ -578,6 +661,7 @@ pub fn load_btree_index_sidecar(
     if decoded_count != entry_count || idx.tree.len() != entry_count || (idx.def.unique && idx.unique_map.len() != entry_count) {
         fail DbError.Corrupt { msg: "BIDX entry count mismatch: got ${decoded_count}/${idx.tree.len()}, expected ${entry_count}" }
     }
+    bidx_restore_btree_doc_meta(meta, mut idx)?
     idx.loaded = true
     idx.sidecar_file = .Some(filename.clone())
     idx.sidecar_gen = expected_gen
