@@ -1,6 +1,6 @@
 # BlooDB Verification Feature Map
 
-Index of user-facing surfaces in BlooDB `0.2.0`. When proving a change, verify every entry point affected by the touched modules rather than stopping at a single convenient path.
+Index of user-facing surfaces in BlooDB `0.2.1`. When proving a change, verify every entry point affected by the touched modules rather than stopping at a single convenient path.
 
 | Feature Guide | Primary Modules | E2E Filter Hints (`scripts/e2e_review_suite.py --filter`) |
 | :--- | :--- | :--- |

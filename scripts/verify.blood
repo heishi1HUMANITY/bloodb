@@ -14,7 +14,7 @@
 ///   blood run scripts/verify.blood
 namespace verify;
 
-const EXPECTED_VERSION: str = "bloodb 0.2.0";
+const EXPECTED_VERSION: str = "bloodb 0.2.1";
 
 struct VerifyError {
     msg: str,
@@ -1746,7 +1746,7 @@ fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Pr
     run_inherit(blood_bin, ["test"], repo_root, tenv, "blood test")?
 
     // Gate 2/6
-    println_out("=== Gate 2/6: Build dist/bloodb & dist/bloodb.cgi (v0.2.0) ===")?
+    println_out("=== Gate 2/6: Build dist/bloodb & dist/bloodb.cgi (v0.2.1) ===")?
     run_inherit(blood_bin, ["run", std.path.join(repo_root, "scripts/build.blood")], repo_root, tenv, "scripts/build.blood")?
     let bin_native = std.path.join(repo_root, "dist/bloodb")
     let bin_cgi = std.path.join(repo_root, "dist/bloodb.cgi")

@@ -4,7 +4,7 @@
 ///   1. `blood` compiler is reachable.
 ///   2. `dist/bloodb` and `dist/bloodb.cgi` exist, are executable, and are newer than
 ///      `package.blood` and all root `*.blood` sources (auto-building when `--build` is passed).
-///   3. Both binaries report `bloodb 0.2.0` under a stripped non-CGI environment.
+///   3. Both binaries report `bloodb 0.2.1` under a stripped non-CGI environment.
 ///   4. An isolated temporary-directory `insertOne` + `stats` roundtrip succeeds.
 ///
 /// Usage:
@@ -12,7 +12,7 @@
 ///   blood run .agents/skills/verify-bloodb/scripts/doctor.blood -- --build
 namespace doctor;
 
-const EXPECTED_VERSION: str = "bloodb 0.2.0";
+const EXPECTED_VERSION: str = "bloodb 0.2.1";
 
 struct DoctorError {
     msg: str,
