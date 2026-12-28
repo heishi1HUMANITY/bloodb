@@ -100,7 +100,10 @@ pub fn decode_col_fs_name(fs_name: str) -> Option<str> {
             return .None
         }
     }
-    let decoded = try { out.to_str()? } catch { _ => return .None }
+    let decoded = match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
     if decoded.is_empty() || decoded.len() > 64u64 || decoded.starts_with("system.") {
         return .None
     }
@@ -126,23 +129,33 @@ priv fn lru_touch(mut cache: PageCache, page_id: u32) {
     if !cache.lru.is_empty() && cache.lru.len() <= cache.max_pages && cache.lru[cache.lru.len() - 1u64] == page_id {
         return
     }
+    let filtered: Vec<u32> = Vec.with_capacity<u32>(cache.lru.len() + 1u64)
     let i: u64 = 0u64
     while i < cache.lru.len() {
-        if cache.lru[i] == page_id {
-            let _ = try cache.lru.remove(i)
-            break
+        if cache.lru[i] != page_id {
+            filtered.push(cache.lru[i])
         }
         i = i + 1u64
     }
-    cache.lru.push(page_id)
-    while cache.lru.len() > cache.max_pages {
-        if (try cache.lru.remove(0u64)) is .Ok(victim) {
-            let _ = cache.pages.remove(victim)
-            cache.evictions = cache.evictions + 1u64
-        } else {
-            break
-        }
+    filtered.push(page_id)
+    if filtered.len() <= cache.max_pages {
+        cache.lru = move filtered
+        return
     }
+    let drop_n = filtered.len() - cache.max_pages
+    let d: u64 = 0u64
+    while d < drop_n {
+        let _ = cache.pages.remove(filtered[d])
+        cache.evictions = cache.evictions + 1u64
+        d = d + 1u64
+    }
+    let kept: Vec<u32> = Vec.with_capacity<u32>(cache.max_pages)
+    let k = drop_n
+    while k < filtered.len() {
+        kept.push(filtered[k])
+        k = k + 1u64
+    }
+    cache.lru = move kept
 }
 
 priv fn find_doc_in_entries(entries: Vec<(str, DocValue)>, slot: u16, id_key: str) -> Option<DocValue> {
@@ -459,6 +472,41 @@ pub fn rfind_byte(s: str, target: u8) -> Option<u64> {
     .None
 }
 
+priv fn should_remove_gen_pages_file(col_part: str, gen_part: str, active_gens: std.Map<str, u64>) -> bool {
+    if !is_ascii_digits(gen_part) {
+        return false
+    }
+    let col_name = match decode_col_fs_name(col_part) {
+        .Some(c) => c
+        .None => return false
+    }
+    let fgen_opt: Option<u64> = try std.num.parse_u64(gen_part)
+    match fgen_opt {
+        .Some(fgen) => {
+            if fgen == 0u64 { return true }
+            match active_gens.lookup(col_name) {
+                .Some(ag) => ag != fgen
+                .None => true
+            }
+        }
+        .None => true
+    }
+}
+
+priv fn should_remove_orphan_pages_file(ename: str, active_gens: std.Map<str, u64>) -> bool {
+    let stem = ename[0u64..ename.len() - 6u64]
+    match rfind_byte(stem, 46u8) {
+        .Some(dot) => should_remove_gen_pages_file(stem[0u64..dot], stem[dot + 1u64..stem.len()], active_gens)
+        .None => match decode_col_fs_name(stem) {
+            .Some(col_name) => match active_gens.lookup(col_name) {
+                .Some(ag) => ag != 0u64
+                .None => true
+            }
+            .None => false
+        }
+    }
+}
+
 priv fn gc_orphan_pages_inner(
     data_dir: str,
     active_gens: std.Map<str, u64>,
@@ -479,54 +527,14 @@ priv fn gc_orphan_pages_inner(
         let ename = entries[ei].name
         if !(entries[ei].kind is .Dir) {
             if ename.ends_with(".pdir") && ename.len() > 5u64 {
-                let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
+                std.sys.Fs.remove(std.path.join(pdir, ename)) ?? ()
             } else if ename.ends_with(".idx") && ename.len() > 4u64 {
                 if !active_sidecars.contains(ename) {
-                    let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
+                    std.sys.Fs.remove(std.path.join(pdir, ename)) ?? ()
                 }
             } else if ename.ends_with(".pages") && ename.len() > 6u64 {
-                let stem = ename[0u64..ename.len() - 6u64]
-                let dot_opt: Option<u64> = rfind_byte(stem, 46u8)
-                let remove_it = match dot_opt {
-                    .Some(dot) => {
-                        let col_part = stem[0u64..dot]
-                        let gen_part = stem[dot + 1u64..stem.len()]
-                        if is_ascii_digits(gen_part) {
-                            match decode_col_fs_name(col_part) {
-                                .Some(col_name) => {
-                                    let fgen_opt: Option<u64> = try std.num.parse_u64(gen_part)
-                                    match fgen_opt {
-                                        .Some(fgen) => {
-                                            if fgen == 0u64 {
-                                                true
-                                            } else {
-                                                match active_gens.lookup(col_name) {
-                                                    .Some(ag) => ag != fgen
-                                                    .None => true
-                                                }
-                                            }
-                                        }
-                                        .None => true
-                                    }
-                                }
-                                .None => false
-                            }
-                        } else {
-                            false
-                        }
-                    }
-                    .None => {
-                        match decode_col_fs_name(stem) {
-                            .Some(col_name) => match active_gens.lookup(col_name) {
-                                .Some(ag) => ag != 0u64
-                                .None => true
-                            }
-                            .None => false
-                        }
-                    }
-                }
-                if remove_it {
-                    let _ = try std.sys.Fs.remove(std.path.join(pdir, ename))
+                if should_remove_orphan_pages_file(ename, active_gens) {
+                    std.sys.Fs.remove(std.path.join(pdir, ename)) ?? ()
                 }
             }
         }
@@ -543,29 +551,19 @@ pub fn gc_orphan_page_and_index_files(
     gc_orphan_pages_inner(data_dir, active_gens, active_sidecars)
 }
 
-/// Return true if `name` matches Blood's `write_durable` staging file format `.<leaf>.blood-tmp-<pid>-<n>`.
-pub fn is_blood_tmp_filename(name: str) -> bool {
-    if !name.starts_with(".") { return false }
-    let marker = ".blood-tmp-"
+priv fn rfind_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
     let found_opt: Option<u64> = .None
     let pos: u64 = 0u64
-    let nb = std.bytes.of_str(name)
-    let nv = nb.view_of()
-    let mb = std.bytes.of_str(marker)
-    let mv = mb.view_of()
-    while pos + mv.len <= nv.len {
-        if bytes_equal(nv[pos..pos + mv.len], mv) {
+    while pos + needle.len <= hay.len {
+        if bytes_equal(hay[pos..pos + needle.len], needle) {
             found_opt = .Some(pos)
         }
         pos = pos + 1u64
     }
-    let mpos = match found_opt {
-        .Some(p) => p
-        .None => return false
-    }
-    if mpos <= 1u64 { return false }
-    let tail = name[mpos + marker.len()..name.len()]
-    let dash_opt: Option<u64> = .None
+    found_opt
+}
+
+priv fn is_valid_blood_tmp_tail(tail: str) -> bool {
     let ti: u64 = 0u64
     // Allow optional leading '-' on pid
     if ti < tail.len() && tail.byte(ti) == 45u8 {
@@ -578,16 +576,21 @@ pub fn is_blood_tmp_filename(name: str) -> bool {
     if ti == pid_start || ti >= tail.len() || tail.byte(ti) != 45u8 {
         return false
     }
-    dash_opt = .Some(ti)
-    let seq_start = ti + 1u64
-    if seq_start >= tail.len() { return false }
-    let si = seq_start
-    while si < tail.len() {
-        let b = tail.byte(si)
-        if b < 48u8 || b > 57u8 { return false }
-        si = si + 1u64
+    is_ascii_digits(tail[ti + 1u64..tail.len()])
+}
+
+/// Return true if `name` matches Blood's `write_durable` staging file format `.<leaf>.blood-tmp-<pid>-<n>`.
+pub fn is_blood_tmp_filename(name: str) -> bool {
+    if !name.starts_with(".") { return false }
+    let marker = ".blood-tmp-"
+    let nb = std.bytes.of_str(name)
+    let mb = std.bytes.of_str(marker)
+    let mpos = match rfind_subslice(nb.view_of(), mb.view_of()) {
+        .Some(p) => p
+        .None => return false
     }
-    dash_opt.is_some()
+    if mpos <= 1u64 { return false }
+    is_valid_blood_tmp_tail(name[mpos + marker.len()..name.len()])
 }
 
 priv fn cleanup_blood_tmp_in_dir(dir: str) needs { std.sys.Fs } {
@@ -599,7 +602,7 @@ priv fn cleanup_blood_tmp_in_dir(dir: str) needs { std.sys.Fs } {
     let i: u64 = 0u64
     while i < entries.len() {
         if !(entries[i].kind is .Dir) && is_blood_tmp_filename(entries[i].name) {
-            let _ = try std.sys.Fs.remove(std.path.join(dir, entries[i].name))
+            std.sys.Fs.remove(std.path.join(dir, entries[i].name)) ?? ()
         }
         i = i + 1u64
     }

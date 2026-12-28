@@ -185,6 +185,27 @@ priv fn validate_tx_op_storable(op: TxOp) fails { DbError } {
     }
 }
 
+priv fn apply_committed_shadow_cols(
+    mut eng: Engine,
+    mut shadow: std.Map<str, Collection>,
+    shadow_ddl: std.Map<str, u64>,
+    touched: Vec<str>,
+) {
+    let u: u64 = 0u64
+    while u < touched.len() {
+        let cn = touched[u].clone()
+        if shadow.remove(cn) is .Some(updated) {
+            eng.state.cols.insert(cn.clone(), move updated)
+        } else {
+            let _ = eng.state.cols.remove(cn)
+        }
+        if shadow_ddl.lookup(cn) is .Some(dl) {
+            record_col_ddl_lsn(mut eng.state.col_ddl_lsns, cn, dl)
+        }
+        u = u + 1u64
+    }
+}
+
 /// Same as `commit_ops_locked` with explicit `now_ms` (for deterministic tests / replication).
 pub fn commit_ops_locked_ts(mut eng: Engine, ops: Vec<TxOp>, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
     let empty_pb: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
@@ -253,19 +274,7 @@ pub fn commit_ops_locked_ts_with_vecs(
     }
     flush_mvcc_frame(mut eng.state, new_lsn, move pending_mvcc)
     flush_change_events(mut eng.state, move pending_changes)
-    let u: u64 = 0u64
-    while u < touched.len() {
-        let cn = touched[u].clone()
-        if shadow.remove(cn) is .Some(updated) {
-            eng.state.cols.insert(cn.clone(), move updated)
-        } else {
-            let _ = eng.state.cols.remove(cn)
-        }
-        if shadow_ddl.lookup(cn) is .Some(dl) {
-            record_col_ddl_lsn(mut eng.state.col_ddl_lsns, cn, dl)
-        }
-        u = u + 1u64
-    }
+    apply_committed_shadow_cols(mut eng, mut shadow, shadow_ddl, touched)
     eng.state.last_lsn = new_lsn
     eng.state.next_tx_num = new_tx_num
     eng.state.wal_valid_bytes = eng.state.wal_valid_bytes + appended
@@ -278,16 +287,10 @@ pub fn commit_ops_locked_ts_with_vecs(
     new_lsn
 }
 
-/// Group-Commit variant reusing already-rebuilt `VectorIndex` graphs from `gc_eng` on `shadow`
-/// (never mutating `eng.state.cols` on failure).
-pub fn commit_ops_group_locked_with_vecs(
-    mut eng: Engine,
+priv fn prepare_group_commit_shadow(
+    eng: Engine,
     batches: Vec<Vec<TxOp>>,
-    now_ms: i64,
-    mut prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
-) -> Vec<u64> needs { std.sys.Fs } fails { DbError } {
-    check_wal_not_halted(eng.state)?
-    if batches.is_empty() { return [] }
+) -> (std.Map<str, Collection>, std.Map<str, u64>, Vec<str>, u64) {
     let shadow: std.Map<str, Collection> = std.Map.new<str, Collection>()
     let shadow_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
     let touched_all: Vec<str> = []
@@ -312,6 +315,20 @@ pub fn commit_ops_group_locked_with_vecs(
         }
         bi = bi + 1u64
     }
+    (shadow, shadow_ddl, touched_all, total_ops)
+}
+
+/// Group-Commit variant reusing already-rebuilt `VectorIndex` graphs from `gc_eng` on `shadow`
+/// (never mutating `eng.state.cols` on failure).
+pub fn commit_ops_group_locked_with_vecs(
+    mut eng: Engine,
+    batches: Vec<Vec<TxOp>>,
+    now_ms: i64,
+    mut prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
+) -> Vec<u64> needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    if batches.is_empty() { return [] }
+    let (shadow, shadow_ddl, touched_all, total_ops) = prepare_group_commit_shadow(eng, batches)
     let next_lsn = eng.state.last_lsn
     let next_tx = eng.state.next_tx_num
     let frames: Vec<(u64, u64, i64, Vec<TxOp>)> = []
@@ -369,19 +386,7 @@ pub fn commit_ops_group_locked_with_vecs(
     for f_changes in move pending_change_frames {
         flush_change_events(mut eng.state, move f_changes)
     }
-    let u: u64 = 0u64
-    while u < touched_all.len() {
-        let cn = touched_all[u].clone()
-        if shadow.remove(cn) is .Some(updated) {
-            eng.state.cols.insert(cn.clone(), move updated)
-        } else {
-            let _ = eng.state.cols.remove(cn)
-        }
-        if shadow_ddl.lookup(cn) is .Some(dl) {
-            record_col_ddl_lsn(mut eng.state.col_ddl_lsns, cn, dl)
-        }
-        u = u + 1u64
-    }
+    apply_committed_shadow_cols(mut eng, mut shadow, shadow_ddl, touched_all)
     eng.state.last_lsn = next_lsn
     eng.state.next_tx_num = next_tx
     eng.state.wal_valid_bytes = eng.state.wal_valid_bytes + appended

@@ -217,6 +217,105 @@ priv fn parse_index_sidecar_meta(d: DocValue) -> (Option<str>, u64, u64) {
     }
 }
 
+priv fn deserialize_col_indexes_meta(mut c: Collection, cobj: DocValue) fails { DbError } {
+    let has_docs = !c.doc_locs.is_empty()
+    if cobj.get("indexes") is .Some(.Arr(idx_arr)) {
+        let j: u64 = 0u64
+        while j < idx_arr.len() {
+            let def = index_def_from_doc(idx_arr[j])?
+            let idx = MemIndex.new(def)
+            let (sf, sg, sl) = parse_index_sidecar_meta(idx_arr[j])
+            let has_sf = sf.is_some()
+            idx.sidecar_file = sf
+            idx.sidecar_gen = sg
+            idx.sidecar_lsn = sl
+            idx.loaded = !(has_sf || has_docs)
+            idx.sidecar_dirty = !has_sf
+            c.indexes.push(move idx)
+            j = j + 1u64
+        }
+    }
+    if cobj.get("textIndexes") is .Some(.Arr(tidx_arr)) {
+        let tj: u64 = 0u64
+        while tj < tidx_arr.len() {
+            let tidx = text_index_from_def_doc(tidx_arr[tj])?
+            let (sf, sg, sl) = parse_index_sidecar_meta(tidx_arr[tj])
+            let has_sf = sf.is_some()
+            tidx.sidecar_file = sf
+            tidx.sidecar_gen = sg
+            tidx.sidecar_lsn = sl
+            tidx.loaded = !(has_sf || has_docs)
+            tidx.sidecar_dirty = !has_sf
+            c.text_indexes.push(move tidx)
+            tj = tj + 1u64
+        }
+    }
+    if cobj.get("vectorIndexes") is .Some(.Arr(vidx_arr)) {
+        let vj: u64 = 0u64
+        while vj < vidx_arr.len() {
+            let vidx = vector_index_from_def_doc(vidx_arr[vj])?
+            let (sf, sg, sl) = parse_index_sidecar_meta(vidx_arr[vj])
+            let has_sf = sf.is_some()
+            vidx.sidecar_file = sf
+            vidx.sidecar_gen = sg
+            vidx.sidecar_lsn = sl
+            vidx.loaded = !(has_sf || has_docs)
+            vidx.sidecar_dirty = !has_sf
+            c.vector_indexes.push(move vidx)
+            vj = vj + 1u64
+        }
+    }
+}
+
+priv fn deserialize_snapshot_col(
+    cobj: DocValue,
+    mut col_ddl_lsns: std.Map<str, u64>,
+) -> (str, Collection) fails { DbError } {
+    let cname = match cobj.get("name") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.Corrupt { msg: "Snapshot collection missing name" }
+    }
+    let c = Collection.new(cname)
+    c.ddl_lsn = nonneg_u64(cobj.get("ddlLsn"))
+    c.max_lsn = nonneg_u64(cobj.get("maxLsn"))
+    let tomb = col_ddl_lsns.lookup(cname) ?? 0u64
+    if tomb > c.ddl_lsn { c.ddl_lsn = tomb }
+    if c.ddl_lsn > tomb {
+        record_col_ddl_lsn(mut col_ddl_lsns, cname, c.ddl_lsn)
+    }
+    c.pages_gen = nonneg_u64(cobj.get("pagesGen"))
+    c.pages_dirty = false
+    c.page_cache.gen = c.pages_gen
+    if cobj.get("schema") is .Some(so) {
+        if so is .Obj(_) {
+            let sc = so.get("schema") ?? DocValue.Null
+            let lvl = (so.get("level") ?? DocValue.Str("strict")).as_str() ?? "strict"
+            if !(sc is .Null) {
+                c.schema = .Some(SchemaConfig { schema: sc, level: lvl })
+            }
+        }
+    }
+    if cobj.get("pageSpans") is .Some(.Arr(sp_arr)) {
+        let si: u64 = 0u64
+        while si < sp_arr.len() {
+            let so = sp_arr[si]
+            let off = nonneg_u64(so.get("off"))
+            let len = nonneg_u64(so.get("len")).to_u32()
+            c.page_spans.push(PageSpan { offset: off, length: len })
+            si = si + 1u64
+        }
+    }
+    if cobj.get("docLocs") is .Some(.Arr(loc_arr)) {
+        deserialize_col_doc_locs(mut c, loc_arr)?
+    }
+    if cobj.get("keyLsns") is .Some(.Obj(kfields)) {
+        deserialize_col_key_lsns(mut c, kfields)?
+    }
+    deserialize_col_indexes_meta(mut c, cobj)?
+    sync_col_indexes_ready(mut c)
+    (cname, c)
+}
+
 /// Deserialize a `snapshot.bdb` manifest into lazy `Collection` handles and persistent `col_ddl_lsns` tombstones.
 pub fn deserialize_state_snapshot_full(doc: DocValue) -> (std.Map<str, Collection>, std.Map<str, u64>) fails { DbError } {
     let cols: std.Map<str, Collection> = std.Map.new<str, Collection>()
@@ -235,97 +334,7 @@ pub fn deserialize_state_snapshot_full(doc: DocValue) -> (std.Map<str, Collectio
     if doc.get("cols") is .Some(.Arr(col_arr)) {
         let i: u64 = 0u64
         while i < col_arr.len() {
-            let cobj = col_arr[i]
-            let cname = match cobj.get("name") {
-                .Some(.Str(s)) => s
-                _ => fail DbError.Corrupt { msg: "Snapshot collection missing name" }
-            }
-            let c = Collection.new(cname)
-            c.ddl_lsn = nonneg_u64(cobj.get("ddlLsn"))
-            c.max_lsn = nonneg_u64(cobj.get("maxLsn"))
-            let tomb = col_ddl_lsns.lookup(cname) ?? 0u64
-            if tomb > c.ddl_lsn { c.ddl_lsn = tomb }
-            if c.ddl_lsn > tomb {
-                record_col_ddl_lsn(mut col_ddl_lsns, cname, c.ddl_lsn)
-            }
-            c.pages_gen = nonneg_u64(cobj.get("pagesGen"))
-            c.pages_dirty = false
-            c.page_cache.gen = c.pages_gen
-            if cobj.get("schema") is .Some(so) {
-                if so is .Obj(_) {
-                    let sc = so.get("schema") ?? DocValue.Null
-                    let lvl = (so.get("level") ?? DocValue.Str("strict")).as_str() ?? "strict"
-                    if !(sc is .Null) {
-                        c.schema = .Some(SchemaConfig { schema: sc, level: lvl })
-                    }
-                }
-            }
-            if cobj.get("pageSpans") is .Some(.Arr(sp_arr)) {
-                let si: u64 = 0u64
-                while si < sp_arr.len() {
-                    let so = sp_arr[si]
-                    let off = nonneg_u64(so.get("off"))
-                    let len = nonneg_u64(so.get("len")).to_u32()
-                    c.page_spans.push(PageSpan { offset: off, length: len })
-                    si = si + 1u64
-                }
-            }
-            if cobj.get("docLocs") is .Some(.Arr(loc_arr)) {
-                deserialize_col_doc_locs(mut c, loc_arr)?
-            }
-            if cobj.get("keyLsns") is .Some(.Obj(kfields)) {
-                deserialize_col_key_lsns(mut c, kfields)?
-            }
-            if cobj.get("indexes") is .Some(.Arr(idx_arr)) {
-                let j: u64 = 0u64
-                while j < idx_arr.len() {
-                    let def = index_def_from_doc(idx_arr[j])?
-                    let idx = MemIndex.new(def)
-                    let (sf, sg, sl) = parse_index_sidecar_meta(idx_arr[j])
-                    let has_sf = sf.is_some()
-                    let needs_load = has_sf || !c.doc_locs.is_empty()
-                    idx.sidecar_file = sf
-                    idx.sidecar_gen = sg
-                    idx.sidecar_lsn = sl
-                    idx.loaded = !needs_load
-                    idx.sidecar_dirty = !has_sf
-                    c.indexes.push(move idx)
-                    j = j + 1u64
-                }
-            }
-            if cobj.get("textIndexes") is .Some(.Arr(tidx_arr)) {
-                let tj: u64 = 0u64
-                while tj < tidx_arr.len() {
-                    let tidx = text_index_from_def_doc(tidx_arr[tj])?
-                    let (sf, sg, sl) = parse_index_sidecar_meta(tidx_arr[tj])
-                    let has_sf = sf.is_some()
-                    let needs_load = has_sf || !c.doc_locs.is_empty()
-                    tidx.sidecar_file = sf
-                    tidx.sidecar_gen = sg
-                    tidx.sidecar_lsn = sl
-                    tidx.loaded = !needs_load
-                    tidx.sidecar_dirty = !has_sf
-                    c.text_indexes.push(move tidx)
-                    tj = tj + 1u64
-                }
-            }
-            if cobj.get("vectorIndexes") is .Some(.Arr(vidx_arr)) {
-                let vj: u64 = 0u64
-                while vj < vidx_arr.len() {
-                    let vidx = vector_index_from_def_doc(vidx_arr[vj])?
-                    let (sf, sg, sl) = parse_index_sidecar_meta(vidx_arr[vj])
-                    let has_sf = sf.is_some()
-                    let needs_load = has_sf || !c.doc_locs.is_empty()
-                    vidx.sidecar_file = sf
-                    vidx.sidecar_gen = sg
-                    vidx.sidecar_lsn = sl
-                    vidx.loaded = !needs_load
-                    vidx.sidecar_dirty = !has_sf
-                    c.vector_indexes.push(move vidx)
-                    vj = vj + 1u64
-                }
-            }
-            sync_col_indexes_ready(mut c)
+            let (cname, c) = deserialize_snapshot_col(col_arr[i], mut col_ddl_lsns)?
             cols.insert(cname, move c)
             i = i + 1u64
         }
@@ -373,35 +382,50 @@ pub fn collect_active_sidecars(cols: std.Map<str, Collection>) -> std.Set<str> {
     out
 }
 
+priv fn sidecar_carry_filename(
+    data_dir: str,
+    max_doc_lsn: u64,
+    dirty: bool,
+    s_lsn: u64,
+    s_gen: u64,
+    s_file: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    if dirty || s_lsn < max_doc_lsn || s_gen == 0u64 {
+        return .None
+    }
+    match s_file {
+        .Some(f) => if !f.is_empty() && path_exists(index_sidecar_path(data_dir, f)) {
+            .Some(f.clone())
+        } else {
+            .None
+        }
+        .None => .None
+    }
+}
+
 priv fn col_needs_sidecar_stage(data_dir: str, col: view Collection) -> bool needs { std.sys.Fs } {
     let i: u64 = 0u64
     while i < col.indexes.len() {
         let idx = col.indexes[i]
-        let ok_carry = !idx.sidecar_dirty && idx.sidecar_lsn >= col.max_doc_lsn && match idx.sidecar_file {
-            .Some(f) => !f.is_empty() && idx.sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
-            .None => false
+        if sidecar_carry_filename(data_dir, col.max_doc_lsn, idx.sidecar_dirty, idx.sidecar_lsn, idx.sidecar_gen, idx.sidecar_file).is_none() {
+            return true
         }
-        if !ok_carry { return true }
         i = i + 1u64
     }
     let ti: u64 = 0u64
     while ti < col.text_indexes.len() {
         let idx = col.text_indexes[ti]
-        let ok_carry = !idx.sidecar_dirty && idx.sidecar_lsn >= col.max_doc_lsn && match idx.sidecar_file {
-            .Some(f) => !f.is_empty() && idx.sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
-            .None => false
+        if sidecar_carry_filename(data_dir, col.max_doc_lsn, idx.sidecar_dirty, idx.sidecar_lsn, idx.sidecar_gen, idx.sidecar_file).is_none() {
+            return true
         }
-        if !ok_carry { return true }
         ti = ti + 1u64
     }
     let vi: u64 = 0u64
     while vi < col.vector_indexes.len() {
         let idx = col.vector_indexes[vi]
-        let ok_carry = !idx.sidecar_dirty && idx.sidecar_lsn >= col.max_doc_lsn && match idx.sidecar_file {
-            .Some(f) => !f.is_empty() && idx.sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
-            .None => false
+        if sidecar_carry_filename(data_dir, col.max_doc_lsn, idx.sidecar_dirty, idx.sidecar_lsn, idx.sidecar_gen, idx.sidecar_file).is_none() {
+            return true
         }
-        if !ok_carry { return true }
         vi = vi + 1u64
     }
     false
@@ -456,11 +480,9 @@ priv fn stage_btree_sidecars_for_checkpoint(
     let btree_need_load = false
     let bi0: u64 = 0u64
     while bi0 < col.indexes.len() {
-        let ok_c = !col.indexes[bi0].sidecar_dirty && col.indexes[bi0].sidecar_lsn >= col.max_doc_lsn && match col.indexes[bi0].sidecar_file {
-            .Some(f) => !f.is_empty() && col.indexes[bi0].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
-            .None => false
-        }
-        if !ok_c && !col.indexes[bi0].loaded { btree_need_load = true; break }
+        let idx0 = col.indexes[bi0]
+        let ok_c = sidecar_carry_filename(data_dir, col.max_doc_lsn, idx0.sidecar_dirty, idx0.sidecar_lsn, idx0.sidecar_gen, idx0.sidecar_file).is_some()
+        if !ok_c && !idx0.loaded { btree_need_load = true; break }
         bi0 = bi0 + 1u64
     }
     if btree_need_load {
@@ -469,14 +491,14 @@ priv fn stage_btree_sidecars_for_checkpoint(
     let brefs: Vec<StagedSidecarRef> = []
     let j: u64 = 0u64
     while j < col.indexes.len() {
-        let carry_f: Option<str> = if !col.indexes[j].sidecar_dirty && col.indexes[j].sidecar_lsn >= col.max_doc_lsn {
-            match col.indexes[j].sidecar_file {
-                .Some(f) => if !f.is_empty() && col.indexes[j].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f)) {
-                    Option.Some(f.clone())
-                } else { Option.None }
-                .None => Option.None
-            }
-        } else { Option.None }
+        let carry_f = sidecar_carry_filename(
+            data_dir,
+            col.max_doc_lsn,
+            col.indexes[j].sidecar_dirty,
+            col.indexes[j].sidecar_lsn,
+            col.indexes[j].sidecar_gen,
+            col.indexes[j].sidecar_file,
+        )
         match carry_f {
             .Some(cf) => brefs.push(StagedSidecarRef { file: cf, gen: col.indexes[j].sidecar_gen, lsn: col.indexes[j].sidecar_lsn })
             .None => {
@@ -503,11 +525,9 @@ priv fn stage_text_sidecars_for_checkpoint(
     let text_need_load = false
     let ti0: u64 = 0u64
     while ti0 < col.text_indexes.len() {
-        let ok_c = !col.text_indexes[ti0].sidecar_dirty && col.text_indexes[ti0].sidecar_lsn >= col.max_doc_lsn && match col.text_indexes[ti0].sidecar_file {
-            .Some(f) => !f.is_empty() && col.text_indexes[ti0].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
-            .None => false
-        }
-        if !ok_c && !col.text_indexes[ti0].loaded { text_need_load = true; break }
+        let idx0 = col.text_indexes[ti0]
+        let ok_c = sidecar_carry_filename(data_dir, col.max_doc_lsn, idx0.sidecar_dirty, idx0.sidecar_lsn, idx0.sidecar_gen, idx0.sidecar_file).is_some()
+        if !ok_c && !idx0.loaded { text_need_load = true; break }
         ti0 = ti0 + 1u64
     }
     if text_need_load {
@@ -516,14 +536,14 @@ priv fn stage_text_sidecars_for_checkpoint(
     let trefs: Vec<StagedSidecarRef> = []
     let tj: u64 = 0u64
     while tj < col.text_indexes.len() {
-        let carry_f: Option<str> = if !col.text_indexes[tj].sidecar_dirty && col.text_indexes[tj].sidecar_lsn >= col.max_doc_lsn {
-            match col.text_indexes[tj].sidecar_file {
-                .Some(f) => if !f.is_empty() && col.text_indexes[tj].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f)) {
-                    Option.Some(f.clone())
-                } else { Option.None }
-                .None => Option.None
-            }
-        } else { Option.None }
+        let carry_f = sidecar_carry_filename(
+            data_dir,
+            col.max_doc_lsn,
+            col.text_indexes[tj].sidecar_dirty,
+            col.text_indexes[tj].sidecar_lsn,
+            col.text_indexes[tj].sidecar_gen,
+            col.text_indexes[tj].sidecar_file,
+        )
         match carry_f {
             .Some(cf) => trefs.push(StagedSidecarRef { file: cf, gen: col.text_indexes[tj].sidecar_gen, lsn: col.text_indexes[tj].sidecar_lsn })
             .None => {
@@ -550,11 +570,9 @@ priv fn stage_vector_sidecars_for_checkpoint(
     let vec_need_load = false
     let vi0: u64 = 0u64
     while vi0 < col.vector_indexes.len() {
-        let ok_c = !col.vector_indexes[vi0].sidecar_dirty && col.vector_indexes[vi0].sidecar_lsn >= col.max_doc_lsn && match col.vector_indexes[vi0].sidecar_file {
-            .Some(f) => !f.is_empty() && col.vector_indexes[vi0].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f))
-            .None => false
-        }
-        if !ok_c && !col.vector_indexes[vi0].loaded { vec_need_load = true; break }
+        let idx0 = col.vector_indexes[vi0]
+        let ok_c = sidecar_carry_filename(data_dir, col.max_doc_lsn, idx0.sidecar_dirty, idx0.sidecar_lsn, idx0.sidecar_gen, idx0.sidecar_file).is_some()
+        if !ok_c && !idx0.loaded { vec_need_load = true; break }
         vi0 = vi0 + 1u64
     }
     if vec_need_load {
@@ -563,14 +581,14 @@ priv fn stage_vector_sidecars_for_checkpoint(
     let vrefs: Vec<StagedSidecarRef> = []
     let vj: u64 = 0u64
     while vj < col.vector_indexes.len() {
-        let carry_f: Option<str> = if !col.vector_indexes[vj].sidecar_dirty && col.vector_indexes[vj].sidecar_lsn >= col.max_doc_lsn {
-            match col.vector_indexes[vj].sidecar_file {
-                .Some(f) => if !f.is_empty() && col.vector_indexes[vj].sidecar_gen > 0u64 && path_exists(index_sidecar_path(data_dir, f)) {
-                    Option.Some(f.clone())
-                } else { Option.None }
-                .None => Option.None
-            }
-        } else { Option.None }
+        let carry_f = sidecar_carry_filename(
+            data_dir,
+            col.max_doc_lsn,
+            col.vector_indexes[vj].sidecar_dirty,
+            col.vector_indexes[vj].sidecar_lsn,
+            col.vector_indexes[vj].sidecar_gen,
+            col.vector_indexes[vj].sidecar_file,
+        )
         match carry_f {
             .Some(cf) => vrefs.push(StagedSidecarRef { file: cf, gen: col.vector_indexes[vj].sidecar_gen, lsn: col.vector_indexes[vj].sidecar_lsn })
             .None => {

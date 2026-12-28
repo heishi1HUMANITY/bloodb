@@ -115,7 +115,7 @@ priv fn btree_idx_insert_doc_at(mut col: Collection, pos: u64, doc: DocValue, id
     let idx_opt: Option<MemIndex> = try std.Vec.replace<MemIndex>(mut col.indexes, pos, MemIndex.empty_slot())
     if idx_opt is .Some(idx) {
         let res = try { idx.insert_doc(doc, id_key)? }
-        let _ = try std.Vec.replace<MemIndex>(mut col.indexes, pos, move idx)
+        col.indexes[pos] = move idx
         if res is .Err(e) { fail e }
     }
 }
@@ -124,7 +124,7 @@ priv fn btree_idx_remove_doc_at(mut col: Collection, pos: u64, doc: DocValue, id
     let idx_opt: Option<MemIndex> = try std.Vec.replace<MemIndex>(mut col.indexes, pos, MemIndex.empty_slot())
     if idx_opt is .Some(idx) {
         idx.remove_doc(doc, id_key)
-        let _ = try std.Vec.replace<MemIndex>(mut col.indexes, pos, move idx)
+        col.indexes[pos] = move idx
     }
 }
 
@@ -183,7 +183,7 @@ priv fn text_idx_remove_doc_at(mut col: Collection, pos: u64, id_key: str) {
     let idx_opt: Option<TextIndex> = try std.Vec.replace<TextIndex>(mut col.text_indexes, pos, TextIndex.empty_slot())
     if idx_opt is .Some(idx) {
         idx.remove_doc(id_key)
-        let _ = try std.Vec.replace<TextIndex>(mut col.text_indexes, pos, move idx)
+        col.text_indexes[pos] = move idx
     }
 }
 
@@ -191,7 +191,7 @@ priv fn text_idx_remove_doc_at_fast(mut col: Collection, pos: u64, old_doc: DocV
     let idx_opt: Option<TextIndex> = try std.Vec.replace<TextIndex>(mut col.text_indexes, pos, TextIndex.empty_slot())
     if idx_opt is .Some(idx) {
         text_idx_remove_doc_fast(mut idx, old_doc, id_key)
-        let _ = try std.Vec.replace<TextIndex>(mut col.text_indexes, pos, move idx)
+        col.text_indexes[pos] = move idx
     }
 }
 
@@ -203,7 +203,7 @@ priv fn text_idx_insert_doc_at_fast(mut col: Collection, pos: u64, old_opt: Opti
         }
         // `doc_lens` no longer contains `id_key`, so `idx.insert_doc`'s remove step returns in O(1).
         idx.insert_doc(doc, id_key)
-        let _ = try std.Vec.replace<TextIndex>(mut col.text_indexes, pos, move idx)
+        col.text_indexes[pos] = move idx
     }
 }
 
@@ -211,7 +211,7 @@ priv fn vec_idx_insert_doc_at(mut col: Collection, pos: u64, doc: DocValue, id_k
     let idx_opt: Option<VectorIndex> = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, VectorIndex.empty_slot())
     if idx_opt is .Some(idx) {
         let res = try { idx.insert_doc(doc, id_key)? }
-        let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, move idx)
+        col.vector_indexes[pos] = move idx
         if res is .Err(e) { fail e }
     }
 }
@@ -220,7 +220,7 @@ priv fn vec_idx_remove_doc_at(mut col: Collection, pos: u64, id_key: str) {
     let idx_opt: Option<VectorIndex> = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, VectorIndex.empty_slot())
     if idx_opt is .Some(idx) {
         idx.remove_doc(id_key)
-        let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, move idx)
+        col.vector_indexes[pos] = move idx
     }
 }
 
@@ -228,7 +228,7 @@ priv fn vec_idx_stage_doc_at(mut col: Collection, pos: u64, doc: DocValue, id_ke
     let idx_opt: Option<VectorIndex> = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, VectorIndex.empty_slot())
     if idx_opt is .Some(idx) {
         let res = try { idx.stage_doc_vec(doc, id_key)? }
-        let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, move idx)
+        col.vector_indexes[pos] = move idx
         return res?
     }
     false
@@ -238,7 +238,7 @@ priv fn vec_idx_remove_vec_only_at(mut col: Collection, pos: u64, id_key: str) -
     let idx_opt: Option<VectorIndex> = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, VectorIndex.empty_slot())
     if idx_opt is .Some(idx) {
         let changed = idx.remove_doc_vec_only(id_key)
-        let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, move idx)
+        col.vector_indexes[pos] = move idx
         return changed
     }
     false
@@ -248,7 +248,7 @@ priv fn vec_idx_rebuild_graph_at(mut col: Collection, pos: u64) {
     let idx_opt: Option<VectorIndex> = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, VectorIndex.empty_slot())
     if idx_opt is .Some(idx) {
         idx.rebuild_graph_from_vectors()
-        let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, pos, move idx)
+        col.vector_indexes[pos] = move idx
     }
 }
 
@@ -263,11 +263,14 @@ priv fn mark_deferred_vec_slot(mut dirty: std.Map<str, u64>, col_name: str, slot
     dirty.insert(col_name.clone(), next)
 }
 
+priv fn deferred_vec_slot_needed(mask: u64, slot: u64) -> bool {
+    mask == 0xFFFF_FFFF_FFFF_FFFFu64 || (slot < 64u64 && (mask & (1u64 << slot)) != 0u64)
+}
+
 priv fn flush_col_deferred_vec_graphs(mut col: Collection, mask: u64) {
     let v: u64 = 0u64
     while v < col.vector_indexes.len() {
-        let need = mask == 0xFFFF_FFFF_FFFF_FFFFu64 || (v < 64u64 && (mask & (1u64 << v)) != 0u64)
-        if need {
+        if deferred_vec_slot_needed(mask, v) {
             vec_idx_rebuild_graph_at(mut col, v)
         }
         v = v + 1u64
@@ -278,6 +281,34 @@ priv fn flush_col_deferred_vec_graphs(mut col: Collection, mask: u64) {
 pub fn flush_deferred_vec_graphs(mut cols: std.Map<str, Collection>, mut dirty: std.Map<str, u64>) {
     let empty_pb: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
     flush_deferred_vec_graphs_with_prebuilt(mut cols, mut dirty, mut empty_pb)
+}
+
+priv fn try_reuse_prebuilt_vec_slot(
+    mut col: Collection,
+    mut pb_list: Vec<VectorIndex>,
+    slot: u64,
+) -> bool {
+    if slot >= pb_list.len() {
+        return false
+    }
+    let pb_same = pb_list[slot].loaded
+        && pb_list[slot].name == col.vector_indexes[slot].name
+        && pb_list[slot].path == col.vector_indexes[slot].path
+        && pb_list[slot].dimensions == col.vector_indexes[slot].dimensions
+        && pb_list[slot].metric == col.vector_indexes[slot].metric
+        && pb_list[slot].vectors.len() == col.vector_indexes[slot].vectors.len()
+        && pb_list[slot].id_hashes.len() == col.vector_indexes[slot].id_hashes.len()
+    if !pb_same {
+        return false
+    }
+    let was_dirty = col.vector_indexes[slot].sidecar_dirty
+    let moved_opt: Option<VectorIndex> = try std.Vec.replace<VectorIndex>(mut pb_list, slot, VectorIndex.empty_slot())
+    if moved_opt is .Some(pb_idx) {
+        if was_dirty { pb_idx.sidecar_dirty = true }
+        col.vector_indexes[slot] = move pb_idx
+        return true
+    }
+    false
 }
 
 /// Rebuild deferred vector index graphs across `dirty`, moving matching graphs from `prebuilt`
@@ -303,28 +334,8 @@ priv fn flush_deferred_vec_graphs_with_prebuilt(
                 let pb_list: Vec<VectorIndex> = prebuilt.remove(cn) ?? []
                 let v: u64 = 0u64
                 while v < col.vector_indexes.len() {
-                    let need = mask == 0xFFFF_FFFF_FFFF_FFFFu64 || (v < 64u64 && (mask & (1u64 << v)) != 0u64)
-                    if need {
-                        let reused = false
-                        if v < pb_list.len() {
-                            let pb_same = pb_list[v].loaded
-                                && pb_list[v].name == col.vector_indexes[v].name
-                                && pb_list[v].path == col.vector_indexes[v].path
-                                && pb_list[v].dimensions == col.vector_indexes[v].dimensions
-                                && pb_list[v].metric == col.vector_indexes[v].metric
-                                && pb_list[v].vectors.len() == col.vector_indexes[v].vectors.len()
-                                && pb_list[v].id_hashes.len() == col.vector_indexes[v].id_hashes.len()
-                            if pb_same {
-                                let was_dirty = col.vector_indexes[v].sidecar_dirty
-                                let moved_opt: Option<VectorIndex> = try std.Vec.replace<VectorIndex>(mut pb_list, v, VectorIndex.empty_slot())
-                                if moved_opt is .Some(pb_idx) {
-                                    if was_dirty { pb_idx.sidecar_dirty = true }
-                                    let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, v, move pb_idx)
-                                    reused = true
-                                }
-                            }
-                        }
-                        if !reused {
+                    if deferred_vec_slot_needed(mask, v) {
+                        if !try_reuse_prebuilt_vec_slot(mut col, mut pb_list, v) {
                             vec_idx_rebuild_graph_at(mut col, v)
                         }
                     }
@@ -337,14 +348,7 @@ priv fn flush_deferred_vec_graphs_with_prebuilt(
     }
 }
 
-/// Copy loaded index slots from `src` into matching unloaded slots of `dst`
-/// whose `"<kind>:<name>"` keys (`b`, `t`, `v`) are not in `exclude_keys`.
-pub fn sync_loaded_indexes_into(
-    mut dst: Collection,
-    src: Collection,
-    exclude_keys: std.Set<str>,
-) {
-    if dst.indexes_ready { return }
+priv fn sync_loaded_btree_slots(mut dst: Collection, src: Collection, exclude_keys: std.Set<str>) -> bool {
     let changed = false
     let i: u64 = 0u64
     while i < dst.indexes.len() {
@@ -354,7 +358,7 @@ pub fn sync_loaded_indexes_into(
                 let j: u64 = 0u64
                 while j < src.indexes.len() {
                     if src.indexes[j].loaded && src.indexes[j].def.name == nm {
-                        let _ = try std.Vec.replace<MemIndex>(mut dst.indexes, i, src.indexes[j].clone())
+                        dst.indexes[i] = src.indexes[j].clone()
                         changed = true
                         break
                     }
@@ -364,6 +368,11 @@ pub fn sync_loaded_indexes_into(
         }
         i = i + 1u64
     }
+    changed
+}
+
+priv fn sync_loaded_text_slots(mut dst: Collection, src: Collection, exclude_keys: std.Set<str>) -> bool {
+    let changed = false
     let ti: u64 = 0u64
     while ti < dst.text_indexes.len() {
         if !dst.text_indexes[ti].loaded {
@@ -372,7 +381,7 @@ pub fn sync_loaded_indexes_into(
                 let j: u64 = 0u64
                 while j < src.text_indexes.len() {
                     if src.text_indexes[j].loaded && src.text_indexes[j].name == nm {
-                        let _ = try std.Vec.replace<TextIndex>(mut dst.text_indexes, ti, src.text_indexes[j].clone())
+                        dst.text_indexes[ti] = src.text_indexes[j].clone()
                         changed = true
                         break
                     }
@@ -382,6 +391,11 @@ pub fn sync_loaded_indexes_into(
         }
         ti = ti + 1u64
     }
+    changed
+}
+
+priv fn sync_loaded_vector_slots(mut dst: Collection, src: Collection, exclude_keys: std.Set<str>) -> bool {
+    let changed = false
     let vi: u64 = 0u64
     while vi < dst.vector_indexes.len() {
         if !dst.vector_indexes[vi].loaded {
@@ -390,7 +404,7 @@ pub fn sync_loaded_indexes_into(
                 let j: u64 = 0u64
                 while j < src.vector_indexes.len() {
                     if src.vector_indexes[j].loaded && src.vector_indexes[j].name == nm {
-                        let _ = try std.Vec.replace<VectorIndex>(mut dst.vector_indexes, vi, src.vector_indexes[j].clone())
+                        dst.vector_indexes[vi] = src.vector_indexes[j].clone()
                         changed = true
                         break
                     }
@@ -400,7 +414,21 @@ pub fn sync_loaded_indexes_into(
         }
         vi = vi + 1u64
     }
-    if changed {
+    changed
+}
+
+/// Copy loaded index slots from `src` into matching unloaded slots of `dst`
+/// whose `"<kind>:<name>"` keys (`b`, `t`, `v`) are not in `exclude_keys`.
+pub fn sync_loaded_indexes_into(
+    mut dst: Collection,
+    src: Collection,
+    exclude_keys: std.Set<str>,
+) {
+    if dst.indexes_ready { return }
+    let c1 = sync_loaded_btree_slots(mut dst, src, exclude_keys)
+    let c2 = sync_loaded_text_slots(mut dst, src, exclude_keys)
+    let c3 = sync_loaded_vector_slots(mut dst, src, exclude_keys)
+    if c1 || c2 || c3 {
         sync_col_indexes_ready(mut dst)
     }
 }
@@ -429,7 +457,7 @@ pub fn ensure_btree_indexes_loaded(mut col: Collection, data_dir: str) -> u64 ne
                         )?
                     }
                     if loaded_res is .Ok(lidx) {
-                        let _ = try std.Vec.replace<MemIndex>(mut col.indexes, i, move lidx)
+                        col.indexes[i] = move lidx
                         loaded_ok = true
                     }
                 }
@@ -461,7 +489,7 @@ pub fn ensure_btree_indexes_loaded(mut col: Collection, data_dir: str) -> u64 ne
                 k = k + 1u64
             }
             fresh.loaded = true
-            let _ = try std.Vec.replace<MemIndex>(mut col.indexes, slot, move fresh)
+            col.indexes[slot] = move fresh
             r = r + 1u64
         }
     }
@@ -492,7 +520,7 @@ pub fn ensure_text_indexes_loaded(mut col: Collection, data_dir: str) -> u64 nee
                         )?
                     }
                     if loaded_res is .Ok(lidx) {
-                        let _ = try std.Vec.replace<TextIndex>(mut col.text_indexes, i, move lidx)
+                        col.text_indexes[i] = move lidx
                         loaded_ok = true
                     }
                 }
@@ -512,7 +540,7 @@ pub fn ensure_text_indexes_loaded(mut col: Collection, data_dir: str) -> u64 nee
         let r: u64 = 0u64
         while r < rebuild_slots.len() {
             let slot = rebuild_slots[r]
-            let fresh = TextIndex.new(col.text_indexes[slot].name.clone(), col.text_indexes[slot].fields.clone())
+            let fresh = TextIndex.new(col.text_indexes[slot].name, col.text_indexes[slot].fields)
             fresh.sidecar_file = .None
             fresh.sidecar_gen = 0u64
             fresh.sidecar_lsn = 0u64
@@ -524,7 +552,7 @@ pub fn ensure_text_indexes_loaded(mut col: Collection, data_dir: str) -> u64 nee
                 k = k + 1u64
             }
             fresh.loaded = true
-            let _ = try std.Vec.replace<TextIndex>(mut col.text_indexes, slot, move fresh)
+            col.text_indexes[slot] = move fresh
             r = r + 1u64
         }
     }
@@ -580,7 +608,7 @@ pub fn ensure_vector_indexes_loaded(mut col: Collection, data_dir: str) -> u64 n
                         )?
                     }
                     if loaded_res is .Ok(lidx) {
-                        let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, i, move lidx)
+                        col.vector_indexes[i] = move lidx
                         loaded_ok = true
                     }
                 }
@@ -602,14 +630,14 @@ pub fn ensure_vector_indexes_loaded(mut col: Collection, data_dir: str) -> u64 n
         while r < rebuild_slots.len() {
             let slot = rebuild_slots[r]
             let v = col.vector_indexes[slot]
-            let fresh = VectorIndex.new(v.name.clone(), v.path.clone(), v.dimensions, v.metric.clone())
+            let fresh = VectorIndex.new(v.name, v.path, v.dimensions, v.metric)
             fresh.sidecar_file = .None
             fresh.sidecar_gen = 0u64
             fresh.sidecar_lsn = 0u64
             fresh.sidecar_dirty = rebuild_dirty[r]
             fresh.bulk_build_from_docs(all, order)?
             fresh.loaded = true
-            let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, slot, move fresh)
+            col.vector_indexes[slot] = move fresh
             r = r + 1u64
         }
     }
@@ -647,7 +675,7 @@ pub fn prewarm_clean_sidecars_only(mut col: Collection, data_dir: str) needs { s
                         )?
                     }
                     if loaded_res is .Ok(lidx) {
-                        let _ = try std.Vec.replace<MemIndex>(mut col.indexes, i, move lidx)
+                        col.indexes[i] = move lidx
                     }
                 }
             }
@@ -670,7 +698,7 @@ pub fn prewarm_clean_sidecars_only(mut col: Collection, data_dir: str) needs { s
                         )?
                     }
                     if loaded_res is .Ok(lidx) {
-                        let _ = try std.Vec.replace<TextIndex>(mut col.text_indexes, ti, move lidx)
+                        col.text_indexes[ti] = move lidx
                     }
                 }
             }
@@ -693,7 +721,7 @@ pub fn prewarm_clean_sidecars_only(mut col: Collection, data_dir: str) needs { s
                         )?
                     }
                     if loaded_res is .Ok(lidx) {
-                        let _ = try std.Vec.replace<VectorIndex>(mut col.vector_indexes, vi, move lidx)
+                        col.vector_indexes[vi] = move lidx
                     }
                 }
             }

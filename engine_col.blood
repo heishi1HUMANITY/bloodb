@@ -114,7 +114,7 @@ pub fn col_validate_put_doc_batch(
             let m_opt: Option<std.Map<str, str>> = try std.Vec.replace<std.Map<str, str>>(mut batch_unique, idx_pos, std.Map.new<str, str>())
             if m_opt is .Some(m) {
                 m.insert(tk.clone(), id_key.clone())
-                let _ = try std.Vec.replace<std.Map<str, str>>(mut batch_unique, idx_pos, move m)
+                batch_unique[idx_pos] = move m
             }
             r = r + 1u64
         }
@@ -127,6 +127,26 @@ pub fn col_validate_put_doc_in_mem(col: Collection, doc: DocValue, id_key: str) 
     col_validate_put_doc_batch(col, doc, id_key, mut empty_batch, false)?
 }
 
+priv fn doc_exact_eq_arr(xs: Vec<DocValue>, ys: Vec<DocValue>) -> bool {
+    if xs.len() != ys.len() { return false }
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if !doc_exact_eq(xs[i], ys[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn doc_exact_eq_obj(xs: Vec<DocField>, ys: Vec<DocField>) -> bool {
+    if xs.len() != ys.len() { return false }
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].key != ys[i].key || !doc_exact_eq(xs[i].val, ys[i].val) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
 priv fn doc_exact_eq(a: DocValue, b: DocValue) -> bool {
     match (a, b) {
         (.Null, .Null) => true
@@ -137,24 +157,8 @@ priv fn doc_exact_eq(a: DocValue, b: DocValue) -> bool {
         (.Str(x), .Str(y)) => x == y
         (.DateTime(x), .DateTime(y)) => x == y
         (.Bytes(x), .Bytes(y)) => bytes_equal(x.view_of(), y.view_of())
-        (.Arr(xs), .Arr(ys)) => {
-            if xs.len() != ys.len() { return false }
-            let i: u64 = 0u64
-            while i < xs.len() {
-                if !doc_exact_eq(xs[i], ys[i]) { return false }
-                i = i + 1u64
-            }
-            true
-        }
-        (.Obj(xs), .Obj(ys)) => {
-            if xs.len() != ys.len() { return false }
-            let i: u64 = 0u64
-            while i < xs.len() {
-                if xs[i].key != ys[i].key || !doc_exact_eq(xs[i].val, ys[i].val) { return false }
-                i = i + 1u64
-            }
-            true
-        }
+        (.Arr(xs), .Arr(ys)) => doc_exact_eq_arr(xs, ys)
+        (.Obj(xs), .Obj(ys)) => doc_exact_eq_obj(xs, ys)
         _ => false
     }
 }
@@ -458,7 +462,7 @@ pub fn col_drop_index(mut col: Collection, name: str, lsn: u64) -> bool {
     let i: u64 = 0u64
     while i < col.indexes.len() {
         if col.indexes[i].def.name == name {
-            let _ = try col.indexes.remove(i)
+            let _ = col.indexes.remove(i) ?? MemIndex.empty_slot()
             sync_col_indexes_ready(mut col)
             if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
             if lsn > col.max_lsn { col.max_lsn = lsn }
@@ -469,7 +473,7 @@ pub fn col_drop_index(mut col: Collection, name: str, lsn: u64) -> bool {
     let ti: u64 = 0u64
     while ti < col.text_indexes.len() {
         if col.text_indexes[ti].name == name {
-            let _ = try col.text_indexes.remove(ti)
+            let _ = col.text_indexes.remove(ti) ?? TextIndex.empty_slot()
             sync_col_indexes_ready(mut col)
             if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
             if lsn > col.max_lsn { col.max_lsn = lsn }
@@ -480,7 +484,7 @@ pub fn col_drop_index(mut col: Collection, name: str, lsn: u64) -> bool {
     let vi: u64 = 0u64
     while vi < col.vector_indexes.len() {
         if col.vector_indexes[vi].name == name {
-            let _ = try col.vector_indexes.remove(vi)
+            let _ = col.vector_indexes.remove(vi) ?? VectorIndex.empty_slot()
             sync_col_indexes_ready(mut col)
             if lsn > col.ddl_lsn { col.ddl_lsn = lsn }
             if lsn > col.max_lsn { col.max_lsn = lsn }
@@ -536,16 +540,12 @@ pub fn has_any_ttl_index(state: DbState) -> bool {
     false
 }
 
-/// Sweep all TTL indexes using B-Tree range scans (`expired_ttl_ids`) with checked cutoff math
-/// and `doc_matches_partial` enforcement, WAL-deleting expired matching documents.
-pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
-    check_wal_not_halted(eng.state)?
-    if eng.state.is_replica { return 0u64 }
+priv fn collect_ttl_col_names(state: DbState) -> Vec<str> {
     let ttl_cols: Vec<str> = []
-    let cnames_v = eng.state.cols.keys_view()
+    let cnames_v = state.cols.keys_view()
     let cni: u64 = 0u64
     while cni < cnames_v.len() {
-        if eng.state.cols.get_view(cnames_v[cni]) is .Some(col) {
+        if state.cols.get_view(cnames_v[cni]) is .Some(col) {
             let i: u64 = 0u64
             while i < col.indexes.len() {
                 if col.indexes[i].def.expire_after_seconds is .Some(_) {
@@ -557,6 +557,67 @@ pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std
         }
         cni = cni + 1u64
     }
+    ttl_cols
+}
+
+priv fn collect_expired_ids_for_index(
+    mut col: Collection,
+    data_dir: str,
+    cn: str,
+    idx_pos: u64,
+    now_ms: i64,
+    mut seen_del: std.Set<str>,
+    mut del_ops: Vec<TxOp>,
+) needs { std.sys.Fs } fails { DbError } {
+    let ttl_sec = match col.indexes[idx_pos].def.expire_after_seconds {
+        .Some(s) => s
+        .None => return
+    }
+    if col.indexes[idx_pos].def.keys.is_empty() { return }
+    let cutoff_ms = match ttl_cutoff_ms(now_ms, ttl_sec) {
+        .Some(c) => c
+        .None => return
+    }
+    let cand_ids = col.indexes[idx_pos].expired_ttl_ids(cutoff_ms)
+    let k: u64 = 0u64
+    while k < cand_ids.len() {
+        let idk = cand_ids[k].clone()
+        let tag = "${cn}\u{0}${idk}"
+        if !seen_del.contains(tag) {
+            if col_get_doc(mut col, data_dir, idk)? is .Some(doc) {
+                if doc_matches_partial(col.indexes[idx_pos].def, doc) {
+                    let _ = seen_del.insert(tag)
+                    del_ops.push(TxOp.DelDoc { col: cn.clone(), id_key: idk, lsn: 0u64 })
+                }
+            }
+        }
+        k = k + 1u64
+    }
+}
+
+priv fn collect_expired_ops_for_col(
+    mut col: Collection,
+    data_dir: str,
+    cn: str,
+    now_ms: i64,
+    mut col_rebuilds: u64,
+    mut seen_del: std.Set<str>,
+    mut del_ops: Vec<TxOp>,
+) needs { std.sys.Fs } fails { DbError } {
+    col_rebuilds = ensure_btree_indexes_loaded(mut col, data_dir)?
+    let j: u64 = 0u64
+    while j < col.indexes.len() {
+        collect_expired_ids_for_index(mut col, data_dir, cn, j, now_ms, mut seen_del, mut del_ops)?
+        j = j + 1u64
+    }
+}
+
+/// Sweep all TTL indexes using B-Tree range scans (`expired_ttl_ids`) with checked cutoff math
+/// and `doc_matches_partial` enforcement, WAL-deleting expired matching documents.
+pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
+    check_wal_not_halted(eng.state)?
+    if eng.state.is_replica { return 0u64 }
+    let ttl_cols = collect_ttl_col_names(eng.state)
     if ttl_cols.is_empty() { return 0u64 }
     let del_ops: Vec<TxOp> = []
     let seen_del: std.Set<str> = std.Set.new<str>()
@@ -566,32 +627,7 @@ pub fn sweep_ttl_indexes_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std
         if eng.state.cols.remove(cn) is .Some(col) {
             let col_rebuilds: u64 = 0u64
             let res = try {
-                col_rebuilds = ensure_btree_indexes_loaded(mut col, eng.data_dir)?
-                let j: u64 = 0u64
-                while j < col.indexes.len() {
-                    if col.indexes[j].def.expire_after_seconds is .Some(ttl_sec) {
-                        if !col.indexes[j].def.keys.is_empty() {
-                            if ttl_cutoff_ms(now_ms, ttl_sec) is .Some(cutoff_ms) {
-                                let cand_ids = col.indexes[j].expired_ttl_ids(cutoff_ms)
-                                let k: u64 = 0u64
-                                while k < cand_ids.len() {
-                                    let idk = cand_ids[k].clone()
-                                    let tag = "${cn}\u{0}${idk}"
-                                    if !seen_del.contains(tag) {
-                                        if col_get_doc(mut col, eng.data_dir, idk)? is .Some(doc) {
-                                            if doc_matches_partial(col.indexes[j].def, doc) {
-                                                let _ = seen_del.insert(tag)
-                                                del_ops.push(TxOp.DelDoc { col: cn.clone(), id_key: idk, lsn: 0u64 })
-                                            }
-                                        }
-                                    }
-                                    k = k + 1u64
-                                }
-                            }
-                        }
-                    }
-                    j = j + 1u64
-                }
+                collect_expired_ops_for_col(mut col, eng.data_dir, cn, now_ms, mut col_rebuilds, mut seen_del, mut del_ops)?
             }
             eng.state.cols.insert(cn, move col)
             eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + col_rebuilds

@@ -25,6 +25,13 @@ priv const MAX_BIDX_DECOMPRESSED_BYTES: u64 = 536_870_912u64
 /// Tokenizer version persisted in text BIDX sidecars (v2 = NFKC + CJK unigrams & bigrams).
 pub const BIDX_TEXT_TOK_VERSION: i64 = 2i64
 
+priv struct BidxFileTarget {
+    pub data_dir: str,
+    pub filename: str,
+    pub col_name: str,
+    pub kind_ch: str,
+}
+
 /// Build flat generational sidecar filename: `<fs_col>.<pad12(gen)>.<kind_ch><slot>.idx`.
 pub fn index_sidecar_filename(col_name: str, gen: u64, kind_ch: str, slot: u64) -> str {
     "${encode_col_fs_name(col_name)}.${pad_lsn(gen)}.${kind_ch}${slot}.idx"
@@ -197,23 +204,12 @@ priv fn write_bidx_file(
     }
 }
 
-priv fn read_bidx_checked(
-    data_dir: str,
-    filename: str,
-    col_name: str,
-    kind_ch: str,
-    expected_kind: u16,
-    expected_gen: u64,
-    exact_lsn: bool,
-    lsn_bound: u64,
-) -> Vec<u8> needs { std.sys.Fs } fails { DbError } {
-    if expected_gen == 0u64 {
-        fail DbError.Corrupt { msg: "BIDX expected generation must be >= 1" }
-    }
-    if !bidx_validate_filename(filename, col_name, kind_ch) {
+priv fn read_bidx_raw_file(target: BidxFileTarget) -> std.bytes.Bytes needs { std.sys.Fs } fails { DbError } {
+    let filename = target.filename
+    if !bidx_validate_filename(filename, target.col_name, target.kind_ch) {
         fail DbError.Corrupt { msg: "Invalid BIDX sidecar filename '${filename}'" }
     }
-    let path = index_sidecar_path(data_dir, filename)
+    let path = index_sidecar_path(target.data_dir, filename)
     let max_file_bytes = BIDX_HDR_LEN + MAX_BIDX_PAYLOAD_BYTES
     let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, max_file_bytes)? } catch {
         e => match e.kind {
@@ -222,13 +218,24 @@ priv fn read_bidx_checked(
             _ => fail DbError.Corrupt { msg: "BIDX sidecar '${filename}' rejected or exceeds limit ${max_file_bytes}: ${e.kind.message()}" }
         }
     }
-    let data = raw.view_of()
-    if data.len < BIDX_HDR_LEN {
+    let len = raw.len()
+    if len < BIDX_HDR_LEN {
         fail DbError.Corrupt { msg: "Truncated BIDX header in '${filename}'" }
     }
-    if data.len > max_file_bytes {
-        fail DbError.Corrupt { msg: "BIDX sidecar '${filename}' size ${data.len} exceeds limit ${max_file_bytes}" }
+    if len > max_file_bytes {
+        fail DbError.Corrupt { msg: "BIDX sidecar '${filename}' size ${len} exceeds limit ${max_file_bytes}" }
     }
+    raw
+}
+
+priv fn verify_bidx_header_and_digest(
+    data: [u8],
+    filename: str,
+    expected_kind: u16,
+    expected_gen: u64,
+    exact_lsn: bool,
+    lsn_bound: u64,
+) -> [u8] fails { DbError } {
     if data[0] != BIDX_MAGIC[0] || data[1] != BIDX_MAGIC[1] || data[2] != BIDX_MAGIC[2] || data[3] != BIDX_MAGIC[3] {
         fail DbError.Corrupt { msg: "Invalid BIDX magic in '${filename}'" }
     }
@@ -262,34 +269,43 @@ priv fn read_bidx_checked(
     if !std.crypto.ct_eq(got_digest, want_digest) {
         fail DbError.Corrupt { msg: "BIDX SHA-256 checksum mismatch in '${filename}'" }
     }
+    payload
+}
+
+priv fn read_bidx_checked(
+    target: BidxFileTarget,
+    expected_kind: u16,
+    expected_gen: u64,
+    exact_lsn: bool,
+    lsn_bound: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { DbError } {
+    if expected_gen == 0u64 {
+        fail DbError.Corrupt { msg: "BIDX expected generation must be >= 1" }
+    }
+    let raw = read_bidx_raw_file(target)?
+    let payload = verify_bidx_header_and_digest(raw.view_of(), target.filename, expected_kind, expected_gen, exact_lsn, lsn_bound)?
     let out = std.bytes.Bytes.with_capacity(payload.len)
     out.push_bytes(payload)
     std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn read_bidx_file(
-    data_dir: str,
-    filename: str,
-    col_name: str,
-    kind_ch: str,
+    target: BidxFileTarget,
     expected_kind: u16,
     expected_gen: u64,
     expected_lsn: u64,
 ) -> Vec<u8> needs { std.sys.Fs } fails { DbError } {
-    read_bidx_checked(data_dir, filename, col_name, kind_ch, expected_kind, expected_gen, true, expected_lsn)?
+    read_bidx_checked(target, expected_kind, expected_gen, true, expected_lsn)?
 }
 
 /// Verify a `BIDX` v1 sidecar's header, bounds, and SHA-256 checksum with `1 <= lsn <= max_lsn`.
-pub fn verify_bidx_file_max_lsn(
-    data_dir: str,
-    filename: str,
-    col_name: str,
-    kind_ch: str,
+priv fn verify_bidx_file_max_lsn(
+    target: BidxFileTarget,
     expected_kind: u16,
     expected_gen: u64,
     max_lsn: u64,
 ) needs { std.sys.Fs } fails { DbError } {
-    let _ = read_bidx_checked(data_dir, filename, col_name, kind_ch, expected_kind, expected_gen, false, max_lsn)?
+    let _ = read_bidx_checked(target, expected_kind, expected_gen, false, max_lsn)?
 }
 
 priv fn bidx_write_meta(mut payload: std.bytes.Bytes, meta: DocValue) fails { DbError } {
@@ -488,7 +504,13 @@ pub fn load_btree_index_sidecar(
     expected_lsn: u64,
     expected_def: IndexDef,
 ) -> MemIndex needs { std.sys.Fs } fails { DbError } {
-    let raw = read_bidx_file(data_dir, filename, col_name, "b", BIDX_KIND_BTREE, expected_gen, expected_lsn)?
+    let target = BidxFileTarget {
+        data_dir: data_dir.clone(),
+        filename: filename.clone(),
+        col_name: col_name.clone(),
+        kind_ch: "b",
+    }
+    let raw = read_bidx_file(target, BIDX_KIND_BTREE, expected_gen, expected_lsn)?
     let data = raw.view_of()
     let pos: u64 = 0u64
     let meta = bidx_read_meta(data, mut pos, col_name, expected_def.to_doc())?
@@ -564,30 +586,9 @@ pub fn load_btree_index_sidecar(
     idx
 }
 
-/// Persist a `TextIndex` to `pages/<col>.<pad12(gen)>.t<slot>.idx` and return its filename.
-pub fn save_text_index_sidecar(
-    data_dir: str,
-    col_name: str,
-    slot: u64,
-    gen: u64,
-    lsn: u64,
-    idx: TextIndex,
-) -> str needs { std.sys.Fs } fails { DbError } {
-    let meta = doc_empty_obj()
-    set_field(mut meta, "col", DocValue.Str(col_name.clone()))
-    set_field(mut meta, "slot", DocValue.Int(slot.to_i64()))
-    set_field(mut meta, "def", idx.to_def_doc())
-    set_field(mut meta, "totalLen", DocValue.Float(idx.total_len))
-    set_field(mut meta, "docCount", DocValue.Int(idx.doc_lens.len().to_i64()))
-    set_field(mut meta, "termCount", DocValue.Int(idx.postings.len().to_i64()))
-    set_field(mut meta, "tokVersion", DocValue.Int(BIDX_TEXT_TOK_VERSION))
-
-    let payload = std.bytes.Bytes.new()
-    bidx_write_meta(mut payload, meta)?
-
-    // 1. doc_lens chunks (sorted keys for deterministic output)
+priv fn write_text_doc_lens_chunks(mut payload: std.bytes.Bytes, idx: TextIndex) fails { DbError } {
     let dkeys_v = idx.doc_lens.keys_view()
-    let dkeys: Vec<str> = []
+    let dkeys: Vec<str> = Vec.with_capacity<str>(dkeys_v.len())
     let di: u64 = 0u64
     while di < dkeys_v.len() {
         dkeys.push(dkeys_v[di].clone())
@@ -612,82 +613,138 @@ pub fn save_text_index_sidecar(
     }
     if ccount > 0u64 {
         bidx_push_tagged_chunk(mut payload, BIDX_TEXT_TAG_DOC_LENS, chunk.view_of())?
-        chunk.clear()
-        ccount = 0u64
     }
+}
+
+priv fn text_first_posting_fits(cur_chunk_len: u64, term_hdr_bytes: u64, first_pk_len: u64) -> bool {
+    if first_pk_len > BIDX_CHUNK_BYTES || term_hdr_bytes > BIDX_CHUNK_BYTES {
+        return false
+    }
+    if 12u64 > BIDX_CHUNK_BYTES - first_pk_len {
+        return false
+    }
+    let min_need = term_hdr_bytes + first_pk_len + 12u64
+    min_need <= BIDX_CHUNK_BYTES && cur_chunk_len <= BIDX_CHUNK_BYTES - min_need
+}
+
+priv fn compute_text_posting_batch_take(
+    pkeys: Vec<str>,
+    offset: u64,
+    ccount: u64,
+    cur_chunk_len: u64,
+    term_hdr_bytes: u64,
+) -> u64 fails { DbError } {
+    let avail_entries = if BIDX_CHUNK_ENTRIES > ccount { BIDX_CHUNK_ENTRIES - ccount } else { 1u64 }
+    let rem = pkeys.len() - offset
+    let max_take = if rem < avail_entries { rem } else { avail_entries }
+    let take: u64 = 0u64
+    let est_len = cur_chunk_len + term_hdr_bytes
+    while take < max_take {
+        let pk_len = pkeys[offset + take].len()
+        let entry_fits = pk_len <= BIDX_CHUNK_BYTES && 12u64 <= BIDX_CHUNK_BYTES - pk_len && est_len <= BIDX_CHUNK_BYTES - (pk_len + 12u64)
+        if take > 0u64 && !entry_fits {
+            break
+        }
+        if pk_len > MAX_U32_LEN || 12u64 > MAX_U32_LEN - pk_len || est_len > 0xFFFF_FFFF_FFFF_FFFFu64 - (pk_len + 12u64) {
+            fail DbError.Corrupt { msg: "BIDX text posting entry size overflow" }
+        }
+        est_len = est_len + pk_len + 12u64
+        take = take + 1u64
+    }
+    if take > MAX_U32_LEN {
+        fail DbError.Corrupt { msg: "BIDX text posting count exceeds u32 max" }
+    }
+    take
+}
+
+priv fn write_text_term_postings(
+    mut payload: std.bytes.Bytes,
+    mut chunk: std.bytes.Bytes,
+    mut ccount: u64,
+    term: str,
+    pm: view std.Map<str, f64>,
+) fails { DbError } {
+    if term.len() > MAX_U32_LEN {
+        fail DbError.Corrupt { msg: "BIDX text term length exceeds u32 max" }
+    }
+    let pkeys_v = pm.keys_view()
+    let pkeys: Vec<str> = Vec.with_capacity<str>(pkeys_v.len())
+    let pi: u64 = 0u64
+    while pi < pkeys_v.len() {
+        pkeys.push(pkeys_v[pi].clone())
+        pi = pi + 1u64
+    }
+    pkeys.sort()
+    let term_hdr_bytes = 8u64 + term.len()
+    let offset: u64 = 0u64
+    while offset < pkeys.len() {
+        let fits_first = text_first_posting_fits(chunk.len(), term_hdr_bytes, pkeys[offset].len())
+        if ccount > 0u64 && (ccount >= BIDX_CHUNK_ENTRIES || !fits_first) {
+            bidx_push_tagged_chunk(mut payload, BIDX_TEXT_TAG_POSTINGS, chunk.view_of())?
+            chunk.clear()
+            ccount = 0u64
+        }
+        let take = compute_text_posting_batch_take(pkeys, offset, ccount, chunk.len(), term_hdr_bytes)?
+        bidx_push_str(mut chunk, term)?
+        chunk.push_u32_le(take.to_u32())
+        let j: u64 = 0u64
+        while j < take {
+            let pk = pkeys[offset + j]
+            let tf = pm.lookup(pk) ?? 0.0
+            bidx_push_str(mut chunk, pk)?
+            chunk.push_u64_le(std.f64.to_bits(tf))
+            j = j + 1u64
+        }
+        offset = offset + take
+        ccount = ccount + take
+        if ccount >= BIDX_CHUNK_ENTRIES || chunk.len() >= BIDX_CHUNK_BYTES {
+            bidx_push_tagged_chunk(mut payload, BIDX_TEXT_TAG_POSTINGS, chunk.view_of())?
+            chunk.clear()
+            ccount = 0u64
+        }
+    }
+}
+
+/// Persist a `TextIndex` to `pages/<col>.<pad12(gen)>.t<slot>.idx` and return its filename.
+pub fn save_text_index_sidecar(
+    data_dir: str,
+    col_name: str,
+    slot: u64,
+    gen: u64,
+    lsn: u64,
+    idx: TextIndex,
+) -> str needs { std.sys.Fs } fails { DbError } {
+    let meta = doc_empty_obj()
+    set_field(mut meta, "col", DocValue.Str(col_name.clone()))
+    set_field(mut meta, "slot", DocValue.Int(slot.to_i64()))
+    set_field(mut meta, "def", idx.to_def_doc())
+    set_field(mut meta, "totalLen", DocValue.Float(idx.total_len))
+    set_field(mut meta, "docCount", DocValue.Int(idx.doc_lens.len().to_i64()))
+    set_field(mut meta, "termCount", DocValue.Int(idx.postings.len().to_i64()))
+    set_field(mut meta, "tokVersion", DocValue.Int(BIDX_TEXT_TOK_VERSION))
+
+    let payload = std.bytes.Bytes.new()
+    bidx_write_meta(mut payload, meta)?
+
+    // 1. doc_lens chunks (sorted keys for deterministic output)
+    write_text_doc_lens_chunks(mut payload, idx)?
 
     // 2. postings chunks (sorted terms & sorted doc IDs; huge terms split across chunks by entry AND byte cap)
     let tkeys_v = idx.postings.keys_view()
-    let tkeys: Vec<str> = []
+    let tkeys: Vec<str> = Vec.with_capacity<str>(tkeys_v.len())
     let ti: u64 = 0u64
     while ti < tkeys_v.len() {
         tkeys.push(tkeys_v[ti].clone())
         ti = ti + 1u64
     }
     tkeys.sort()
+    let chunk = std.bytes.Bytes.new()
+    let ccount: u64 = 0u64
     let t: u64 = 0u64
     while t < tkeys.len() {
         let term = tkeys[t]
         if idx.postings.get_view(term) is .Some(pm) {
-            let pkeys_v = pm.keys_view()
-            let pkeys: Vec<str> = []
-            let pi: u64 = 0u64
-            while pi < pkeys_v.len() {
-                pkeys.push(pkeys_v[pi].clone())
-                pi = pi + 1u64
-            }
-            pkeys.sort()
-            let offset: u64 = 0u64
-            while offset < pkeys.len() {
-                if term.len() > MAX_U32_LEN {
-                    fail DbError.Corrupt { msg: "BIDX text term length exceeds u32 max" }
-                }
-                let term_hdr_bytes = 8u64 + term.len()
-                let first_pk_len = pkeys[offset].len()
-                let fits_first = first_pk_len <= BIDX_CHUNK_BYTES && term_hdr_bytes <= BIDX_CHUNK_BYTES && 12u64 <= BIDX_CHUNK_BYTES - first_pk_len && term_hdr_bytes + first_pk_len + 12u64 <= BIDX_CHUNK_BYTES && chunk.len() <= BIDX_CHUNK_BYTES - (term_hdr_bytes + first_pk_len + 12u64)
-                if ccount > 0u64 && (ccount >= BIDX_CHUNK_ENTRIES || !fits_first) {
-                    bidx_push_tagged_chunk(mut payload, BIDX_TEXT_TAG_POSTINGS, chunk.view_of())?
-                    chunk.clear()
-                    ccount = 0u64
-                }
-                let avail_entries = if BIDX_CHUNK_ENTRIES > ccount { BIDX_CHUNK_ENTRIES - ccount } else { 1u64 }
-                let rem = pkeys.len() - offset
-                let max_take = if rem < avail_entries { rem } else { avail_entries }
-                let take: u64 = 0u64
-                let est_len = chunk.len() + term_hdr_bytes
-                while take < max_take {
-                    let pk_len = pkeys[offset + take].len()
-                    let entry_fits = pk_len <= BIDX_CHUNK_BYTES && 12u64 <= BIDX_CHUNK_BYTES - pk_len && est_len <= BIDX_CHUNK_BYTES - (pk_len + 12u64)
-                    if take > 0u64 && !entry_fits {
-                        break
-                    }
-                    if pk_len > MAX_U32_LEN || 12u64 > MAX_U32_LEN - pk_len || est_len > 0xFFFF_FFFF_FFFF_FFFFu64 - (pk_len + 12u64) {
-                        fail DbError.Corrupt { msg: "BIDX text posting entry size overflow" }
-                    }
-                    est_len = est_len + pk_len + 12u64
-                    take = take + 1u64
-                }
-                if take > MAX_U32_LEN {
-                    fail DbError.Corrupt { msg: "BIDX text posting count exceeds u32 max" }
-                }
-                bidx_push_str(mut chunk, term)?
-                chunk.push_u32_le(take.to_u32())
-                let j: u64 = 0u64
-                while j < take {
-                    let pk = pkeys[offset + j]
-                    let tf = pm.lookup(pk) ?? 0.0
-                    bidx_push_str(mut chunk, pk)?
-                    chunk.push_u64_le(std.f64.to_bits(tf))
-                    j = j + 1u64
-                }
-                offset = offset + take
-                ccount = ccount + take
-                if ccount >= BIDX_CHUNK_ENTRIES || chunk.len() >= BIDX_CHUNK_BYTES {
-                    bidx_push_tagged_chunk(mut payload, BIDX_TEXT_TAG_POSTINGS, chunk.view_of())?
-                    chunk.clear()
-                    ccount = 0u64
-                }
-            }
+            write_text_term_postings(mut payload, mut chunk, mut ccount, term, pm)?
         }
         t = t + 1u64
     }
@@ -699,6 +756,59 @@ pub fn save_text_index_sidecar(
     fname
 }
 
+priv fn bidx_text_meta_total_len(meta: DocValue) -> f64 fails { DbError } {
+    match meta.get("totalLen") {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if std.f64.is_finite(f) && f >= 0.0 { f } else {
+                fail DbError.Corrupt { msg: "Invalid totalLen in text BIDX sidecar" }
+            }
+            .None => fail DbError.Corrupt { msg: "Missing float totalLen in text BIDX sidecar" }
+        }
+        .None => fail DbError.Corrupt { msg: "Missing totalLen in text BIDX sidecar" }
+    }
+}
+
+priv fn decode_text_doc_lens_chunk(cview: [u8], mut idx: TextIndex) fails { DbError } {
+    let cpos: u64 = 0u64
+    while cpos < cview.len {
+        let dk = bidx_read_str(cview, mut cpos)?
+        let bits = bidx_read_u64_checked(cview, cpos)?
+        cpos = cpos + 8u64
+        let dl = std.f64.from_bits(bits)
+        if !std.f64.is_finite(dl) || dl < 0.0 {
+            fail DbError.Corrupt { msg: "Invalid doc_len in text BIDX sidecar" }
+        }
+        idx.doc_lens.insert(dk, dl)
+    }
+}
+
+priv fn decode_text_postings_chunk(cview: [u8], mut idx: TextIndex) fails { DbError } {
+    let cpos: u64 = 0u64
+    while cpos < cview.len {
+        let term = bidx_read_str(cview, mut cpos)?
+        let pcnt = bidx_read_u32_checked(cview, cpos)?.to_u64()
+        cpos = cpos + 4u64
+        if pcnt == 0u64 {
+            fail DbError.Corrupt { msg: "Empty posting entry (pcnt == 0) in text BIDX sidecar" }
+        }
+        let slot = idx.postings.ensure_str(term, std.Map.new<str, f64>())
+        let j: u64 = 0u64
+        while j < pcnt {
+            let pk = bidx_read_str(cview, mut cpos)?
+            let bits = bidx_read_u64_checked(cview, cpos)?
+            cpos = cpos + 8u64
+            let tf = std.f64.from_bits(bits)
+            if !std.f64.is_finite(tf) || tf < 0.0 {
+                fail DbError.Corrupt { msg: "Invalid term frequency in text BIDX sidecar" }
+            }
+            std.Map.with_value_mut<str, std.Map<str, f64>>(mut idx.postings, slot, { mut pm =>
+                pm.insert(pk.clone(), tf)
+            })
+            j = j + 1u64
+        }
+    }
+}
+
 /// Load and verify a `TextIndex` from a `BIDX` v1 sidecar file.
 pub fn load_text_index_sidecar(
     data_dir: str,
@@ -708,7 +818,13 @@ pub fn load_text_index_sidecar(
     expected_lsn: u64,
     expected_idx: TextIndex,
 ) -> TextIndex needs { std.sys.Fs } fails { DbError } {
-    let raw = read_bidx_file(data_dir, filename, col_name, "t", BIDX_KIND_TEXT, expected_gen, expected_lsn)?
+    let target = BidxFileTarget {
+        data_dir: data_dir.clone(),
+        filename: filename.clone(),
+        col_name: col_name.clone(),
+        kind_ch: "t",
+    }
+    let raw = read_bidx_file(target, BIDX_KIND_TEXT, expected_gen, expected_lsn)?
     let data = raw.view_of()
     let pos: u64 = 0u64
     let meta = bidx_read_meta(data, mut pos, col_name, expected_idx.to_def_doc())?
@@ -720,19 +836,11 @@ pub fn load_text_index_sidecar(
         fail DbError.Corrupt { msg: "Unsupported text BIDX tokenizer version ${tok_ver} (expected ${BIDX_TEXT_TOK_VERSION})" }
     }
     bidx_check_text_field_order(meta, expected_idx)?
-    let total_len = match meta.get("totalLen") {
-        .Some(v) => match v.as_f64() {
-            .Some(f) => if std.f64.is_finite(f) && f >= 0.0 { f } else {
-                fail DbError.Corrupt { msg: "Invalid totalLen in text BIDX sidecar" }
-            }
-            .None => fail DbError.Corrupt { msg: "Missing float totalLen in text BIDX sidecar" }
-        }
-        .None => fail DbError.Corrupt { msg: "Missing totalLen in text BIDX sidecar" }
-    }
+    let total_len = bidx_text_meta_total_len(meta)?
     let doc_count = bidx_nonneg_meta_u64(meta, "docCount")?
     let term_count = bidx_nonneg_meta_u64(meta, "termCount")?
 
-    let idx = TextIndex.new(expected_idx.name.clone(), expected_idx.fields.clone())
+    let idx = TextIndex.new(expected_idx.name, expected_idx.fields)
     idx.total_len = total_len
     let total_decompressed: u64 = 0u64
     while pos < data.len {
@@ -744,42 +852,10 @@ pub fn load_text_index_sidecar(
         }
         total_decompressed = total_decompressed + chunk_raw.len()
         let cview = chunk_raw.view_of()
-        let cpos: u64 = 0u64
         if tag == BIDX_TEXT_TAG_DOC_LENS {
-            while cpos < cview.len {
-                let dk = bidx_read_str(cview, mut cpos)?
-                let bits = bidx_read_u64_checked(cview, cpos)?
-                cpos = cpos + 8u64
-                let dl = std.f64.from_bits(bits)
-                if !std.f64.is_finite(dl) || dl < 0.0 {
-                    fail DbError.Corrupt { msg: "Invalid doc_len in text BIDX sidecar" }
-                }
-                idx.doc_lens.insert(dk, dl)
-            }
+            decode_text_doc_lens_chunk(cview, mut idx)?
         } else if tag == BIDX_TEXT_TAG_POSTINGS {
-            while cpos < cview.len {
-                let term = bidx_read_str(cview, mut cpos)?
-                let pcnt = bidx_read_u32_checked(cview, cpos)?.to_u64()
-                cpos = cpos + 4u64
-                if pcnt == 0u64 {
-                    fail DbError.Corrupt { msg: "Empty posting entry (pcnt == 0) in text BIDX sidecar" }
-                }
-                let slot = idx.postings.ensure_str(term, std.Map.new<str, f64>())
-                let j: u64 = 0u64
-                while j < pcnt {
-                    let pk = bidx_read_str(cview, mut cpos)?
-                    let bits = bidx_read_u64_checked(cview, cpos)?
-                    cpos = cpos + 8u64
-                    let tf = std.f64.from_bits(bits)
-                    if !std.f64.is_finite(tf) || tf < 0.0 {
-                        fail DbError.Corrupt { msg: "Invalid term frequency in text BIDX sidecar" }
-                    }
-                    std.Map.with_value_mut<str, std.Map<str, f64>>(mut idx.postings, slot, { mut pm =>
-                        pm.insert(pk.clone(), tf)
-                    })
-                    j = j + 1u64
-                }
-            }
+            decode_text_postings_chunk(cview, mut idx)?
         } else {
             fail DbError.Corrupt { msg: "Unknown chunk tag ${tag} in text BIDX sidecar" }
         }
@@ -859,31 +935,19 @@ pub fn save_vector_index_sidecar(
     fname
 }
 
-/// Load and verify a `VectorIndex` from a compact LE binary `BIDX` v1 sidecar file.
-pub fn load_vector_index_sidecar(
-    data_dir: str,
-    filename: str,
-    col_name: str,
-    expected_gen: u64,
-    expected_lsn: u64,
-    expected_idx: VectorIndex,
-) -> VectorIndex needs { std.sys.Fs } fails { DbError } {
-    if expected_idx.dimensions == 0u64 || expected_idx.dimensions > MAX_VECTOR_DIMS {
-        fail DbError.Corrupt { msg: "Invalid vector dimensions ${expected_idx.dimensions}" }
-    }
-    let raw = read_bidx_file(data_dir, filename, col_name, "v", BIDX_KIND_VECTOR, expected_gen, expected_lsn)?
-    let data = raw.view_of()
-    let pos: u64 = 0u64
-    let meta = bidx_read_meta(data, mut pos, col_name, expected_idx.to_def_doc())?
-    let node_count = bidx_nonneg_meta_u64(meta, "nodeCount")?
-
-    let idx = VectorIndex.new(expected_idx.name.clone(), expected_idx.path.clone(), expected_idx.dimensions, expected_idx.metric.clone())
+priv fn decode_vector_nodes_from_bidx(
+    data: [u8],
+    mut pos: u64,
+    node_count: u64,
+    dims: u64,
+    mut idx: VectorIndex,
+) fails { DbError } {
     let n: u64 = 0u64
     while n < node_count {
         let dk = bidx_read_str(data, mut pos)?
-        let vec: Vec<f64> = Vec.with_capacity<f64>(expected_idx.dimensions)
+        let vec: Vec<f64> = Vec.with_capacity<f64>(dims)
         let d: u64 = 0u64
-        while d < expected_idx.dimensions {
+        while d < dims {
             let bits = bidx_read_u64_checked(data, pos)?
             pos = pos + 8u64
             vec.push(std.f64.from_bits(bits))
@@ -906,12 +970,9 @@ pub fn load_vector_index_sidecar(
         idx.graph.insert(dk, move adj)
         n = n + 1u64
     }
-    if pos != data.len {
-        fail DbError.Corrupt { msg: "Trailing bytes in vector BIDX sidecar" }
-    }
-    if idx.vectors.len() != node_count {
-        fail DbError.Corrupt { msg: "BIDX vector nodeCount mismatch" }
-    }
+}
+
+priv fn verify_and_populate_vector_rev_graph(mut idx: VectorIndex) fails { DbError } {
     let gkeys = idx.graph.keys_view()
     let gi: u64 = 0u64
     while gi < gkeys.len() {
@@ -942,6 +1003,41 @@ pub fn load_vector_index_sidecar(
         }
         gi = gi + 1u64
     }
+}
+
+/// Load and verify a `VectorIndex` from a compact LE binary `BIDX` v1 sidecar file.
+pub fn load_vector_index_sidecar(
+    data_dir: str,
+    filename: str,
+    col_name: str,
+    expected_gen: u64,
+    expected_lsn: u64,
+    expected_idx: VectorIndex,
+) -> VectorIndex needs { std.sys.Fs } fails { DbError } {
+    if expected_idx.dimensions == 0u64 || expected_idx.dimensions > MAX_VECTOR_DIMS {
+        fail DbError.Corrupt { msg: "Invalid vector dimensions ${expected_idx.dimensions}" }
+    }
+    let target = BidxFileTarget {
+        data_dir: data_dir.clone(),
+        filename: filename.clone(),
+        col_name: col_name.clone(),
+        kind_ch: "v",
+    }
+    let raw = read_bidx_file(target, BIDX_KIND_VECTOR, expected_gen, expected_lsn)?
+    let data = raw.view_of()
+    let pos: u64 = 0u64
+    let meta = bidx_read_meta(data, mut pos, col_name, expected_idx.to_def_doc())?
+    let node_count = bidx_nonneg_meta_u64(meta, "nodeCount")?
+
+    let idx = VectorIndex.new(expected_idx.name, expected_idx.path, expected_idx.dimensions, expected_idx.metric)
+    decode_vector_nodes_from_bidx(data, mut pos, node_count, expected_idx.dimensions, mut idx)?
+    if pos != data.len {
+        fail DbError.Corrupt { msg: "Trailing bytes in vector BIDX sidecar" }
+    }
+    if idx.vectors.len() != node_count {
+        fail DbError.Corrupt { msg: "BIDX vector nodeCount mismatch" }
+    }
+    verify_and_populate_vector_rev_graph(mut idx)?
     idx.loaded = true
     idx.sidecar_file = .Some(filename.clone())
     idx.sidecar_gen = expected_gen
