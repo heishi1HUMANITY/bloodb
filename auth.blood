@@ -174,7 +174,7 @@ pub fn hash_password_argon2id(password: str, salt: [u8]) -> str fails { DbError 
 
 /// Encode `RoleGrant` list to `DocValue.Arr`.
 pub fn roles_to_doc(roles: Vec<RoleGrant>) -> DocValue {
-    let arr: Vec<DocValue> = []
+    let arr: Vec<DocValue> = Vec.with_capacity<DocValue>(roles.len())
     let i: u64 = 0u64
     while i < roles.len() {
         let o = doc_empty_obj()
@@ -340,8 +340,8 @@ pub fn save_auth_store(data_dir: str, store: AuthStore) needs { std.sys.Fs } fai
     set_field(mut root, "initialized", DocValue.Bool(store.initialized))
     set_field(mut root, "secretHex", DocValue.Str(store.secret_hex.clone()))
     set_field(mut root, "nextGen", DocValue.Int(store.next_gen.to_i64()))
-    let uarr: Vec<DocValue> = []
     let ukeys = store.users.keys_view()
+    let uarr: Vec<DocValue> = Vec.with_capacity<DocValue>(ukeys.len())
     let i: u64 = 0u64
     while i < ukeys.len() {
         let uk = ukeys[i].clone()
@@ -418,12 +418,24 @@ priv fn verify_session_token(store: AuthStore, token: str, now_ms: i64) -> Optio
     }
     let p_hex = body[0u64..dot].clone()
     let s_hex = body[dot + 1u64..body.len()].clone()
-    let secret = try { hex_decode(store.secret_hex)? } catch { _ => return .None }
-    let p_bytes = try { hex_decode(p_hex)? } catch { _ => return .None }
-    let got_sig = try { hex_decode(s_hex)? } catch { _ => return .None }
+    let secret = match (try hex_decode(store.secret_hex)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let p_bytes = match (try hex_decode(p_hex)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let got_sig = match (try hex_decode(s_hex)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
     let want_sig = std.crypto.hmac_sha256(secret.view_of(), p_bytes.view_of())
     if !std.crypto.ct_eq(got_sig.view_of(), want_sig) { return .None }
-    let p_str = try { std.text.from_utf8_slice(p_bytes.view_of())? } catch { _ => return .None }
+    let p_str = match (try std.text.from_utf8_slice(p_bytes.view_of())) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
     let bar2 = match rfind_byte_before(p_str, p_str.len(), 124u8) {
         .Some(i) => i
         .None => return .None
@@ -585,7 +597,7 @@ pub fn auth_create_user(
 
 /// Update a user's password, roles, and/or API key in `auth.bdb`.
 /// Bumps `token_gen` on password or role change, and rotates (or revokes) existing `api_key` on password change.
-pub fn auth_update_user(
+priv fn auth_update_user(
     data_dir: str,
     username: str,
     new_password: Option<str>,
@@ -988,6 +1000,7 @@ pub fn authenticate_request(
 }
 
 /// Permission categories checked by `principal_allows`.
+@derive(Copy)
 pub enum PermKind {
     Read,
     Write,
@@ -995,41 +1008,42 @@ pub enum PermKind {
     UserAdmin,
 }
 
+priv fn grant_scope_matches(grant_col: Option<str>, target_col: Option<str>) -> bool {
+    match grant_col {
+        .None => true
+        .Some(gc) => match target_col {
+            .Some(target) => gc == target
+            .None => false
+        }
+    }
+}
+
+priv fn role_grant_allows(g: RoleGrant, perm: PermKind, col: Option<str>) -> bool {
+    let scope_ok = grant_scope_matches(g.collection, col)
+    if g.role == "root" {
+        if g.collection is .None {
+            return true
+        }
+        // Defense-in-depth for any legacy/crafted collection-scoped root grant
+        if scope_ok && !(perm is PermKind.UserAdmin) {
+            return true
+        }
+    }
+    match perm {
+        .UserAdmin => g.role == "userAdmin" && g.collection is .None
+        .DbAdmin => g.role == "dbAdmin" && (scope_ok || g.collection is .None)
+        .Write => (g.role == "readWrite" || g.role == "dbAdmin") && scope_ok
+        .Read => (g.role == "read" || g.role == "readWrite" || g.role == "dbAdmin") && scope_ok
+    }
+}
+
 /// Return true if `p` satisfies `perm` on optional collection `col`.
 pub fn principal_allows(p: Principal, perm: PermKind, col: Option<str>) -> bool {
     if p.is_open_mode { return true }
     let i: u64 = 0u64
     while i < p.roles.len() {
-        let g = p.roles[i]
-        let scope_ok = match g.collection {
-            .None => true
-            .Some(gc) => match col {
-                .Some(target) => gc == target
-                .None => false
-            }
-        }
-        if g.role == "root" {
-            if g.collection is .None {
-                return true
-            }
-            // Defense-in-depth for any legacy/crafted collection-scoped root grant
-            if scope_ok && !(perm is PermKind.UserAdmin) {
-                return true
-            }
-        }
-        match perm {
-            .UserAdmin => {
-                if g.role == "userAdmin" && g.collection is .None { return true }
-            }
-            .DbAdmin => {
-                if g.role == "dbAdmin" && (scope_ok || g.collection is .None) { return true }
-            }
-            .Write => {
-                if (g.role == "readWrite" || g.role == "dbAdmin") && scope_ok { return true }
-            }
-            .Read => {
-                if (g.role == "read" || g.role == "readWrite" || g.role == "dbAdmin") && scope_ok { return true }
-            }
+        if role_grant_allows(p.roles[i], perm, col) {
+            return true
         }
         i = i + 1u64
     }

@@ -108,9 +108,18 @@ pub fn cursor_peek_cols(data_dir: str, cid: str) -> CursorPeek needs { std.sys.F
     if !path_exists(p) {
         return CursorPeek.Missing
     }
-    let packed = try { std.sys.Fs.read(p)? } catch { _ => return CursorPeek.Unreadable }
-    let raw = try { decompress_block(packed.view_of())? } catch { _ => return CursorPeek.Unreadable }
-    let o = try { decode_bson(raw.view_of())? } catch { _ => return CursorPeek.Unreadable }
+    let packed = match (try std.sys.Fs.read(p)) {
+        .Ok(b) => b
+        .Err(_) => return CursorPeek.Unreadable
+    }
+    let raw = match (try decompress_block(packed.view_of())) {
+        .Ok(b) => b
+        .Err(_) => return CursorPeek.Unreadable
+    }
+    let o = match (try decode_bson(raw.view_of())) {
+        .Ok(d) => d
+        .Err(_) => return CursorPeek.Unreadable
+    }
     match extract_cursor_read_cols(o) {
         .Some(cols) => CursorPeek.Ok { cols }
         .None => CursorPeek.Unreadable
@@ -140,8 +149,8 @@ pub fn cursor_save_cols(
         now_ms + ttl
     }
     let primary_col = cursor_col_from_ns(ns)
-    let all_cols = dedup_nonempty_cols(primary_col.clone(), read_cols)
-    let col_arr: Vec<DocValue> = []
+    let all_cols = dedup_nonempty_cols(primary_col, read_cols)
+    let col_arr: Vec<DocValue> = Vec.with_capacity<DocValue>(all_cols.len())
     let ci: u64 = 0u64
     while ci < all_cols.len() {
         col_arr.push(DocValue.Str(all_cols[ci].clone()))
@@ -181,7 +190,7 @@ pub fn cursor_get_more(
     let o = decode_bson(raw.view_of())?
     let exp = (o.get("expiresAtMs") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
     if now_ms > exp {
-        let _ = try std.sys.Fs.remove(p)
+        std.sys.Fs.remove(p) ?? ()
         fail DbError.CursorNotFound { msg: "Cursor '${cid}' expired" }
     }
     let ns = (o.get("ns") ?? DocValue.Str("")).as_str() ?? ""
@@ -197,7 +206,7 @@ pub fn cursor_get_more(
     }
     let take = if batch_size == 0u64 { 100u64 } else { batch_size }
     if take >= all.len() {
-        let _ = try std.sys.Fs.remove(p)
+        std.sys.Fs.remove(p) ?? ()
         return (ns, all, false, 0u64, read_lsn)
     }
     let batch = all.slice(0u64, take)
@@ -215,7 +224,7 @@ pub fn cursor_kill(data_dir: str, ids: Vec<str>) -> u64 needs { std.sys.Fs } {
         if (try validate_cursor_id(ids[i])) is .Ok(()) {
             let p = cursor_path(data_dir, ids[i])
             if path_exists(p) {
-                let _ = try std.sys.Fs.remove(p)
+                std.sys.Fs.remove(p) ?? ()
                 killed = killed + 1u64
             }
         }

@@ -212,14 +212,19 @@ priv fn GroupCommitCtx.new(eng: Engine) -> GroupCommitCtx {
     }
 }
 
+priv fn is_gc_pure_read_action(sa: str) -> bool {
+    sa == "find" || sa == "findOne" || sa == "explain"
+        || sa == "count" || sa == "countDocuments" || sa == "distinct"
+        || sa == "vectorSearch"
+}
+
 priv fn group_commit_use_base_read(
     sa: str,
     sub: DocValue,
     dirty_cols: std.Set<str>,
 ) -> bool fails { DbError } {
-    let is_hist_cap = sa == "find" || sa == "findOne" || sa == "explain"
-        || sa == "count" || sa == "countDocuments" || sa == "distinct"
-        || sa == "vectorSearch" || sa == "aggregate"
+    let is_pure_read = is_gc_pure_read_action(sa)
+    let is_hist_cap = is_pure_read || sa == "aggregate"
     let has_valid_read_lsn = match sub.get("readLsn") {
         .None => false
         .Some(.Null) => false
@@ -231,9 +236,6 @@ priv fn group_commit_use_base_read(
             false
         }
     }
-    let is_pure_read = sa == "find" || sa == "findOne" || sa == "explain"
-        || sa == "count" || sa == "countDocuments" || sa == "distinct"
-        || sa == "vectorSearch"
     let read_col_clean = match sub.get("collection") {
         .Some(.Str(rcn)) => !dirty_cols.contains(rcn)
         _ => false
@@ -241,15 +243,12 @@ priv fn group_commit_use_base_read(
     (is_hist_cap && has_valid_read_lsn) || (is_pure_read && read_col_clean)
 }
 
-priv fn exec_group_commit_shadow_op(
+priv fn gc_prepare_shadow_cols_for_op(
     mut eng: Engine,
     mut ctx: GroupCommitCtx,
-    principal: Principal,
     sa: str,
     sub: DocValue,
-    mut pending_cursors: Vec<PendingCursor>,
-    tnow: i64,
-) -> (DocValue, Vec<TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+) needs { std.sys.Fs } fails { DbError } {
     if sa == "listCollections" {
         let all_names_v = eng.state.cols.keys_view()
         let all_names: Vec<str> = Vec.with_capacity<str>(all_names_v.len())
@@ -263,60 +262,86 @@ priv fn exec_group_commit_shadow_op(
             gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, all_names[li], false)?
             li = li + 1u64
         }
-    } else {
-        let should_warm = sa != "dropCollection"
-            && sa != "dropIndex"
-            && sa != "listIndexes"
-            && sa != "getSchema"
-            && sa != "createCollection"
-        if sub.get("collection") is .Some(.Str(scn)) {
-            gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, scn, should_warm)?
+        return
+    }
+    let should_warm = sa != "dropCollection"
+        && sa != "dropIndex"
+        && sa != "listIndexes"
+        && sa != "getSchema"
+        && sa != "createCollection"
+    if sub.get("collection") is .Some(.Str(scn)) {
+        gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, scn, should_warm)?
+    }
+    if sa == "aggregate" {
+        if sub.get("pipeline") is .Some(.Arr(pipe)) {
+            let targets = collect_pipeline_read_cols(pipe)
+            let ti: u64 = 0u64
+            while ti < targets.len() {
+                gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, targets[ti], false)?
+                ti = ti + 1u64
+            }
         }
-        if sa == "aggregate" {
-            if sub.get("pipeline") is .Some(.Arr(pipe)) {
-                let targets = collect_pipeline_read_cols(pipe)
-                let ti: u64 = 0u64
-                while ti < targets.len() {
-                    gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, targets[ti], false)?
-                    ti = ti + 1u64
+    }
+}
+
+priv fn op_needs_vec_graph_flush(sa: str, sub: DocValue) -> bool {
+    if sa == "vectorSearch" {
+        return true
+    }
+    if sa == "aggregate" {
+        if sub.get("pipeline") is .Some(.Arr(pipe)) {
+            if !pipe.is_empty() {
+                if single_stage_op(pipe[0]) is .Some((op0, _)) {
+                    return op0 == r"$vectorSearch"
                 }
             }
         }
     }
-    let needs_vec_flush = sa == "vectorSearch" || (sa == "aggregate" && match sub.get("pipeline") {
-        .Some(.Arr(pipe)) => if !pipe.is_empty() {
-            match single_stage_op(pipe[0]) {
-                .Some((op0, _)) => op0 == r"$vectorSearch"
-                .None => false
-            }
-        } else { false }
-        _ => false
-    })
-    let sync_col_opt: Option<str> = match sub.get("collection") {
-        .Some(.Str(scn)) => {
-            if needs_vec_flush {
-                if ctx.dirty_vec.remove(scn) is .Some(mask) {
-                    let one_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
-                    one_dirty.insert(scn.clone(), mask)
-                    flush_deferred_vec_graphs(mut ctx.gc_eng.state.cols, mut one_dirty)
-                    if !ctx.clean_vec_cols.contains(scn) {
-                        ctx.clean_vec_cols.push(scn.clone())
-                    }
-                }
-            }
-            if ctx.dirty_cols.contains(scn) && !ctx.dropped_cols.contains(scn) && !ctx.doc_mutated_cols.contains(scn) {
-                let empty_excl: std.Set<str> = std.Set.new<str>()
-                if eng.state.cols.get_view(scn) is .Some(base_c) {
-                    if ctx.gc_eng.state.cols.remove(scn) is .Some(gc_c) {
-                        sync_loaded_indexes_into(mut gc_c, base_c, empty_excl)
-                        ctx.gc_eng.state.cols.insert(scn.clone(), move gc_c)
-                    }
-                }
-                .Some(scn.clone())
-            } else {
-                .None
+    false
+}
+
+priv fn gc_pre_sync_shadow_col(
+    eng: Engine,
+    mut ctx: GroupCommitCtx,
+    scn: str,
+    needs_vec_flush: bool,
+) -> Option<str> {
+    if needs_vec_flush {
+        if ctx.dirty_vec.remove(scn) is .Some(mask) {
+            let one_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
+            one_dirty.insert(scn.clone(), mask)
+            flush_deferred_vec_graphs(mut ctx.gc_eng.state.cols, mut one_dirty)
+            if !ctx.clean_vec_cols.contains(scn) {
+                ctx.clean_vec_cols.push(scn.clone())
             }
         }
+    }
+    if ctx.dirty_cols.contains(scn) && !ctx.dropped_cols.contains(scn) && !ctx.doc_mutated_cols.contains(scn) {
+        let empty_excl: std.Set<str> = std.Set.new<str>()
+        if eng.state.cols.get_view(scn) is .Some(base_c) {
+            if ctx.gc_eng.state.cols.remove(scn) is .Some(gc_c) {
+                sync_loaded_indexes_into(mut gc_c, base_c, empty_excl)
+                ctx.gc_eng.state.cols.insert(scn.clone(), move gc_c)
+            }
+        }
+        return .Some(scn.clone())
+    }
+    .None
+}
+
+priv fn exec_group_commit_shadow_op(
+    mut eng: Engine,
+    mut ctx: GroupCommitCtx,
+    principal: Principal,
+    sa: str,
+    sub: DocValue,
+    mut pending_cursors: Vec<PendingCursor>,
+    tnow: i64,
+) -> (DocValue, Vec<TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    gc_prepare_shadow_cols_for_op(mut eng, mut ctx, sa, sub)?
+    let needs_vec_flush = op_needs_vec_graph_flush(sa, sub)
+    let sync_col_opt: Option<str> = match sub.get("collection") {
+        .Some(.Str(scn)) => gc_pre_sync_shadow_col(eng, mut ctx, scn, needs_vec_flush)
         _ => .None
     }
     let no_ws: Option<TxWorkspace> = .None
@@ -336,6 +361,64 @@ priv fn exec_group_commit_shadow_op(
     view_res?
 }
 
+priv fn remove_clean_vec_col(mut cols: Vec<str>, target: str) {
+    let rvi: u64 = 0u64
+    while rvi < cols.len() {
+        if cols[rvi] == target {
+            let last_v = cols.len() - 1u64
+            if rvi != last_v {
+                let tail = cols[last_v].clone()
+                cols[rvi] = move tail
+            }
+            cols = cols.slice(0u64, last_v)
+            return
+        }
+        rvi = rvi + 1u64
+    }
+}
+
+priv fn apply_shadow_intermediate_op(
+    mut eng: Engine,
+    mut ctx: GroupCommitCtx,
+    eop: TxOp,
+    op_col: str,
+    batch_lsn: u64,
+    batch_defer: bool,
+) needs { std.sys.Fs } fails { DbError } {
+    let is_doc_op = match eop {
+        .PutDoc { .. } => true
+        .DelDoc { .. } => true
+        _ => false
+    }
+    if is_doc_op && ctx.dirty_cols.contains(op_col) && !ctx.dropped_cols.contains(op_col) && !ctx.doc_mutated_cols.contains(op_col) {
+        if ctx.gc_eng.state.cols.remove(op_col) is .Some(gc_c) {
+            let wres = try { ensure_indexes_loaded_counted(mut gc_c, ctx.gc_eng.data_dir)? }
+            let excl = ctx.created_idx_map.lookup(op_col) ?? std.Set.new<str>()
+            if eng.state.cols.remove(op_col) is .Some(base_c) {
+                sync_loaded_indexes_into(mut base_c, gc_c, excl)
+                eng.state.cols.insert(op_col.clone(), move base_c)
+            }
+            ctx.gc_eng.state.cols.insert(op_col.clone(), move gc_c)
+            ctx.gc_eng.state.metrics.index_rebuilds_total = ctx.gc_eng.state.metrics.index_rebuilds_total + wres?
+        }
+    }
+    let op_defer = batch_defer || ctx.dirty_vec.contains(op_col)
+    let (_, rb) = apply_op_to_cols_paged_ddl_counted_defer(mut ctx.gc_eng.state.cols, mut ctx.gc_eng.state.col_ddl_lsns, ctx.gc_eng.data_dir, eop, Option.Some(batch_lsn), op_defer, mut ctx.dirty_vec)?
+    ctx.gc_eng.state.metrics.index_rebuilds_total = ctx.gc_eng.state.metrics.index_rebuilds_total + rb
+    let _ = ctx.dirty_cols.insert(op_col.clone())
+    if tx_op_created_idx_key(eop) is .Some((ccol, ckey)) {
+        let cset = ctx.created_idx_map.lookup(ccol) ?? std.Set.new<str>()
+        let _ = cset.insert(ckey)
+        ctx.created_idx_map.insert(ccol, cset)
+    }
+    match eop {
+        .PutDoc { .. } => { let _ = ctx.doc_mutated_cols.insert(op_col.clone()) }
+        .DelDoc { .. } => { let _ = ctx.doc_mutated_cols.insert(op_col.clone()) }
+        .DropCol { .. } => { let _ = ctx.dropped_cols.insert(op_col.clone()) }
+        _ => {}
+    }
+}
+
 priv fn apply_group_commit_emitted_ops(
     mut eng: Engine,
     mut ctx: GroupCommitCtx,
@@ -344,58 +427,16 @@ priv fn apply_group_commit_emitted_ops(
     is_last_op: bool,
     mut b_ops: Vec<TxOp>,
 ) needs { std.sys.Fs } fails { DbError } {
+    let batch_defer = emitted.len() >= 16u64
     let ei: u64 = 0u64
     while ei < emitted.len() {
         let eop = emitted[ei]
         let op_col = extract_tx_op_col(eop)
         if !is_last_op {
-            let is_doc_op = match eop {
-                .PutDoc { .. } => true
-                .DelDoc { .. } => true
-                _ => false
-            }
-            if is_doc_op && ctx.dirty_cols.contains(op_col) && !ctx.dropped_cols.contains(op_col) && !ctx.doc_mutated_cols.contains(op_col) {
-                if ctx.gc_eng.state.cols.remove(op_col) is .Some(gc_c) {
-                    let wres = try { ensure_indexes_loaded_counted(mut gc_c, ctx.gc_eng.data_dir)? }
-                    let excl = ctx.created_idx_map.lookup(op_col) ?? std.Set.new<str>()
-                    if eng.state.cols.remove(op_col) is .Some(base_c) {
-                        sync_loaded_indexes_into(mut base_c, gc_c, excl)
-                        eng.state.cols.insert(op_col.clone(), move base_c)
-                    }
-                    ctx.gc_eng.state.cols.insert(op_col.clone(), move gc_c)
-                    ctx.gc_eng.state.metrics.index_rebuilds_total = ctx.gc_eng.state.metrics.index_rebuilds_total + wres?
-                }
-            }
-            let op_defer = emitted.len() >= 16u64 || ctx.dirty_vec.contains(op_col)
-            let (_, rb) = apply_op_to_cols_paged_ddl_counted_defer(mut ctx.gc_eng.state.cols, mut ctx.gc_eng.state.col_ddl_lsns, ctx.gc_eng.data_dir, eop, Option.Some(batch_lsn), op_defer, mut ctx.dirty_vec)?
-            ctx.gc_eng.state.metrics.index_rebuilds_total = ctx.gc_eng.state.metrics.index_rebuilds_total + rb
-            let _ = ctx.dirty_cols.insert(op_col.clone())
-            if tx_op_created_idx_key(eop) is .Some((ccol, ckey)) {
-                let cset = ctx.created_idx_map.lookup(ccol) ?? std.Set.new<str>()
-                let _ = cset.insert(ckey)
-                ctx.created_idx_map.insert(ccol, cset)
-            }
-            match eop {
-                .PutDoc { .. } => { let _ = ctx.doc_mutated_cols.insert(op_col.clone()) }
-                .DelDoc { .. } => { let _ = ctx.doc_mutated_cols.insert(op_col.clone()) }
-                .DropCol { .. } => { let _ = ctx.dropped_cols.insert(op_col.clone()) }
-                _ => {}
-            }
+            apply_shadow_intermediate_op(mut eng, mut ctx, eop, op_col, batch_lsn, batch_defer)?
         }
         if tx_op_invalidates_vec(eop) {
-            let rvi: u64 = 0u64
-            while rvi < ctx.clean_vec_cols.len() {
-                if ctx.clean_vec_cols[rvi] == op_col {
-                    let last_v = ctx.clean_vec_cols.len() - 1u64
-                    if rvi != last_v {
-                        let tail = ctx.clean_vec_cols[last_v].clone()
-                        let _ = try std.Vec.replace<str>(mut ctx.clean_vec_cols, rvi, move tail)
-                    }
-                    let _ = try ctx.clean_vec_cols.pop()
-                    break
-                }
-                rvi = rvi + 1u64
-            }
+            remove_clean_vec_col(mut ctx.clean_vec_cols, op_col)
         }
         b_ops.push(eop.clone())
         ei = ei + 1u64

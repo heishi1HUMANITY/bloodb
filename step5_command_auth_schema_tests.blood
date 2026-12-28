@@ -1,0 +1,257 @@
+namespace bloodb
+
+priv fn exec_cmd_ok(mut eng: Engine, json_str: str, key: Option<str>) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let rep = execute_json_command(mut eng, std.bytes.of_str(json_str), key)
+    assert rep.status == 200u16
+    let doc = parse_doc(rep.body_json)?
+    assert doc.get("ok") is .Some(.Bool(true))
+    doc.get("result") ?? DocValue.Null
+}
+
+test "step5 rbac permissions self key rotation foreign aggregate and tx ownership" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodb_step5_rbac_")?
+    defer tmp.close_quiet()
+    let dir = tmp.join("db")?
+    let eng = Engine.new(dir, .None)
+
+    let setup_res = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"setupAuth","username":"root","password":"root-password-123"}"#,
+        .None,
+    )?
+    let root_key = (setup_res.get("apiKey") ?? DocValue.Str("")).as_str() ?? ""
+    assert !root_key.is_empty()
+
+    // Login + whoami
+    let login_res = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"login","username":"root","password":"root-password-123"}"#,
+        .None,
+    )?
+    let root_tok = (login_res.get("token") ?? DocValue.Str("")).as_str() ?? ""
+    let who = exec_cmd_ok(mut eng, r#"{"action":"whoami"}"#, .Some(root_tok))?
+    assert who.get("username") is .Some(.Str("root"))
+
+    // Seed two collections: public_orders and secret_audit
+    let _ = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"insertOne","collection":"public_orders","document":{"_id":"o1","item":"book","secretRef":"s1"}}"#,
+        .Some(root_key.clone()),
+    )?
+    let _ = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"insertOne","collection":"secret_audit","document":{"_id":"s1","note":"confidential"}}"#,
+        .Some(root_key.clone()),
+    )?
+
+    // Create collection-scoped readWrite user on public_orders only
+    let u1_res = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"createUser","username":"alice","password":"alice-password-123","roles":[{"role":"readWrite","collection":"public_orders"}]}"#,
+        .Some(root_key.clone()),
+    )?
+    let alice_key = (u1_res.get("apiKey") ?? DocValue.Str("")).as_str() ?? ""
+    assert !alice_key.is_empty()
+
+    let u2_res = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"createUser","username":"bob","password":"bob-password-12345","roles":[{"role":"read","collection":"secret_audit"}]}"#,
+        .Some(root_key.clone()),
+    )?
+    let bob_key = (u2_res.get("apiKey") ?? DocValue.Str("")).as_str() ?? ""
+
+    // Alice sees only public_orders in listCollections
+    let cols_alice = exec_cmd_ok(mut eng, r#"{"action":"listCollections"}"#, .Some(alice_key.clone()))?
+    match cols_alice.get("collections") {
+        .Some(.Arr(cs)) => {
+            assert cs.len() == 1u64
+            assert cs[0] is .Str("public_orders")
+        }
+        _ => assert false
+    }
+
+    // Alice cannot read secret_audit via $lookup or nested $facet/$unionWith
+    let deny_lookup = execute_json_command(
+        mut eng,
+        std.bytes.of_str(r#"{"action":"aggregate","collection":"public_orders","pipeline":[{"$lookup":{"from":"secret_audit","localField":"secretRef","foreignField":"_id","as":"sec"}}]}"#),
+        .Some(alice_key.clone()),
+    )
+    assert deny_lookup.status == 403u16
+
+    let deny_facet_union = execute_json_command(
+        mut eng,
+        std.bytes.of_str(r#"{"action":"aggregate","collection":"public_orders","pipeline":[{"$facet":{"f":[{"$unionWith":"secret_audit"}]}}]}"#),
+        .Some(alice_key.clone()),
+    )
+    assert deny_facet_union.status == 403u16
+
+    // Alice cannot run checkpoint (dbAdmin), nor rotate Bob's key, but CAN rotate her own API key
+    let deny_cp = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .Some(alice_key.clone()))
+    assert deny_cp.status == 403u16
+
+    let deny_rot_other = execute_json_command(
+        mut eng,
+        std.bytes.of_str(r#"{"action":"rotateApiKey","username":"bob"}"#),
+        .Some(alice_key.clone()),
+    )
+    assert deny_rot_other.status == 403u16
+
+    let self_rot = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"rotateApiKey"}"#,
+        .Some(alice_key.clone()),
+    )?
+    let alice_key2 = (self_rot.get("apiKey") ?? DocValue.Str("")).as_str() ?? ""
+    assert !alice_key2.is_empty() && alice_key2 != alice_key
+
+    // Transaction ownership: Alice starts tx, Bob cannot commit or abort it
+    let btx = exec_cmd_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some(alice_key2.clone()))?
+    let tx_id = (btx.get("txId") ?? DocValue.Str("")).as_str() ?? ""
+    let _ = exec_cmd_ok(
+        mut eng,
+        "{\"action\":\"insertOne\",\"collection\":\"public_orders\",\"txId\":\"${tx_id}\",\"document\":{\"_id\":\"o2\",\"item\":\"pen\"}}",
+        .Some(alice_key2.clone()),
+    )?
+    let bob_commit = execute_json_command(
+        mut eng,
+        std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}"),
+        .Some(bob_key.clone()),
+    )
+    assert bob_commit.status == 403u16
+    let bob_abort = execute_json_command(
+        mut eng,
+        std.bytes.of_str("{\"action\":\"abortTransaction\",\"txId\":\"${tx_id}\"}"),
+        .Some(bob_key),
+    )
+    assert bob_abort.status == 403u16
+    let alice_commit = exec_cmd_ok(
+        mut eng,
+        "{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}",
+        .Some(alice_key2),
+    )?
+    assert alice_commit.get("committed") is .Some(.Bool(true))
+    }
+}
+
+test "step5 schema normalization and decomposed constraint validation" {
+    let raw_schema = parse_doc(r#"{"$jsonSchema":{
+        "type":"object",
+        "required":["code","tags","meta"],
+        "properties":{
+            "code":{"type":"string","minLength":2,"maxLength":5,"pattern":"^[A-Z0-9]+$"},
+            "qty":{"type":["int","double"],"minimum":1,"maximum":100},
+            "status":{"enum":["NEW","PAID"]},
+            "tags":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string","minLength":1}},
+            "meta":{"type":"object","properties":{"tier":{"type":"int"}},"additionalProperties":{"type":"string"}}
+        },
+        "additionalProperties":false
+    }}"#)?
+    let norm = normalize_and_validate_schema(raw_schema)?
+
+    let ok_doc = parse_doc(r#"{"_id":"d1","code":"AB1","qty":25,"status":"NEW","tags":["urgent"],"meta":{"tier":1,"note":"vip"}}"#)?
+    assert validate_against_schema(ok_doc, norm, "$") is .None
+
+    let bad_extra = parse_doc(r#"{"_id":"d1","code":"AB1","tags":["x"],"meta":{},"surprise":1}"#)?
+    assert validate_against_schema(bad_extra, norm, "$") is .Some(_)
+
+    let bad_ap_type = parse_doc(r#"{"_id":"d1","code":"AB1","tags":["x"],"meta":{"note":999}}"#)?
+    assert validate_against_schema(bad_ap_type, norm, "$") is .Some(_)
+
+    let bad_pat = parse_doc(r#"{"_id":"d1","code":"ab1","tags":["x"],"meta":{}}"#)?
+    assert validate_against_schema(bad_pat, norm, "$") is .Some(_)
+
+    let bad_bound = parse_doc(r#"{"_id":"d1","code":"AB1","qty":0,"tags":["x"],"meta":{}}"#)?
+    assert validate_against_schema(bad_bound, norm, "$") is .Some(_)
+
+    let bad_enum = parse_doc(r#"{"_id":"d1","code":"AB1","status":"VOID","tags":["x"],"meta":{}}"#)?
+    assert validate_against_schema(bad_enum, norm, "$") is .Some(_)
+
+    let bad_kw = parse_doc(r#"{"type":"object","unknownKeyword":true}"#)?
+    assert (try normalize_and_validate_schema(bad_kw)) is .Err(_)
+}
+
+test "step5 upsert id conflict detection distinct buckets and groupCommit vector invalidation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodb_step5_ops_")?
+    defer tmp.close_quiet()
+    let dir = tmp.join("db")?
+    let eng = Engine.new(dir, .None)
+
+    // Conflicting _id vs sub-path _id.k in upsert filter must fail with 400
+    let conflict_rep = execute_json_command(
+        mut eng,
+        std.bytes.of_str(r#"{"action":"updateOne","collection":"ups","filter":{"$and":[{"_id":{"k":1}},{"_id.k":1}]},"update":{"$set":{"v":10}},"upsert":true}"#),
+        .None,
+    )
+    assert conflict_rep.status == 400u16
+
+    // Consistent $and + $eq upsert seeds nested fields and returns projected post-update doc
+    let up_ok = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"findOneAndUpdate","collection":"ups","filter":{"$and":[{"_id":{"$eq":"u1"}},{"profile.org":"acme"}]},"update":{"$set":{"score":42}},"upsert":true,"returnDocument":"after","projection":{"profile":1,"score":1}}"#,
+        .None,
+    )?
+    assert up_ok.get("upsertedId") is .Some(.Str("u1"))
+    let ret_doc = up_ok.get("document") ?? DocValue.Null
+    assert ret_doc.get("score") is .Some(.Int(42i64))
+
+    // Distinct deduplicates numeric equivalents (1 vs 1.0, -0.0 vs 0.0), object key order, and array elements
+    let _ = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"insertMany","collection":"dist_col","documents":[
+            {"_id":"1","v":1,"obj":{"b":2,"a":1}},
+            {"_id":"2","v":1.0,"obj":{"a":1,"b":2}},
+            {"_id":"3","v":-0.0},
+            {"_id":"4","v":[0,2]}
+        ]}"#,
+        .None,
+    )?
+    let d_v = exec_cmd_ok(mut eng, r#"{"action":"distinct","collection":"dist_col","field":"v"}"#, .None)?
+    match d_v.get("values") {
+        .Some(.Arr(vs)) => assert vs.len() == 3u64
+        _ => assert false
+    }
+    let d_obj = exec_cmd_ok(mut eng, r#"{"action":"distinct","collection":"dist_col","field":"obj"}"#, .None)?
+    match d_obj.get("values") {
+        .Some(.Arr(vs)) => assert vs.len() == 1u64
+        _ => assert false
+    }
+
+    // GroupCommit with vector index creation, shadow vectorSearch flush, subsequent PutDoc invalidation, and cursor pagination
+    let _ = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"createVectorIndex","collection":"vecs","name":"v_idx","path":"emb","dimensions":2,"metric":"cosine"}"#,
+        .None,
+    )?
+    let gc = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"groupCommit","batches":[
+            {"ops":[
+                {"action":"insertOne","collection":"vecs","document":{"_id":"v1","emb":[1.0,0.0]}},
+                {"action":"vectorSearch","collection":"vecs","index":"v_idx","queryVector":[1.0,0.0],"limit":1}
+            ]},
+            {"ops":[
+                {"action":"insertOne","collection":"vecs","document":{"_id":"v2","emb":[0.0,1.0]}},
+                {"action":"find","collection":"dist_col","sort":{"_id":1},"batchSize":2}
+            ]}
+        ]}"#,
+        .None,
+    )?
+    assert gc.get("committedBatches") is .Some(.Int(2i64))
+
+    // Post-commit vectorSearch must see v2 even though v1 flushed clean_vec_cols mid-groupCommit
+    let vs_after = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"vectorSearch","collection":"vecs","index":"v_idx","queryVector":[0.0,1.0],"limit":1}"#,
+        .None,
+    )?
+    match vs_after.get("documents") {
+        .Some(.Arr(hits)) => {
+            assert hits.len() == 1u64
+            assert hits[0].get("_id") is .Some(.Str("v2"))
+        }
+        _ => assert false
+    }
+    }
+}

@@ -48,6 +48,70 @@ priv fn ok_envelope(move result: DocValue) -> DocValue {
     out
 }
 
+priv fn try_run_ddl_or_index_on_view(
+    mut eng: Engine,
+    principal: Principal,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    mut ops_out: Vec<TxOp>,
+) -> Option<DocValue> needs { std.sys.Fs } fails { DbError } {
+    if action == "listCollections" {
+        return .Some(exec_list_collections(eng, principal))
+    }
+    if action == "createCollection" {
+        return .Some(exec_create_collection(action, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "setSchema" {
+        return .Some(exec_set_schema(req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "getSchema" {
+        return .Some(exec_get_schema(mut eng, req, ws_opt)?)
+    }
+    if action == "dropCollection" {
+        return .Some(exec_drop_collection(eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "createTextIndex" || (action == "createIndex" && key_doc_is_text(req.get("key") ?? DocValue.Null)) {
+        return .Some(exec_create_text_index(mut eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "createVectorIndex" {
+        return .Some(exec_create_vector_index(mut eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "createIndex" {
+        return .Some(exec_create_index(mut eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "listIndexes" {
+        return .Some(exec_list_indexes(mut eng, req, ws_opt)?)
+    }
+    if action == "dropIndex" {
+        return .Some(exec_drop_index(mut eng, req, mut ws_opt, mut ops_out)?)
+    }
+    .None
+}
+
+priv fn try_run_write_on_view(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    tnow: i64,
+    mut ops_out: Vec<TxOp>,
+) -> Option<DocValue> needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if action == "insertOne" {
+        return .Some(exec_insert_one(mut eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "insertMany" {
+        return .Some(exec_insert_many(mut eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" {
+        return .Some(exec_update_action(mut eng, action, req, mut ws_opt, tnow, mut ops_out)?)
+    }
+    if action == "deleteOne" || action == "deleteMany" {
+        return .Some(exec_delete_action(mut eng, action, req, mut ws_opt, mut ops_out)?)
+    }
+    .None
+}
+
 /// Execute a single logical command against `eng` + optional `TxWorkspace`.
 priv fn run_action_on_view(
     mut eng: Engine,
@@ -62,41 +126,11 @@ priv fn run_action_on_view(
     mut tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
 ) -> (DocValue, Vec<TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
     let ops_out: Vec<TxOp> = []
-    if action == "listCollections" {
-        return (exec_list_collections(eng, principal), ops_out)
+    if try_run_ddl_or_index_on_view(mut eng, principal, action, req, mut ws_opt, mut ops_out)? is .Some(res) {
+        return (res, ops_out)
     }
-    if action == "createCollection" {
-        return (exec_create_collection(action, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "setSchema" {
-        return (exec_set_schema(req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "getSchema" {
-        return (exec_get_schema(mut eng, req, ws_opt)?, ops_out)
-    }
-    if action == "dropCollection" {
-        return (exec_drop_collection(eng, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "createTextIndex" || (action == "createIndex" && key_doc_is_text(req.get("key") ?? DocValue.Null)) {
-        return (exec_create_text_index(mut eng, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "createVectorIndex" {
-        return (exec_create_vector_index(mut eng, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "createIndex" {
-        return (exec_create_index(mut eng, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "listIndexes" {
-        return (exec_list_indexes(mut eng, req, ws_opt)?, ops_out)
-    }
-    if action == "dropIndex" {
-        return (exec_drop_index(mut eng, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "insertOne" {
-        return (exec_insert_one(mut eng, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
-    if action == "insertMany" {
-        return (exec_insert_many(mut eng, req, mut ws_opt, mut ops_out)?, ops_out)
+    if try_run_write_on_view(mut eng, action, req, mut ws_opt, tnow, mut ops_out)? is .Some(res) {
+        return (res, ops_out)
     }
     if action == "find" || action == "findOne" || action == "explain" {
         return (exec_find_like(mut eng, action, req, mut ws_opt, mut pending_cursors, defer_cursors, tnow)?, ops_out)
@@ -110,16 +144,95 @@ priv fn run_action_on_view(
     if action == "distinct" {
         return (exec_distinct(mut eng, req, mut ws_opt)?, ops_out)
     }
-    if action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" {
-        return (exec_update_action(mut eng, action, req, mut ws_opt, tnow, mut ops_out)?, ops_out)
-    }
-    if action == "deleteOne" || action == "deleteMany" {
-        return (exec_delete_action(mut eng, action, req, mut ws_opt, mut ops_out)?, ops_out)
-    }
     if action == "aggregate" {
         return (exec_aggregate(mut eng, req, mut ws_opt, mut pending_cursors, defer_cursors, tnow, capture_tx_vecs, mut tx_prebuilt_vecs)?, ops_out)
     }
     fail DbError.InvalidQuery { msg: "Unknown action '${action}'" }
+}
+
+priv fn req_has_nonempty_tx_id(req: DocValue) -> bool {
+    match req.get("txId") {
+        .Some(.Str(tx_s)) => !tx_s.is_empty()
+        _ => false
+    }
+}
+
+priv fn reverify_synced_auth(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    cred: str,
+    tnow: i64,
+) -> Principal fails { DbError } {
+    if eng.cgi_mode && !engine_has_legacy_key(eng) && !eng.state.auth.initialized && !is_cgi_unauth_allowed_action(action) {
+        fail DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
+    }
+    let principal = try {
+        authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
+    } catch {
+        e => {
+            eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
+            fail e
+        }
+    }
+    check_perm_for_action(principal, action, req)?
+    if action == "groupCommit" || action == "transaction" {
+        let _ = check_nested_batch_perms(principal, action, req)?
+    }
+    principal
+}
+
+priv fn dispatch_locked_command(
+    mut eng: Engine,
+    principal: Principal,
+    action: str,
+    req: DocValue,
+    read_only: bool,
+    needs_excl: bool,
+    needs_writer: bool,
+    tnow: i64,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+    if try_exec_user_admin_command(mut eng, principal, action, req)? is .Some(res) {
+        return res
+    }
+    if try_exec_admin_command(mut eng, action, req, tnow)? is .Some(res) {
+        return res
+    }
+    if action == "getMore" {
+        return exec_get_more_command(eng, principal, req, tnow)?
+    }
+    if action == "killCursors" {
+        return exec_kill_cursors_command(eng, principal, req)?
+    }
+    if action == "groupCommit" {
+        return exec_group_commit_command(mut eng, principal, req, tnow)?
+    }
+    if action == "transaction" {
+        return exec_transaction_command(mut eng, principal, req, tnow)?
+    }
+    if action == "beginTransaction" {
+        return exec_begin_transaction_command(mut eng, principal, req, tnow)?
+    }
+    if action == "commitTransaction" {
+        return exec_commit_transaction_command(mut eng, principal, req, tnow, needs_excl, needs_writer)?
+    }
+    if action == "abortTransaction" {
+        return exec_abort_transaction_command(eng, principal, req)?
+    }
+    if req.get("txId") is .Some(.Str(tx_id)) {
+        if !tx_id.is_empty() {
+            return exec_stateful_tx_action(mut eng, principal, action, req, tx_id, tnow)?
+        }
+    }
+    exec_autocommit_action(mut eng, principal, action, req, read_only, tnow)?
+}
+
+priv fn build_ping_health_envelope(is_replica: bool) -> DocValue {
+    let r = doc_empty_obj()
+    set_field(mut r, "status", DocValue.Str("ok"))
+    set_field(mut r, "engine", DocValue.Str("BlooDB 0.2.1"))
+    set_field(mut r, "role", DocValue.Str(if is_replica { "replica" } else { "primary" }))
+    ok_envelope(move r)
 }
 
 /// Core command execution returning `DocValue` or `DbError`.
@@ -137,11 +250,7 @@ pub fn execute_command_result(
     }
     eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
     if action == "ping" || action == "health" {
-        let r = doc_empty_obj()
-        set_field(mut r, "status", DocValue.Str("ok"))
-        set_field(mut r, "engine", DocValue.Str("BlooDB 0.2.1"))
-        set_field(mut r, "role", DocValue.Str(if eng.state.is_replica { "replica" } else { "primary" }))
-        return ok_envelope(move r)
+        return build_ping_health_envelope(eng.state.is_replica)
     }
     let tnow = wall_now_ms()
     let cred = extract_credential(req, supplied_key)
@@ -169,80 +278,31 @@ pub fn execute_command_result(
     let pre_principal = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
 
     // Acquire lock for state sync and command execution.
-    // Stateful txId reads mutate/delete tx_staging/<tx>.json, so lock exclusively when txId is present
-    // (except abortTransaction which only unlinks), while only passing is_writer=true when WAL mutation is possible.
-    let has_tx_id = match req.get("txId") {
-        .Some(.Str(tx_s)) => !tx_s.is_empty()
-        _ => false
-    }
+    let has_tx_id = req_has_nonempty_tx_id(req)
     let read_only = is_read_only_action(action)
     let (needs_excl, needs_writer) = command_lock_mode(action, req, pre_principal, eng, has_tx_id)
     let lock_fd = acquire_lock(eng, needs_excl)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     sync_state_locked(mut eng, needs_writer)?
 
-    // Re-check replica read-only and CGI unconfigured-auth guards after syncing disk state.
+    // Re-check replica read-only and CGI unconfigured-auth guards, then re-verify against freshly synced auth.bdb.
     if eng.state.is_replica && is_write_or_ddl_action(action) {
         fail DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
     }
-    if eng.cgi_mode && !engine_has_legacy_key(eng) && !eng.state.auth.initialized && !is_cgi_unauth_allowed_action(action) {
-        fail DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
-    }
-
-    // Re-verify against freshly synced auth.bdb to close any concurrent revocation race.
-    let principal = try {
-        authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
-    } catch {
-        e => {
-            eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
-            fail e
-        }
-    }
-    check_perm_for_action(principal, action, req)?
-    if action == "groupCommit" || action == "transaction" {
-        let _ = check_nested_batch_perms(principal, action, req)?
-    }
+    let principal = reverify_synced_auth(mut eng, action, req, cred, tnow)?
 
     // Ensure primaries persist a 128-bit random DB ID in db_meta.json before WAL writes.
     if !eng.state.is_replica && needs_writer && action != "restorePitr" && action != "replPromote" {
         let _ = ensure_db_id_random(eng.data_dir)?
     }
 
-    if try_exec_user_admin_command(mut eng, principal, action, req)? is .Some(res) {
-        return res
-    }
+    dispatch_locked_command(mut eng, principal, action, req, read_only, needs_excl, needs_writer, tnow)?
+}
 
-    if try_exec_admin_command(mut eng, action, req, tnow)? is .Some(res) {
-        return res
-    }
-    if action == "getMore" {
-        return exec_get_more_command(eng, principal, req, tnow)?
-    }
-    if action == "killCursors" {
-        return exec_kill_cursors_command(eng, principal, req)?
-    }
-
-    if action == "groupCommit" {
-        return exec_group_commit_command(mut eng, principal, req, tnow)?
-    }
-    if action == "transaction" {
-        return exec_transaction_command(mut eng, principal, req, tnow)?
-    }
-    if action == "beginTransaction" {
-        return exec_begin_transaction_command(mut eng, principal, req, tnow)?
-    }
-    if action == "commitTransaction" {
-        return exec_commit_transaction_command(mut eng, principal, req, tnow, needs_excl, needs_writer)?
-    }
-    if action == "abortTransaction" {
-        return exec_abort_transaction_command(eng, principal, req)?
-    }
-    if req.get("txId") is .Some(.Str(tx_id)) {
-        if !tx_id.is_empty() {
-            return exec_stateful_tx_action(mut eng, principal, action, req, tx_id, tnow)?
-        }
-    }
-    exec_autocommit_action(mut eng, principal, action, req, read_only, tnow)?
+priv fn is_prewarm_read_action(sa: str) -> bool {
+    sa == "find" || sa == "findOne" || sa == "explain"
+        || sa == "count" || sa == "countDocuments" || sa == "distinct"
+        || sa == "vectorSearch" || sa == "aggregate"
 }
 
 priv fn collect_prewarm_cols_from_ops(
@@ -258,13 +318,7 @@ priv fn collect_prewarm_cols_from_ops(
                 if !scn.is_empty() {
                     if sa == "dropCollection" || sa == "dropIndex" {
                         let _ = exclude.insert(scn)
-                    } else if sa == "insertOne" || sa == "insertMany"
-                        || sa == "updateOne" || sa == "updateMany" || sa == "findOneAndUpdate"
-                        || sa == "deleteOne" || sa == "deleteMany"
-                        || sa == "find" || sa == "findOne" || sa == "explain"
-                        || sa == "count" || sa == "countDocuments" || sa == "distinct"
-                        || sa == "vectorSearch" || sa == "aggregate"
-                    {
+                    } else if is_col_write_perm_action(sa) || is_prewarm_read_action(sa) {
                         if !include.contains(scn) {
                             include.push(scn)
                         }
@@ -347,10 +401,7 @@ pub fn pre_sync_for_command(
         return
     }
     let pre_principal = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
-    let has_tx_id = match req.get("txId") {
-        .Some(.Str(tx_s)) => !tx_s.is_empty()
-        _ => false
-    }
+    let has_tx_id = req_has_nonempty_tx_id(req)
     let (needs_excl, needs_writer) = command_lock_mode(action, req, pre_principal, eng, has_tx_id)
     let lock_fd = acquire_lock(eng, needs_excl)?
     defer std.sys.Fs.close_quiet(move lock_fd)
@@ -358,23 +409,9 @@ pub fn pre_sync_for_command(
     if eng.state.is_replica && is_write_or_ddl_action(action) {
         return
     }
-    if eng.cgi_mode && !engine_has_legacy_key(eng) && !eng.state.auth.initialized && !is_cgi_unauth_allowed_action(action) {
-        fail DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
-    }
     // Re-verify against freshly synced auth.bdb so concurrent revocation cannot prewarm sidecars.
     let cred = extract_credential(req, supplied_key)
-    let principal = try {
-        authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
-    } catch {
-        e => {
-            eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
-            fail e
-        }
-    }
-    check_perm_for_action(principal, action, req)?
-    if action == "groupCommit" || action == "transaction" {
-        let _ = check_nested_batch_perms(principal, action, req)?
-    }
+    let _ = reverify_synced_auth(mut eng, action, req, cred, tnow)?
     if !has_tx_id {
         prewarm_command_sidecars(mut eng, action, req)
     }

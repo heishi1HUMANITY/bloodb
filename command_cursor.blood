@@ -72,7 +72,7 @@ priv fn clear_cursor_fields_in_doc(mut d: DocValue, failed_cids: std.Set<str>) {
             while i < next_items.len() {
                 let item = next_items[i].clone()
                 clear_cursor_fields_in_doc(mut item, failed_cids)
-                let _ = try std.Vec.replace<DocValue>(mut next_items, i, move item)
+                next_items[i] = move item
                 i = i + 1u64
             }
             d = DocValue.Arr(next_items)
@@ -93,7 +93,7 @@ priv fn clear_pending_cursor_flags_from(mut results: Vec<DocValue>, pending: Vec
     while r < results.len() {
         let item = results[r].clone()
         clear_cursor_fields_in_doc(mut item, failed)
-        let _ = try std.Vec.replace<DocValue>(mut results, r, move item)
+        results[r] = move item
         r = r + 1u64
     }
 }
@@ -133,7 +133,7 @@ priv fn save_cursor_if_needed_cols(
     defer_cursors: bool,
     in_stateful_tx: bool,
     tnow: i64,
-) -> (Vec<DocValue>, Option<str>, bool) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+) -> (Vec<DocValue>, Option<str>, bool) needs { std.sys.Fs } fails { DbError } {
     if batch_size_opt is .Some(bs) {
         if bs > 0u64 && bs < docs.len() {
             if in_stateful_tx {

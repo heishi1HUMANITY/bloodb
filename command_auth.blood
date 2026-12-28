@@ -56,46 +56,125 @@ priv fn enforce_cgi_policy_pre(eng: Engine, action: str) needs { std.sys.Fs } fa
     }
 }
 
+priv fn parse_self_or_target_username(req: DocValue, fallback: str) -> str fails { DbError } {
+    match req.get("username") {
+        .Some(.Str(s)) => if s.is_empty() { fallback.clone() } else { s }
+        .Some(.Null) => fallback.clone()
+        .None => fallback.clone()
+        _ => fail DbError.ValidationFailed { msg: "'username' must be a string" }
+    }
+}
+
+priv fn opt_req_col_name(req: DocValue) -> Option<str> {
+    match req.get("collection") {
+        .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+        _ => .None
+    }
+}
+
+priv fn is_user_mgmt_perm_action(action: str) -> bool {
+    action == "setupAuth" || action == "createUser" || action == "updateUser" || action == "dropUser" || action == "listUsers"
+}
+
+priv fn is_server_admin_write_action(action: str) -> bool {
+    action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "pruneWalArchive"
+        || action == "replPull" || action == "replPromote" || action == "sweepTtl"
+}
+
+priv fn is_tx_or_cursor_envelope_action(action: str) -> bool {
+    action == "getMore" || action == "killCursors"
+        || action == "beginTransaction" || action == "commitTransaction" || action == "abortTransaction"
+        || action == "groupCommit" || action == "transaction"
+}
+
+priv fn is_col_ddl_perm_action(action: str) -> bool {
+    action == "createCollection" || action == "dropCollection"
+        || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
+        || action == "setSchema"
+}
+
+priv fn is_col_write_perm_action(action: str) -> bool {
+    action == "insertOne" || action == "insertMany"
+        || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
+        || action == "deleteOne" || action == "deleteMany"
+}
+
+priv fn check_key_rotation_perm(principal: Principal, action: str, req: DocValue) fails { DbError } {
+    let target = parse_self_or_target_username(req, principal.username)?
+    let is_self = !principal.is_open_mode
+        && !principal.username.is_empty()
+        && principal.username != "api_key"
+        && target == principal.username
+    if !is_self && !principal_allows(principal, PermKind.UserAdmin, .None) {
+        fail DbError.Forbidden { msg: "Action '${action}' requires userAdmin/root role or operating on own account" }
+    }
+}
+
+priv fn check_server_admin_perm(principal: Principal, action: str) fails { DbError } {
+    if !principal_allows(principal, PermKind.DbAdmin, .None) && !principal_allows(principal, PermKind.Read, .None) {
+        fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
+    }
+    if is_server_admin_write_action(action) && !principal_allows(principal, PermKind.DbAdmin, .None) {
+        fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
+    }
+}
+
+priv fn check_aggregate_foreign_cols_perm(principal: Principal, req: DocValue) fails { DbError } {
+    if req.get("pipeline") is .Some(.Arr(pipe)) {
+        let targets = collect_pipeline_read_cols(pipe)
+        let ti: u64 = 0u64
+        while ti < targets.len() {
+            if !principal_allows(principal, PermKind.Read, .Some(targets[ti].clone())) {
+                fail DbError.Forbidden { msg: "Read permission denied on aggregation target '${targets[ti]}'" }
+            }
+            ti = ti + 1u64
+        }
+    }
+}
+
+priv fn check_collection_action_perm(principal: Principal, action: str, req: DocValue) fails { DbError } {
+    let cname_opt = opt_req_col_name(req)
+    if is_col_ddl_perm_action(action) {
+        if !principal_allows(principal, PermKind.DbAdmin, cname_opt) {
+            fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root on collection" }
+        }
+        return
+    }
+    if is_col_write_perm_action(action) {
+        if !principal_allows(principal, PermKind.Write, cname_opt) {
+            fail DbError.Forbidden { msg: "Write permission denied on collection" }
+        }
+        return
+    }
+    if !principal_allows(principal, PermKind.Read, cname_opt) {
+        fail DbError.Forbidden { msg: "Read permission denied on collection" }
+    }
+    // Check $lookup / $graphLookup / $unionWith foreign collections on aggregate
+    if action == "aggregate" {
+        check_aggregate_foreign_cols_perm(principal, req)?
+    }
+}
+
 priv fn check_perm_for_action(principal: Principal, action: str, req: DocValue) fails { DbError } {
     if action == "ping" || action == "health" || action == "whoami" || action == "login" {
         return
     }
     if action == "rotateApiKey" || action == "revokeApiKey" {
-        let target = match req.get("username") {
-            .Some(.Str(s)) => if s.is_empty() { principal.username.clone() } else { s }
-            .Some(.Null) => principal.username.clone()
-            .None => principal.username.clone()
-            _ => fail DbError.ValidationFailed { msg: "'username' must be a string" }
-        }
-        let is_self = !principal.is_open_mode && !principal.username.is_empty() && principal.username != "api_key" && target == principal.username
-        if !is_self && !principal_allows(principal, PermKind.UserAdmin, .None) {
-            fail DbError.Forbidden { msg: "Action '${action}' requires userAdmin/root role or operating on own account" }
-        }
+        check_key_rotation_perm(principal, action, req)?
         return
     }
-    if action == "setupAuth" || action == "createUser" || action == "updateUser" || action == "dropUser" || action == "listUsers" {
+    if is_user_mgmt_perm_action(action) {
         if !principal_allows(principal, PermKind.UserAdmin, .None) {
             fail DbError.Forbidden { msg: "Action '${action}' requires userAdmin or root role" }
         }
         return
     }
-    if action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "pruneWalArchive" || action == "replPull" || action == "replPromote" || action == "sweepTtl" || action == "metrics" || action == "stats" {
-        if !principal_allows(principal, PermKind.DbAdmin, .None) && !principal_allows(principal, PermKind.Read, .None) {
-            fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
-        }
-        if (action == "checkpoint" || action == "backup" || action == "restorePitr" || action == "pruneWalArchive" || action == "replPull" || action == "replPromote" || action == "sweepTtl")
-            && !principal_allows(principal, PermKind.DbAdmin, .None)
-        {
-            fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root role" }
-        }
+    if is_server_admin_write_action(action) || action == "metrics" || action == "stats" {
+        check_server_admin_perm(principal, action)?
         return
     }
     if action == "watch" {
-        let col_opt: Option<str> = match req.get("collection") {
-            .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
-            _ => .None
-        }
-        if !principal_allows(principal, PermKind.Read, col_opt) {
+        if !principal_allows(principal, PermKind.Read, opt_req_col_name(req)) {
             fail DbError.Forbidden { msg: "Permission denied for 'watch'" }
         }
         return
@@ -109,41 +188,10 @@ priv fn check_perm_for_action(principal: Principal, action: str, req: DocValue) 
         }
         return
     }
-    if action == "getMore" || action == "killCursors" || action == "beginTransaction" || action == "commitTransaction" || action == "abortTransaction" || action == "groupCommit" || action == "transaction" {
+    if is_tx_or_cursor_envelope_action(action) {
         return
     }
-    let cname_opt: Option<str> = match req.get("collection") {
-        .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
-        _ => .None
-    }
-    if action == "createCollection" || action == "dropCollection" || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex" || action == "setSchema" {
-        if !principal_allows(principal, PermKind.DbAdmin, cname_opt) {
-            fail DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root on collection" }
-        }
-        return
-    }
-    if action == "insertOne" || action == "insertMany" || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" || action == "deleteOne" || action == "deleteMany" {
-        if !principal_allows(principal, PermKind.Write, cname_opt) {
-            fail DbError.Forbidden { msg: "Write permission denied on collection" }
-        }
-        return
-    }
-    if !principal_allows(principal, PermKind.Read, cname_opt) {
-        fail DbError.Forbidden { msg: "Read permission denied on collection" }
-    }
-    // Check $lookup / $graphLookup / $unionWith foreign collections on aggregate
-    if action == "aggregate" {
-        if req.get("pipeline") is .Some(.Arr(pipe)) {
-            let targets = collect_pipeline_read_cols(pipe)
-            let ti: u64 = 0u64
-            while ti < targets.len() {
-                if !principal_allows(principal, PermKind.Read, .Some(targets[ti].clone())) {
-                    fail DbError.Forbidden { msg: "Read permission denied on aggregation target '${targets[ti]}'" }
-                }
-                ti = ti + 1u64
-            }
-        }
-    }
+    check_collection_action_perm(principal, action, req)?
 }
 
 priv fn push_unique_col(mut out: Vec<str>, cname: str) {
@@ -267,10 +315,13 @@ priv fn is_wal_writer_op_action(action: str) -> bool {
         || action == "backup" || action == "restorePitr"
 }
 
-priv fn is_mutating_op_action(action: str) -> bool {
-    is_wal_writer_op_action(action)
-        || action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth"
+priv fn is_auth_mutation_action(action: str) -> bool {
+    action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth"
         || action == "rotateApiKey" || action == "revokeApiKey"
+}
+
+priv fn is_mutating_op_action(action: str) -> bool {
+    is_wal_writer_op_action(action) || is_auth_mutation_action(action)
 }
 
 priv fn check_nested_op_list(
@@ -356,6 +407,55 @@ priv fn principal_can_commit_ws(principal: Principal, ws: TxWorkspace) -> bool {
     true
 }
 
+priv fn scan_op_list_lock_flags(ops: Vec<DocValue>) -> (bool, bool) {
+    let has_mut = false
+    let has_wal_writer = false
+    let oi: u64 = 0u64
+    while oi < ops.len() {
+        if ops[oi].get("action") is .Some(.Str(sa)) {
+            if is_mutating_op_action(sa) { has_mut = true }
+            if is_wal_writer_op_action(sa) { has_wal_writer = true }
+        }
+        oi = oi + 1u64
+    }
+    (has_mut, has_wal_writer)
+}
+
+priv fn group_commit_lock_mode(req: DocValue) -> (bool, bool) {
+    let has_mut = false
+    let has_wal_writer = false
+    if req.get("batches") is .Some(.Arr(batches)) {
+        let bi: u64 = 0u64
+        while bi < batches.len() {
+            if batches[bi].get("ops") is .Some(.Arr(ops)) {
+                let (bm, bw) = scan_op_list_lock_flags(ops)
+                if bm { has_mut = true }
+                if bw { has_wal_writer = true }
+            }
+            bi = bi + 1u64
+        }
+    }
+    (has_mut, has_wal_writer)
+}
+
+priv fn commit_tx_lock_mode(req: DocValue, pre_principal: Principal, eng: Engine) -> (bool, bool) needs { std.sys.Fs } {
+    if !principal_has_any_write(pre_principal) {
+        return (false, false)
+    }
+    let has_staged = false
+    if req.get("txId") is .Some(.Str(tx_id)) {
+        if !tx_id.is_empty() {
+            if (try load_tx_workspace(eng.data_dir, tx_id)) is .Ok(ws) {
+                if !principal_can_commit_ws(pre_principal, ws) {
+                    return (false, false)
+                }
+                has_staged = !ws.staged_ops.is_empty()
+            }
+        }
+    }
+    (true, has_staged)
+}
+
 priv fn command_lock_mode(
     action: str,
     req: DocValue,
@@ -369,66 +469,20 @@ priv fn command_lock_mode(
     if action == "beginTransaction" || action == "abortTransaction" {
         return (false, false)
     }
-    if action == "getMore" || action == "killCursors" {
-        return (true, false)
-    }
-    if action == "createUser" || action == "updateUser" || action == "dropUser" || action == "setupAuth"
-        || action == "rotateApiKey" || action == "revokeApiKey"
-    {
+    if action == "getMore" || action == "killCursors" || is_auth_mutation_action(action) {
         return (true, false)
     }
     if action == "groupCommit" {
-        let has_mut = false
-        let has_wal_writer = false
-        if req.get("batches") is .Some(.Arr(batches)) {
-            let bi: u64 = 0u64
-            while bi < batches.len() {
-                if batches[bi].get("ops") is .Some(.Arr(ops)) {
-                    let oi: u64 = 0u64
-                    while oi < ops.len() {
-                        if ops[oi].get("action") is .Some(.Str(sa)) {
-                            if is_mutating_op_action(sa) { has_mut = true }
-                            if is_wal_writer_op_action(sa) { has_wal_writer = true }
-                        }
-                        oi = oi + 1u64
-                    }
-                }
-                bi = bi + 1u64
-            }
-        }
-        return (has_mut, has_wal_writer)
+        return group_commit_lock_mode(req)
     }
     if action == "transaction" {
-        let has_mut = false
-        let has_wal_writer = false
         if req.get("ops") is .Some(.Arr(ops)) {
-            let oi: u64 = 0u64
-            while oi < ops.len() {
-                if ops[oi].get("action") is .Some(.Str(sa)) {
-                    if is_mutating_op_action(sa) { has_mut = true }
-                    if is_wal_writer_op_action(sa) { has_wal_writer = true }
-                }
-                oi = oi + 1u64
-            }
+            return scan_op_list_lock_flags(ops)
         }
-        return (has_mut, has_wal_writer)
+        return (false, false)
     }
     if action == "commitTransaction" {
-        if !principal_has_any_write(pre_principal) {
-            return (false, false)
-        }
-        let has_staged = false
-        if req.get("txId") is .Some(.Str(tx_id)) {
-            if !tx_id.is_empty() {
-                if (try load_tx_workspace(eng.data_dir, tx_id)) is .Ok(ws) {
-                    if !principal_can_commit_ws(pre_principal, ws) {
-                        return (false, false)
-                    }
-                    has_staged = !ws.staged_ops.is_empty()
-                }
-            }
-        }
-        return (true, has_staged)
+        return commit_tx_lock_mode(req, pre_principal, eng)
     }
     if is_wal_writer_op_action(action) {
         return (true, true)
@@ -485,7 +539,7 @@ priv fn exec_login_command(
     mut eng: Engine,
     req: DocValue,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs, std.sys.Random } fails { DbError } {
+) -> DocValue needs { std.sys.Fs } fails { DbError } {
     let lock_fd = acquire_lock(eng, false)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     sync_state_locked(mut eng, false)?
@@ -525,7 +579,7 @@ priv fn exec_whoami_command(principal: Principal) -> DocValue {
     let r = doc_empty_obj()
     set_field(mut r, "username", DocValue.Str(principal.username.clone()))
     set_field(mut r, "openMode", DocValue.Bool(principal.is_open_mode))
-    set_field(mut r, "roles", roles_to_doc(principal.roles.clone()))
+    set_field(mut r, "roles", roles_to_doc(principal.roles))
     ok_envelope(move r)
 }
 
@@ -593,12 +647,7 @@ priv fn exec_rotate_api_key_command(
     principal: Principal,
     req: DocValue,
 ) -> DocValue needs { std.sys.Fs, std.sys.Random } fails { DbError } {
-    let target = match req.get("username") {
-        .Some(.Str(s)) => if s.is_empty() { principal.username.clone() } else { s }
-        .Some(.Null) => principal.username.clone()
-        .None => principal.username.clone()
-        _ => fail DbError.ValidationFailed { msg: "'username' must be a string" }
-    }
+    let target = parse_self_or_target_username(req, principal.username)?
     let (res, new_store) = rotate_user_api_key(eng.data_dir, target)?
     eng.state.auth = new_store
     ok_envelope(move res)
@@ -609,12 +658,7 @@ priv fn exec_revoke_api_key_command(
     principal: Principal,
     req: DocValue,
 ) -> DocValue needs { std.sys.Fs } fails { DbError } {
-    let target = match req.get("username") {
-        .Some(.Str(s)) => if s.is_empty() { principal.username.clone() } else { s }
-        .Some(.Null) => principal.username.clone()
-        .None => principal.username.clone()
-        _ => fail DbError.ValidationFailed { msg: "'username' must be a string" }
-    }
+    let target = parse_self_or_target_username(req, principal.username)?
     let (res, new_store) = revoke_user_api_key(eng.data_dir, target)?
     eng.state.auth = new_store
     ok_envelope(move res)
