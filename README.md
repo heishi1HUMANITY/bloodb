@@ -97,6 +97,7 @@ curl -s http://127.0.0.1:7654/api \
 ./dist/bloodb checkpoint --data ./bloodb_data
 ./dist/bloodb backup --data ./bloodb_data --dest ./backup_dir
 ./dist/bloodb pitr --data ./bloodb_data --dest ./restored_dir --lsn 42
+./dist/bloodb migrate-legacy-ids --data ./bloodb_data --dry-run
 ./dist/bloodb shell --data ./bloodb_data
 ```
 
@@ -175,6 +176,12 @@ Native single-node benchmarks of BlooDB `v0.2.0` (`26cb708`, per-write WAL `fsyn
 - **Isolation scope** — Implements Optimistic Snapshot Isolation (plus full/empty scan and DDL conflict checks), not full SSI for range phantoms; stateless CGI/CLI transactions fail fast with `409 TX_CONFLICT` if required WAL undo history has been checkpointed.
 - **Wire gateway auth &amp; concurrency** — The TCP MongoDB Wire gateway does not support SASL or per-command credentials (fails closed when auth is enabled) and currently serves one TCP connection at a time (`pymongo` driver pools time out); use HTTP/REST/CLI/CGI for authenticated or multi-connection access.
 - **Data directory permissions &amp; scale limits** — Keep the data directory owned and writable only by the BlooDB OS user (`chmod 700`), and review the [v0.2.0 scale bottlenecks](#strengths--weaknesses) (50k bulk-ingest RSS retention and `O(N²)` checkpoint latency) before running sustained write-heavy workloads.
+
+### Upgrade & Compatibility Notes (`v0.2.1`)
+
+- **Cross-type numeric `_id` matching & bulk deletes** — BSON numeric equality compares across `Int64`, `Double`, and `Decimal128` consistently across point lookups (`ID_LOOKUP`), `$in`, range scans (`IXSCAN(_id_)`), `$or`, and `COLLSCAN`. If a collection contains `{"_id": 42}`, `{"_id": 42.0}`, and `{"_id": {"$numberDecimal": "42"}}`, `find({"_id": 42})`, `find({"_id": {"$in": [42]}})`, `find({"_id": {"$gte": 42, "$lte": 42}})`, and `deleteMany({"_id": 42})` all match all **3** documents (`keysExamined: 3`, `docsExamined: 3`, `deletedCount: 3`, `0` remaining). Add an explicit `$type` guard (for example `{"$and": [{"_id": 42}, {"_id": {"$type": "long"}}]}`) when targeting a single numeric BSON representation.
+- **Legacy staged-transaction `_id` migration (`bloodb migrate-legacy-ids`)** — Databases written by earlier `v0.2.1` builds where a multi-request transaction upserted an Extended-JSON dollar-keyed `_id` (such as `{"_id.$numberLong": "42"}`, `{"_id.$date": "2025-01-01T00:00:00Z"}`, `{"_id.$binary": "DEADBEEF"}`, or `{"_id.$numberDecimal": "3.00"}`) open and resolve `find`, `$in`, range, `update`, and `delete` queries without data loss. Run `bloodb migrate-legacy-ids --data <DIR> --dry-run` to inspect legacy entries and detect collisions, `bloodb migrate-legacy-ids --data <DIR>` (`--mode rekey`, refusing any colliding target `_id`) to normalize storage keys, or `--mode restore-key-object` to restore the original dollar-keyed `_id` object in place when a separate native key also exists.
+- **Staged transaction format (`formatVersion: 2`)** — Active multi-request workspaces under `tx_staging/*.json` store operations exclusively in binary BSON (`stagedOpsBson`) with a non-array `stagedOps` sentinel so older binaries fail closed instead of committing empty transactions on rollback; commit or abort in-flight transactions before downgrading.
 
 ## Brand & License
 

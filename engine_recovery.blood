@@ -90,6 +90,10 @@ priv fn materialize_pitr_base_cols(
             col.doc_lsns.clear()
             col.id_tree.clear()
             col.id_tree_ready = false
+            col.legacy_id_aliases.clear()
+            col.legacy_aliases_ready = false
+            col.has_alt_numeric_or_obj_keys = false
+            col.legacy_key_probes = 0u64
             col.pages_gen = 0u64
             col.pages_dirty = true
             col.page_cache.invalidate(0u64)

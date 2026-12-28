@@ -947,7 +947,7 @@ pub fn filter_or_needs_id_tree(filter: DocValue) -> bool {
         if filter.get(r"$or") is .Some(.Arr(branches)) {
             let i: u64 = 0u64
             while i < branches.len() {
-                if filter_has_id_range(branches[i]) || extract_id_in_lookup(branches[i]).is_some() || filter_or_needs_id_tree(branches[i]) {
+                if filter_has_id_range(branches[i]) || extract_id_lookup(branches[i]).is_some() || extract_id_in_lookup(branches[i]).is_some() || filter_or_needs_id_tree(branches[i]) {
                     return true
                 }
                 i = i + 1u64

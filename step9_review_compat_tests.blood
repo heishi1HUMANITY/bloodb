@@ -472,3 +472,141 @@ test "step10 legacy staged-tx coerced _id loads safely rejects strict new mismat
         assert d_obj.len() == 1u64 && (d_obj[0].get("tag") ?? DocValue.Null) == DocValue.Str("coerced")
     }
 }
+
+test "step11 legacy date and binary _id lookups cross-numeric deleteMany and zero-probe O(1) batch inserts" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Legacy staged-tx DateTime (ISO string key) & Bytes (uppercase hex key): eq, $in, $or, range, updateOne, deleteOne
+        let dir_leg = "/s11_leg_dt_bin"
+        std.sys.Fs.make_dir_all(dir_leg)?
+        let dt_ms = 1735689600000i64
+        let bin_vec: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        let op_dt = TxOp.PutDoc {
+            col: "c_dt",
+            id_key: r#"{"$date":"2025-01-01T00:00:00Z"}"#,
+            lsn: 1u64,
+            doc: DocValue.Obj([
+                DocField { key: "_id", val: DocValue.DateTime(dt_ms) },
+                DocField { key: "tag", val: DocValue.Str("legacy") },
+            ]),
+        }
+        let op_bin = TxOp.PutDoc {
+            col: "c_bin",
+            id_key: r#"{"$binary":"DEADBEEF"}"#,
+            lsn: 2u64,
+            doc: DocValue.Obj([
+                DocField { key: "_id", val: DocValue.Bytes(bin_vec) },
+                DocField { key: "tag", val: DocValue.Str("legacy") },
+            ]),
+        }
+        let f_leg = encode_wal_frame_opts(1u64, 1u64, 1000i64, [op_dt, op_bin], true)?
+        std.sys.Fs.write_durable(std.path.join(dir_leg, "wal.log"), f_leg.view_of(), std.os.SyncMode.Stable)?
+
+        let eng_leg = Engine.new(dir_leg, .None)
+        let dt_queries: Vec<str> = [
+            r#"{"action":"find","collection":"c_dt","filter":{"_id":{"$date":1735689600000}}}"#,
+            r#"{"action":"find","collection":"c_dt","filter":{"_id":{"$in":[{"$date":1735689600000}]}}}"#,
+            r#"{"action":"find","collection":"c_dt","filter":{"$or":[{"_id":{"$date":1735689600000}},{"_id":0}]}}"#,
+            r#"{"action":"find","collection":"c_dt","filter":{"_id":{"$gte":{"$date":1735689600000},"$lte":{"$date":1735689600000}}}}"#,
+        ]
+        let qi: u64 = 0u64
+        while qi < dt_queries.len() {
+            let qr = assert_s9_ok(mut eng_leg, dt_queries[qi])?
+            let qdocs = match qr.get("documents") {
+                .Some(.Arr(ds)) => ds
+                _ => []
+            }
+            assert qdocs.len() == 1u64
+            qi = qi + 1u64
+        }
+        let upd_dt = assert_s9_ok(
+            mut eng_leg,
+            r#"{"action":"updateOne","collection":"c_dt","filter":{"_id":{"$date":1735689600000}},"update":{"$set":{"checked":true}}}"#,
+        )?
+        assert (upd_dt.get("matchedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+
+        let _ = assert_s9_ok(mut eng_leg, r#"{"action":"checkpoint"}"#)?
+        let eng_leg_cp = Engine.new(dir_leg, .None)
+        let bin_queries: Vec<str> = [
+            r#"{"action":"find","collection":"c_bin","filter":{"_id":{"$binary":"deadbeef"}}}"#,
+            r#"{"action":"find","collection":"c_bin","filter":{"_id":{"$in":[{"$binary":"deadbeef"}]}}}"#,
+            r#"{"action":"find","collection":"c_bin","filter":{"$or":[{"_id":{"$binary":"deadbeef"}},{"_id":0}]}}"#,
+            r#"{"action":"find","collection":"c_bin","filter":{"_id":{"$gte":{"$binary":"deadbeef"},"$lte":{"$binary":"deadbeef"}}}}"#,
+        ]
+        let bi: u64 = 0u64
+        while bi < bin_queries.len() {
+            let br = assert_s9_ok(mut eng_leg_cp, bin_queries[bi])?
+            let bdocs = match br.get("documents") {
+                .Some(.Arr(ds)) => ds
+                _ => []
+            }
+            assert bdocs.len() == 1u64
+            bi = bi + 1u64
+        }
+        let del_bin = assert_s9_ok(
+            mut eng_leg_cp,
+            r#"{"action":"deleteOne","collection":"c_bin","filter":{"_id":{"$binary":"deadbeef"}}}"#,
+        )?
+        assert (del_bin.get("deletedCount") ?? DocValue.Int(0i64)) == DocValue.Int(1i64)
+        let rem_bin = assert_s9_ok(mut eng_leg_cp, r#"{"action":"find","collection":"c_bin"}"#)?
+        assert ((rem_bin.get("documents") ?? DocValue.Arr([])) == DocValue.Arr([]))
+
+        // 2. Cross-type numeric _id parity (Int 42, Float 42.0, Decimal 42): eq, $in, range, keysExamined==3, deleteMany==3
+        let dir_num = "/s11_num_parity"
+        let eng_num = Engine.new(dir_num, .None)
+        let _ = assert_s9_ok(
+            mut eng_num,
+            r#"{"action":"insertMany","collection":"c","documents":[{"_id":42,"tag":"integer"},{"_id":42.0,"tag":"float"},{"_id":{"$numberDecimal":"42"},"tag":"decimal"}]}"#,
+        )?
+        let r_eq = assert_s9_ok(mut eng_num, r#"{"action":"find","collection":"c","filter":{"_id":42}}"#)?
+        let st_eq = r_eq.get("stats") ?? doc_empty_obj()
+        assert (st_eq.get("keysExamined") ?? DocValue.Int(0i64)) == DocValue.Int(3i64)
+        assert (st_eq.get("docsExamined") ?? DocValue.Int(0i64)) == DocValue.Int(3i64)
+        assert (st_eq.get("nReturned") ?? DocValue.Int(0i64)) == DocValue.Int(3i64)
+        let r_del_num = assert_s9_ok(mut eng_num, r#"{"action":"deleteMany","collection":"c","filter":{"_id":42}}"#)?
+        assert (r_del_num.get("deletedCount") ?? DocValue.Int(0i64)) == DocValue.Int(3i64)
+
+        // 3. Deterministic O(1) probe gate: string, integer, canonical DateTime, and canonical Bytes batches perform 0 legacy key probes
+        let dir_perf = "/s11_zero_probes"
+        let eng_perf = Engine.new(dir_perf, .None)
+        let seed_docs: Vec<DocValue> = []
+        let si: i64 = 0i64
+        while si < 500i64 {
+            seed_docs.push(DocValue.Obj([DocField { key: "_id", val: DocValue.Str("key_${si}") }]))
+            si = si + 1i64
+        }
+        let seed_req = doc_empty_obj()
+        set_field(mut seed_req, "action", DocValue.Str("insertMany"))
+        set_field(mut seed_req, "collection", DocValue.Str("s"))
+        set_field(mut seed_req, "documents", DocValue.Arr(seed_docs))
+        assert execute_command(mut eng_perf, seed_req, .None).status == 200u16
+        let _ = assert_s9_ok(mut eng_perf, r#"{"action":"checkpoint"}"#)?
+
+        let eng_perf_cold = Engine.new(dir_perf, .None)
+        let add_docs: Vec<DocValue> = []
+        let ai: i64 = 500i64
+        while ai < 700i64 {
+            add_docs.push(DocValue.Obj([DocField { key: "_id", val: DocValue.Str("key_${ai}") }]))
+            ai = ai + 1i64
+        }
+        let add_req = doc_empty_obj()
+        set_field(mut add_req, "action", DocValue.Str("insertMany"))
+        set_field(mut add_req, "collection", DocValue.Str("s"))
+        set_field(mut add_req, "documents", DocValue.Arr(add_docs))
+        assert execute_command(mut eng_perf_cold, add_req, .None).status == 200u16
+        let col_s = eng_perf_cold.state.cols.lookup("s") ?? Collection.new("s")
+        assert !col_s.legacy_aliases_ready && col_s.legacy_key_probes == 0u64
+
+        let _ = assert_s9_ok(
+            mut eng_perf_cold,
+            r#"{"action":"insertMany","collection":"n","documents":[{"_id":1},{"_id":2},{"_id":{"$date":1735689600000}},{"_id":{"$binary":"deadbeef"}}]}"#,
+        )?
+        let _ = assert_s9_ok(mut eng_perf_cold, r#"{"action":"checkpoint"}"#)?
+        let eng_perf_n = Engine.new(dir_perf, .None)
+        let _ = assert_s9_ok(
+            mut eng_perf_n,
+            r#"{"action":"insertMany","collection":"n","documents":[{"_id":3},{"_id":{"$date":1735689600001}},{"_id":{"$binary":"cafebabe"}}]}"#,
+        )?
+        let col_n = eng_perf_n.state.cols.lookup("n") ?? Collection.new("n")
+        assert col_n.legacy_aliases_ready && col_n.legacy_key_probes == 0u64 && col_n.legacy_id_aliases.is_empty()
+    }
+}

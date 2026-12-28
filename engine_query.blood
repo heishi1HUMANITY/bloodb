@@ -278,6 +278,32 @@ priv fn select_paged_query_plan(
     (plan, index_rebuilds)
 }
 
+priv fn visit_id_lookup_key(
+    mut col: Collection,
+    data_dir: str,
+    idk: str,
+    filter: DocValue,
+    mut seen_keys: std.Set<str>,
+    mut touched_keys: Vec<str>,
+    mut matched: Vec<DocValue>,
+    mut keys_examined: u64,
+    mut docs_examined: u64,
+    mut regex_cache: RegexCache,
+) needs { std.sys.Fs } fails { DbError } {
+    if !seen_keys.insert(idk.clone()) { return }
+    keys_examined = keys_examined + 1u64
+    touched_keys.push(idk.clone())
+    if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
+        docs_examined = docs_examined + 1u64
+        if docs_examined > MAX_QUERY_SCAN_DOCS {
+            fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
+        }
+        if matches_filter_cached(d, filter, mut regex_cache)? {
+            matched.push(d)
+        }
+    }
+}
+
 priv fn exec_id_lookup_paged(
     mut col: Collection,
     data_dir: str,
@@ -287,34 +313,39 @@ priv fn exec_id_lookup_paged(
 ) -> (Vec<DocValue>, u64, u64, Vec<str>) needs { std.sys.Fs } fails { DbError } {
     let matched: Vec<DocValue> = []
     let touched_keys: Vec<str> = []
-    let idk = id_to_key(id_val)
-    touched_keys.push(idk.clone())
+    let seen_keys: std.Set<str> = std.Set.new<str>()
+    let keys_examined: u64 = 0u64
     let docs_examined: u64 = 0u64
-    if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
-        docs_examined = 1u64
-        if matches_filter_cached(d, filter, mut regex_cache)? {
-            matched.push(d)
-        }
+    let idk = id_to_key(id_val)
+    let had_canonical = col.docs.contains(idk) || col.doc_locs.contains(idk)
+    if had_canonical {
+        visit_id_lookup_key(mut col, data_dir, idk, filter, mut seen_keys, mut touched_keys, mut matched, mut keys_examined, mut docs_examined, mut regex_cache)?
+    }
+    let leg_ks = lookup_verified_legacy_coerced_keys(mut col, data_dir, id_val, idk)?
+    let li: u64 = 0u64
+    while li < leg_ks.len() {
+        visit_id_lookup_key(mut col, data_dir, leg_ks[li], filter, mut seen_keys, mut touched_keys, mut matched, mut keys_examined, mut docs_examined, mut regex_cache)?
+        li = li + 1u64
     }
     if id_val_needs_id_tree(id_val) {
-        ensure_id_tree_loaded(mut col, data_dir)?
-        let alt_ks = id_tree_lookup_exact(col.id_tree, id_val)
-        let ai: u64 = 0u64
-        while ai < alt_ks.len() {
-            let ak = alt_ks[ai].clone()
-            if ak != idk {
-                touched_keys.push(ak.clone())
-                if col_get_doc(mut col, data_dir, ak)? is .Some(d) {
-                    docs_examined = docs_examined + 1u64
-                    if matches_filter_cached(d, filter, mut regex_cache)? {
-                        matched.push(d)
-                    }
-                }
+        ensure_legacy_id_aliases(mut col)
+        if col.has_alt_numeric_or_obj_keys || !(id_val is .Int(_)) {
+            ensure_id_tree_loaded(mut col, data_dir)?
+            let alt_ks = id_tree_lookup_exact(col.id_tree, id_val)
+            let ai: u64 = 0u64
+            while ai < alt_ks.len() {
+                visit_id_lookup_key(mut col, data_dir, alt_ks[ai], filter, mut seen_keys, mut touched_keys, mut matched, mut keys_examined, mut docs_examined, mut regex_cache)?
+                ai = ai + 1u64
             }
-            ai = ai + 1u64
         }
     }
-    (matched, 1u64, docs_examined, touched_keys)
+    if keys_examined == 0u64 {
+        keys_examined = 1u64
+        touched_keys.push(idk)
+    } else if !seen_keys.contains(idk) {
+        touched_keys.push(idk)
+    }
+    (matched, keys_examined, docs_examined, touched_keys)
 }
 
 priv fn exec_id_in_lookup_paged(
@@ -344,43 +375,27 @@ priv fn exec_id_in_lookup_paged(
         if id_val_needs_id_tree(iv) {
             let ks = id_tree_lookup_exact(col.id_tree, iv)
             if ks.is_empty() {
-                let idk = id_to_key(iv)
-                keys_examined = keys_examined + 1u64
-                touched_keys.push(idk)
+                visit_id_lookup_key(mut col, data_dir, id_to_key(iv), filter, mut seen_cand, mut touched_keys, mut matched, mut keys_examined, mut docs_examined, mut regex_cache)?
             } else {
                 let ki: u64 = 0u64
                 while ki < ks.len() {
-                    let idk = ks[ki].clone()
-                    if seen_cand.insert(idk.clone()) {
-                        keys_examined = keys_examined + 1u64
-                        touched_keys.push(idk.clone())
-                        if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
-                            docs_examined = docs_examined + 1u64
-                            if docs_examined > MAX_QUERY_SCAN_DOCS {
-                                fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
-                            }
-                            if matches_filter_cached(d, filter, mut regex_cache)? {
-                                matched.push(d)
-                            }
-                        }
-                    }
+                    visit_id_lookup_key(mut col, data_dir, ks[ki], filter, mut seen_cand, mut touched_keys, mut matched, mut keys_examined, mut docs_examined, mut regex_cache)?
                     ki = ki + 1u64
                 }
             }
         } else {
             let idk = id_to_key(iv)
-            if seen_cand.insert(idk.clone()) {
-                keys_examined = keys_examined + 1u64
-                touched_keys.push(idk.clone())
-                if col_get_doc(mut col, data_dir, idk)? is .Some(d) {
-                    docs_examined = docs_examined + 1u64
-                    if docs_examined > MAX_QUERY_SCAN_DOCS {
-                        fail DbError.InvalidQuery { msg: "Query exceeded maximum scanned documents (${MAX_QUERY_SCAN_DOCS}); add an index or narrow filter" }
-                    }
-                    if matches_filter_cached(d, filter, mut regex_cache)? {
-                        matched.push(d)
-                    }
-                }
+            let had_c = col.docs.contains(idk) || col.doc_locs.contains(idk)
+            let leg_ks = lookup_verified_legacy_coerced_keys(mut col, data_dir, iv, idk)?
+            if had_c || leg_ks.is_empty() {
+                visit_id_lookup_key(mut col, data_dir, idk, filter, mut seen_cand, mut touched_keys, mut matched, mut keys_examined, mut docs_examined, mut regex_cache)?
+            } else if !touched_keys.contains(idk) {
+                touched_keys.push(idk)
+            }
+            let li: u64 = 0u64
+            while li < leg_ks.len() {
+                visit_id_lookup_key(mut col, data_dir, leg_ks[li], filter, mut seen_cand, mut touched_keys, mut matched, mut keys_examined, mut docs_examined, mut regex_cache)?
+                li = li + 1u64
             }
         }
         vi = vi + 1u64
