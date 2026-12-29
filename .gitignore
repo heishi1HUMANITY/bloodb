@@ -5,3 +5,6 @@ bloodb_data/
 *.log
 __pycache__/
 *.py[cod]
+.cache/
+scripts/mongo_compat/node_modules/
+scripts/mongo_compat/reports/
