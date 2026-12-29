@@ -1,4 +1,4 @@
-namespace bloodb
+namespace bloodb.command
 
 priv fn gc_load_col_if_needed(
     mut eng: bloodb.engine.Engine,

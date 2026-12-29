@@ -335,8 +335,14 @@ class QualityChecks(unittest.TestCase):
     def test_package_dag_gate(self):
         valid_deps = dict(
             deps=[
-                {"from": ".", "to": "packages/doc", "count": 5},
-                {"from": ".", "to": "packages/engine/core", "count": 3},
+                {"from": "app/bloodb", "to": "packages/doc", "count": 5},
+                {"from": "app/bloodb", "to": "packages/engine/core", "count": 3},
+                {"from": "app/bloodb", "to": "packages/command", "count": 4},
+                {"from": "app/bloodb/tests", "to": "packages/wire", "count": 6},
+                {"from": "packages/wire", "to": "packages/command", "count": 3},
+                {"from": "packages/wire", "to": "packages/doc", "count": 8},
+                {"from": "packages/command", "to": "packages/engine/core", "count": 9},
+                {"from": "packages/command", "to": "packages/doc", "count": 7},
                 {"from": "packages/engine/storage", "to": "packages/doc", "count": 4},
                 {"from": "packages/engine/core", "to": "packages/engine/storage", "count": 7},
                 {"from": ".blood/pkgs/http", "to": ".blood/pkgs/tls", "count": 2},
@@ -346,14 +352,28 @@ class QualityChecks(unittest.TestCase):
                 [".blood/pkgs/http", ".blood/pkgs/http/h1"],
             ],
         )
-        self.assertEqual(cc.check_package_dag(valid_deps), [])
+        self.assertEqual(cc.check_package_dag(valid_deps, root=None), [])
 
         bad_edge = dict(
             deps=[{"from": "packages/doc", "to": "packages/engine/core", "count": 1}],
             cycles=[],
         )
-        errs_edge = cc.check_package_dag(bad_edge)
+        errs_edge = cc.check_package_dag(bad_edge, root=None)
         self.assertTrue(any("Disallowed package dependency edge: packages/doc -> packages/engine" in e for e in errs_edge))
+
+        bad_wire_edge = dict(
+            deps=[{"from": "packages/wire", "to": "packages/engine/core", "count": 1}],
+            cycles=[],
+        )
+        errs_wire = cc.check_package_dag(bad_wire_edge, root=None)
+        self.assertTrue(any("Disallowed package dependency edge: packages/wire -> packages/engine" in e for e in errs_wire))
+
+        bad_root_edge = dict(
+            deps=[{"from": ".", "to": "packages/doc", "count": 1}],
+            cycles=[],
+        )
+        errs_root = cc.check_package_dag(bad_root_edge, root=None)
+        self.assertTrue(any("Unknown package root in dependency graph: . -> packages/doc" in e for e in errs_root))
 
         bad_cycle = dict(
             deps=[
@@ -362,7 +382,7 @@ class QualityChecks(unittest.TestCase):
             ],
             cycles=[["packages/engine/core", "packages/command"]],
         )
-        errs_cyc = cc.check_package_dag(bad_cycle)
+        errs_cyc = cc.check_package_dag(bad_cycle, root=None)
         self.assertTrue(any("Cross-package dependency cycle:" in e for e in errs_cyc))
 
     def test_storage_io_gateway_gate(self):
@@ -405,6 +425,9 @@ class QualityChecks(unittest.TestCase):
         self.assertIsNone(cc.package_root_of(".blood-generic-db/x"))
         self.assertIsNone(cc.package_root_of(".agents/foo"))
         self.assertEqual(cc.package_root_of("./packages/doc"), "packages/doc")
+        self.assertEqual(cc.package_root_of("app/bloodb"), "app/bloodb")
+        self.assertEqual(cc.package_root_of("app/bloodb/tests"), "app/bloodb")
+        self.assertEqual(cc.package_root_of("app/bloodb/tests/foo_tests.blood"), "app/bloodb")
         self.assertEqual(cc.package_root_of("."), ".")
         ext_deps = dict(
             deps=[
@@ -415,10 +438,14 @@ class QualityChecks(unittest.TestCase):
         )
         self.assertEqual(cc.check_package_dag(ext_deps, root=None), [])
 
-    def test_package_dag_rejects_isolated_unexpected_member_and_truncation(self):
+    def test_package_dag_rejects_isolated_unexpected_member_stray_root_and_truncation(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / "workspace.blood").write_text('Workspace {\n  members: ["packages/*", "app/*"]\n}\n', encoding="utf-8")
+            (root / "stray.blood").write_text("namespace bloodb\n", encoding="utf-8")
             (root / "package.blood").write_text('Package {\n  name: "bloodb"\n}\n', encoding="utf-8")
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text('Package {\n  name: "bloodb"\n}\n', encoding="utf-8")
             (root / "packages" / "doc").mkdir(parents=True)
             (root / "packages" / "doc" / "package.blood").write_text('Package {\n  name: "bloodb.doc"\n}\n', encoding="utf-8")
             (root / "packages" / "solo").mkdir(parents=True)
@@ -428,13 +455,20 @@ class QualityChecks(unittest.TestCase):
             (root / ".blood" / "pkgs" / "http" / "package.blood").write_text('Package {\n  name: "http"\n}\n', encoding="utf-8")
 
             errs = cc.check_package_dag({"deps": [], "cycles": []}, root=root)
-            self.assertEqual(errs, ["Unexpected workspace package directory: packages/solo"])
+            self.assertEqual(
+                errs,
+                [
+                    "Unexpected root-level .blood file outside workspace packages: package.blood",
+                    "Unexpected root-level .blood file outside workspace packages: stray.blood",
+                    "Unexpected workspace package directory: packages/solo",
+                ],
+            )
 
             trunc_errs = cc.check_package_dag({"deps": [], "cycles": [], "skipped": 1}, root=None)
             self.assertTrue(any("incomplete or truncated" in e for e in trunc_errs))
 
             cap_errs = cc.check_package_dag(
-                {"deps": [{"from": ".", "to": "packages/doc", "count": 1}] * cc.DEPS_LIMIT, "cycles": []},
+                {"deps": [{"from": "app/bloodb", "to": "packages/doc", "count": 1}] * cc.DEPS_LIMIT, "cycles": []},
                 root=None,
             )
             self.assertTrue(any("incomplete or truncated" in e for e in cap_errs))
@@ -494,6 +528,49 @@ class QualityChecks(unittest.TestCase):
             self.assertTrue(any("bad_e.blood:3" in e for e in errs))
             self.assertTrue(any("bad_f.blood:3" in e for e in errs))
             self.assertTrue(any("bad_g.blood:3" in e for e in errs))
+
+    def test_manifest_dep_allowlist_gate(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workspace.blood").write_text('Workspace {\n  members: ["packages/*", "app/*"]\n}\n', encoding="utf-8")
+            manifests = {
+                "packages/doc": 'Package { name: "bloodb.doc" }\n',
+                "packages/engine": 'Package {\n  name: "bloodb.engine"\n  deps: [Dep { name: "bloodb.doc", caps: [] } Dep { name: "regex", source: .Blood }]\n}\n',
+                "packages/command": 'Package {\n  name: "bloodb.command"\n  deps: [Dep { name: "bloodb.doc", caps: [] } Dep { name: "bloodb.engine" }]\n}\n',
+                "packages/wire": (
+                    'Package {\n  name: "bloodb.wire"\n'
+                    '  // Dep { name: "http", source: .Blood }\n'
+                    '  /* Dep { name: "bloodb.engine" } */\n'
+                    '  deps: [Dep { name: "bloodb.doc", caps: [] } Dep { name: "bloodb.command" }]\n}\n'
+                ),
+                "app/bloodb": (
+                    'Package {\n  name: "bloodb"\n  deps: [\n'
+                    '    Dep { name: "bloodb.doc" } Dep { name: "bloodb.engine" }\n'
+                    '    Dep { name: "bloodb.command" } Dep { name: "bloodb.wire" }\n'
+                    '    Dep { name: "http", source: .Blood } Dep { name: "tls", source: .Blood }\n  ]\n}\n'
+                ),
+            }
+            for rel, body in manifests.items():
+                d = root / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "package.blood").write_text(body, encoding="utf-8")
+            self.assertEqual(cc.check_package_dag({"deps": [], "cycles": []}, root=root), [])
+
+            # Inject disallowed external dep `http` in deps and `bloodb.engine` (with nested source block) in test_deps
+            (root / "packages" / "wire" / "package.blood").write_text(
+                'Package {\n  name: "bloodb.wire"\n'
+                '  deps: [Dep { name: "bloodb.doc" } Dep { name: "bloodb.command" } Dep { name: "http", source: .Blood }]\n'
+                '  test_deps: [Dep { source: .Path { path: "../engine" }, name: "bloodb.engine" }]\n}\n',
+                encoding="utf-8",
+            )
+            errs = cc.check_package_dag({"deps": [], "cycles": []}, root=root)
+            self.assertEqual(
+                errs,
+                [
+                    "Disallowed manifest dependency in packages/wire/package.blood: http",
+                    "Disallowed manifest dependency in packages/wire/package.blood: bloodb.engine",
+                ],
+            )
 
 
 if __name__ == "__main__":

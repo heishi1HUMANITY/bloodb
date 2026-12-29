@@ -4,8 +4,8 @@ priv fn int_exec_raw(
     mut eng: bloodb.engine.Engine,
     json: str,
     key: Option<str>,
-) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+) -> bloodb.command.CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
 }
 
 priv fn int_exec_ok(
@@ -418,13 +418,13 @@ test "int p2-21 id in range and secondary in plans vs collscan parity" {
         bloodb.doc.set_field(mut req_ix, "action", bloodb.doc.DocValue.Str("insertMany"))
         bloodb.doc.set_field(mut req_ix, "collection", bloodb.doc.DocValue.Str("ix"))
         bloodb.doc.set_field(mut req_ix, "documents", bloodb.doc.DocValue.Arr(docs_arr.clone()))
-        assert execute_command(mut eng, req_ix, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng, req_ix, .None).status == 200u16
 
         let req_raw = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req_raw, "action", bloodb.doc.DocValue.Str("insertMany"))
         bloodb.doc.set_field(mut req_raw, "collection", bloodb.doc.DocValue.Str("raw"))
         bloodb.doc.set_field(mut req_raw, "documents", bloodb.doc.DocValue.Arr(docs_arr))
-        assert execute_command(mut eng, req_raw, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng, req_raw, .None).status == 200u16
 
         // 1. _id $in -> IXSCAN(_id_)
         let ex_in = int_res(int_exec_ok(mut eng, r#"{"action":"explain","collection":"ix","filter":{"_id":{"$in":[5,50,95]}}}"#, .None)?)

@@ -175,9 +175,9 @@ test "step1 server ticker sync and TTL sweep failures are observable via stats a
         let eng = bloodb.engine.Engine.new(dir, .None)
 
         // Create TTL index with an already-expired document
-        let r_idx = execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"sessions","key":{"exp":1},"expireAfterSeconds":1}"#)?, .None)
+        let r_idx = bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"sessions","key":{"exp":1},"expireAfterSeconds":1}"#)?, .None)
         assert r_idx.status == 200u16
-        let r_ins = execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"sessions","document":{"_id":"s1","exp":{"$date":1000}}}"#)?, .None)
+        let r_ins = bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"sessions","document":{"_id":"s1","exp":{"$date":1000}}}"#)?, .None)
         assert r_ins.status == 200u16
 
         // 1. Halted WAL causes TTL sweep failure inside ticker -> observable in stats, JSON metrics, and Prometheus
@@ -202,7 +202,7 @@ test "step1 server ticker sync and TTL sweep failures are observable via stats a
         run_primary_ticker_sweep(mut eng)
         assert eng.state.metrics.ticker_errors_total == 1u64
         assert eng.state.last_ticker_error is .None
-        let cnt_rep = execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"count","collection":"sessions"}"#)?, .None)
+        let cnt_rep = bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"count","collection":"sessions"}"#)?, .None)
         assert cnt_rep.body_json.contains("\"count\":0")
 
         // 3. Corrupt external WAL frame (LSN gap) triggers sync_state_locked failure in live BloodbTicker reactor tick
@@ -216,14 +216,15 @@ test "step1 server ticker sync and TTL sweep failures are observable via stats a
         }
         std.sys.Fs.write(eng.wal_path(), wal_bytes)?
 
-        let eng_shared: std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>> = std.sync.Shared.new_mutex<bloodb.engine.Engine>(move eng)
-        defer std.sync.Shared.release_mutex<bloodb.engine.Engine>(move eng_shared)
-        provide { BloodbTicker(eng_shared) } {
+        let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
+            std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))
+        defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+        provide { BloodbTicker(host_shared) } {
             let act = http.Ticker.on_tick(1000u64)
             assert act is .Continue
         }
-        let (errs_after, has_last_err) = std.sync.Shared.with_mutex<bloodb.engine.Engine, (u64, bool)>(eng_shared, { mut e =>
-            (e.state.metrics.ticker_errors_total, e.state.last_ticker_error is .Some(_))
+        let (errs_after, has_last_err) = std.sync.Shared.with_mutex<bloodb.command.CommandHost, (u64, bool)>(host_shared, { mut h =>
+            (h.eng.state.metrics.ticker_errors_total, h.eng.state.last_ticker_error is .Some(_))
         })
         assert errs_after == 2u64
         assert has_last_err
@@ -293,27 +294,27 @@ test "step1 index remove_doc fallback partial validation and multi-index update 
         // 2. Partial compound index skips non-matching parallel-array docs during unrelated updates
         let dir_part = "/s1_idx_partial"
         let eng_p = bloodb.engine.Engine.new(dir_part, .None)
-        assert execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"p","document":{"_id":"1","status":"archived","a":[1,2],"b":[3,4]}}"#)?, .None).status == 200u16
-        assert execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"p","name":"ab_act","key":{"a":1,"b":1},"partialFilterExpression":{"status":"active"}}"#)?, .None).status == 200u16
-        assert execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"p","filter":{"_id":"1"},"update":{"$set":{"note":"ok"}}}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"p","document":{"_id":"1","status":"archived","a":[1,2],"b":[3,4]}}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"p","name":"ab_act","key":{"a":1,"b":1},"partialFilterExpression":{"status":"active"}}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"p","filter":{"_id":"1"},"update":{"$set":{"note":"ok"}}}"#)?, .None).status == 200u16
         // Flipping status -> "active" while keeping parallel arrays MUST still fail 400 ValidationFailed
-        assert execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"p","filter":{"_id":"1"},"update":{"$set":{"status":"active"}}}"#)?, .None).status == 400u16
+        assert bloodb.command.execute_command(mut eng_p, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"p","filter":{"_id":"1"},"update":{"$set":{"status":"active"}}}"#)?, .None).status == 400u16
 
         // 3. End-to-end multi-index update atomicity & COLLSCAN parity when second/third index rejects update
         let dir = "/s1_idx_atomic"
         let eng = bloodb.engine.Engine.new(dir, .None)
-        assert execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"items","name":"tag_1","key":{"tag":1}}"#)?, .None).status == 200u16
-        assert execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"items","name":"code_u","key":{"code":1},"unique":true}"#)?, .None).status == 200u16
-        assert execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"items","name":"xy_1","key":{"x":1,"y":1}}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"items","name":"tag_1","key":{"tag":1}}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"items","name":"code_u","key":{"code":1},"unique":true}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"createIndex","collection":"items","name":"xy_1","key":{"x":1,"y":1}}"#)?, .None).status == 200u16
 
-        assert execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"insertMany","collection":"items","documents":[
+        assert bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"insertMany","collection":"items","documents":[
             {"_id":"1","tag":"alpha","code":"C1","x":[1,2],"y":10},
             {"_id":"2","tag":"beta","code":"C2","x":5,"y":[20,30]}
         ]}"#)?, .None).status == 200u16
 
-        let fail_uniq = execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"items","filter":{"_id":"1"},"update":{"$set":{"tag":"moved","code":"C2"}}}"#)?, .None)
+        let fail_uniq = bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"items","filter":{"_id":"1"},"update":{"$set":{"tag":"moved","code":"C2"}}}"#)?, .None)
         assert fail_uniq.status == 409u16
-        let fail_par = execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"items","filter":{"_id":"1"},"update":{"$set":{"tag":"moved2","y":[9,8]}}}"#)?, .None)
+        let fail_par = bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"items","filter":{"_id":"1"},"update":{"$set":{"tag":"moved2","y":[9,8]}}}"#)?, .None)
         assert fail_par.status == 400u16
 
         let col = eng.state.cols.lookup("items") ?? bloodb.engine.Collection.new("items")
@@ -430,7 +431,7 @@ test "step1 corrupt stored id keys fail closed across all storage boundaries and
         // 4. Legitimate null _id coexists with mixed BSON _id types in exact BSON order and is untouched by unrelated deletes
         let dir_ord = "/s1_id_order"
         let eng = bloodb.engine.Engine.new(dir_ord, .None)
-        assert execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"insertMany","collection":"ord","documents":[
+        assert bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"insertMany","collection":"ord","documents":[
             {"_id":"alpha","seq":5},
             {"_id":10,"seq":4},
             {"_id":null,"seq":1},
@@ -438,7 +439,7 @@ test "step1 corrupt stored id keys fail closed across all storage boundaries and
             {"_id":1,"seq":2},
             {"_id":{"k":1},"seq":6}
         ]}"#)?, .None).status == 200u16
-        assert execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng, bloodb.doc.parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
 
         let cold = bloodb.engine.Engine.new(dir_ord, .None)
         bloodb.engine.sync_state_locked(mut cold, false)?
@@ -595,16 +596,16 @@ test "step1 literal dollar-keyed object ids survive WAL replay and checkpoint re
         let dir = "/s1_literal_id"
         let eng = bloodb.engine.Engine.new(dir, .None)
         let upsert = bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"c","filter":{"_id.$custom":"42"},"update":{"$set":{"a":1}},"upsert":true}"#)?
-        assert execute_command(mut eng, upsert, .None).status == 200u16
+        assert bloodb.command.execute_command(mut eng, upsert, .None).status == 200u16
 
         let find = bloodb.doc.parse_doc(r#"{"action":"find","collection":"c"}"#)?
         let wal = bloodb.engine.Engine.new(dir, .None)
-        let first = execute_command(mut wal, find, .None)
+        let first = bloodb.command.execute_command(mut wal, find, .None)
         assert first.status == 200u16 && first.body_json.contains(r#""_id":{"$custom":"42"}"#)
-        assert execute_command(mut wal, bloodb.doc.parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut wal, bloodb.doc.parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
 
         let snapshot = bloodb.engine.Engine.new(dir, .None)
-        let second = execute_command(mut snapshot, find, .None)
+        let second = bloodb.command.execute_command(mut snapshot, find, .None)
         assert second.status == 200u16 && second.body_json.contains(r#""_id":{"$custom":"42"}"#)
     }
 }

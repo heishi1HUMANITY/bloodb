@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn reg_exec_ok(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+    let reply = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
     if reply.status != 200u16 {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Regression expected 200, got ${reply.status}: ${reply.body_json}" }
     }
@@ -697,13 +697,13 @@ test "regression crash durability BW4L bit-flips torn tails and security LOCK_SH
         let e_chk = bloodb.engine.Engine.new(d1, .None)
         let saw_excl = "/reg_saw_excl"
         provide { FakeRegCommitFs(saw_excl) } {
-            assert execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .None).status == 401u16
-            assert execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok)).status == 401u16
-            assert execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(ro_tok)).status == 403u16
-            assert execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok2.clone())).status == 403u16
-            assert execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok2.clone())).status == 403u16
-            assert execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok2.clone())).status == 403u16
-            assert execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok2)).status == 403u16
+            assert bloodb.command.execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .None).status == 401u16
+            assert bloodb.command.execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok)).status == 401u16
+            assert bloodb.command.execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(ro_tok)).status == 403u16
+            assert bloodb.command.execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok2.clone())).status == 403u16
+            assert bloodb.command.execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok2.clone())).status == 403u16
+            assert bloodb.command.execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok2.clone())).status == 403u16
+            assert bloodb.command.execute_command(mut e_chk, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok2)).status == 403u16
         }
         assert !bloodb.engine.path_exists(saw_excl)
         assert bloodb.engine.file_size_or_zero(eng.wal_path()) == torn_len
@@ -745,10 +745,10 @@ test "regression crash durability BW4L bit-flips torn tails and security LOCK_SH
         assert bloodb.doc.strict_doc_key(nan_v) == "f:nan"
         assert bloodb.doc.strict_doc_key(nan_v) != bloodb.doc.strict_doc_key(bloodb.doc.DocValue.Str("f:nan"))
         assert bloodb.engine.canonical_scalar_key(nan_v) != bloodb.engine.canonical_scalar_key(bloodb.doc.DocValue.Str("f:nan"))
-        let sasl_resp = dispatch_mongo_cmd(mut e_chk, bloodb.doc.parse_doc(r#"{"saslStart":1,"mechanism":"SCRAM-SHA-256"}"#)?)
+        let sasl_resp = test_dispatch_mongo_cmd(mut e_chk, bloodb.doc.parse_doc(r#"{"saslStart":1,"mechanism":"SCRAM-SHA-256"}"#)?)
         assert (sasl_resp.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (sasl_resp.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("MechanismUnavailable")
-        let upd_resp = dispatch_mongo_cmd(mut e_chk, bloodb.doc.parse_doc(r#"{"update":"pub","updates":[{"q":{"_id":"seed"},"u":{"$set":{"v":99}}}]}"#)?)
+        let upd_resp = test_dispatch_mongo_cmd(mut e_chk, bloodb.doc.parse_doc(r#"{"update":"pub","updates":[{"q":{"_id":"seed"},"u":{"$set":{"v":99}}}]}"#)?)
         assert (upd_resp.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (upd_resp.get("n") ?? bloodb.doc.DocValue.Int(1i64)) == bloodb.doc.DocValue.Int(0i64)
         let werrs = match upd_resp.get("writeErrors") {
@@ -835,7 +835,7 @@ priv fn reg_wrap_op_msg_bson(req_id: i32, bson_body: [u8]) -> Vec<u8> {
     out.push_u32_le(total_len)
     out.push_u32_le(req_id.to_u32())
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(bloodb.wire.OP_MSG.to_u32())
     out.push_u32_le(0u32)
     out.push_byte(0u8)
     out.push_bytes(bson_body)
@@ -855,7 +855,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         bloodb.doc.set_field(mut req_ok1, "action", bloodb.doc.DocValue.Str("insertOne"))
         bloodb.doc.set_field(mut req_ok1, "collection", bloodb.doc.DocValue.Str("c"))
         bloodb.doc.set_field(mut req_ok1, "document", ok61_obj)
-        assert execute_command(mut e1, req_ok1, .None).status == 200u16
+        assert bloodb.command.execute_command(mut e1, req_ok1, .None).status == 200u16
 
         let ok61_arr = reg_nest_obj(61u64, bloodb.doc.DocValue.Arr([]))
         bloodb.doc.set_field(mut ok61_arr, "_id", bloodb.doc.DocValue.Str("d61_arr"))
@@ -863,7 +863,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         bloodb.doc.set_field(mut req_ok2, "action", bloodb.doc.DocValue.Str("insertOne"))
         bloodb.doc.set_field(mut req_ok2, "collection", bloodb.doc.DocValue.Str("c"))
         bloodb.doc.set_field(mut req_ok2, "document", ok61_arr)
-        assert execute_command(mut e1, req_ok2, .None).status == 200u16
+        assert bloodb.command.execute_command(mut e1, req_ok2, .None).status == 200u16
 
         let ok62_scalar = reg_nest_obj(61u64, bloodb.doc.DocValue.Int(1i64))
         bloodb.doc.set_field(mut ok62_scalar, "_id", bloodb.doc.DocValue.Str("d62_num"))
@@ -871,7 +871,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         bloodb.doc.set_field(mut req_ok3, "action", bloodb.doc.DocValue.Str("insertOne"))
         bloodb.doc.set_field(mut req_ok3, "collection", bloodb.doc.DocValue.Str("c"))
         bloodb.doc.set_field(mut req_ok3, "document", ok62_scalar)
-        assert execute_command(mut e1, req_ok3, .None).status == 200u16
+        assert bloodb.command.execute_command(mut e1, req_ok3, .None).status == 200u16
 
         let lsn_after_ok = e1.state.last_lsn
         let wal_size_after_ok = bloodb.engine.file_size_or_zero(e1.wal_path())
@@ -883,7 +883,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         bloodb.doc.set_field(mut req_bad1, "action", bloodb.doc.DocValue.Str("insertOne"))
         bloodb.doc.set_field(mut req_bad1, "collection", bloodb.doc.DocValue.Str("c"))
         bloodb.doc.set_field(mut req_bad1, "document", bad62_obj)
-        let rep_bad1 = execute_command(mut e1, req_bad1, .None)
+        let rep_bad1 = bloodb.command.execute_command(mut e1, req_bad1, .None)
         assert rep_bad1.status == 400u16 && rep_bad1.body_json.contains("VALIDATION_FAILED")
 
         let bad62_arr = reg_nest_obj(62u64, bloodb.doc.DocValue.Arr([]))
@@ -892,7 +892,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         bloodb.doc.set_field(mut req_bad2, "action", bloodb.doc.DocValue.Str("insertOne"))
         bloodb.doc.set_field(mut req_bad2, "collection", bloodb.doc.DocValue.Str("c"))
         bloodb.doc.set_field(mut req_bad2, "document", bad62_arr)
-        let rep_bad2 = execute_command(mut e1, req_bad2, .None)
+        let rep_bad2 = bloodb.command.execute_command(mut e1, req_bad2, .None)
         assert rep_bad2.status == 400u16 && rep_bad2.body_json.contains("VALIDATION_FAILED")
 
         // 62-segment $set dot path setting {} rejected
@@ -909,7 +909,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         let f_dot = bloodb.doc.doc_empty_obj(); bloodb.doc.set_field(mut f_dot, "_id", bloodb.doc.DocValue.Str("dot_t"))
         bloodb.doc.set_field(mut req_dot, "filter", f_dot)
         bloodb.doc.set_field(mut req_dot, "update", upd_obj)
-        let rep_dot = execute_command(mut e1, req_dot, .None)
+        let rep_dot = bloodb.command.execute_command(mut e1, req_dot, .None)
         assert rep_dot.status == 400u16 && rep_dot.body_json.contains("VALIDATION_FAILED")
         assert e1.state.last_lsn == lsn_before_dot
         assert bloodb.engine.file_size_or_zero(e1.wal_path()) == wal_before_dot
@@ -922,7 +922,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         bloodb.doc.set_field(mut req_nul, "action", bloodb.doc.DocValue.Str("insertOne"))
         bloodb.doc.set_field(mut req_nul, "collection", bloodb.doc.DocValue.Str("c"))
         bloodb.doc.set_field(mut req_nul, "document", nul_doc.clone())
-        let rep_nul = execute_command(mut e1, req_nul, .None)
+        let rep_nul = bloodb.command.execute_command(mut e1, req_nul, .None)
         assert rep_nul.status == 400u16 && rep_nul.body_json.contains("VALIDATION_FAILED")
         let req_nul_upd = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req_nul_upd, "action", bloodb.doc.DocValue.Str("updateOne"))
@@ -931,7 +931,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         bloodb.doc.set_field(mut req_nul_upd, "filter", f_nul)
         let u_nul = bloodb.doc.doc_empty_obj(); bloodb.doc.set_field(mut u_nul, r"$set", nul_doc)
         bloodb.doc.set_field(mut req_nul_upd, "update", u_nul)
-        let rep_nul_upd = execute_command(mut e1, req_nul_upd, .None)
+        let rep_nul_upd = bloodb.command.execute_command(mut e1, req_nul_upd, .None)
         assert rep_nul_upd.status == 400u16 && rep_nul_upd.body_json.contains("VALIDATION_FAILED")
         assert lsn_after_ok + 1u64 == e1.state.last_lsn
         assert bloodb.engine.file_size_or_zero(e1.wal_path()) >= wal_size_after_ok
@@ -982,7 +982,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         ]
         let br: u64 = 0u64
         while br < bad_reqs.len() {
-            let rep = execute_json_command(mut e2, std.bytes.of_str(bad_reqs[br]).view_of(), .None)
+            let rep = bloodb.command.execute_json_command(mut e2, std.bytes.of_str(bad_reqs[br]).view_of(), .None)
             assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
             br = br + 1u64
         }
@@ -1003,23 +1003,23 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         ]
         let mb: u64 = 0u64
         while mb < mut_bad.len() {
-            let rep = execute_json_command(mut e2, std.bytes.of_str(mut_bad[mb]).view_of(), .None)
+            let rep = bloodb.command.execute_json_command(mut e2, std.bytes.of_str(mut_bad[mb]).view_of(), .None)
             assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
             mb = mb + 1u64
         }
 
         // updateMany and Wire multi:true forbid operator-less replacement; updateOne replacement works
-        let rep_um1 = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateMany","collection":"items","filter":{},"update":{"v":99}}"#).view_of(), .None)
+        let rep_um1 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateMany","collection":"items","filter":{},"update":{"v":99}}"#).view_of(), .None)
         assert rep_um1.status == 400u16 && rep_um1.body_json.contains("INVALID_QUERY")
-        let rep_um2 = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateMany","collection":"items","filter":{},"update":{}}"#).view_of(), .None)
+        let rep_um2 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateMany","collection":"items","filter":{},"update":{}}"#).view_of(), .None)
         assert rep_um2.status == 400u16 && rep_um2.body_json.contains("INVALID_QUERY")
         let _ = reg_exec_ok(mut e2, r#"{"action":"updateOne","collection":"items","filter":{"_id":"2"},"update":{"st":"rep","v":22}}"#, .None)?
-        let w_multi = dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc(r#"{"update":"items","updates":[{"q":{},"u":{"v":77},"multi":true}]}"#)?)
+        let w_multi = test_dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc(r#"{"update":"items","updates":[{"q":{},"u":{"v":77},"multi":true}]}"#)?)
         let w_errs = match w_multi.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
         assert w_errs.len() == 1u64
-        let w_bad_del = dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"limit":0}]}"#)?)
+        let w_bad_del = test_dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"limit":0}]}"#)?)
         assert (w_bad_del.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
-        let w_bad_key = dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"q":{},"limit":0,"extra":1}]}"#)?)
+        let w_bad_key = test_dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"q":{},"limit":0,"extra":1}]}"#)?)
         assert (w_bad_key.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
 
         // Subdocument-array negation ($ne, $nin, $not) preserves doc with "keep" (unindexed & indexed)
@@ -1050,9 +1050,9 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
 
         // --- P0-3: $slice overflow, array index cap, crafted Decimal128, streaming WAL changes ---
         let _ = reg_exec_ok(mut e2, r#"{"action":"insertOne","collection":"arr","document":{"_id":"a1","x":[1,2]}}"#, .None)?
-        let rep_sl = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateOne","collection":"arr","filter":{"_id":"a1"},"update":{"$push":{"x":{"$each":[3],"$slice":-9223372036854775808}}}}"#).view_of(), .None)
+        let rep_sl = bloodb.command.execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateOne","collection":"arr","filter":{"_id":"a1"},"update":{"$push":{"x":{"$each":[3],"$slice":-9223372036854775808}}}}"#).view_of(), .None)
         assert rep_sl.status == 400u16 && rep_sl.body_json.contains("INVALID_QUERY")
-        let rep_idx = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateOne","collection":"arr","filter":{"_id":"a1"},"update":{"$set":{"x.20000000":1}}}"#).view_of(), .None)
+        let rep_idx = bloodb.command.execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"updateOne","collection":"arr","filter":{"_id":"a1"},"update":{"$set":{"x.20000000":1}}}"#).view_of(), .None)
         assert rep_idx.status == 400u16 && rep_idx.body_json.contains("INVALID_QUERY")
 
         let bad_dec_hi = reg_make_crafted_dec128_bson(2_000_000_000i32)
@@ -1060,7 +1060,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         assert (try { bloodb.doc.decode_bson(bad_dec_hi.view_of())? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
         assert (try { bloodb.doc.decode_bson(bad_dec_lo.view_of())? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
         let pkt_dec = reg_wrap_op_msg_bson(7i32, bad_dec_hi.view_of())
-        let resp_dec = handle_mongo_wire_packet(mut e2, pkt_dec.view_of(), 9i32)?
+        let resp_dec = test_handle_mongo_wire_packet(mut e2, pkt_dec.view_of(), 9i32)?
         let (rdoc, _) = bloodb.doc.decode_bson_prefix(resp_dec.view_of(), 21u64)?
         assert (rdoc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         // Extreme in-memory Decimal128 stays bounded
@@ -1142,7 +1142,7 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
         std.sys.Fs.make_dir_all(bloodb.engine.pages_dir(d4_bad))?
         std.sys.Fs.write_durable(std.path.join(bloodb.engine.pages_dir(d4_bad), "users.000000000002.pages"), junk.view_of(), std.os.SyncMode.Stable)?
         let e4_bad = bloodb.engine.Engine.new(d4_bad, .None)
-        let bad_rep = execute_json_command(mut e4_bad, std.bytes.of_str(r#"{"action":"count","collection":"users"}"#).view_of(), .None)
+        let bad_rep = bloodb.command.execute_json_command(mut e4_bad, std.bytes.of_str(r#"{"action":"count","collection":"users"}"#).view_of(), .None)
         assert bad_rep.status == 500u16 && bad_rep.body_json.contains("CORRUPT_STORAGE") && bad_rep.body_json.contains("pitr")
     }
 }
@@ -1155,7 +1155,7 @@ priv fn reg_make_op_query(req_id: i32, ns: str, qdoc: bloodb.doc.DocValue) -> Ve
     out.push_u32_le(total_len)
     out.push_u32_le(req_id.to_u32())
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_QUERY.to_u32())
+    out.push_u32_le(bloodb.wire.OP_QUERY.to_u32())
     out.push_u32_le(0u32)
     out.push_bytes(ns_bytes.view_of())
     out.push_byte(0u8)
@@ -1208,24 +1208,24 @@ test "regression review P0-2A P0-2B P1-1" {
             ]
             let ri: u64 = 0u64
             while ri < reqs.len() {
-                let rep = execute_json_command(mut ea, std.bytes.of_str(reqs[ri]).view_of(), .None)
+                let rep = bloodb.command.execute_json_command(mut ea, std.bytes.of_str(reqs[ri]).view_of(), .None)
                 assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
                 ri = ri + 1u64
             }
-            let wdel = dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc("{\"delete\":\"items\",\"deletes\":[{\"q\":${bf},\"limit\":0}]}")?)
+            let wdel = test_dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc("{\"delete\":\"items\",\"deletes\":[{\"q\":${bf},\"limit\":0}]}")?)
             assert (wdel.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
             assert (wdel.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
-            let wupd = dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc("{\"update\":\"items\",\"updates\":[{\"q\":${bf},\"u\":{\"$$set\":{\"bad\":true}},\"multi\":true}]}")?)
+            let wupd = test_dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc("{\"update\":\"items\",\"updates\":[{\"q\":${bf},\"u\":{\"$$set\":{\"bad\":true}},\"multi\":true}]}")?)
             let werrs = match wupd.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
             assert werrs.len() == 1u64 && (werrs[0].get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
             fi = fi + 1u64
         }
 
         // Missing/non-array updates/deletes rejected on wire
-        let w_no_upd = dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc(r#"{"update":"items"}"#)?)
+        let w_no_upd = test_dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc(r#"{"update":"items"}"#)?)
         assert (w_no_upd.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (w_no_upd.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
-        let w_no_del = dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc(r#"{"delete":"items"}"#)?)
+        let w_no_del = test_dispatch_mongo_cmd(mut ea, bloodb.doc.parse_doc(r#"{"delete":"items"}"#)?)
         assert (w_no_del.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (w_no_del.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
 
@@ -1247,7 +1247,7 @@ test "regression review P0-2A P0-2B P1-1" {
         // --- P0-2B: Mongo Wire database isolation (OP_MSG and OP_QUERY) ---
         let d_b = "/reg_p02b"
         let eb = bloodb.engine.Engine.new(d_b, .None)
-        let ins_ok = dispatch_mongo_cmd(mut eb, bloodb.doc.parse_doc(r#"{"insert":"items","$db":"bloodb","documents":[{"_id":1,"v":"a"},{"_id":2,"v":"b"}]}"#)?)
+        let ins_ok = test_dispatch_mongo_cmd(mut eb, bloodb.doc.parse_doc(r#"{"insert":"items","$db":"bloodb","documents":[{"_id":1,"v":"a"},{"_id":2,"v":"b"}]}"#)?)
         assert (ins_ok.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (ins_ok.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
 
@@ -1272,7 +1272,7 @@ test "regression review P0-2A P0-2B P1-1" {
         let wi: u64 = 0u64
         while wi < bad_wire_cmds.len() {
             let pkt = reg_wrap_op_msg_bson((wi + 1u64).to_i32(), bloodb.doc.encode_bson(bloodb.doc.parse_doc(bad_wire_cmds[wi])?)?.view_of())
-            let resp_bytes = handle_mongo_wire_packet(mut eb, pkt.view_of(), (wi + 1u64).to_i32())?
+            let resp_bytes = test_handle_mongo_wire_packet(mut eb, pkt.view_of(), (wi + 1u64).to_i32())?
             let (rdoc, _) = bloodb.doc.decode_bson_prefix(resp_bytes.view_of(), 21u64)?
             assert (rdoc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
             assert (rdoc.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(73i64)
@@ -1288,7 +1288,7 @@ test "regression review P0-2A P0-2B P1-1" {
             bloodb.doc.DocField { key: "deletes", val: bloodb.doc.DocValue.Arr([bloodb.doc.parse_doc(r#"{"q":{"_id":2},"limit":1}"#)?]) },
         ])
         let dup_pkt = reg_wrap_op_msg_bson(99i32, bloodb.doc.encode_bson(dup_db_cmd)?.view_of())
-        let dup_resp = handle_mongo_wire_packet(mut eb, dup_pkt.view_of(), 99i32)?
+        let dup_resp = test_handle_mongo_wire_packet(mut eb, dup_pkt.view_of(), 99i32)?
         let (dup_doc, _) = bloodb.doc.decode_bson_prefix(dup_resp.view_of(), 21u64)?
         assert (dup_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (dup_doc.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("InvalidNamespace")
@@ -1307,7 +1307,7 @@ test "regression review P0-2A P0-2B P1-1" {
         while oqi < bad_oq.len() {
             let (ns, qj) = bad_oq[oqi]
             let pkt = reg_make_op_query((oqi + 200u64).to_i32(), ns, bloodb.doc.parse_doc(qj)?)?
-            let resp_bytes = handle_mongo_wire_packet(mut eb, pkt.view_of(), (oqi + 200u64).to_i32())?
+            let resp_bytes = test_handle_mongo_wire_packet(mut eb, pkt.view_of(), (oqi + 200u64).to_i32())?
             let (rdoc, _) = bloodb.doc.decode_bson_prefix(resp_bytes.view_of(), 36u64)?
             assert (rdoc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
             assert (rdoc.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(73i64)
@@ -1316,15 +1316,15 @@ test "regression review P0-2A P0-2B P1-1" {
         }
 
         // Handshake/server commands on admin still succeed
-        let h_ok = dispatch_mongo_cmd(mut eb, bloodb.doc.parse_doc(r#"{"hello":1,"$db":"admin"}"#)?)
+        let h_ok = test_dispatch_mongo_cmd(mut eb, bloodb.doc.parse_doc(r#"{"hello":1,"$db":"admin"}"#)?)
         assert (h_ok.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         let p_pkt = reg_make_op_query(300i32, "admin.$$cmd", bloodb.doc.parse_doc(r#"{"ping":1}"#)?)?
-        let p_resp = handle_mongo_wire_packet(mut eb, p_pkt.view_of(), 300i32)?
+        let p_resp = test_handle_mongo_wire_packet(mut eb, p_pkt.view_of(), 300i32)?
         let (p_doc, _) = bloodb.doc.decode_bson_prefix(p_resp.view_of(), 36u64)?
         assert (p_doc.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
 
         // bloodb.items still retains both _id 1 and 2
-        let f_keep = dispatch_mongo_cmd(mut eb, bloodb.doc.parse_doc(r#"{"find":"items","$db":"bloodb","filter":{},"sort":{"_id":1}}"#)?)
+        let f_keep = test_dispatch_mongo_cmd(mut eb, bloodb.doc.parse_doc(r#"{"find":"items","$db":"bloodb","filter":{},"sort":{"_id":1}}"#)?)
         let keep_docs = match (f_keep.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
         reg_assert_str_vecs_eq(reg_doc_ids(keep_docs), ["1", "2"])
 
@@ -1338,14 +1338,14 @@ test "regression review P0-2A P0-2B P1-1" {
         bloodb.doc.set_field(mut req_sc1, "action", bloodb.doc.DocValue.Str("createCollection"))
         bloodb.doc.set_field(mut req_sc1, "collection", bloodb.doc.DocValue.Str("sc_obj"))
         bloodb.doc.set_field(mut req_sc1, "validator", sc60_obj)
-        assert execute_command(mut ec, req_sc1, .None).status == 200u16
+        assert bloodb.command.execute_command(mut ec, req_sc1, .None).status == 200u16
 
         let sc60_arr = reg_nest_schema(60u64, true)
         let req_sc2 = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req_sc2, "action", bloodb.doc.DocValue.Str("setSchema"))
         bloodb.doc.set_field(mut req_sc2, "collection", bloodb.doc.DocValue.Str("sc_arr"))
         bloodb.doc.set_field(mut req_sc2, "schema", sc60_arr)
-        assert execute_command(mut ec, req_sc2, .None).status == 200u16
+        assert bloodb.command.execute_command(mut ec, req_sc2, .None).status == 200u16
 
         let lsn_after_sc = ec.state.last_lsn
         let wal_after_sc = bloodb.engine.file_size_or_zero(ec.wal_path())
@@ -1356,7 +1356,7 @@ test "regression review P0-2A P0-2B P1-1" {
         bloodb.doc.set_field(mut req_sc_bad1, "action", bloodb.doc.DocValue.Str("createCollection"))
         bloodb.doc.set_field(mut req_sc_bad1, "collection", bloodb.doc.DocValue.Str("sc_bad1"))
         bloodb.doc.set_field(mut req_sc_bad1, "validator", sc61_obj)
-        let rep_sc_bad1 = execute_command(mut ec, req_sc_bad1, .None)
+        let rep_sc_bad1 = bloodb.command.execute_command(mut ec, req_sc_bad1, .None)
         assert rep_sc_bad1.status == 400u16 && rep_sc_bad1.body_json.contains("VALIDATION_FAILED")
 
         let sc61_arr = reg_nest_schema(61u64, true)
@@ -1364,7 +1364,7 @@ test "regression review P0-2A P0-2B P1-1" {
         bloodb.doc.set_field(mut req_sc_bad2, "action", bloodb.doc.DocValue.Str("setSchema"))
         bloodb.doc.set_field(mut req_sc_bad2, "collection", bloodb.doc.DocValue.Str("sc_bad2"))
         bloodb.doc.set_field(mut req_sc_bad2, "schema", sc61_arr)
-        let rep_sc_bad2 = execute_command(mut ec, req_sc_bad2, .None)
+        let rep_sc_bad2 = bloodb.command.execute_command(mut ec, req_sc_bad2, .None)
         assert rep_sc_bad2.status == 400u16 && rep_sc_bad2.body_json.contains("VALIDATION_FAILED")
         assert ec.state.last_lsn == lsn_after_sc
         assert bloodb.engine.file_size_or_zero(ec.wal_path()) == wal_after_sc
@@ -1378,7 +1378,7 @@ test "regression review P0-2A P0-2B P1-1" {
         bloodb.doc.set_field(mut req_ix_ok, "name", bloodb.doc.DocValue.Str("pf59"))
         bloodb.doc.set_field(mut req_ix_ok, "key", bloodb.doc.parse_doc(r#"{"k":1}"#)?)
         bloodb.doc.set_field(mut req_ix_ok, "partialFilterExpression", pf59)
-        assert execute_command(mut ec, req_ix_ok, .None).status == 200u16
+        assert bloodb.command.execute_command(mut ec, req_ix_ok, .None).status == 200u16
 
         let lsn_after_ix = ec.state.last_lsn
         let wal_after_ix = bloodb.engine.file_size_or_zero(ec.wal_path())
@@ -1391,7 +1391,7 @@ test "regression review P0-2A P0-2B P1-1" {
         bloodb.doc.set_field(mut req_ix_bad1, "name", bloodb.doc.DocValue.Str("pf60"))
         bloodb.doc.set_field(mut req_ix_bad1, "key", bloodb.doc.parse_doc(r#"{"k":1}"#)?)
         bloodb.doc.set_field(mut req_ix_bad1, "partialFilterExpression", pf60)
-        let rep_ix_bad1 = execute_command(mut ec, req_ix_bad1, .None)
+        let rep_ix_bad1 = bloodb.command.execute_command(mut ec, req_ix_bad1, .None)
         assert rep_ix_bad1.status == 400u16 && rep_ix_bad1.body_json.contains("VALIDATION_FAILED")
 
         let req_ix_bad2 = bloodb.doc.doc_empty_obj()
@@ -1400,7 +1400,7 @@ test "regression review P0-2A P0-2B P1-1" {
         bloodb.doc.set_field(mut req_ix_bad2, "name", bloodb.doc.DocValue.Str("and30"))
         bloodb.doc.set_field(mut req_ix_bad2, "key", bloodb.doc.parse_doc(r#"{"k":1}"#)?)
         bloodb.doc.set_field(mut req_ix_bad2, "partialFilterExpression", reg_nest_and(30u64))
-        let rep_ix_bad2 = execute_command(mut ec, req_ix_bad2, .None)
+        let rep_ix_bad2 = bloodb.command.execute_command(mut ec, req_ix_bad2, .None)
         assert rep_ix_bad2.status == 400u16 && rep_ix_bad2.body_json.contains("VALIDATION_FAILED")
         assert ec.state.last_lsn == lsn_after_ix
         assert bloodb.engine.file_size_or_zero(ec.wal_path()) == wal_after_ix
@@ -1425,12 +1425,12 @@ test "regression review P0 wire collation and unsupported options rejected" {
         let _ = reg_exec_ok(mut eng, r#"{"action":"insertMany","collection":"items","documents":[{"_id":1,"name":"KEEP"},{"_id":2,"name":"keep"},{"_id":3,"name":"drop"}]}"#, .None)?
 
         // Exact reported scenario: delete & update with collation strength:1 must fail and keep all 3 docs
-        let wdel = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"q":{"name":{"$ne":"keep"}},"limit":0,"collation":{"locale":"en","strength":1}}]}"#)?)
+        let wdel = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"q":{"name":{"$ne":"keep"}},"limit":0,"collation":{"locale":"en","strength":1}}]}"#)?)
         assert (wdel.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (wdel.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
         assert (wdel.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
 
-        let wupd = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"items","updates":[{"q":{"name":{"$ne":"keep"}},"u":{"$set":{"touched":true}},"multi":true,"collation":{"locale":"en","strength":1}}]}"#)?)
+        let wupd = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"items","updates":[{"q":{"name":{"$ne":"keep"}},"u":{"$set":{"touched":true}},"multi":true,"collation":{"locale":"en","strength":1}}]}"#)?)
         assert (wupd.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (wupd.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
         assert (wupd.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
@@ -1453,7 +1453,7 @@ test "regression review P0 wire collation and unsupported options rejected" {
         ]
         let bi: u64 = 0u64
         while bi < bad_wire.len() {
-            let resp = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(bad_wire[bi])?)
+            let resp = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(bad_wire[bi])?)
             assert (resp.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
             assert (resp.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
             assert (resp.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
@@ -1462,7 +1462,7 @@ test "regression review P0 wire collation and unsupported options rejected" {
 
         // OP_QUERY bloodb.$cmd with delete + collation rejected
         let oq_pkt = reg_make_op_query(77i32, "bloodb.$$cmd", bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"q":{"name":{"$ne":"keep"}},"limit":0,"collation":{"locale":"en","strength":1}}]}"#)?)?
-        let oq_resp = handle_mongo_wire_packet(mut eng, oq_pkt.view_of(), 77i32)?
+        let oq_resp = test_handle_mongo_wire_packet(mut eng, oq_pkt.view_of(), 77i32)?
         let (oq_doc, _) = bloodb.doc.decode_bson_prefix(oq_resp.view_of(), 36u64)?
         assert (oq_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (oq_doc.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("INVALID_QUERY")
@@ -1480,7 +1480,7 @@ test "regression review P0 wire collation and unsupported options rejected" {
         ]
         let ri: u64 = 0u64
         while ri < bad_rpc.len() {
-            let rep = execute_json_command(mut eng, std.bytes.of_str(bad_rpc[ri]).view_of(), .None)
+            let rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(bad_rpc[ri]).view_of(), .None)
             assert rep.status == 400u16 && rep.body_json.contains("INVALID_QUERY")
             ri = ri + 1u64
         }

@@ -1,0 +1,8 @@
+Package {
+    name: "bloodb.command"
+    caps: [.Fs, .Clock, .Random]
+    deps: [
+        Dep { name: "bloodb.doc", caps: [] }
+        Dep { name: "bloodb.engine", caps: [.Fs, .Clock, .Random] }
+    ]
+}

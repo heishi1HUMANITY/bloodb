@@ -5,7 +5,7 @@ priv fn sp_exec_ok(
     body_json: str,
     key: Option<str>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let rep = execute_json_command(mut eng, std.bytes.of_str(body_json).view_of(), key)
+    let rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(body_json).view_of(), key)
     assert rep.status == 200u16
     bloodb.doc.parse_doc(rep.body_json)?
 }
@@ -185,7 +185,7 @@ test "p1_5 wal fsync failure rollback prevents double apply and rollback failure
         let one: std.Vec<u8> = [1u8]
         std.sys.Fs.write(arm, one.clone())?
         let r_fail = provide { SpFailWalSyncFs(arm, false) } {
-            execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-10}}}"#).view_of(), .None)
+            bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-10}}}"#).view_of(), .None)
         }
         assert r_fail.status == 500u16 && r_fail.body_json.contains("IO_ERROR")
         assert !eng.state.wal_write_halted
@@ -204,7 +204,7 @@ test "p1_5 wal fsync failure rollback prevents double apply and rollback failure
         std.sys.Fs.write(arm, one.clone())?
         let gc_body = r#"{"action":"groupCommit","batches":[{"ops":[{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-5}}}]},{"ops":[{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-5}}}]}]}"#
         let r_gc_fail = provide { SpFailWalSyncFs(arm, false) } {
-            execute_json_command(mut eng, std.bytes.of_str(gc_body).view_of(), .None)
+            bloodb.command.execute_json_command(mut eng, std.bytes.of_str(gc_body).view_of(), .None)
         }
         assert r_gc_fail.status == 500u16 && r_gc_fail.body_json.contains("IO_ERROR")
         assert bloodb.engine.file_size_or_zero(eng.wal_path()) == wal_sz_2
@@ -216,7 +216,7 @@ test "p1_5 wal fsync failure rollback prevents double apply and rollback failure
         let arm_ind = "/sp_p1_5_arm_ind"
         std.sys.Fs.write(arm_ind, one)?
         let r_ind = provide { SpFailWalSyncFs(arm_ind, true) } {
-            execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-10}}}"#).view_of(), .None)
+            bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":-10}}}"#).view_of(), .None)
         }
         assert r_ind.status == 500u16 && r_ind.body_json.contains("WRITE_INDETERMINATE")
         assert eng.state.wal_write_halted
@@ -227,7 +227,7 @@ test "p1_5 wal fsync failure rollback prevents double apply and rollback failure
         assert (st_res.get("walWriteHalted") ?? bloodb.doc.DocValue.Bool(false)) == bloodb.doc.DocValue.Bool(true)
         assert (st_res.get("walHaltReason") ?? bloodb.doc.DocValue.Null) is .Str(_)
         // Subsequent writes remain rejected until restart
-        let r_after = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"a2","bal":1}}"#).view_of(), .None)
+        let r_after = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"a2","bal":1}}"#).view_of(), .None)
         assert r_after.status == 500u16 && r_after.body_json.contains("WRITE_INDETERMINATE")
     }
 }
@@ -275,7 +275,7 @@ test "p1_6 replication dbId lineage replica marker raw WAL infinity depth61 unkn
 
         // 3. Persistent replica.json blocks fresh Engine (CLI) write with 403 REPLICA_READ_ONLY
         let cli_eng = bloodb.engine.Engine.new(r_dir, .None)
-        let r_cli_w = execute_json_command(mut cli_eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"c","document":{"_id":"rogue","v":9}}"#).view_of(), .None)
+        let r_cli_w = bloodb.command.execute_json_command(mut cli_eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"c","document":{"_id":"rogue","v":9}}"#).view_of(), .None)
         assert r_cli_w.status == 403u16 && r_cli_w.body_json.contains("REPLICA_READ_ONLY")
         let cli_st = sp_exec_ok(mut cli_eng, r#"{"action":"stats"}"#, .None)?
         assert ((cli_st.get("result") ?? bloodb.doc.doc_empty_obj()).get("lastLsn") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
@@ -291,7 +291,7 @@ test "p1_6 replication dbId lineage replica marker raw WAL infinity depth61 unkn
         bloodb.doc.set_field(mut req_d61, "action", bloodb.doc.DocValue.Str("insertOne"))
         bloodb.doc.set_field(mut req_d61, "collection", bloodb.doc.DocValue.Str("c"))
         bloodb.doc.set_field(mut req_d61, "document", deep61)
-        assert execute_command(mut ea, req_d61, .None).status == 200u16
+        assert bloodb.command.execute_command(mut ea, req_d61, .None).status == 200u16
         let payload_10k = sp_repeat_str(120u8, 10_000u64)
         let k: u64 = 0u64
         while k < 12u64 {
@@ -302,7 +302,7 @@ test "p1_6 replication dbId lineage replica marker raw WAL infinity depth61 unkn
             bloodb.doc.set_field(mut rq, "action", bloodb.doc.DocValue.Str("insertOne"))
             bloodb.doc.set_field(mut rq, "collection", bloodb.doc.DocValue.Str("c"))
             bloodb.doc.set_field(mut rq, "document", d)
-            assert execute_command(mut ea, rq, .None).status == 200u16
+            assert bloodb.command.execute_command(mut ea, rq, .None).status == 200u16
             k = k + 1u64
         }
         // Pull in small byte chunks (max_bytes = 400 forces multi-chunk sync even with Zstd compression)
@@ -379,7 +379,7 @@ test "p1_7 trailing wal corruption fails open allows bounded pitr and recovers v
 
             // 1. Normal open fails closed CORRUPT_STORAGE
             let e_open = bloodb.engine.Engine.new(dir, .None)
-            let r_open = execute_json_command(mut e_open, std.bytes.of_str(r#"{"action":"count","collection":"items"}"#).view_of(), .None)
+            let r_open = bloodb.command.execute_json_command(mut e_open, std.bytes.of_str(r#"{"action":"count","collection":"items"}"#).view_of(), .None)
             assert r_open.status == 500u16 && r_open.body_json.contains("CORRUPT_STORAGE")
 
             // 2. Bounded PITR to LSN 2 stops before corrupt frame/zeros and succeeds
@@ -598,7 +598,7 @@ test "p2_19 wal archive pruning preserves verified pitr_base and restores base m
         let e5 = bloodb.engine.Engine.new(dst5, .None)
         let c5 = sp_exec_ok(mut e5, r#"{"action":"count","collection":"items"}"#, .None)?
         assert ((c5.get("result") ?? bloodb.doc.doc_empty_obj()).get("count") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(4i64)
-        let dup5 = execute_json_command(mut e5, std.bytes.of_str(r#"{"action":"insertOne","collection":"items","document":{"_id":"dup","k":"a"}}"#).view_of(), .None)
+        let dup5 = bloodb.command.execute_json_command(mut e5, std.bytes.of_str(r#"{"action":"insertOne","collection":"items","document":{"_id":"dup","k":"a"}}"#).view_of(), .None)
         assert dup5.status == 409u16 && dup5.body_json.contains("DUPLICATE_KEY")
 
         // 4. PITR to targetLsn < base_lsn (2) fails closed

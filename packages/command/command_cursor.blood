@@ -1,6 +1,6 @@
-namespace bloodb
+namespace bloodb.command
 
-priv struct PendingCursor {
+pub struct PendingCursor {
     pub cid: str,
     pub ns: str,
     pub read_cols: Vec<str>,
@@ -17,7 +17,7 @@ priv fn pending_cursor_exists(pending: Vec<PendingCursor>, cid: str) -> bool {
     false
 }
 
-priv fn flush_pending_cursors(
+pub fn flush_pending_cursors(
     data_dir: str,
     pending: Vec<PendingCursor>,
     tnow: i64,
@@ -81,7 +81,7 @@ priv fn clear_cursor_fields_in_doc(mut d: bloodb.doc.DocValue, failed_cids: std.
     }
 }
 
-priv fn clear_pending_cursor_flags_from(mut results: Vec<bloodb.doc.DocValue>, pending: Vec<PendingCursor>, start_idx: u64) {
+pub fn clear_pending_cursor_flags_from(mut results: Vec<bloodb.doc.DocValue>, pending: Vec<PendingCursor>, start_idx: u64) {
     if start_idx >= pending.len() { return }
     let failed: std.Set<str> = std.Set.new<str>()
     let i: u64 = start_idx

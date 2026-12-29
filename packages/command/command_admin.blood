@@ -1,4 +1,4 @@
-namespace bloodb
+namespace bloodb.command
 
 priv fn exec_checkpoint_command(mut eng: bloodb.engine.Engine) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     eng.state.has_cp_fail = false

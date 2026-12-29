@@ -233,8 +233,15 @@ ALLOWED_PACKAGE_DEPS = {
     "packages/engine": {"packages/doc"},
     "packages/command": {"packages/doc", "packages/engine"},
     "packages/wire": {"packages/doc", "packages/command"},
-    ".": {"packages/doc", "packages/engine", "packages/command", "packages/wire"},
     "app/bloodb": {"packages/doc", "packages/engine", "packages/command", "packages/wire"},
+}
+
+ALLOWED_MANIFEST_DEPS = {
+    "packages/doc": set(),
+    "packages/engine": {"bloodb.doc", "regex"},
+    "packages/command": {"bloodb.doc", "bloodb.engine"},
+    "packages/wire": {"bloodb.doc", "bloodb.command"},
+    "app/bloodb": {"bloodb.doc", "bloodb.engine", "bloodb.command", "bloodb.wire", "http", "tls"},
 }
 
 DIRECT_FS_RE = re.compile(
@@ -275,6 +282,85 @@ def package_root_of(path):
     return "."
 
 
+def _strip_blood_comments_keep_strings(text):
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i:i + 2] == "//":
+            j = text.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+            continue
+        if text[i:i + 2] == "/*":
+            i += 2
+            cdepth = 1
+            while i < n and cdepth > 0:
+                if text[i:i + 2] == "/*":
+                    cdepth += 1
+                    i += 2
+                elif text[i:i + 2] == "*/":
+                    cdepth -= 1
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        if text[i] == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                ch = text[i]
+                out.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif ch == '"':
+                    break
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _manifest_dep_names(text):
+    cleaned = _strip_blood_comments_keep_strings(text)
+    deps = []
+    pos = 0
+    n = len(cleaned)
+    for m in re.finditer(r"\bDep\s*\{", cleaned):
+        if m.start() < pos:
+            continue
+        i = m.end()
+        depth = 1
+        while i < n and depth > 0:
+            ch = cleaned[i]
+            if ch == '"':
+                i += 1
+                while i < n:
+                    c2 = cleaned[i]
+                    i += 1
+                    if c2 == "\\" and i < n:
+                        i += 1
+                    elif c2 == '"':
+                        break
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        block = cleaned[m.end():i - 1 if depth == 0 else i]
+        nm = re.search(r'\bname\s*:\s*"([^"]+)"', block)
+        if nm:
+            deps.append(nm.group(1))
+        pos = i
+    return deps
+
+
 def check_package_dag(deps_data, root=Path(".")):
     errors = []
     if deps_data.get("skipped") or len(deps_data.get("deps", [])) >= DEPS_LIMIT:
@@ -283,6 +369,10 @@ def check_package_dag(deps_data, root=Path(".")):
             f"edges={len(deps_data.get('deps', []))}, limit={DEPS_LIMIT})"
         )
     if root is not None:
+        if (root / "workspace.blood").exists():
+            for p in sorted(root.glob("*.blood")):
+                if p.is_file() and p.name != "workspace.blood":
+                    errors.append(f"Unexpected root-level .blood file outside workspace packages: {p.name}")
         for p in sorted(root.rglob("package.blood")):
             rel_parts = p.relative_to(root).parts
             if rel_parts[0] in (".blood", ".blood-generic-db", "scripts", ".agents"):
@@ -292,6 +382,11 @@ def check_package_dag(deps_data, root=Path(".")):
                 continue
             if pkg_dir not in ALLOWED_PACKAGE_DEPS:
                 errors.append(f"Unexpected workspace package directory: {pkg_dir}")
+            elif pkg_dir in ALLOWED_MANIFEST_DEPS:
+                allowed_manifest = ALLOWED_MANIFEST_DEPS[pkg_dir]
+                for dep in _manifest_dep_names(p.read_text(encoding="utf-8")):
+                    if dep not in allowed_manifest:
+                        errors.append(f"Disallowed manifest dependency in {pkg_dir}/package.blood: {dep}")
 
     adj = defaultdict(set)
     seen_edges = set()

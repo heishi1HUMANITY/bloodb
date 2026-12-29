@@ -59,7 +59,7 @@ priv fn test_serialize_legacy_snapshot(state: bloodb.engine.DbState) -> bloodb.d
 }
 
 priv fn exec_ok(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+    let reply = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
     if reply.status != 200u16 {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Expected 200, got ${reply.status}: ${reply.body_json}" }
     }
@@ -116,7 +116,7 @@ test "atomic batch transaction rolls back on unique violation" {
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"users","document":{"_id":"u1","email":"a@x.com"}}"#, .None)?
 
         // Second op violates unique index -> first op (account debit) must NOT persist
-        let bad = execute_json_command(mut eng, std.bytes.of_str(r#"{
+        let bad = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{
             "action":"transaction",
             "ops":[
                 {"action":"insertOne","collection":"accounts","document":{"_id":"acc1","balance":500}},
@@ -153,7 +153,7 @@ test "stateful osi transaction detects read-write conflict" {
 
         // Concurrent outside modification triggers 409 TX_CONFLICT on commit
         let _ = exec_ok(mut eng, r#"{"action":"updateOne","collection":"accounts","filter":{"_id":"a1"},"update":{"$inc":{"balance":10}}}"#, .None)?
-        let commit_rep = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}").view_of(), .None)
+        let commit_rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}").view_of(), .None)
         assert commit_rep.status == 409u16
         assert commit_rep.body_json.contains("TX_CONFLICT")
     }
@@ -164,13 +164,13 @@ test "api key auth enforces constant-time secret except ping" {
         let tmp = std.r#test.TempDir.with_prefix("bloodb_auth_")?
         defer { std.r#test.TempDir.close(move tmp) ?? () }
         let eng = bloodb.engine.Engine.new(tmp.path(), .Some("super-secret"))
-        let p = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"ping"}"#).view_of(), .None)
+        let p = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"ping"}"#).view_of(), .None)
         assert p.status == 200u16
-        let unauth = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .None)
+        let unauth = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .None)
         assert unauth.status == 401u16
-        let wrong = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .Some("wrong"))
+        let wrong = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .Some("wrong"))
         assert wrong.status == 401u16
-        let ok = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .Some("super-secret"))
+        let ok = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .Some("super-secret"))
         assert ok.status == 200u16
     }
 }
@@ -389,14 +389,14 @@ test "m1 high12 auto checkpoint failure returns 200 with warning and cleans tx s
         assert eng.state.metrics.checkpoint_errors_total == 2u64
 
         // 3. Explicit checkpoint fails closed (500) and clears backoff so next transaction retries
-        let exp_cp = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+        let exp_cp = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
         assert exp_cp.status == 500u16
         let r3 = exec_ok(mut eng, r#"{"action":"transaction","ops":[{"action":"insertOne","collection":"items","document":{"_id":"t1","v":3}}]}"#, .None)?
         assert ((r3.get("result") ?? bloodb.doc.doc_empty_obj()).get("checkpointWarning") ?? bloodb.doc.DocValue.Null) is .Str(_)
         assert eng.state.metrics.checkpoint_errors_total == 3u64
 
         // 4. Explicit checkpoint clears backoff; stateful beginTransaction + commitTransaction succeeds (200), emits checkpointWarning, and removes tx_staging file
-        let exp_cp2 = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+        let exp_cp2 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
         assert exp_cp2.status == 500u16
         let beg = exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .None)?
         let tx_id = ((beg.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
@@ -1122,7 +1122,7 @@ test "m1 iter3 reset_wal failure rearms auto-checkpoint backoff" {
 }
 
 priv fn assert_corrupt_cmd(mut eng: bloodb.engine.Engine, json: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let rep = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), .None)
+    let rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), .None)
     assert rep.status != 200u16
     assert rep.body_json.contains("CORRUPT_STORAGE")
 }
@@ -1545,7 +1545,7 @@ test "m2 high5 group commit serializes inc rejects dup id blocks nested ops and 
 
         // 3. Duplicate _id across two insertOne batches fails 409 DUPLICATE_KEY with zero partial commit
         let wal_before = bloodb.engine.file_size_or_zero(eng.wal_path())
-        let dup_rep = execute_json_command(mut eng, std.bytes.of_str(r#"{
+        let dup_rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{
             "action":"groupCommit",
             "batches":[
                 {"ops":[{"action":"insertOne","collection":"dups","document":{"_id":"d1","v":1}}]},
@@ -1559,7 +1559,7 @@ test "m2 high5 group commit serializes inc rejects dup id blocks nested ops and 
 
         // 4. Unique secondary index collision across batches fails 409 DUPLICATE_KEY with zero partial commit
         let _ = exec_ok(mut eng, r#"{"action":"createIndex","collection":"users","key":{"email":1},"unique":true}"#, .None)?
-        let uq_rep = execute_json_command(mut eng, std.bytes.of_str(r#"{
+        let uq_rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{
             "action":"groupCommit",
             "batches":[
                 {"ops":[{"action":"insertOne","collection":"users","document":{"_id":"u1","email":"dup@x.com"}}]},
@@ -1575,7 +1575,7 @@ test "m2 high5 group commit serializes inc rejects dup id blocks nested ops and 
         let bi: u64 = 0u64
         while bi < bad_actions.len() {
             let ba = bad_actions[bi]
-            let br = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"groupCommit\",\"batches\":[{\"ops\":[{\"action\":\"${ba}\"}]}]}").view_of(), .None)
+            let br = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"groupCommit\",\"batches\":[{\"ops\":[{\"action\":\"${ba}\"}]}]}").view_of(), .None)
             assert br.status == 400u16 && br.body_json.contains("INVALID_QUERY")
             bi = bi + 1u64
         }
@@ -1682,7 +1682,7 @@ test "m2 high6 snapshot isolation repeatable read phantom prevention dropcol und
 
         // Committing conflicting tx fails 409 TX_CONFLICT
         let _ = exec_ok(mut eng, "{\"action\":\"updateOne\",\"txId\":\"${tx_id}\",\"collection\":\"acct\",\"filter\":{\"_id\":\"b\"},\"update\":{\"$$set\":{\"bal\":150}}}", .None)?
-        let cr = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}").view_of(), .None)
+        let cr = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}").view_of(), .None)
         assert cr.status == 409u16 && cr.body_json.contains("TX_CONFLICT")
 
         // 2. Cold Engine: before checkpoint, WAL replay populates genuine MVCC so cold read sees exact snapshot bal=200 (never 300).
@@ -1695,7 +1695,7 @@ test "m2 high6 snapshot isolation repeatable read phantom prevention dropcol und
         assert (((cold_wal_read.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.doc_empty_obj()).get("bal") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(200i64)
         let _ = exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
         let cold = bloodb.engine.Engine.new(dir, .None)
-        let cold_read = execute_json_command(mut cold, std.bytes.of_str("{\"action\":\"findOne\",\"txId\":\"${tx2}\",\"collection\":\"acct\",\"filter\":{\"_id\":\"a\"}}").view_of(), .None)
+        let cold_read = bloodb.command.execute_json_command(mut cold, std.bytes.of_str("{\"action\":\"findOne\",\"txId\":\"${tx2}\",\"collection\":\"acct\",\"filter\":{\"_id\":\"a\"}}").view_of(), .None)
         assert cold_read.status == 409u16 && cold_read.body_json.contains("TX_CONFLICT")
         assert bloodb.engine.path_exists(bloodb.engine.tx_staging_path(dir, tx2))
         // overlay_collection_paged_counted also fails TxConflict on empty mvcc_log
@@ -1802,7 +1802,7 @@ test "m2 high7 dropped collection resurrection prevention and col_ddl_lsns persi
         let _ = exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
 
         let reopened = bloodb.engine.Engine.new(dir, .None)
-        let cr = execute_json_command(mut reopened, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}").view_of(), .None)
+        let cr = bloodb.command.execute_json_command(mut reopened, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}").view_of(), .None)
         assert cr.status == 409u16 && cr.body_json.contains("TX_CONFLICT")
         let cols_rep = exec_ok(mut reopened, r#"{"action":"listCollections"}"#, .None)?
         let col_arr = match (cols_rep.get("result") ?? bloodb.doc.doc_empty_obj()).get("collections") { .Some(.Arr(arr)) => arr, _ => [] }
@@ -1817,7 +1817,7 @@ test "m2 high7 dropped collection resurrection prevention and col_ddl_lsns persi
         let drop_lsn = reopened.state.col_ddl_lsns.lookup("re") ?? 0u64
         let _ = exec_ok(mut reopened, r#"{"action":"insertOne","collection":"re","document":{"_id":"a","v":99}}"#, .None)?
         assert (reopened.state.cols.get_view("re") is .Some(rc) && rc.ddl_lsn >= drop_lsn)
-        let cr_re = execute_json_command(mut reopened, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_re}\"}").view_of(), .None)
+        let cr_re = bloodb.command.execute_json_command(mut reopened, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_re}\"}").view_of(), .None)
         assert cr_re.status == 409u16 && cr_re.body_json.contains("TX_CONFLICT")
         let cur_re = exec_ok(mut reopened, r#"{"action":"findOne","collection":"re","filter":{"_id":"a"}}"#, .None)?
         assert (((cur_re.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.doc_empty_obj()).get("v") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(99i64)
@@ -1918,7 +1918,7 @@ test "m2 cursor ids negative arg clamps and cursor and commitTransaction rbac" {
         let rp_neg = exec_ok(mut e1, r#"{"action":"replPull","fromLsn":-5,"limit":-1}"#, .Some("rootkey"))?
         let rframes = match (rp_neg.get("result") ?? bloodb.doc.doc_empty_obj()).get("frames") { .Some(.Arr(arr)) => arr, _ => [] }
         assert rframes.len() == 2u64
-        let bad_tl = execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"restorePitr\",\"destDir\":\"${dir}/never\",\"targetLsn\":-1}").view_of(), .Some("rootkey"))
+        let bad_tl = bloodb.command.execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"restorePitr\",\"destDir\":\"${dir}/never\",\"targetLsn\":-1}").view_of(), .Some("rootkey"))
         assert bad_tl.status == 400u16 && bad_tl.body_json.contains("VALIDATION_FAILED")
 
         // 3. Setup RBAC users: docs_reader (read on docs), docs_writer (readWrite on docs)
@@ -1929,11 +1929,11 @@ test "m2 cursor ids negative arg clamps and cursor and commitTransaction rbac" {
         let w_key = ((w_u.get("result") ?? bloodb.doc.doc_empty_obj()).get("apiKey") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
 
         // 4. getMore and killCursors enforce collection-scoped RBAC (and killCursors does not kill cid2 when cid1 is forbidden)
-        let gm_unauth = execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${cid1}\",\"batchSize\":-2}").view_of(), .None)
+        let gm_unauth = bloodb.command.execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${cid1}\",\"batchSize\":-2}").view_of(), .None)
         assert gm_unauth.status == 401u16
-        let gm_forb = execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${cid1}\",\"batchSize\":-2}").view_of(), .Some(r_key.clone()))
+        let gm_forb = bloodb.command.execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${cid1}\",\"batchSize\":-2}").view_of(), .Some(r_key.clone()))
         assert gm_forb.status == 403u16
-        let kc_forb = execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"killCursors\",\"cursorIds\":[\"${cid2}\",\"${cid1}\"]}").view_of(), .Some(r_key.clone()))
+        let kc_forb = bloodb.command.execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"killCursors\",\"cursorIds\":[\"${cid2}\",\"${cid1}\"]}").view_of(), .Some(r_key.clone()))
         assert kc_forb.status == 403u16
         assert bloodb.engine.cursor_exists(dir, cid1) && bloodb.engine.cursor_exists(dir, cid2)
 
@@ -1948,12 +1948,12 @@ test "m2 cursor ids negative arg clamps and cursor and commitTransaction rbac" {
         let beg = exec_ok(mut e1, r#"{"action":"beginTransaction"}"#, .Some(w_key.clone()))?
         let tx = ((beg.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut e1, "{\"action\":\"insertOne\",\"txId\":\"${tx}\",\"collection\":\"docs\",\"document\":{\"_id\":\"d4\"}}", .Some(w_key.clone()))?
-        let cm_forb = execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}").view_of(), .Some(r_key))
+        let cm_forb = bloodb.command.execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}").view_of(), .Some(r_key))
         assert cm_forb.status == 403u16
         assert bloodb.engine.path_exists(bloodb.engine.tx_staging_path(dir, tx))
         // Downgrade writer to read-only -> writer can no longer commit staged write
         let _ = exec_ok(mut e1, r#"{"action":"updateUser","username":"docs_writer","roles":[{"role":"read","collection":"docs"}]}"#, .Some("rootkey"))?
-        let cm_down = execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}").view_of(), .Some(w_key))
+        let cm_down = bloodb.command.execute_json_command(mut e1, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}").view_of(), .Some(w_key))
         assert cm_down.status == 403u16
         assert bloodb.engine.path_exists(bloodb.engine.tx_staging_path(dir, tx))
         // Admin still commits cleanly
@@ -2000,22 +2000,22 @@ test "m2 iter2 p0 orphan gc multiop replay decimal wire cursor and ttl saturatio
         // 2. MongoDB wire protocol decimal cur_<u63> find(batchSize=1) -> getMore -> killCursors
         let _ = exec_ok(mut e2, r#"{"action":"insertMany","collection":"wirec","documents":[{"_id":"w1"},{"_id":"w2"},{"_id":"w3"}]}"#, .None)?
         let wf = bloodb.doc.parse_doc(r#"{"find":"wirec","sort":{"_id":1},"batchSize":1}"#)?
-        let wf_res = dispatch_mongo_cmd(mut e2, wf)
+        let wf_res = test_dispatch_mongo_cmd(mut e2, wf)
         let wf_cur = wf_res.get("cursor") ?? bloodb.doc.doc_empty_obj()
         let wf_cid = (wf_cur.get("id") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
         assert wf_cid > 0i64
-        let wg1 = dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc("{\"getMore\":${wf_cid},\"collection\":\"wirec\",\"batchSize\":1}")?)
+        let wg1 = test_dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc("{\"getMore\":${wf_cid},\"collection\":\"wirec\",\"batchSize\":1}")?)
         let wg1_cur = wg1.get("cursor") ?? bloodb.doc.doc_empty_obj()
         let wg1_docs = match wg1_cur.get("nextBatch") { .Some(.Arr(arr)) => arr, _ => [] }
         assert wg1_docs.len() == 1u64 && (wg1_docs[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("w2")
         assert ((wg1_cur.get("id") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64) == wf_cid
-        let wk = dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc("{\"killCursors\":\"wirec\",\"cursors\":[${wf_cid}]}")?)
+        let wk = test_dispatch_mongo_cmd(mut e2, bloodb.doc.parse_doc("{\"killCursors\":\"wirec\",\"cursors\":[${wf_cid}]}")?)
         assert ((wk.get("cursorsKilled") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64) == 1i64
         assert !bloodb.engine.cursor_exists(dir, "cur_${wf_cid}")
 
         // 3. auth.blood login rejects excessive ttlMs=i64::MAX with 400 VALIDATION_FAILED without overflow trap
         let _ = exec_ok(mut e2, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
-        let login_too_long = execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"login","username":"admin","password":"strongpassword","ttlMs":9223372036854775807}"#).view_of(), .None)
+        let login_too_long = bloodb.command.execute_json_command(mut e2, std.bytes.of_str(r#"{"action":"login","username":"admin","password":"strongpassword","ttlMs":9223372036854775807}"#).view_of(), .None)
         assert login_too_long.status == 400u16 && login_too_long.body_json.contains("VALIDATION_FAILED")
         let login_ok = exec_ok(mut e2, r#"{"action":"login","username":"admin","password":"strongpassword","ttlMs":60000}"#, .None)?
         let tok = ((login_ok.get("result") ?? bloodb.doc.doc_empty_obj()).get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
@@ -2027,7 +2027,7 @@ test "m2 iter2 p0 orphan gc multiop replay decimal wire cursor and ttl saturatio
         let bad_vals: Vec<str> = ["\"abc\"", "9223372036854775808", "-9223372036854775809", "18446744073709551615", "true"]
         let bi: u64 = 0u64
         while bi < bad_vals.len() {
-            let resp = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"restorePitr\",\"destDir\":\"${dir}/never\",\"targetLsn\":${bad_vals[bi]}}").view_of(), .Some(tok.clone()))
+            let resp = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"restorePitr\",\"destDir\":\"${dir}/never\",\"targetLsn\":${bad_vals[bi]}}").view_of(), .Some(tok.clone()))
             assert resp.status == 400u16 && resp.body_json.contains("VALIDATION_FAILED")
             bi = bi + 1u64
         }
@@ -2108,15 +2108,15 @@ test "m2 iter2 readlsn coverage zero match osi groupcommit hygiene and rbac" {
         // Unavailable readLsn returns 409 TX_CONFLICT consistently across read actions
         let _ = exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .Some("rootkey"))?
         let cold_ro = bloodb.engine.Engine.new(dir, .Some("rootkey"))
-        let unavail_find = execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"find\",\"collection\":\"a\",\"readLsn\":${lsn_snap}}").view_of(), .Some("rootkey"))
+        let unavail_find = bloodb.command.execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"find\",\"collection\":\"a\",\"readLsn\":${lsn_snap}}").view_of(), .Some("rootkey"))
         assert unavail_find.status == 409u16 && unavail_find.body_json.contains("TX_CONFLICT")
-        let unavail_cnt = execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"count\",\"collection\":\"a\",\"readLsn\":${lsn_snap}}").view_of(), .Some("rootkey"))
+        let unavail_cnt = bloodb.command.execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"count\",\"collection\":\"a\",\"readLsn\":${lsn_snap}}").view_of(), .Some("rootkey"))
         assert unavail_cnt.status == 409u16 && unavail_cnt.body_json.contains("TX_CONFLICT")
-        let unavail_dst = execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"distinct\",\"collection\":\"a\",\"readLsn\":${lsn_snap},\"field\":\"tag\"}").view_of(), .Some("rootkey"))
+        let unavail_dst = bloodb.command.execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"distinct\",\"collection\":\"a\",\"readLsn\":${lsn_snap},\"field\":\"tag\"}").view_of(), .Some("rootkey"))
         assert unavail_dst.status == 409u16 && unavail_dst.body_json.contains("TX_CONFLICT")
-        let unavail_vs = execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"vectorSearch\",\"collection\":\"vs\",\"readLsn\":${lsn_snap},\"queryVector\":[1.0,0.0]}").view_of(), .Some("rootkey"))
+        let unavail_vs = bloodb.command.execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"vectorSearch\",\"collection\":\"vs\",\"readLsn\":${lsn_snap},\"queryVector\":[1.0,0.0]}").view_of(), .Some("rootkey"))
         assert unavail_vs.status == 409u16 && unavail_vs.body_json.contains("TX_CONFLICT")
-        let unavail_lk = execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"aggregate\",\"collection\":\"a\",\"readLsn\":${lsn_snap},\"pipeline\":[{\"$$lookup\":{\"from\":\"b\",\"localField\":\"ref\",\"foreignField\":\"_id\",\"as\":\"j\"}}]}").view_of(), .Some("rootkey"))
+        let unavail_lk = bloodb.command.execute_json_command(mut cold_ro, std.bytes.of_str("{\"action\":\"aggregate\",\"collection\":\"a\",\"readLsn\":${lsn_snap},\"pipeline\":[{\"$$lookup\":{\"from\":\"b\",\"localField\":\"ref\",\"foreignField\":\"_id\",\"as\":\"j\"}}]}").view_of(), .Some("rootkey"))
         assert unavail_lk.status == 409u16 && unavail_lk.body_json.contains("TX_CONFLICT")
 
         // 2. Zero-match IxScan, TEXT_BM25, and vectorSearch record OSI scan deps -> phantom & DropCol conflict 409
@@ -2127,21 +2127,21 @@ test "m2 iter2 readlsn coverage zero match osi groupcommit hygiene and rbac" {
         let tx_ph = ((b_ph.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"find\",\"txId\":\"${tx_ph}\",\"collection\":\"ixc\",\"filter\":{\"cat\":\"empty\"}}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"ixc","document":{"_id":"i2","cat":"empty","txt":"world"}}"#, .Some("rootkey"))?
-        let c_ph = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_ph}\"}").view_of(), .Some("rootkey"))
+        let c_ph = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_ph}\"}").view_of(), .Some("rootkey"))
         assert c_ph.status == 409u16 && c_ph.body_json.contains("TX_CONFLICT")
 
         let b_tx = exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some("rootkey"))?
         let tx_txt = ((b_tx.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"find\",\"txId\":\"${tx_txt}\",\"collection\":\"ixc\",\"filter\":{\"$$text\":{\"$$search\":\"nomatchword\"}}}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"dropCollection","collection":"ixc"}"#, .Some("rootkey"))?
-        let c_txt = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_txt}\"}").view_of(), .Some("rootkey"))
+        let c_txt = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_txt}\"}").view_of(), .Some("rootkey"))
         assert c_txt.status == 409u16 && c_txt.body_json.contains("TX_CONFLICT")
 
         let b_vs = exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some("rootkey"))?
         let tx_vs = ((b_vs.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"vectorSearch\",\"txId\":\"${tx_vs}\",\"collection\":\"vs\",\"queryVector\":[1.0,0.0],\"limit\":1}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"dropCollection","collection":"vs"}"#, .Some("rootkey"))?
-        let c_vs = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_vs}\"}").view_of(), .Some("rootkey"))
+        let c_vs = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_vs}\"}").view_of(), .Some("rootkey"))
         assert c_vs.status == 409u16 && c_vs.body_json.contains("TX_CONFLICT")
 
         // 3. groupCommit readLsn null/-1/invalid routing, orphan cursor prevention, and metrics rollback
@@ -2153,18 +2153,18 @@ test "m2 iter2 readlsn coverage zero match osi groupcommit hygiene and rbac" {
         let gc_neg_docs = match gc_b1[1].get("documents") { .Some(.Arr(arr)) => arr, _ => [] }
         assert gc_null_docs.len() == 1u64 && gc_neg_docs.len() == 1u64
 
-        let gc_bad_rlsn = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"find","collection":"gc","readLsn":"abc"}]}]}"#).view_of(), .Some("rootkey"))
+        let gc_bad_rlsn = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"find","collection":"gc","readLsn":"abc"}]}]}"#).view_of(), .Some("rootkey"))
         assert gc_bad_rlsn.status == 400u16 && gc_bad_rlsn.body_json.contains("VALIDATION_FAILED")
 
         let reads_before = eng.state.metrics.reads_total
-        let gc_fail = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"gc","document":{"_id":"uncommitted","secret":true}}]},{"ops":[{"action":"find","collection":"gc","batchSize":1}]},{"ops":[{"action":"insertOne","collection":"gc","document":{"_id":"base"}}]}]}"#).view_of(), .Some("rootkey"))
+        let gc_fail = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"gc","document":{"_id":"uncommitted","secret":true}}]},{"ops":[{"action":"find","collection":"gc","batchSize":1}]},{"ops":[{"action":"insertOne","collection":"gc","document":{"_id":"base"}}]}]}"#).view_of(), .Some("rootkey"))
         assert gc_fail.status == 409u16 && gc_fail.body_json.contains("DUPLICATE_KEY")
         assert eng.state.metrics.reads_total == reads_before
         let cdir = bloodb.engine.cursor_staging_dir(dir)
         let cur_files = if bloodb.engine.path_exists(cdir) { std.sys.Fs.list(cdir)? } else { [] }
         assert cur_files.is_empty()
 
-        let tx_fail = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"transaction","ops":[{"action":"insertOne","collection":"gc","document":{"_id":"uncommitted2"}},{"action":"find","collection":"gc","batchSize":1},{"action":"insertOne","collection":"gc","document":{"_id":"base"}}]}"#).view_of(), .Some("rootkey"))
+        let tx_fail = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"transaction","ops":[{"action":"insertOne","collection":"gc","document":{"_id":"uncommitted2"}},{"action":"find","collection":"gc","batchSize":1},{"action":"insertOne","collection":"gc","document":{"_id":"base"}}]}"#).view_of(), .Some("rootkey"))
         assert tx_fail.status == 409u16 && tx_fail.body_json.contains("DUPLICATE_KEY")
         let cur_files2 = if bloodb.engine.path_exists(cdir) { std.sys.Fs.list(cdir)? } else { [] }
         assert cur_files2.is_empty()
@@ -2180,13 +2180,13 @@ test "m2 iter2 readlsn coverage zero match osi groupcommit hygiene and rbac" {
         let lkc = exec_ok(mut eng, r#"{"action":"aggregate","collection":"a","batchSize":1,"pipeline":[{"$sort":{"_id":1}},{"$lookup":{"from":"b","localField":"ref","foreignField":"_id","as":"j"}}]}"#, .Some("rootkey"))?
         let lk_cid = ((lkc.get("result") ?? bloodb.doc.doc_empty_obj()).get("cursorId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         assert !lk_cid.is_empty()
-        let gm_leak = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${lk_cid}\",\"batchSize\":1}").view_of(), .Some(ra_key.clone()))
+        let gm_leak = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${lk_cid}\",\"batchSize\":1}").view_of(), .Some(ra_key.clone()))
         assert gm_leak.status == 403u16
-        let kc_leak = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"killCursors\",\"cursorIds\":[\"${lk_cid}\"]}").view_of(), .Some(ra_key.clone()))
+        let kc_leak = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"killCursors\",\"cursorIds\":[\"${lk_cid}\"]}").view_of(), .Some(ra_key.clone()))
         assert kc_leak.status == 403u16
         // Drain page 2 as root, verify page 3 STILL enforces readCollections on b
         let _ = exec_ok(mut eng, "{\"action\":\"getMore\",\"cursorId\":\"${lk_cid}\",\"batchSize\":1}", .Some("rootkey"))?
-        let gm_leak2 = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${lk_cid}\",\"batchSize\":1}").view_of(), .Some(ra_key.clone()))
+        let gm_leak2 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"getMore\",\"cursorId\":\"${lk_cid}\",\"batchSize\":1}").view_of(), .Some(ra_key.clone()))
         assert gm_leak2.status == 403u16
         let _ = exec_ok(mut eng, "{\"action\":\"killCursors\",\"cursorIds\":[\"${lk_cid}\"]}", .Some("rootkey"))?
 
@@ -2194,9 +2194,9 @@ test "m2 iter2 readlsn coverage zero match osi groupcommit hygiene and rbac" {
         std.sys.Fs.make_dir_all(cdir)?
         let bad_cur_p = std.path.join(cdir, "cur_999.bdb")
         std.sys.Fs.write_durable(bad_cur_p, std.bytes.of_str("corrupt").view_of(), std.os.SyncMode.Ordered)?
-        let kc_bad = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"killCursors","cursorIds":["cur_999"]}"#).view_of(), .Some(ra_key.clone()))
+        let kc_bad = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"killCursors","cursorIds":["cur_999"]}"#).view_of(), .Some(ra_key.clone()))
         assert kc_bad.status == 403u16 && bloodb.engine.path_exists(bad_cur_p)
-        let gm_bad = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"getMore","cursorId":"cur_999"}"#).view_of(), .Some(ra_key.clone()))
+        let gm_bad = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"getMore","cursorId":"cur_999"}"#).view_of(), .Some(ra_key.clone()))
         assert gm_bad.status == 403u16 && bloodb.engine.path_exists(bad_cur_p)
         let kc_adm = exec_ok(mut eng, r#"{"action":"killCursors","cursorIds":["cur_999"]}"#, .Some("rootkey"))?
         assert ((kc_adm.get("result") ?? bloodb.doc.doc_empty_obj()).get("cursorsKilled") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
@@ -2206,17 +2206,17 @@ test "m2 iter2 readlsn coverage zero match osi groupcommit hygiene and rbac" {
         let beg_wa = exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some(wa_key.clone()))?
         let tx_wa = ((beg_wa.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"insertOne\",\"txId\":\"${tx_wa}\",\"collection\":\"a\",\"document\":{\"_id\":\"priv_wa\"}}", .Some(wa_key.clone()))?
-        let peek_tx = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"findOne\",\"txId\":\"${tx_wa}\",\"collection\":\"a\",\"filter\":{\"_id\":\"priv_wa\"}}").view_of(), .Some(ra_key.clone()))
+        let peek_tx = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"findOne\",\"txId\":\"${tx_wa}\",\"collection\":\"a\",\"filter\":{\"_id\":\"priv_wa\"}}").view_of(), .Some(ra_key.clone()))
         assert peek_tx.status == 403u16
-        let ab_tx = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"abortTransaction\",\"txId\":\"${tx_wa}\"}").view_of(), .Some(ra_key.clone()))
+        let ab_tx = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"abortTransaction\",\"txId\":\"${tx_wa}\"}").view_of(), .Some(ra_key.clone()))
         assert ab_tx.status == 403u16 && bloodb.engine.path_exists(bloodb.engine.tx_staging_path(dir, tx_wa))
         // Force expiry on disk and confirm unrelated user still gets 403 without deleting staging file
         let ws_exp = bloodb.engine.load_tx_workspace(dir, tx_wa)?
         ws_exp.expires_at_ms = 1i64
         bloodb.engine.save_tx_workspace(dir, ws_exp)?
-        let cm_exp_other = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_wa}\"}").view_of(), .Some(ra_key))
+        let cm_exp_other = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_wa}\"}").view_of(), .Some(ra_key))
         assert cm_exp_other.status == 403u16 && bloodb.engine.path_exists(bloodb.engine.tx_staging_path(dir, tx_wa))
-        let cm_exp_owner = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_wa}\"}").view_of(), .Some(wa_key))
+        let cm_exp_owner = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_wa}\"}").view_of(), .Some(wa_key))
         assert cm_exp_owner.status == 410u16 && cm_exp_owner.body_json.contains("TX_EXPIRED")
         assert !bloodb.engine.path_exists(bloodb.engine.tx_staging_path(dir, tx_wa))
     }
@@ -2234,9 +2234,9 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
         let beg = exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some("rootkey"))?
         let tx_id = ((beg.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"insertOne\",\"txId\":\"${tx_id}\",\"collection\":\"tc\",\"document\":{\"_id\":\"t3\",\"k\":3}}", .Some("rootkey"))?
-        let f_bad = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"find\",\"txId\":\"${tx_id}\",\"collection\":\"tc\",\"sort\":{\"k\":1},\"batchSize\":1}").view_of(), .Some("rootkey"))
+        let f_bad = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"find\",\"txId\":\"${tx_id}\",\"collection\":\"tc\",\"sort\":{\"k\":1},\"batchSize\":1}").view_of(), .Some("rootkey"))
         assert f_bad.status == 400u16 && f_bad.body_json.contains("INVALID_QUERY")
-        let a_bad = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"aggregate\",\"txId\":\"${tx_id}\",\"collection\":\"tc\",\"batchSize\":1,\"pipeline\":[{\"$$sort\":{\"k\":1}}]}").view_of(), .Some("rootkey"))
+        let a_bad = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"aggregate\",\"txId\":\"${tx_id}\",\"collection\":\"tc\",\"batchSize\":1,\"pipeline\":[{\"$$sort\":{\"k\":1}}]}").view_of(), .Some("rootkey"))
         assert a_bad.status == 400u16 && a_bad.body_json.contains("INVALID_QUERY")
         let cdir = bloodb.engine.cursor_staging_dir(dir)
         let cur_files = if bloodb.engine.path_exists(cdir) { std.sys.Fs.list(cdir)? } else { [] }
@@ -2259,7 +2259,7 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
 
         // Unrelated createIndex on txc turns historical $text into 409 TX_CONFLICT
         let _ = exec_ok(mut eng, r#"{"action":"createIndex","collection":"txc","key":{"tag":1}}"#, .Some("rootkey"))?
-        let txt_ddl = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"find\",\"collection\":\"txc\",\"readLsn\":${lsn_txt},\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
+        let txt_ddl = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"find\",\"collection\":\"txc\",\"readLsn\":${lsn_txt},\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
         assert txt_ddl.status == 409u16 && txt_ddl.body_json.contains("TX_CONFLICT")
 
         // Vector search: unrelated DDL and DropCol at historical readLsn return 409 TX_CONFLICT, never 400 INVALID_QUERY
@@ -2267,15 +2267,15 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"vc","document":{"_id":"v1","emb":[1.0,0.0]}}"#, .Some("rootkey"))?
         let lsn_vec = eng.state.last_lsn
         let _ = exec_ok(mut eng, r#"{"action":"createIndex","collection":"vc","key":{"cat":1}}"#, .Some("rootkey"))?
-        let vs_ddl = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"vectorSearch\",\"collection\":\"vc\",\"readLsn\":${lsn_vec},\"queryVector\":[1.0,0.0],\"limit\":1}").view_of(), .Some("rootkey"))
+        let vs_ddl = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"vectorSearch\",\"collection\":\"vc\",\"readLsn\":${lsn_vec},\"queryVector\":[1.0,0.0],\"limit\":1}").view_of(), .Some("rootkey"))
         assert vs_ddl.status == 409u16 && vs_ddl.body_json.contains("TX_CONFLICT")
-        let avs_ddl = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"aggregate\",\"collection\":\"vc\",\"readLsn\":${lsn_vec},\"pipeline\":[{\"$$vectorSearch\":{\"queryVector\":[1.0,0.0],\"limit\":1}}]}").view_of(), .Some("rootkey"))
+        let avs_ddl = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"aggregate\",\"collection\":\"vc\",\"readLsn\":${lsn_vec},\"pipeline\":[{\"$$vectorSearch\":{\"queryVector\":[1.0,0.0],\"limit\":1}}]}").view_of(), .Some("rootkey"))
         assert avs_ddl.status == 409u16 && avs_ddl.body_json.contains("TX_CONFLICT")
         let _ = exec_ok(mut eng, r#"{"action":"dropCollection","collection":"vc"}"#, .Some("rootkey"))?
-        let vs_drop = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"vectorSearch\",\"collection\":\"vc\",\"readLsn\":${lsn_vec},\"queryVector\":[1.0,0.0],\"limit\":1}").view_of(), .Some("rootkey"))
+        let vs_drop = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"vectorSearch\",\"collection\":\"vc\",\"readLsn\":${lsn_vec},\"queryVector\":[1.0,0.0],\"limit\":1}").view_of(), .Some("rootkey"))
         assert vs_drop.status == 409u16 && vs_drop.body_json.contains("TX_CONFLICT")
         // Collection that never had a vector index and had no DDL still returns 400 INVALID_QUERY
-        let vs_none = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"vectorSearch","collection":"tc","readLsn":0,"queryVector":[1.0,0.0]}"#).view_of(), .Some("rootkey"))
+        let vs_none = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"vectorSearch","collection":"tc","readLsn":0,"queryVector":[1.0,0.0]}"#).view_of(), .Some("rootkey"))
         assert vs_none.status == 400u16 && vs_none.body_json.contains("INVALID_QUERY")
 
         // 3. Residual-filter 0-match OSI phantom conflicts across IXSCAN, OR_INDEX_MERGE, TEXT_BM25, and count/distinct/updateOne/deleteOne
@@ -2289,7 +2289,7 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
         let tx1 = ((b1.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"find\",\"txId\":\"${tx1}\",\"collection\":\"res\",\"filter\":{\"tag\":\"dup\",\"b\":999}}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"res","document":{"_id":"r_ph1","tag":"dup","alt":"x","body":"other","b":999}}"#, .Some("rootkey"))?
-        let c1 = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx1}\"}").view_of(), .Some("rootkey"))
+        let c1 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx1}\"}").view_of(), .Some("rootkey"))
         assert c1.status == 409u16 && c1.body_json.contains("TX_CONFLICT")
 
         // OR_INDEX_MERGE residual 0-match via countDocuments
@@ -2297,7 +2297,7 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
         let tx2 = ((b2.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"countDocuments\",\"txId\":\"${tx2}\",\"collection\":\"res\",\"filter\":{\"$$or\":[{\"tag\":\"dup\"},{\"alt\":\"a\"}],\"b\":777}}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"res","document":{"_id":"r_ph2","tag":"dup","alt":"z","body":"other","b":777}}"#, .Some("rootkey"))?
-        let c2 = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx2}\"}").view_of(), .Some("rootkey"))
+        let c2 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx2}\"}").view_of(), .Some("rootkey"))
         assert c2.status == 409u16 && c2.body_json.contains("TX_CONFLICT")
 
         // TEXT_BM25 residual 0-match via distinct
@@ -2305,7 +2305,7 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
         let tx3 = ((b3.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"distinct\",\"txId\":\"${tx3}\",\"collection\":\"res\",\"field\":\"_id\",\"filter\":{\"$$text\":{\"$$search\":\"sharedword\"},\"b\":555}}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"res","document":{"_id":"r_ph3","tag":"n","alt":"n","body":"sharedword","b":555}}"#, .Some("rootkey"))?
-        let c3 = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx3}\"}").view_of(), .Some("rootkey"))
+        let c3 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx3}\"}").view_of(), .Some("rootkey"))
         assert c3.status == 409u16 && c3.body_json.contains("TX_CONFLICT")
 
         // IXSCAN residual 0-match via updateOne and deleteOne
@@ -2313,14 +2313,14 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
         let tx4 = ((b4.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"updateOne\",\"txId\":\"${tx4}\",\"collection\":\"res\",\"filter\":{\"tag\":\"dup\",\"b\":444},\"update\":{\"$$set\":{\"b\":445}}}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"res","document":{"_id":"r_ph4","tag":"dup","alt":"n","body":"n","b":444}}"#, .Some("rootkey"))?
-        let c4 = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx4}\"}").view_of(), .Some("rootkey"))
+        let c4 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx4}\"}").view_of(), .Some("rootkey"))
         assert c4.status == 409u16 && c4.body_json.contains("TX_CONFLICT")
 
         let b5 = exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .Some("rootkey"))?
         let tx5 = ((b5.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut eng, "{\"action\":\"deleteOne\",\"txId\":\"${tx5}\",\"collection\":\"res\",\"filter\":{\"tag\":\"dup\",\"b\":333}}", .Some("rootkey"))?
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"res","document":{"_id":"r_ph5","tag":"dup","alt":"n","body":"n","b":333}}"#, .Some("rootkey"))?
-        let c5 = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx5}\"}").view_of(), .Some("rootkey"))
+        let c5 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx5}\"}").view_of(), .Some("rootkey"))
         assert c5.status == 409u16 && c5.body_json.contains("TX_CONFLICT")
 
         // Verify query_collection_paged also marks residual 0-match as did_full_scan
@@ -2475,11 +2475,11 @@ test "m2 iter4 snapshot gen0 guard tx text dml conflicts and readlsn include_def
         let cold_flip = bloodb.engine.Engine.new(d1, .None)
         let s_flip = try { bloodb.engine.sync_state_locked(mut cold_flip, true)? }
         assert s_flip is .Err(bloodb.doc.DbError.Corrupt { .. })
-        let r_stats = execute_json_command(mut cold_flip, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .None)
+        let r_stats = bloodb.command.execute_json_command(mut cold_flip, std.bytes.of_str(r#"{"action":"stats"}"#).view_of(), .None)
         assert r_stats.status == 500u16 && r_stats.body_json.contains("CORRUPT_STORAGE")
-        let r_find = execute_json_command(mut cold_flip, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
+        let r_find = bloodb.command.execute_json_command(mut cold_flip, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
         assert r_find.status == 500u16 && r_find.body_json.contains("CORRUPT_STORAGE")
-        let r_ins = execute_json_command(mut cold_flip, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"a3","bal":300}}"#).view_of(), .None)
+        let r_ins = bloodb.command.execute_json_command(mut cold_flip, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"a3","bal":300}}"#).view_of(), .None)
         assert r_ins.status == 500u16 && r_ins.body_json.contains("CORRUPT_STORAGE")
         assert (std.sys.Fs.list(pdir)?).len() == pages_before.len()
 
@@ -2532,15 +2532,15 @@ test "m2 iter4 snapshot gen0 guard tx text dml conflicts and readlsn include_def
         let beg1 = exec_ok(mut e2, r#"{"action":"beginTransaction"}"#, .Some("rootkey"))?
         let tx1 = ((beg1.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut e2, r#"{"action":"createIndex","collection":"tcol","key":{"tag":1}}"#, .Some("rootkey"))?
-        let u1 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateOne\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":2}}}").view_of(), .Some("rootkey"))
+        let u1 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateOne\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":2}}}").view_of(), .Some("rootkey"))
         assert u1.status == 409u16 && u1.body_json.contains("TX_CONFLICT")
-        let u2 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateMany\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":2}}}").view_of(), .Some("rootkey"))
+        let u2 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateMany\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":2}}}").view_of(), .Some("rootkey"))
         assert u2.status == 409u16 && u2.body_json.contains("TX_CONFLICT")
-        let u3 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"findOneAndUpdate\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":2}}}").view_of(), .Some("rootkey"))
+        let u3 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"findOneAndUpdate\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":2}}}").view_of(), .Some("rootkey"))
         assert u3.status == 409u16 && u3.body_json.contains("TX_CONFLICT")
-        let dl1 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteOne\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
+        let dl1 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteOne\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
         assert dl1.status == 409u16 && dl1.body_json.contains("TX_CONFLICT")
-        let dl2 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteMany\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
+        let dl2 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteMany\",\"txId\":\"${tx1}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
         assert dl2.status == 409u16 && dl2.body_json.contains("TX_CONFLICT")
         let _ = exec_ok(mut e2, "{\"action\":\"abortTransaction\",\"txId\":\"${tx1}\"}", .Some("rootkey"))?
 
@@ -2548,15 +2548,15 @@ test "m2 iter4 snapshot gen0 guard tx text dml conflicts and readlsn include_def
         let beg2 = exec_ok(mut e2, r#"{"action":"beginTransaction"}"#, .Some("rootkey"))?
         let tx2 = ((beg2.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = exec_ok(mut e2, r#"{"action":"dropCollection","collection":"tcol"}"#, .Some("rootkey"))?
-        let du1 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateOne\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":3}}}").view_of(), .Some("rootkey"))
+        let du1 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateOne\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":3}}}").view_of(), .Some("rootkey"))
         assert du1.status == 409u16 && du1.body_json.contains("TX_CONFLICT")
-        let du2 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateMany\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":3}}}").view_of(), .Some("rootkey"))
+        let du2 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateMany\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":3}}}").view_of(), .Some("rootkey"))
         assert du2.status == 409u16 && du2.body_json.contains("TX_CONFLICT")
-        let du3 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"findOneAndUpdate\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":3}}}").view_of(), .Some("rootkey"))
+        let du3 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"findOneAndUpdate\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":3}}}").view_of(), .Some("rootkey"))
         assert du3.status == 409u16 && du3.body_json.contains("TX_CONFLICT")
-        let dd1 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteOne\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
+        let dd1 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteOne\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
         assert dd1.status == 409u16 && dd1.body_json.contains("TX_CONFLICT")
-        let dd2 = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteMany\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
+        let dd2 = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteMany\",\"txId\":\"${tx2}\",\"collection\":\"tcol\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
         assert dd2.status == 409u16 && dd2.body_json.contains("TX_CONFLICT")
         let _ = exec_ok(mut e2, "{\"action\":\"abortTransaction\",\"txId\":\"${tx2}\"}", .Some("rootkey"))?
 
@@ -2564,9 +2564,9 @@ test "m2 iter4 snapshot gen0 guard tx text dml conflicts and readlsn include_def
         let _ = exec_ok(mut e2, r#"{"action":"insertOne","collection":"plain","document":{"_id":"p1","body":"alpha"}}"#, .Some("rootkey"))?
         let beg3 = exec_ok(mut e2, r#"{"action":"beginTransaction"}"#, .Some("rootkey"))?
         let tx3 = ((beg3.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
-        let p_upd = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateOne\",\"txId\":\"${tx3}\",\"collection\":\"plain\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":1}}}").view_of(), .Some("rootkey"))
+        let p_upd = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"updateOne\",\"txId\":\"${tx3}\",\"collection\":\"plain\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}},\"update\":{\"$$set\":{\"n\":1}}}").view_of(), .Some("rootkey"))
         assert p_upd.status == 400u16 && p_upd.body_json.contains("INVALID_QUERY")
-        let p_del = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteOne\",\"txId\":\"${tx3}\",\"collection\":\"plain\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
+        let p_del = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"deleteOne\",\"txId\":\"${tx3}\",\"collection\":\"plain\",\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
         assert p_del.status == 400u16 && p_del.body_json.contains("INVALID_QUERY")
         let _ = exec_ok(mut e2, "{\"action\":\"abortTransaction\",\"txId\":\"${tx3}\"}", .Some("rootkey"))?
 
@@ -2607,7 +2607,7 @@ test "m2 iter4 snapshot gen0 guard tx text dml conflicts and readlsn include_def
         let nt_after_ddl = exec_ok(mut e2, "{\"action\":\"find\",\"collection\":\"mix\",\"readLsn\":${lsn_mix},\"filter\":{\"tag\":\"a\"}}", .Some("rootkey"))?
         let nt_after_docs = match (nt_after_ddl.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") { .Some(.Arr(arr)) => arr, _ => [] }
         assert nt_after_docs.len() == 1u64 && (nt_after_docs[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("m1")
-        let tx_after_ddl = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"find\",\"collection\":\"mix\",\"readLsn\":${lsn_mix},\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
+        let tx_after_ddl = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"find\",\"collection\":\"mix\",\"readLsn\":${lsn_mix},\"filter\":{\"$$text\":{\"$$search\":\"alpha\"}}}").view_of(), .Some("rootkey"))
         assert tx_after_ddl.status == 409u16 && tx_after_ddl.body_json.contains("TX_CONFLICT")
     }
 }
@@ -2622,13 +2622,13 @@ test "m3 upsert dup id all forms tx groupCommit and partial ttl sweep" {
         let _ = exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
 
         // 1. updateOne, updateMany, findOneAndUpdate upsert with conflicting _id -> 409 DUPLICATE_KEY
-        let u1 = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"_id":"user1","version":1},"update":{"$set":{"name":"Alice"}},"upsert":true}"#).view_of(), .None)
+        let u1 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"_id":"user1","version":1},"update":{"$set":{"name":"Alice"}},"upsert":true}"#).view_of(), .None)
         assert u1.status == 409u16 && u1.body_json.contains("DUPLICATE_KEY")
-        let um = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateMany","collection":"users","filter":{"_id":{"$eq":"user1"},"version":1},"update":{"$set":{"name":"Alice"}},"upsert":true}"#).view_of(), .None)
+        let um = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateMany","collection":"users","filter":{"_id":{"$eq":"user1"},"version":1},"update":{"$set":{"name":"Alice"}},"upsert":true}"#).view_of(), .None)
         assert um.status == 409u16 && um.body_json.contains("DUPLICATE_KEY")
-        let f1 = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"findOneAndUpdate","collection":"users","filter":{"$and":[{"_id":"user1"},{"version":1}]},"update":{"$set":{"name":"Alice"}},"upsert":true}"#).view_of(), .None)
+        let f1 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"findOneAndUpdate","collection":"users","filter":{"$and":[{"_id":"user1"},{"version":1}]},"update":{"$set":{"name":"Alice"}},"upsert":true}"#).view_of(), .None)
         assert f1.status == 409u16 && f1.body_json.contains("DUPLICATE_KEY")
-        let soi_dup = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"name":"nobody"},"update":{"$setOnInsert":{"_id":"user1","v":1}},"upsert":true}"#).view_of(), .None)
+        let soi_dup = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"name":"nobody"},"update":{"$setOnInsert":{"_id":"user1","v":1}},"upsert":true}"#).view_of(), .None)
         assert soi_dup.status == 409u16 && soi_dup.body_json.contains("DUPLICATE_KEY")
 
         // Verify original doc is completely intact
@@ -2640,17 +2640,17 @@ test "m3 upsert dup id all forms tx groupCommit and partial ttl sweep" {
         // 2. Non-operator object _id, $eq _id, $and _id, and $setOnInsert._id insert cleanly
         let ok_obj = exec_ok(mut eng, r#"{"action":"updateOne","collection":"users","filter":{"_id":{"t":"k","n":1},"version":1},"update":{"$set":{"v":1}},"upsert":true}"#, .None)?
         assert ((ok_obj.get("result") ?? bloodb.doc.doc_empty_obj()).get("upsertedId") ?? bloodb.doc.DocValue.Null) is .Obj(_)
-        let dup_obj = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"_id":{"t":"k","n":1},"version":9},"update":{"$set":{"v":2}},"upsert":true}"#).view_of(), .None)
+        let dup_obj = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"_id":{"t":"k","n":1},"version":9},"update":{"$set":{"v":2}},"upsert":true}"#).view_of(), .None)
         assert dup_obj.status == 409u16 && dup_obj.body_json.contains("DUPLICATE_KEY")
         let ok_soi = exec_ok(mut eng, r#"{"action":"updateOne","collection":"users","filter":{"name":"newguy"},"update":{"$setOnInsert":{"_id":"soi1","ok":true}},"upsert":true}"#, .None)?
         assert ((ok_soi.get("result") ?? bloodb.doc.doc_empty_obj()).get("upsertedId") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("soi1")
 
         // Conflicting _id in $and filter rejected
-        let bad_and = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"$and":[{"_id":"a"},{"_id":"b"}]},"update":{"$set":{"v":1}},"upsert":true}"#).view_of(), .None)
+        let bad_and = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"users","filter":{"$and":[{"_id":"a"},{"_id":"b"}]},"update":{"$set":{"v":1}},"upsert":true}"#).view_of(), .None)
         assert bad_and.status == 400u16
 
         // 3. groupCommit rejects insert + conflicting upsert
-        let gc_dup = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"users","document":{"_id":"gc1","v":1}}]},{"ops":[{"action":"updateOne","collection":"users","filter":{"_id":"gc1","v":99},"update":{"$set":{"v":2}},"upsert":true}]}]}"#).view_of(), .None)
+        let gc_dup = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"users","document":{"_id":"gc1","v":1}}]},{"ops":[{"action":"updateOne","collection":"users","filter":{"_id":"gc1","v":99},"update":{"$set":{"v":2}},"upsert":true}]}]}"#).view_of(), .None)
         assert gc_dup.status == 409u16 && gc_dup.body_json.contains("DUPLICATE_KEY")
 
         // 4. Partial TTL deletes only expired matching docs (and skips huge TTL overflow)
@@ -2683,7 +2683,7 @@ test "m3 iter2 seed_upsert_base id conflicts and watch token validation" {
         ]
         let i: u64 = 0u64
         while i < bad_upserts.len() {
-            let r = execute_json_command(mut eng, std.bytes.of_str(bad_upserts[i]).view_of(), .None)
+            let r = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(bad_upserts[i]).view_of(), .None)
             assert r.status == 400u16
             i = i + 1u64
         }
@@ -2694,10 +2694,10 @@ test "m3 iter2 seed_upsert_base id conflicts and watch token validation" {
 
         // Strict _id immutability on updateOne prevents silent document cloning
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"nums","document":{"_id":1,"x":"orig"}}"#, .None)?
-        let swap1 = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"nums","filter":{"_id":1},"update":{"$set":{"_id":1.0,"x":"dup"}}}"#).view_of(), .None)
+        let swap1 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"nums","filter":{"_id":1},"update":{"$set":{"_id":1.0,"x":"dup"}}}"#).view_of(), .None)
         assert swap1.status == 400u16
         let _ = exec_ok(mut eng, r#"{"action":"insertOne","collection":"objs","document":{"_id":{"a":1,"b":2},"x":"orig"}}"#, .None)?
-        let swap2 = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"objs","filter":{"_id":{"a":1,"b":2}},"update":{"$set":{"_id":{"b":2,"a":1},"x":"dup"}}}"#).view_of(), .None)
+        let swap2 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"updateOne","collection":"objs","filter":{"_id":{"a":1,"b":2}},"update":{"$set":{"_id":{"b":2,"a":1},"x":"dup"}}}"#).view_of(), .None)
         assert swap2.status == 400u16
         let cnt = exec_ok(mut eng, r#"{"action":"count","collection":"nums"}"#, .None)?
         assert ((cnt.get("result") ?? bloodb.doc.doc_empty_obj()).get("count") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
@@ -2717,7 +2717,7 @@ test "m3 iter2 seed_upsert_base id conflicts and watch token validation" {
         ]
         let wi: u64 = 0u64
         while wi < bad_watches.len() {
-            let wr = execute_json_command(mut eng, std.bytes.of_str(bad_watches[wi]).view_of(), .None)
+            let wr = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(bad_watches[wi]).view_of(), .None)
             assert wr.status == 400u16
             wi = wi + 1u64
         }
@@ -2739,7 +2739,7 @@ test "m3 iter3 seed_upsert_base_rec prefix overlap encode_doc eq and dup $eq" {
         ]
         let i: u64 = 0u64
         while i < bad_upserts.len() {
-            let r = execute_json_command(mut eng, std.bytes.of_str(bad_upserts[i]).view_of(), .None)
+            let r = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(bad_upserts[i]).view_of(), .None)
             assert r.status == 400u16
             i = i + 1u64
         }
@@ -2767,7 +2767,7 @@ test "m3 iter3 seed_upsert_base_rec prefix overlap encode_doc eq and dup $eq" {
                 ]),
             ]) },
         ])
-        let res_dup = dispatch_mongo_cmd(mut eng, dup_eq_cmd)
+        let res_dup = test_dispatch_mongo_cmd(mut eng, dup_eq_cmd)
         let werrs = match res_dup.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
         assert werrs.len() == 1u64
         assert ((werrs[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64) == 2i64
@@ -2787,7 +2787,7 @@ priv fn run_raw_upsert_cmd(mut eng: bloodb.engine.Engine, col: str, q: bloodb.do
             ]),
         ]) },
     ])
-    dispatch_mongo_cmd(mut eng, cmd)
+    test_dispatch_mongo_cmd(mut eng, cmd)
 }
 
 test "m3 iter4 seed_upsert_base_rec rejects non-finite float conflicts" {
@@ -3025,10 +3025,10 @@ test "m4 defense guards snapshot gen zero and checkpoint u64 max" {
             bloodb.doc.parse_doc(r#"{"documents":[],"hasMore":true,"cursorId":"cur_123"}"#)?,
             bloodb.doc.parse_doc(r#"{"documents":[],"hasMore":true,"cursorId":"cur_keep"}"#)?,
         ]
-        let pending: Vec<PendingCursor> = [
-            PendingCursor { cid: "cur_123", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [] },
+        let pending: Vec<bloodb.command.PendingCursor> = [
+            bloodb.command.PendingCursor { cid: "cur_123", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [] },
         ]
-        clear_pending_cursor_flags_from(mut results, pending, 0u64)
+        bloodb.command.clear_pending_cursor_flags_from(mut results, pending, 0u64)
         assert results[0].get("cursorId") is .None
         assert (results[0].get("hasMore") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
         assert ((results[1].get("cursorId") ?? bloodb.doc.DocValue.Null).as_str() ?? "") == "cur_keep"
@@ -3219,12 +3219,12 @@ test "m4 iter2 update id lookup single rebuild count and partial cursor flush" {
         let pdir = "/m4_iter2_cur"
         let cdir = bloodb.engine.cursor_staging_dir(pdir)
         std.sys.Fs.make_dir_all(cdir)?
-        let pc0 = PendingCursor { cid: "cur_100", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [bloodb.doc.parse_doc(r#"{"_id":"r0"}"#)?] }
-        let pc1 = PendingCursor { cid: "cur_101", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [bloodb.doc.parse_doc(r#"{"_id":"r1"}"#)?] }
-        let pc2 = PendingCursor { cid: "cur_102", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [bloodb.doc.parse_doc(r#"{"_id":"r2"}"#)?] }
-        let pending: Vec<PendingCursor> = [pc0, pc1, pc2]
+        let pc0 = bloodb.command.PendingCursor { cid: "cur_100", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [bloodb.doc.parse_doc(r#"{"_id":"r0"}"#)?] }
+        let pc1 = bloodb.command.PendingCursor { cid: "cur_101", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [bloodb.doc.parse_doc(r#"{"_id":"r1"}"#)?] }
+        let pc2 = bloodb.command.PendingCursor { cid: "cur_102", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [bloodb.doc.parse_doc(r#"{"_id":"r2"}"#)?] }
+        let pending: Vec<bloodb.command.PendingCursor> = [pc0, pc1, pc2]
         let flush_res = provide { FailSecondCursorFs(cdir) } {
-            flush_pending_cursors(pdir, pending, 1000i64)
+            bloodb.command.flush_pending_cursors(pdir, pending, 1000i64)
         }
         assert flush_res is .Some((fail_idx, _)) && fail_idx == 1u64
         assert bloodb.engine.path_exists(bloodb.engine.cursor_path(pdir, "cur_100"))
@@ -3235,7 +3235,7 @@ test "m4 iter2 update id lookup single rebuild count and partial cursor flush" {
             bloodb.doc.parse_doc(r#"{"documents":[],"hasMore":true,"cursorId":"cur_101"}"#)?,
             bloodb.doc.parse_doc(r#"{"documents":[],"hasMore":true,"cursorId":"cur_102"}"#)?,
         ]
-        clear_pending_cursor_flags_from(mut results, pending, 1u64)
+        bloodb.command.clear_pending_cursor_flags_from(mut results, pending, 1u64)
         assert ((results[0].get("cursorId") ?? bloodb.doc.DocValue.Null).as_str() ?? "") == "cur_100"
         assert (results[0].get("hasMore") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(true)
         assert results[1].get("cursorId") is .None
@@ -3317,7 +3317,7 @@ test "m4 iter3 tx rebuild accounting si isolation and canonical vector rebuild" 
         let si_read = exec_ok(mut e_si, "{\"action\":\"findOne\",\"txId\":\"${tx_si}\",\"collection\":\"items\",\"filter\":{\"_id\":\"d0\"}}", .None)?
         assert ((si_read.get("result") ?? bloodb.doc.DocValue.Null).get("document") ?? bloodb.doc.DocValue.Null).get("v") == .Some(bloodb.doc.DocValue.Int(1i64))
         let _ = exec_ok(mut e_si, "{\"action\":\"updateOne\",\"txId\":\"${tx_si}\",\"collection\":\"items\",\"filter\":{\"_id\":\"d1\"},\"update\":{\"$$set\":{\"v\":21}}}", .None)?
-        let c_rep = execute_json_command(mut e_si, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_si}\"}").view_of(), .None)
+        let c_rep = bloodb.command.execute_json_command(mut e_si, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_si}\"}").view_of(), .None)
         assert c_rep.status == 409u16
         assert e_si.state.metrics.index_rebuilds_total == 4u64
 
@@ -3325,7 +3325,7 @@ test "m4 iter3 tx rebuild accounting si isolation and canonical vector rebuild" 
         let d_fail = "/m4_iter3_fail"
         m4i3_seed_4(d_fail)?
         let e_fail = bloodb.engine.Engine.new(d_fail, .None)
-        let f_rep = execute_json_command(mut e_fail, std.bytes.of_str(r#"{"action":"transaction","ops":[{"action":"updateOne","collection":"items","filter":{"_id":"d0"},"update":{"$set":{"v":55}}},{"action":"updateOne","collection":"items","filter":{"_id":"d1"},"update":{"$set":{"email":"a@x"}}}]}"#).view_of(), .None)
+        let f_rep = bloodb.command.execute_json_command(mut e_fail, std.bytes.of_str(r#"{"action":"transaction","ops":[{"action":"updateOne","collection":"items","filter":{"_id":"d0"},"update":{"$set":{"v":55}}},{"action":"updateOne","collection":"items","filter":{"_id":"d1"},"update":{"$set":{"email":"a@x"}}}]}"#).view_of(), .None)
         assert f_rep.status == 409u16
         assert e_fail.state.metrics.index_rebuilds_total == 4u64
         let still_1 = exec_ok(mut e_fail, r#"{"action":"findOne","collection":"items","filter":{"_id":"d0"}}"#, .None)?
@@ -3461,7 +3461,7 @@ test "m4 iter4 engine vector limit max clusters rebuild and partial delete sidec
 
         // Reload from sidecar (rebuilds == 0) + limit = i64::MAX must succeed cleanly
         let e_sc = bloodb.engine.Engine.new(d_cl, .None)
-        let r_max = execute_json_command(mut e_sc, std.bytes.of_str(r#"{"action":"vectorSearch","collection":"cl","index":"v0","queryVector":[0.0,-1000.0,0.0,0.0],"limit":9223372036854775807}"#).view_of(), .None)
+        let r_max = bloodb.command.execute_json_command(mut e_sc, std.bytes.of_str(r#"{"action":"vectorSearch","collection":"cl","index":"v0","queryVector":[0.0,-1000.0,0.0,0.0],"limit":9223372036854775807}"#).view_of(), .None)
         assert r_max.status == 200u16
         assert e_sc.state.metrics.index_rebuilds_total == 0u64
         let c3_sc = exec_ok(mut e_sc, r#"{"action":"vectorSearch","collection":"cl","index":"v0","queryVector":[0.0,-1000.0,0.0,0.0],"limit":10}"#, .None)?
@@ -3592,11 +3592,11 @@ test "m4 iter5 dup unique rebuild accounting insertmany rollback and createvecto
 
         // 1. Standalone insertOne duplicate rejects 409 AND immediately records index_rebuilds_total == 1
         let e1 = bloodb.engine.Engine.new(dir, .None)
-        let r1 = execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"insertOne","collection":"users","document":{"_id":"d3","email":"alice@x.test"}}"#).view_of(), .None)
+        let r1 = bloodb.command.execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"insertOne","collection":"users","document":{"_id":"d3","email":"alice@x.test"}}"#).view_of(), .None)
         assert r1.status == 409u16
         assert e1.state.metrics.index_rebuilds_total == 1u64
         // Second failing insertOne hits warmed index (no redundant rebuild)
-        let r2 = execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"insertOne","collection":"users","document":{"_id":"d4","email":"bob@x.test"}}"#).view_of(), .None)
+        let r2 = bloodb.command.execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"insertOne","collection":"users","document":{"_id":"d4","email":"bob@x.test"}}"#).view_of(), .None)
         assert r2.status == 409u16
         assert e1.state.metrics.index_rebuilds_total == 1u64
 
@@ -3604,14 +3604,14 @@ test "m4 iter5 dup unique rebuild accounting insertmany rollback and createvecto
         let e2 = bloodb.engine.Engine.new(dir, .None)
         let b = exec_ok(mut e2, r#"{"action":"beginTransaction"}"#, .None)?
         let tx_id = ((b.get("result") ?? bloodb.doc.DocValue.Null).get("txId") ?? bloodb.doc.DocValue.Null).as_str() ?? ""
-        let rt = execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"insertOne\",\"txId\":\"${tx_id}\",\"collection\":\"users\",\"document\":{\"_id\":\"d3\",\"email\":\"alice@x.test\"}}").view_of(), .None)
+        let rt = bloodb.command.execute_json_command(mut e2, std.bytes.of_str("{\"action\":\"insertOne\",\"txId\":\"${tx_id}\",\"collection\":\"users\",\"document\":{\"_id\":\"d3\",\"email\":\"alice@x.test\"}}").view_of(), .None)
         assert rt.status == 409u16
         assert e2.state.metrics.index_rebuilds_total == 1u64
         let _ = exec_ok(mut e2, "{\"action\":\"abortTransaction\",\"txId\":\"${tx_id}\"}", .None)?
 
         // 3. insertMany mid-batch duplicate unique key rejects 409, records rebuild == 1, commits ZERO docs
         let e3 = bloodb.engine.Engine.new(dir, .None)
-        let rm = execute_json_command(mut e3, std.bytes.of_str(r#"{"action":"insertMany","collection":"users","documents":[{"_id":"ok0","email":"ok0@x.test"},{"_id":"bad1","email":"alice@x.test"}]}"#).view_of(), .None)
+        let rm = bloodb.command.execute_json_command(mut e3, std.bytes.of_str(r#"{"action":"insertMany","collection":"users","documents":[{"_id":"ok0","email":"ok0@x.test"},{"_id":"bad1","email":"alice@x.test"}]}"#).view_of(), .None)
         assert rm.status == 409u16
         assert e3.state.metrics.index_rebuilds_total == 1u64
         let cnt = exec_ok(mut e3, r#"{"action":"count","collection":"users"}"#, .None)?
@@ -3622,15 +3622,15 @@ test "m4 iter5 dup unique rebuild accounting insertmany rollback and createvecto
         let ea = bloodb.engine.Engine.new(d_at, .None)
         let _ = exec_ok(mut ea, r#"{"action":"createIndex","collection":"vec","key":{"email":1},"unique":true}"#, .None)?
         let _ = exec_ok(mut ea, r#"{"action":"createVectorIndex","collection":"vec","name":"v0","path":"emb","dimensions":2,"metric":"cosine"}"#, .None)?
-        let r_intra = execute_json_command(mut ea, std.bytes.of_str(r#"{"action":"insertMany","collection":"vec","documents":[{"_id":"a","email":"dup@x","emb":[1.0,0.0]},{"_id":"b","email":"dup@x","emb":[0.0,1.0]}]}"#).view_of(), .None)
+        let r_intra = bloodb.command.execute_json_command(mut ea, std.bytes.of_str(r#"{"action":"insertMany","collection":"vec","documents":[{"_id":"a","email":"dup@x","emb":[1.0,0.0]},{"_id":"b","email":"dup@x","emb":[0.0,1.0]}]}"#).view_of(), .None)
         assert r_intra.status == 409u16
-        let r_badv = execute_json_command(mut ea, std.bytes.of_str(r#"{"action":"insertMany","collection":"vec","documents":[{"_id":"a","email":"a@x","emb":[1.0,0.0]},{"_id":"b","email":"b@x","emb":[1.0,2.0,3.0]}]}"#).view_of(), .None)
+        let r_badv = bloodb.command.execute_json_command(mut ea, std.bytes.of_str(r#"{"action":"insertMany","collection":"vec","documents":[{"_id":"a","email":"a@x","emb":[1.0,0.0]},{"_id":"b","email":"b@x","emb":[1.0,2.0,3.0]}]}"#).view_of(), .None)
         assert r_badv.status == 400u16
         let c_vec = exec_ok(mut ea, r#"{"action":"count","collection":"vec"}"#, .None)?
         assert (c_vec.get("result") ?? bloodb.doc.DocValue.Null).get("count") == .Some(bloodb.doc.DocValue.Int(0i64))
 
         let _ = exec_ok(mut ea, r#"{"action":"insertOne","collection":"raw","document":{"_id":"x","emb":[1.0,2.0,3.0]}}"#, .None)?
-        let r_cvi = execute_json_command(mut ea, std.bytes.of_str(r#"{"action":"createVectorIndex","collection":"raw","name":"v0","path":"emb","dimensions":2,"metric":"cosine"}"#).view_of(), .None)
+        let r_cvi = bloodb.command.execute_json_command(mut ea, std.bytes.of_str(r#"{"action":"createVectorIndex","collection":"raw","name":"v0","path":"emb","dimensions":2,"metric":"cosine"}"#).view_of(), .None)
         assert r_cvi.status == 400u16
         let l_raw = exec_ok(mut ea, r#"{"action":"listIndexes","collection":"raw"}"#, .None)?
         let idxs = match (l_raw.get("result") ?? bloodb.doc.DocValue.Null).get("indexes") {
@@ -3765,7 +3765,7 @@ test "m4 iter6 groupcommit failed dup unique preserves index rebuilds" {
         m4i5_write_forged_dup_unique(dir, "users", 1u64, e0.state.last_lsn)?
 
         let eg = bloodb.engine.Engine.new(dir, .None)
-        let rg = execute_json_command(mut eg, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"users","document":{"_id":"d3","email":"alice@x.test"}}]}]}"#).view_of(), .None)
+        let rg = bloodb.command.execute_json_command(mut eg, std.bytes.of_str(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"users","document":{"_id":"d3","email":"alice@x.test"}}]}]}"#).view_of(), .None)
         assert rg.status == 409u16
         assert eg.state.metrics.index_rebuilds_total == 1u64
         let m = exec_ok(mut eg, r#"{"action":"metrics"}"#, .None)?
@@ -3994,7 +3994,7 @@ test "m4 iter7 rev_graph invariant text unchanged neg_zero vec dirty and rebuild
         let eg_mix = bloodb.engine.Engine.new(dir_gc, .None)
         let _ = exec_ok(mut eg_mix, r#"{"action":"find","collection":"prior","filter":{"$text":{"$search":"alpha"}}}"#, .None)?
         assert eg_mix.state.metrics.index_rebuilds_total == 1u64
-        let rm = execute_json_command(mut eg_mix, std.bytes.of_str("{\"action\":\"groupCommit\",\"batches\":[{\"ops\":[{\"action\":\"find\",\"collection\":\"tcol\",\"readLsn\":${gc_head},\"filter\":{\"$$text\":{\"$$search\":\"beta\"}}}]},{\"ops\":[{\"action\":\"insertOne\",\"collection\":\"users\",\"document\":{\"_id\":\"d3\",\"email\":\"alice@x.test\"}}]}]}").view_of(), .None)
+        let rm = bloodb.command.execute_json_command(mut eg_mix, std.bytes.of_str("{\"action\":\"groupCommit\",\"batches\":[{\"ops\":[{\"action\":\"find\",\"collection\":\"tcol\",\"readLsn\":${gc_head},\"filter\":{\"$$text\":{\"$$search\":\"beta\"}}}]},{\"ops\":[{\"action\":\"insertOne\",\"collection\":\"users\",\"document\":{\"_id\":\"d3\",\"email\":\"alice@x.test\"}}]}]}").view_of(), .None)
         assert rm.status == 409u16
         assert eg_mix.state.metrics.index_rebuilds_total == 3u64
 
@@ -4098,9 +4098,9 @@ test "m4 iter8 defer_vec rev_graph dropIndex createCollection vectorSearch readL
         // dropIndex(nonexistent) must return 404 NOT_FOUND without advancing LSN or rebuilding indexes
         let lsn_before_nosuch = e_cc0.state.last_lsn
         let rb_before_nosuch = e_cc0.state.metrics.index_rebuilds_total
-        let r_ns_ct = execute_json_command(mut e_cc0, std.bytes.of_str(r#"{"action":"dropIndex","collection":"ct","name":"no_such"}"#).view_of(), .None)
+        let r_ns_ct = bloodb.command.execute_json_command(mut e_cc0, std.bytes.of_str(r#"{"action":"dropIndex","collection":"ct","name":"no_such"}"#).view_of(), .None)
         assert r_ns_ct.status == 404u16 && r_ns_ct.body_json.contains("NOT_FOUND")
-        let r_ns_cv = execute_json_command(mut e_cc0, std.bytes.of_str(r#"{"action":"dropIndex","collection":"cv","name":"no_such"}"#).view_of(), .None)
+        let r_ns_cv = bloodb.command.execute_json_command(mut e_cc0, std.bytes.of_str(r#"{"action":"dropIndex","collection":"cv","name":"no_such"}"#).view_of(), .None)
         assert r_ns_cv.status == 404u16 && r_ns_cv.body_json.contains("NOT_FOUND")
         assert e_cc0.state.last_lsn == lsn_before_nosuch
         assert e_cc0.state.metrics.index_rebuilds_total == rb_before_nosuch
@@ -4221,36 +4221,36 @@ test "m4 iter9 pre-auth torn WAL is untouched and tx read-then-write avoids doub
         assert bloodb.engine.file_size_or_zero(wp) == expected_torn_len
 
         let e_srv = bloodb.engine.Engine.new(dir_auth, .Some("secret123"))
-        let r_gc = execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"c","document":{"_id":"bad"}}]}]}"#)?, .None)
+        let r_gc = bloodb.command.execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"insertOne","collection":"c","document":{"_id":"bad"}}]}]}"#)?, .None)
         assert r_gc.status == 401u16
         assert bloodb.engine.file_size_or_zero(wp) == expected_torn_len
         assert e_srv.state.recovered_torn_bytes == 0u64
 
-        let r_ins = execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"c","document":{"_id":"bad"}}"#)?, .Some("wrongkey"))
+        let r_ins = bloodb.command.execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"c","document":{"_id":"bad"}}"#)?, .Some("wrongkey"))
         assert r_ins.status == 401u16
         assert bloodb.engine.file_size_or_zero(wp) == expected_torn_len
         assert e_srv.state.recovered_torn_bytes == 0u64
 
-        let (st_stream, _) = execute_ndjson_stream(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"find","collection":"c"}"#)?, .None)
+        let (st_stream, _) = bloodb.command.execute_ndjson_stream(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"find","collection":"c"}"#)?, .None)
         assert st_stream == 401u16
         assert bloodb.engine.file_size_or_zero(wp) == expected_torn_len
         assert e_srv.state.recovered_torn_bytes == 0u64
 
-        let r_setup = execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#)?, .None)
+        let r_setup = bloodb.command.execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#)?, .None)
         assert r_setup.status == 401u16
         assert bloodb.engine.file_size_or_zero(wp) == expected_torn_len
         assert e_srv.state.recovered_torn_bytes == 0u64
 
         // Authorized setupAuth succeeds without truncating wal.log; then RBAC key works and truncates cleanly on write.
-        let r_setup_ok = execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#)?, .Some("secret123"))
+        let r_setup_ok = bloodb.command.execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#)?, .Some("secret123"))
         assert r_setup_ok.status == 200u16
         assert bloodb.engine.file_size_or_zero(wp) == expected_torn_len
-        let r_stats = execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"stats"}"#)?, .Some("secret123"))
+        let r_stats = bloodb.command.execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"stats"}"#)?, .Some("secret123"))
         assert r_stats.status == 200u16
         assert bloodb.engine.file_size_or_zero(wp) == expected_torn_len
         assert e_srv.state.recovered_torn_bytes == 0u64
 
-        let r_ok = execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"c","document":{"_id":"d1","v":2}}"#)?, .Some("secret123"))
+        let r_ok = bloodb.command.execute_command(mut e_srv, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"c","document":{"_id":"d1","v":2}}"#)?, .Some("secret123"))
         assert r_ok.status == 200u16
         assert e_srv.state.recovered_torn_bytes == 12u64
 
@@ -4262,7 +4262,7 @@ test "m4 iter9 pre-auth torn WAL is untouched and tx read-then-write avoids doub
         torn_wal2.push_bytes(full_v4.view_of()[0u64..12u64])
         std.sys.Fs.write_durable(wp, torn_wal2.view_of(), std.os.SyncMode.Stable)?
         let e_direct = bloodb.engine.Engine.new(dir_auth, .Some("secret123"))
-        let direct_res = try { execute_command_result(mut e_direct, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"c","document":{"_id":"bad2"}}"#)?, .None)? }
+        let direct_res = try { bloodb.command.execute_command_result(mut e_direct, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"c","document":{"_id":"bad2"}}"#)?, .None)? }
         assert direct_res is .Err(bloodb.doc.DbError.Unauthorized { .. })
         assert bloodb.engine.file_size_or_zero(wp) == base2_len + 12u64
         assert e_direct.state.recovered_torn_bytes == 0u64
@@ -4326,7 +4326,7 @@ priv fn m4i10_make_op_msg(req_id: i32, body: bloodb.doc.DocValue) -> Vec<u8> fai
     out.push_u32_le(total_len)
     out.push_u32_le(req_id.to_u32())
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(bloodb.wire.OP_MSG.to_u32())
     out.push_u32_le(0u32)
     out.push_byte(0u8)
     out.push_bytes(bson_body.view_of())
@@ -4341,7 +4341,7 @@ priv fn m4i10_make_op_query(req_id: i32, ns: str, qdoc: bloodb.doc.DocValue) -> 
     out.push_u32_le(total_len)
     out.push_u32_le(req_id.to_u32())
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_QUERY.to_u32())
+    out.push_u32_le(bloodb.wire.OP_QUERY.to_u32())
     out.push_u32_le(0u32)
     out.push_bytes(ns_bytes.view_of())
     out.push_byte(0u8)
@@ -4374,7 +4374,7 @@ test "m4 iter10 wire_mongo rejects unauthenticated OP_MSG and OP_QUERY when api-
         // Case A: --api-key only (no auth.bdb)
         let e_key = bloodb.engine.Engine.new(dir, .Some("secret123"))
         let pkt_find = m4i10_make_op_msg(1i32, bloodb.doc.parse_doc(r#"{"find":"sec","filter":{}}"#)?)?
-        let r_find = handle_mongo_wire_packet(mut e_key, pkt_find.view_of(), 1i32)?
+        let r_find = test_handle_mongo_wire_packet(mut e_key, pkt_find.view_of(), 1i32)?
         let (df, _) = bloodb.doc.decode_bson_prefix(r_find.view_of(), 21u64)?
         assert (df.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (df.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("UNAUTHORIZED")
@@ -4382,7 +4382,7 @@ test "m4 iter10 wire_mongo rejects unauthenticated OP_MSG and OP_QUERY when api-
         assert e_key.state.recovered_torn_bytes == 0u64
 
         let pkt_ins = m4i10_make_op_msg(2i32, bloodb.doc.parse_doc(r#"{"insert":"sec","documents":[{"_id":"evil"}]}"#)?)?
-        let r_ins = handle_mongo_wire_packet(mut e_key, pkt_ins.view_of(), 2i32)?
+        let r_ins = test_handle_mongo_wire_packet(mut e_key, pkt_ins.view_of(), 2i32)?
         let (di, _) = bloodb.doc.decode_bson_prefix(r_ins.view_of(), 21u64)?
         assert (di.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (di.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("UNAUTHORIZED")
@@ -4390,7 +4390,7 @@ test "m4 iter10 wire_mongo rejects unauthenticated OP_MSG and OP_QUERY when api-
         assert e_key.state.recovered_torn_bytes == 0u64
 
         let pkt_q = m4i10_make_op_query(3i32, "bloodb.sec", bloodb.doc.parse_doc(r#"{}"#)?)?
-        let r_q = handle_mongo_wire_packet(mut e_key, pkt_q.view_of(), 3i32)?
+        let r_q = test_handle_mongo_wire_packet(mut e_key, pkt_q.view_of(), 3i32)?
         let (dq, _) = bloodb.doc.decode_bson_prefix(r_q.view_of(), 36u64)?
         assert (dq.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (dq.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("UNAUTHORIZED")
@@ -4398,24 +4398,24 @@ test "m4 iter10 wire_mongo rejects unauthenticated OP_MSG and OP_QUERY when api-
         assert e_key.state.recovered_torn_bytes == 0u64
 
         let pkt_sasl = m4i10_make_op_msg(4i32, bloodb.doc.parse_doc(r#"{"saslStart":1,"mechanism":"SCRAM-SHA-256"}"#)?)?
-        let r_sasl = handle_mongo_wire_packet(mut e_key, pkt_sasl.view_of(), 4i32)?
+        let r_sasl = test_handle_mongo_wire_packet(mut e_key, pkt_sasl.view_of(), 4i32)?
         let (dsasl, _) = bloodb.doc.decode_bson_prefix(r_sasl.view_of(), 21u64)?
         assert (dsasl.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (dsasl.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("MechanismUnavailable")
 
         // Case B: --api-key AND initialized auth.bdb
-        let setup_ok = execute_command(mut e_key, bloodb.doc.parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#)?, .Some("secret123"))
+        let setup_ok = bloodb.command.execute_command(mut e_key, bloodb.doc.parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#)?, .Some("secret123"))
         assert setup_ok.status == 200u16
         assert bloodb.engine.file_size_or_zero(wp) == torn_len
 
         let e_both = bloodb.engine.Engine.new(dir, .Some("secret123"))
-        let rb_find = handle_mongo_wire_packet(mut e_both, pkt_find.view_of(), 5i32)?
+        let rb_find = test_handle_mongo_wire_packet(mut e_both, pkt_find.view_of(), 5i32)?
         let (dbf, _) = bloodb.doc.decode_bson_prefix(rb_find.view_of(), 21u64)?
         assert (dbf.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("UNAUTHORIZED")
-        let rb_ins = handle_mongo_wire_packet(mut e_both, pkt_ins.view_of(), 6i32)?
+        let rb_ins = test_handle_mongo_wire_packet(mut e_both, pkt_ins.view_of(), 6i32)?
         let (dbi, _) = bloodb.doc.decode_bson_prefix(rb_ins.view_of(), 21u64)?
         assert (dbi.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("UNAUTHORIZED")
-        let rb_q = handle_mongo_wire_packet(mut e_both, pkt_q.view_of(), 7i32)?
+        let rb_q = test_handle_mongo_wire_packet(mut e_both, pkt_q.view_of(), 7i32)?
         let (dbq, _) = bloodb.doc.decode_bson_prefix(rb_q.view_of(), 36u64)?
         assert (dbq.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("UNAUTHORIZED")
         assert bloodb.engine.file_size_or_zero(wp) == torn_len
@@ -4423,10 +4423,10 @@ test "m4 iter10 wire_mongo rejects unauthenticated OP_MSG and OP_QUERY when api-
 
         // Case C: auth.bdb only (no --api-key)
         let e_rbac = bloodb.engine.Engine.new(dir, .None)
-        let rr_find = handle_mongo_wire_packet(mut e_rbac, pkt_find.view_of(), 8i32)?
+        let rr_find = test_handle_mongo_wire_packet(mut e_rbac, pkt_find.view_of(), 8i32)?
         let (drf, _) = bloodb.doc.decode_bson_prefix(rr_find.view_of(), 21u64)?
         assert (drf.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("UNAUTHORIZED")
-        let rr_sasl = handle_mongo_wire_packet(mut e_rbac, pkt_sasl.view_of(), 9i32)?
+        let rr_sasl = test_handle_mongo_wire_packet(mut e_rbac, pkt_sasl.view_of(), 9i32)?
         let (drs, _) = bloodb.doc.decode_bson_prefix(rr_sasl.view_of(), 21u64)?
         assert (drs.get("codeName") ?? bloodb.doc.DocValue.Str("")).as_str() == .Some("MechanismUnavailable")
         assert bloodb.engine.file_size_or_zero(wp) == torn_len
@@ -4436,16 +4436,16 @@ test "m4 iter10 wire_mongo rejects unauthenticated OP_MSG and OP_QUERY when api-
         let open_dir = "/m4_iter10_wire_open"
         let e_open = bloodb.engine.Engine.new(open_dir, .None)
         let op_ins = m4i10_make_op_msg(1i32, bloodb.doc.parse_doc(r#"{"insert":"items","documents":[{"_id":"o1","v":7}]}"#)?)?
-        let r_oins = handle_mongo_wire_packet(mut e_open, op_ins.view_of(), 1i32)?
+        let r_oins = test_handle_mongo_wire_packet(mut e_open, op_ins.view_of(), 1i32)?
         let (doi, _) = bloodb.doc.decode_bson_prefix(r_oins.view_of(), 21u64)?
         assert (doi.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (doi.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
         let op_q = m4i10_make_op_query(2i32, "bloodb.items", bloodb.doc.parse_doc(r#"{"_id":"o1"}"#)?)?
-        let r_oq = handle_mongo_wire_packet(mut e_open, op_q.view_of(), 2i32)?
+        let r_oq = test_handle_mongo_wire_packet(mut e_open, op_q.view_of(), 2i32)?
         let (doq, _) = bloodb.doc.decode_bson_prefix(r_oq.view_of(), 36u64)?
         assert (doq.get("v") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(7i64)
         let op_sasl = m4i10_make_op_msg(3i32, bloodb.doc.parse_doc(r#"{"saslStart":1}"#)?)?
-        let r_os = handle_mongo_wire_packet(mut e_open, op_sasl.view_of(), 3i32)?
+        let r_os = test_handle_mongo_wire_packet(mut e_open, op_sasl.view_of(), 3i32)?
         let (dos, _) = bloodb.doc.decode_bson_prefix(r_os.view_of(), 21u64)?
         assert (dos.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
     }
@@ -4469,48 +4469,48 @@ test "m4 iter10 read-only user cannot acquire writer recovery or truncate torn W
         let (_, torn_len) = m4i10_append_torn_bw4l(wp)?
 
         let e_ro = bloodb.engine.Engine.new(dir, .None)
-        let r_gc_cp = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"checkpoint"}]}]}"#)?, .Some(alice_tok.clone()))
+        let r_gc_cp = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"checkpoint"}]}]}"#)?, .Some(alice_tok.clone()))
         assert r_gc_cp.status == 400u16
         assert bloodb.engine.file_size_or_zero(wp) == torn_len
         assert e_ro.state.recovered_torn_bytes == 0u64
 
-        let r_gc_empty = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[]}"#)?, .Some(alice_tok.clone()))
+        let r_gc_empty = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[]}"#)?, .Some(alice_tok.clone()))
         assert r_gc_empty.status == 200u16
         assert bloodb.engine.file_size_or_zero(wp) == torn_len
         assert e_ro.state.recovered_torn_bytes == 0u64
 
-        let r_gc_bad_act = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":""}]}]}"#)?, .Some(alice_tok.clone()))
+        let r_gc_bad_act = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":""}]}]}"#)?, .Some(alice_tok.clone()))
         assert r_gc_bad_act.status == 400u16
-        let r_gc_nonstr = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":123}]}]}"#)?, .Some(alice_tok.clone()))
+        let r_gc_nonstr = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":123}]}]}"#)?, .Some(alice_tok.clone()))
         assert r_gc_nonstr.status == 400u16
-        let r_gc_read = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"find","collection":"pub"}]}]}"#)?, .Some(alice_tok.clone()))
+        let r_gc_read = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"find","collection":"pub"}]}]}"#)?, .Some(alice_tok.clone()))
         assert r_gc_read.status == 200u16
-        let r_gc_bogus = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"bogus"}]}]}"#)?, .Some(gread_tok.clone()))
+        let r_gc_bogus = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"groupCommit","batches":[{"ops":[{"action":"bogus"}]}]}"#)?, .Some(gread_tok.clone()))
         assert r_gc_bogus.status == 400u16
 
-        let r_tx_empty = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[]}"#)?, .Some(alice_tok.clone()))
+        let r_tx_empty = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[]}"#)?, .Some(alice_tok.clone()))
         assert r_tx_empty.status == 200u16
-        let r_tx_cp = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[{"action":"checkpoint"}]}"#)?, .Some(alice_tok.clone()))
+        let r_tx_cp = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[{"action":"checkpoint"}]}"#)?, .Some(alice_tok.clone()))
         assert r_tx_cp.status == 400u16
-        let r_tx_read = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[{"action":"find","collection":"pub"}]}"#)?, .Some(alice_tok.clone()))
+        let r_tx_read = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[{"action":"find","collection":"pub"}]}"#)?, .Some(alice_tok.clone()))
         assert r_tx_read.status == 200u16
-        let r_tx_bogus = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[{"action":"bogus"}]}"#)?, .Some(gread_tok))
+        let r_tx_bogus = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"transaction","ops":[{"action":"bogus"}]}"#)?, .Some(gread_tok))
         assert r_tx_bogus.status == 400u16
 
-        let r_btx = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"beginTransaction"}"#)?, .Some(alice_tok.clone()))
+        let r_btx = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"beginTransaction"}"#)?, .Some(alice_tok.clone()))
         assert r_btx.status == 200u16
         let btx_doc = bloodb.doc.parse_doc(r_btx.body_json)?
         let tx_id = ((btx_doc.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         assert !tx_id.is_empty()
-        let r_snap = execute_command(mut e_ro, bloodb.doc.parse_doc("{\"action\":\"findOne\",\"collection\":\"pub\",\"txId\":\"${tx_id}\",\"filter\":{\"_id\":\"p1\"}}")?, .Some(alice_tok.clone()))
+        let r_snap = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc("{\"action\":\"findOne\",\"collection\":\"pub\",\"txId\":\"${tx_id}\",\"filter\":{\"_id\":\"p1\"}}")?, .Some(alice_tok.clone()))
         assert r_snap.status == 200u16
-        let r_ctx = execute_command(mut e_ro, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}")?, .Some(alice_tok.clone()))
+        let r_ctx = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}")?, .Some(alice_tok.clone()))
         assert r_ctx.status == 200u16
         assert bloodb.engine.file_size_or_zero(wp) == torn_len
         assert e_ro.state.recovered_torn_bytes == 0u64
 
         // Authorized root write still truncates and recovers the 12 torn bytes.
-        let r_root_w = execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"pub","document":{"_id":"p2","v":20}}"#)?, .Some(root_tok))
+        let r_root_w = bloodb.command.execute_command(mut e_ro, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"pub","document":{"_id":"p2","v":20}}"#)?, .Some(root_tok))
         assert r_root_w.status == 200u16
         assert e_ro.state.recovered_torn_bytes == 12u64
     }
@@ -4768,17 +4768,17 @@ test "m4 iter11 scoped readWrite cannot acquire LOCK_EX or truncate torn WAL via
         let empty_bytes: std.Vec<u8> = []
         provide { FakeCommitRaceFs("", empty_bytes, "", "", "", saw_excl) } {
             // Pre-update session token must be invalidated immediately (401) without acquiring LOCK_EX
-            let r_stale = execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok))
+            let r_stale = bloodb.command.execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok))
             assert r_stale.status == 401u16
             let bob_relogin = exec_ok(mut e_bob, r#"{"action":"login","username":"bob","password":"bobpassword"}"#, .None)?
             let bob_tok2 = ((bob_relogin.get("result") ?? bloodb.doc.doc_empty_obj()).get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
-            let r1 = execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok2.clone()))
+            let r1 = bloodb.command.execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(bob_tok2.clone()))
             assert r1.status == 403u16
-            let r2 = execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok2.clone()))
+            let r2 = bloodb.command.execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root_empty}\"}")?, .Some(bob_tok2.clone()))
             assert r2.status == 403u16
-            let r3 = execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok2.clone()))
+            let r3 = bloodb.command.execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_revoked}\"}")?, .Some(bob_tok2.clone()))
             assert r3.status == 403u16
-            let r4 = execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok2))
+            let r4 = bloodb.command.execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_idx}\"}")?, .Some(bob_tok2))
             assert r4.status == 403u16
         }
         assert !bloodb.engine.path_exists(saw_excl)
@@ -4787,7 +4787,7 @@ test "m4 iter11 scoped readWrite cannot acquire LOCK_EX or truncate torn WAL via
         assert bloodb.engine.path_exists(bloodb.engine.tx_staging_path(dir, tx_root))
 
         // Authorized admin commit recovers the 12 torn bytes and persists secret doc s1
-        let r_admin = execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(root_tok.clone()))
+        let r_admin = bloodb.command.execute_command(mut e_bob, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_root}\"}")?, .Some(root_tok.clone()))
         assert r_admin.status == 200u16
         assert e_bob.state.recovered_torn_bytes == 12u64
         let found = exec_ok(mut e_bob, r#"{"action":"findOne","collection":"secret","filter":{"_id":"s1"}}"#, .Some(root_tok))?
@@ -4840,7 +4840,7 @@ test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_write
         let saw_excl1 = "/m4_iter11_saw_excl1"
         let r_case_a = provide { FakeCommitRaceFs(auth_path, auth_rw_bytes.clone(), "", "", flag1, saw_excl1) } {
             try {
-                execute_command_result(mut e_race1, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_key.clone()))?
+                bloodb.command.execute_command_result(mut e_race1, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_key.clone()))?
             }
         }
         assert r_case_a is .Err(bloodb.doc.DbError.TxConflict { .. })
@@ -4860,7 +4860,7 @@ test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_write
         let empty_bytes: std.Vec<u8> = []
         let r_case_b = provide { FakeCommitRaceFs("", empty_bytes, tx2_path, nonempty_tx2_txt, flag2, saw_excl2) } {
             try {
-                execute_command_result(mut e_race2, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race2}\"}")?, .Some(bob_key.clone()))?
+                bloodb.command.execute_command_result(mut e_race2, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race2}\"}")?, .Some(bob_key.clone()))?
             }
         }
         assert r_case_b is .Err(bloodb.doc.DbError.TxConflict { .. })
@@ -4873,7 +4873,7 @@ test "m4 iter11 commitTransaction fails TX_CONFLICT if needs_excl or needs_write
         assert ((chk_r2.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null) is .Null
 
         // Retrying tx_race1 without the race commits cleanly and recovers the 12 torn bytes
-        let r_retry = execute_command(mut e_race2, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_key))
+        let r_retry = bloodb.command.execute_command(mut e_race2, bloodb.doc.parse_doc("{\"action\":\"commitTransaction\",\"txId\":\"${tx_race1}\"}")?, .Some(bob_key))
         assert r_retry.status == 200u16
         assert e_race2.state.recovered_torn_bytes == 12u64
         let chk_r1_after = exec_ok(mut e_race2, r#"{"action":"findOne","collection":"pub","filter":{"_id":"r1"}}"#, .Some(root_tok))?
@@ -4928,11 +4928,11 @@ test "p0_1 missing snapshot preserves pages sidecars wal and allows recovery" {
         std.sys.Fs.remove(sp1)?
 
         // 1a. Warm Engine must fail closed (never reset to empty DB)
-        let w_find = execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"find","collection":"users"}"#).view_of(), .None)
+        let w_find = bloodb.command.execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"find","collection":"users"}"#).view_of(), .None)
         assert w_find.status == 500u16 && w_find.body_json.contains("CORRUPT_STORAGE")
-        let w_ins = execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"insertOne","collection":"users","document":{"_id":"u3","email":"c@x","bal":300}}"#).view_of(), .None)
+        let w_ins = bloodb.command.execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"insertOne","collection":"users","document":{"_id":"u3","email":"c@x","bal":300}}"#).view_of(), .None)
         assert w_ins.status == 500u16 && w_ins.body_json.contains("CORRUPT_STORAGE")
-        let w_cp = execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+        let w_cp = bloodb.command.execute_json_command(mut e1, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
         assert w_cp.status == 500u16 && w_cp.body_json.contains("CORRUPT_STORAGE")
         assert bloodb.doc.bytes_equal(std.sys.Fs.read(p_users_g1)?.view_of(), p_bytes_before.view_of())
         assert bloodb.doc.bytes_equal(std.sys.Fs.read(b_users_g1)?.view_of(), b_bytes_before.view_of())
@@ -4949,7 +4949,7 @@ test "p0_1 missing snapshot preserves pages sidecars wal and allows recovery" {
         ]
         let ci: u64 = 0u64
         while ci < c_cmds.len() {
-            let resp = execute_json_command(mut cold1, std.bytes.of_str(c_cmds[ci]).view_of(), .None)
+            let resp = bloodb.command.execute_json_command(mut cold1, std.bytes.of_str(c_cmds[ci]).view_of(), .None)
             assert resp.status == 500u16 && resp.body_json.contains("CORRUPT_STORAGE")
             ci = ci + 1u64
         }
@@ -5110,11 +5110,11 @@ test "p0_2 bloodb03 header payload checksum bitflips and bloodb02 compat" {
         assert (try { bloodb.engine.sync_state_locked(mut e_ro, false)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
         let e_rw = bloodb.engine.Engine.new(dir, .None)
         assert (try { bloodb.engine.sync_state_locked(mut e_rw, true)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
-        let r_find = execute_json_command(mut e_rw, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
+        let r_find = bloodb.command.execute_json_command(mut e_rw, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
         assert r_find.status == 500u16 && r_find.body_json.contains("CORRUPT_STORAGE")
-        let r_ins = execute_json_command(mut e_rw, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"a4"}}"#).view_of(), .None)
+        let r_ins = bloodb.command.execute_json_command(mut e_rw, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"a4"}}"#).view_of(), .None)
         assert r_ins.status == 500u16 && r_ins.body_json.contains("CORRUPT_STORAGE")
-        let r_cp = execute_json_command(mut e_rw, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+        let r_cp = bloodb.command.execute_json_command(mut e_rw, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
         assert r_cp.status == 500u16 && r_cp.body_json.contains("CORRUPT_STORAGE")
         assert bloodb.engine.file_size_or_zero(wp) == torn_size
         assert bloodb.engine.path_exists(p_g1) && bloodb.engine.path_exists(orphan_p)
@@ -5302,16 +5302,16 @@ test "p0_3 unreadable wal and auth fail closed without truncating wal or rolling
             assert (try { bloodb.engine.perform_hot_backup(dir, "/p03_bk_fail", 2u64, 1u64, 1000i64)? }) is .Err(bloodb.doc.DbError.Io { .. })
 
             let cold = bloodb.engine.Engine.new(dir, .None)
-            let r_cf = execute_json_command(mut cold, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
-            let r_ci = execute_json_command(mut cold, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"u3"}}"#).view_of(), .None)
-            let r_cc = execute_json_command(mut cold, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+            let r_cf = bloodb.command.execute_json_command(mut cold, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
+            let r_ci = bloodb.command.execute_json_command(mut cold, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"u3"}}"#).view_of(), .None)
+            let r_cc = bloodb.command.execute_json_command(mut cold, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
             assert r_cf.status == 500u16 && r_cf.body_json.contains("IO_ERROR")
             assert r_ci.status == 500u16 && r_ci.body_json.contains("IO_ERROR")
             assert r_cc.status == 500u16 && r_cc.body_json.contains("IO_ERROR")
 
-            let r_wf = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
-            let r_wi = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"u3"}}"#).view_of(), .None)
-            let r_wc = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+            let r_wf = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
+            let r_wi = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"acct","document":{"_id":"u3"}}"#).view_of(), .None)
+            let r_wc = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
             assert r_wf.status == 500u16 && r_wf.body_json.contains("IO_ERROR")
             assert r_wi.status == 500u16 && r_wi.body_json.contains("IO_ERROR")
             assert r_wc.status == 500u16 && r_wc.body_json.contains("IO_ERROR")
@@ -5338,16 +5338,16 @@ test "p0_3 unreadable wal and auth fail closed without truncating wal or rolling
         provide { FailReadPathFs(ap, true, true) } {
             assert (try { bloodb.engine.load_auth_store(dir)? }) is .Err(bloodb.doc.DbError.Io { .. })
             let e_auth = bloodb.engine.Engine.new(dir, .None)
-            let r_unauth = execute_json_command(mut e_auth, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
+            let r_unauth = bloodb.command.execute_json_command(mut e_auth, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .None)
             assert r_unauth.status == 401u16
-            let r_cred = execute_json_command(mut e_auth, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .Some("badtok"))
+            let r_cred = bloodb.command.execute_json_command(mut e_auth, std.bytes.of_str(r#"{"action":"find","collection":"acct"}"#).view_of(), .Some("badtok"))
             assert r_cred.status == 500u16 && r_cred.body_json.contains("IO_ERROR")
-            let r_setup = execute_json_command(mut e_auth, std.bytes.of_str(r#"{"action":"setupAuth","username":"eve","password":"evepassword"}"#).view_of(), .None)
+            let r_setup = bloodb.command.execute_json_command(mut e_auth, std.bytes.of_str(r#"{"action":"setupAuth","username":"eve","password":"evepassword"}"#).view_of(), .None)
             assert r_setup.status == 500u16 && r_setup.body_json.contains("IO_ERROR")
             assert (try { bloodb.engine.restore_pitr(dir, "/p03_pitr_auth_fail", .None, .None)? }) is .Err(bloodb.doc.DbError.Io { .. })
             assert !bloodb.engine.path_exists("/p03_pitr_auth_fail")
             let sasl_doc = bloodb.doc.parse_doc(r#"{"saslStart":1}"#)?
-            let sasl_reply = dispatch_mongo_cmd(mut e_auth, sasl_doc)
+            let sasl_reply = test_dispatch_mongo_cmd(mut e_auth, sasl_doc)
             assert (sasl_reply.get("ok") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Float(0.0)
         }
     }
@@ -5372,7 +5372,7 @@ priv fn assert_p04_suite(src_db: str, existing_db: str, empty_dir: str, fresh_ok
     // 1. Existing populated DB rejected by restore_pitr and backup without mutating existing DB
     assert (try { bloodb.engine.restore_pitr(src_db, existing_db, .None, .None)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
     assert (try { bloodb.engine.perform_hot_backup(src_db, existing_db, 2u64, 1u64, 1000i64)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
-    let r_bk_ex = execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${existing_db}\"}").view_of(), .None)
+    let r_bk_ex = bloodb.command.execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${existing_db}\"}").view_of(), .None)
     assert r_bk_ex.status == 400u16 && r_bk_ex.body_json.contains("VALIDATION_FAILED")
     assert bloodb.doc.bytes_equal(std.sys.Fs.read(ee.snap_path())?.view_of(), ex_snap.view_of())
     assert bloodb.doc.bytes_equal(std.sys.Fs.read(ee.wal_path())?.view_of(), ex_wal.view_of())
@@ -5703,7 +5703,7 @@ priv fn assert_p04_toctou_and_lock_suite(
     std.sys.Fs.make_dir_all(d_bk_race)?
     let f_bk_race = std.path.join(base_dir, "flag_bk_race")
     provide { PopulateDestOnTriggerFs("", es.snap_path(), "", d_bk_race, f_bk_race) } {
-        let r_bk = execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${d_bk_race}\"}").view_of(), .Some(auth_tok.clone()))
+        let r_bk = bloodb.command.execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${d_bk_race}\"}").view_of(), .Some(auth_tok.clone()))
         assert r_bk.status == 400u16 && r_bk.body_json.contains("VALIDATION_FAILED")
     }
     assert bloodb.engine.path_exists(f_bk_race)
@@ -5818,8 +5818,8 @@ priv fn p04_worker_race_writer(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let _ = start.wait_timeout(5_000_000_000u64)
     let ew = bloodb.engine.Engine.new(r_dst, .None)
-    let r1 = execute_json_command(mut ew, std.bytes.of_str(r#"{"action":"insertOne","collection":"items","document":{"_id":"w1","v":99}}"#).view_of(), .None)
-    let r2 = execute_json_command(mut ew, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+    let r1 = bloodb.command.execute_json_command(mut ew, std.bytes.of_str(r#"{"action":"insertOne","collection":"items","document":{"_id":"w1","v":99}}"#).view_of(), .None)
+    let r2 = bloodb.command.execute_json_command(mut ew, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
     std.sync.Shared.with_mutex<(bool, bool), ()>(s, { mut slot =>
         slot.1 = (r1.status == 200u16) && (r2.status == 200u16)
     })
@@ -6020,7 +6020,7 @@ priv fn assert_p05_symlink_dotdot_suite(
         let bv = bad_victims[bi]
         assert (try { bloodb.engine.restore_pitr(src_db, bv, .None, .None)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
         assert (try { bloodb.engine.perform_hot_backup(src_db, bv, 2u64, 1u64, 1000i64)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
-        let r_bk = execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${bv}\"}").view_of(), .Some(auth_tok.clone()))
+        let r_bk = bloodb.command.execute_json_command(mut es, std.bytes.of_str("{\"action\":\"backup\",\"destDir\":\"${bv}\"}").view_of(), .Some(auth_tok.clone()))
         assert r_bk.status == 400u16 && r_bk.body_json.contains("VALIDATION_FAILED")
         bi = bi + 1u64
     }
