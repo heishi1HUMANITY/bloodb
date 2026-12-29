@@ -746,6 +746,13 @@ priv fn reset_wal_after_checkpoint(
     }
 }
 
+priv fn archive_wal_for_checkpoint(eng: Engine) -> (u64, u64) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if eng.storage_mode.is_memory() {
+        return (eng.state.wal_valid_bytes, eng.state.wal_frames)
+    }
+    archive_wal_file(eng.data_dir, eng.wal_path())?
+}
+
 /// Stage dirty collections into flat generational `.pages` files and dirty indexes into `BIDX` v1 `.idx` sidecars
 /// without mutating live state, archive active WAL strictly after staging succeeds and before switching `snapshot.bdb`,
 /// apply staged metadata + invalidate page caches, reset `wal.log`, and GC orphans.
@@ -760,7 +767,7 @@ pub fn checkpoint_locked(mut eng: Engine) -> bloodb.doc.DocValue needs { std.sys
     // Build snapshot payload and archive active WAL AFTER page & sidecar staging succeeds,
     // yet strictly BEFORE switching snapshot.bdb and truncating WAL.
     let payload = serialize_state_snapshot_staged(eng.state, staged, staged_sidecars)
-    let (archived_valid_bytes, archived_frames) = archive_wal_file(eng.data_dir, eng.wal_path())?
+    let (archived_valid_bytes, archived_frames) = archive_wal_for_checkpoint(eng)?
     // Atomic commit point: switch snapshot.bdb BEFORE mutating in-memory collections or truncating WAL
     write_snapshot_atomic(eng.snap_path(), next_gen, eng.state.last_lsn, payload)?
 

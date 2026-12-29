@@ -197,6 +197,7 @@ pub struct Engine {
     pub checkpoint_frames: u64,
     pub state: DbState,
     pub cgi_mode: bool = false,
+    pub storage_mode: StorageMode = StorageMode.Disk,
 }
 
 /// Construct a new `Engine` bound to `data_dir`.
@@ -208,6 +209,20 @@ pub fn Engine.new(data_dir: str, api_key: Option<str>) -> Engine {
         checkpoint_frames: AUTO_CHECKPOINT_FRAMES,
         state: DbState.new(),
         cgi_mode: false,
+        storage_mode: StorageMode.Disk,
+    }
+}
+
+/// Construct a new ephemeral `Engine` configured for `StorageMode.Memory` (`std.sys.MemFs`).
+pub fn Engine.new_in_memory(api_key: Option<str>) -> Engine {
+    Engine {
+        data_dir: IN_MEMORY_DATA_DIR,
+        api_key: api_key.clone(),
+        checkpoint_bytes: AUTO_CHECKPOINT_BYTES,
+        checkpoint_frames: AUTO_CHECKPOINT_FRAMES,
+        state: DbState.new(),
+        cgi_mode: false,
+        storage_mode: StorageMode.Memory,
     }
 }
 

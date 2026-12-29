@@ -168,28 +168,33 @@ def stop_mongoms(proc: subprocess.Popen[str] | None, timeout_s: float = 15.0) ->
 def start_bloodb(
     bloodb_bin: Path,
     extra_wrapper: list[str] | None = None,
+    in_memory: bool = False,
 ) -> tuple[subprocess.Popen[str], Path, int, int, float]:
     t0 = time.perf_counter()
     http_port = pick_free_port()
     mongo_port = pick_free_port()
     while mongo_port == http_port:
         mongo_port = pick_free_port()
-    data_dir = Path(tempfile.mkdtemp(prefix="bloodb_compat_"))
+    data_dir = Path(tempfile.mkdtemp(prefix="bloodb_compat_mem_" if in_memory else "bloodb_compat_"))
     cmd = list(extra_wrapper or []) + [
-        str(bloodb_bin),
+        str(bloodb_bin.resolve()),
         "serve",
         "--host",
         "127.0.0.1",
         "--port",
         str(http_port),
-        "--data",
-        str(data_dir),
         "--mongo-port",
         str(mongo_port),
     ]
+    if in_memory:
+        cmd.append("--in-memory")
+        proc_cwd = str(data_dir)
+    else:
+        cmd.extend(["--data", str(data_dir)])
+        proc_cwd = str(REPO_ROOT)
     proc = subprocess.Popen(
         cmd,
-        cwd=str(REPO_ROOT),
+        cwd=proc_cwd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -204,7 +209,11 @@ def start_bloodb(
     return proc, data_dir, http_port, mongo_port, startup_ms
 
 
-def stop_bloodb(proc: subprocess.Popen[str] | None, data_dir: Path | None) -> tuple[float | None, str]:
+def stop_bloodb(
+    proc: subprocess.Popen[str] | None,
+    data_dir: Path | None,
+    verify_empty: bool = False,
+) -> tuple[float | None, str]:
     teardown_ms = None
     stderr_out = ""
     t0 = time.perf_counter()
@@ -218,10 +227,15 @@ def stop_bloodb(proc: subprocess.Popen[str] | None, data_dir: Path | None) -> tu
                 _, stderr_out = proc.communicate()
         else:
             _, stderr_out = proc.communicate()
+    leftovers: list[str] = []
     if data_dir is not None and data_dir.exists():
+        if verify_empty:
+            leftovers = [p.name for p in data_dir.iterdir()]
         shutil.rmtree(data_dir, ignore_errors=True)
     if proc is not None or data_dir is not None:
         teardown_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    if leftovers:
+        raise RuntimeError(f"bloodb --in-memory created host files in empty temp cwd: {leftovers}")
     return teardown_ms, stderr_out
 
 
@@ -328,6 +342,7 @@ def main() -> int:
     parser.add_argument("--target", choices=["both", "real", "bloodb"], default="both")
     parser.add_argument("--suites", default="pymongo,node_driver,mongoose_app")
     parser.add_argument("--bloodb-bin", default="dist/bloodb")
+    parser.add_argument("--bloodb-in-memory", action="store_true")
     parser.add_argument("--real-uri", default="")
     parser.add_argument("--timeout-ms", type=int, default=2000)
     parser.add_argument("--out-dir", default=".cache/mongo_compat/reports")
@@ -350,6 +365,7 @@ def main() -> int:
         "suites": suites,
         "timeout_ms": args.timeout_ms,
         "bloodb_bin": str(bloodb_bin),
+        "bloodb_in_memory": args.bloodb_in_memory,
     }
 
     mongoms_proc = None
@@ -374,11 +390,13 @@ def main() -> int:
         if args.target in ("both", "bloodb"):
             if not bloodb_bin.is_file():
                 raise FileNotFoundError(f"BlooDB binary not found: {bloodb_bin}")
-            bloodb_proc, bloodb_data, _, mongo_port, b_startup = start_bloodb(bloodb_bin)
+            bloodb_proc, bloodb_data, _, mongo_port, b_startup = start_bloodb(
+                bloodb_bin, in_memory=args.bloodb_in_memory
+            )
             meta["bloodb_startup_ms"] = b_startup
             bloodb_base_uri = f"mongodb://127.0.0.1:{mongo_port}"
             bloodb_runs = run_target_suites("bloodb", bloodb_base_uri, suites, args.timeout_ms, venv_python)
-            b_teardown, _ = stop_bloodb(bloodb_proc, bloodb_data)
+            b_teardown, _ = stop_bloodb(bloodb_proc, bloodb_data, verify_empty=args.bloodb_in_memory)
             meta["bloodb_teardown_ms"] = b_teardown
             bloodb_proc = None
             bloodb_data = None
