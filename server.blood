@@ -13,7 +13,7 @@ pub struct ServeOpts {
 }
 
 /// Parse dotted-quad IPv4 string (or `"localhost"`) into `u32` host-order address for `http.listen_on`.
-pub fn parse_bind_addr(host: str) -> u32 fails { DbError } {
+pub fn parse_bind_addr(host: str) -> u32 fails { bloodb.doc.DbError } {
     if host == "localhost" || host == "127.0.0.1" {
         return (127u32 << 24u32) | 1u32
     }
@@ -22,7 +22,7 @@ pub fn parse_bind_addr(host: str) -> u32 fails { DbError } {
     }
     let parts = host.split(".")
     if parts.len() != 4u64 {
-        fail DbError.InvalidQuery { msg: "Invalid bind IPv4 address '${host}'" }
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Invalid bind IPv4 address '${host}'" }
     }
     let val: u32 = 0u32
     let i: u64 = 0u64
@@ -30,10 +30,10 @@ pub fn parse_bind_addr(host: str) -> u32 fails { DbError } {
         let octet_opt: Option<u64> = try std.num.parse_u64(parts[i])
         let octet = match octet_opt {
             .Some(n) => n
-            .None => fail DbError.InvalidQuery { msg: "Invalid IPv4 octet in '${host}'" }
+            .None => fail bloodb.doc.DbError.InvalidQuery { msg: "Invalid IPv4 octet in '${host}'" }
         }
         if octet > 255u64 {
-            fail DbError.InvalidQuery { msg: "IPv4 octet out of range in '${host}'" }
+            fail bloodb.doc.DbError.InvalidQuery { msg: "IPv4 octet out of range in '${host}'" }
         }
         val = (val << 8u32) | octet.to_u32()
         i = i + 1u64
@@ -122,8 +122,8 @@ priv const MAX_LOGIN_FALLBACK_BODY_BYTES: u64 = 4_096u64
 /// bounded login rate limiter, and Argon2id concurrency permit channel).
 pub struct BloodbServerState {
     priv is_replica: std.sync.Atomic<u8>,
-    priv auth_cache: std.sync.Mutex<AuthCache>,
-    priv rate_limiter: std.sync.Mutex<LoginRateLimiter>,
+    priv auth_cache: std.sync.Mutex<bloodb.engine.AuthCache>,
+    priv rate_limiter: std.sync.Mutex<bloodb.engine.LoginRateLimiter>,
     priv argon2_permits: std.sync.Channel<u8>,
 }
 
@@ -143,8 +143,8 @@ pub fn bloodb_server_state_new(
     }
     std.sync.Shared.new<BloodbServerState>(BloodbServerState {
         is_replica: std.sync.Atomic.new<u8>(if is_replica { 1u8 } else { 0u8 }),
-        auth_cache: std.sync.Mutex.new<AuthCache>(AuthCache.new(data_dir, api_key)),
-        rate_limiter: std.sync.Mutex.new<LoginRateLimiter>(LoginRateLimiter.new()),
+        auth_cache: std.sync.Mutex.new<bloodb.engine.AuthCache>(bloodb.engine.AuthCache.new(data_dir, api_key)),
+        rate_limiter: std.sync.Mutex.new<bloodb.engine.LoginRateLimiter>(bloodb.engine.LoginRateLimiter.new()),
         argon2_permits: ch,
     })
 }
@@ -160,8 +160,8 @@ pub fn bloodb_server_state_close_permits(rt: view std.sync.Shared<BloodbServerSt
 pub fn bloodb_server_state_release(move rt: std.sync.Shared<BloodbServerState>) {
     std.sync.Shared.release_with<BloodbServerState>(move rt, |move st: BloodbServerState| {
         let BloodbServerState { is_replica: _, auth_cache, rate_limiter, argon2_permits } = move st
-        let _ = std.sync.Mutex.into_inner<AuthCache>(move auth_cache)
-        let _ = std.sync.Mutex.into_inner<LoginRateLimiter>(move rate_limiter)
+        let _ = std.sync.Mutex.into_inner<bloodb.engine.AuthCache>(move auth_cache)
+        let _ = std.sync.Mutex.into_inner<bloodb.engine.LoginRateLimiter>(move rate_limiter)
         std.sync.Channel.release<u8>(move argon2_permits)
     })
 }
@@ -179,9 +179,9 @@ priv fn server_state_set_replica(rt: view std.sync.Shared<BloodbServerState>, va
 }
 
 priv fn auth_cache_snapshot_mutex(
-    m: std.sync.Mutex<AuthCache>,
-) -> Result<(Option<str>, AuthStore, bool), DbError> needs { std.sys.Fs } {
-    std.sync.Mutex.with<AuthCache, Result<(Option<str>, AuthStore, bool), DbError>>(m, |mut cache: AuthCache| -> Result<(Option<str>, AuthStore, bool), DbError> {
+    m: std.sync.Mutex<bloodb.engine.AuthCache>,
+) -> Result<(Option<str>, bloodb.engine.AuthStore, bool), bloodb.doc.DbError> needs { std.sys.Fs } {
+    std.sync.Mutex.with<bloodb.engine.AuthCache, Result<(Option<str>, bloodb.engine.AuthStore, bool), bloodb.doc.DbError>>(m, |mut cache: bloodb.engine.AuthCache| -> Result<(Option<str>, bloodb.engine.AuthStore, bool), bloodb.doc.DbError> {
         try {
             cache.refresh_if_needed()?
             (cache.legacy_key.clone(), cache.store.clone(), cache.is_auth_required())
@@ -189,48 +189,48 @@ priv fn auth_cache_snapshot_mutex(
     })
 }
 
-priv fn auth_cache_invalidate_mutex(m: std.sync.Mutex<AuthCache>) {
-    std.sync.Mutex.with<AuthCache, ()>(m, |mut cache: AuthCache| {
+priv fn auth_cache_invalidate_mutex(m: std.sync.Mutex<bloodb.engine.AuthCache>) {
+    std.sync.Mutex.with<bloodb.engine.AuthCache, ()>(m, |mut cache: bloodb.engine.AuthCache| {
         cache.invalidate()
     })
 }
 
 priv fn rate_limiter_check_mutex(
-    m: std.sync.Mutex<LoginRateLimiter>,
+    m: std.sync.Mutex<bloodb.engine.LoginRateLimiter>,
     username: str,
     client_ip: Option<str>,
     now_ms: i64,
 ) -> Option<u64> {
-    std.sync.Mutex.with<LoginRateLimiter, Option<u64>>(m, |mut rl: LoginRateLimiter| -> Option<u64> {
+    std.sync.Mutex.with<bloodb.engine.LoginRateLimiter, Option<u64>>(m, |mut rl: bloodb.engine.LoginRateLimiter| -> Option<u64> {
         rl.check(username, client_ip, now_ms)
     })
 }
 
 priv fn rate_limiter_record_failure_mutex(
-    m: std.sync.Mutex<LoginRateLimiter>,
+    m: std.sync.Mutex<bloodb.engine.LoginRateLimiter>,
     username: str,
     client_ip: Option<str>,
     now_ms: i64,
 ) {
-    std.sync.Mutex.with<LoginRateLimiter, ()>(m, |mut rl: LoginRateLimiter| {
+    std.sync.Mutex.with<bloodb.engine.LoginRateLimiter, ()>(m, |mut rl: bloodb.engine.LoginRateLimiter| {
         rl.record_failure(username, client_ip, now_ms)
     })
 }
 
 priv fn rate_limiter_record_success_mutex(
-    m: std.sync.Mutex<LoginRateLimiter>,
+    m: std.sync.Mutex<bloodb.engine.LoginRateLimiter>,
     username: str,
 ) {
-    std.sync.Mutex.with<LoginRateLimiter, ()>(m, |mut rl: LoginRateLimiter| {
+    std.sync.Mutex.with<bloodb.engine.LoginRateLimiter, ()>(m, |mut rl: bloodb.engine.LoginRateLimiter| {
         rl.record_success(username)
     })
 }
 
 priv fn server_state_auth_snapshot(
     rt: view std.sync.Shared<BloodbServerState>,
-) -> (Option<str>, AuthStore, bool) needs { std.sys.Fs } fails { DbError } {
-    let res: Result<(Option<str>, AuthStore, bool), DbError> =
-        std.sync.Shared.with<BloodbServerState, Result<(Option<str>, AuthStore, bool), DbError>>(rt, |st: BloodbServerState| -> Result<(Option<str>, AuthStore, bool), DbError> {
+) -> (Option<str>, bloodb.engine.AuthStore, bool) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let res: Result<(Option<str>, bloodb.engine.AuthStore, bool), bloodb.doc.DbError> =
+        std.sync.Shared.with<BloodbServerState, Result<(Option<str>, bloodb.engine.AuthStore, bool), bloodb.doc.DbError>>(rt, |st: BloodbServerState| -> Result<(Option<str>, bloodb.engine.AuthStore, bool), bloodb.doc.DbError> {
             auth_cache_snapshot_mutex(st.auth_cache)
         })
     match res {
@@ -358,7 +358,7 @@ priv fn precheck_http_body_auth(
     }
     if supplied_key is .Some(k) {
         if !k.is_empty() {
-            if (try { authenticate_request(legacy_key, store, k, now_ms)? }) is .Err(e) {
+            if (try { bloodb.engine.authenticate_request(legacy_key, store, k, now_ms)? }) is .Err(e) {
                 // On POST /api with a small body, allow parsing so Studio re-login with a stale X-API-Key still succeeds.
                 if !allow_login_bypass || body.len > MAX_LOGIN_FALLBACK_BODY_BYTES {
                     return .Some(CommandReply { status: e.http_status(), body_json: e.to_json() })
@@ -369,7 +369,7 @@ priv fn precheck_http_body_auth(
     }
     if body.len > MAX_UNAUTH_BODY_BYTES {
         if !body_contains_ascii(body, "\"apiKey\"") && !body_contains_ascii(body, "\"token\"") {
-            let err = DbError.Unauthorized { msg: "Missing authentication credential" }
+            let err = bloodb.doc.DbError.Unauthorized { msg: "Missing authentication credential" }
             return .Some(CommandReply { status: err.http_status(), body_json: err.to_json() })
         }
     }
@@ -377,7 +377,7 @@ priv fn precheck_http_body_auth(
 }
 
 /// Extract credential from HTTP header or parsed JSON body (matching `command.blood`).
-priv fn extract_http_or_body_cred(parsed: DocValue, supplied_key: Option<str>) -> str {
+priv fn extract_http_or_body_cred(parsed: bloodb.doc.DocValue, supplied_key: Option<str>) -> str {
     if supplied_key is .Some(s) {
         if !s.is_empty() { return s.clone() }
     }
@@ -398,19 +398,19 @@ priv fn is_auth_mutating_action(action: str) -> bool {
 /// Handle `action == "login"` completely outside `Engine` mutex with rate limiting and bounded Argon2id concurrency.
 priv fn handle_http_login(
     rt: view std.sync.Shared<BloodbServerState>,
-    parsed: DocValue,
+    parsed: bloodb.doc.DocValue,
     client_ip: Option<str>,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let tnow = wall_now_ms()
+    let tnow = bloodb.engine.wall_now_ms()
     let ttl = try {
-        parse_login_ttl_ms(parsed)?
+        bloodb.engine.parse_login_ttl_ms(parsed)?
     } catch {
         e => return json_response(e.http_status(), e.to_json())
     }
-    let uname = (parsed.get("username") ?? DocValue.Str("")).as_str() ?? ""
-    let pw = (parsed.get("password") ?? DocValue.Str("")).as_str() ?? ""
+    let uname = (parsed.get("username") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+    let pw = (parsed.get("password") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     if server_state_check_rate_limit(rt, uname, client_ip, tnow) is .Some(retry_secs) {
-        let err = DbError.RateLimited { msg: "Too many failed login attempts; retry after ${retry_secs}s" }
+        let err = bloodb.doc.DbError.RateLimited { msg: "Too many failed login attempts; retry after ${retry_secs}s" }
         return json_response(429u16, err.to_json()).with_header("Retry-After", "${retry_secs}")
     }
     let (_, store, _) = match (try { server_state_auth_snapshot(rt)? }) {
@@ -418,7 +418,7 @@ priv fn handle_http_login(
         .Err(e) => return json_response(e.http_status(), e.to_json())
     }
     let ch_opt = try {
-        auth_prepare_login(store, uname)?
+        bloodb.engine.auth_prepare_login(store, uname)?
     } catch {
         e => return json_response(e.http_status(), e.to_json())
     }
@@ -426,20 +426,20 @@ priv fn handle_http_login(
         .Some(c) => c
         .None => {
             server_state_record_login_failure(rt, uname, client_ip, tnow)
-            let err = DbError.Unauthorized { msg: "Invalid credentials" }
+            let err = bloodb.doc.DbError.Unauthorized { msg: "Invalid credentials" }
             return json_response(err.http_status(), err.to_json())
         }
     }
     if !server_state_acquire_argon2(rt) {
-        let err = DbError.Io { msg: "Server is shutting down" }
+        let err = bloodb.doc.DbError.Io { msg: "Server is shutting down" }
         return json_response(503u16, err.to_json()).with_header("Retry-After", "1")
     }
     defer server_state_release_argon2(rt)
     let res = try {
-        auth_verify_login_challenge(ch, pw, tnow, ttl)?
+        bloodb.engine.auth_verify_login_challenge(ch, pw, tnow, ttl)?
     } catch {
         e => {
-            if e is DbError.Unauthorized { .. } {
+            if e is bloodb.doc.DbError.Unauthorized { .. } {
                 server_state_record_login_failure(rt, uname, client_ip, tnow)
             }
             return json_response(e.http_status(), e.to_json())
@@ -447,7 +447,7 @@ priv fn handle_http_login(
     }
     server_state_record_login_success(rt, uname)
     let body_json = try {
-        encode_doc_checked(ok_envelope(move res), MAX_RESPONSE_BYTES)?
+        bloodb.doc.encode_doc_checked(ok_envelope(move res), bloodb.doc.MAX_RESPONSE_BYTES)?
     } catch {
         e => return json_response(e.http_status(), e.to_json())
     }
@@ -455,25 +455,25 @@ priv fn handle_http_login(
 }
 
 priv fn handle_metrics_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let key: Option<str> = match extract_http_key(req) {
         .Some(k) => Option.Some(k)
         .None => query_param(req.query(), "apiKey")
     }
-    let (st, text) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
+    let (st, text) = std.sync.Shared.with_mutex<bloodb.engine.Engine, (u16, str)>(state, { mut eng =>
         try {
-            let lock_fd = acquire_lock(eng, false)?
+            let lock_fd = bloodb.engine.acquire_lock(eng, false)?
             defer std.sys.Fs.close_quiet(move lock_fd)
-            sync_state_locked(mut eng, false)?
+            bloodb.engine.sync_state_locked(mut eng, false)?
             let cred = key ?? ""
-            let p = authenticate_request(eng.api_key, eng.state.auth, cred, wall_now_ms())?
-            if !principal_allows(p, PermKind.Read, .None) && !principal_allows(p, PermKind.DbAdmin, .None) {
-                fail DbError.Forbidden { msg: "Permission denied for /metrics" }
+            let p = bloodb.engine.authenticate_request(eng.api_key, eng.state.auth, cred, bloodb.engine.wall_now_ms())?
+            if !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.Read, .None) && !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.DbAdmin, .None) {
+                fail bloodb.doc.DbError.Forbidden { msg: "Permission denied for /metrics" }
             }
-            let snap = build_runtime_metrics_snapshot(eng)
-            let body = render_prometheus_full(eng.state.metrics, snap)
+            let snap = bloodb.engine.build_runtime_metrics_snapshot(eng)
+            let body = bloodb.engine.render_prometheus_full(eng.state.metrics, snap)
             (200u16, body)
         } catch {
             e => (e.http_status(), e.to_json())
@@ -505,18 +505,18 @@ priv fn collect_changes_cursor_sources(req: http.Request, q: [u8]) -> Vec<(str, 
     sources
 }
 
-priv fn parse_changes_source_token(sr: str, is_legacy: bool) -> (u64, Option<u64>) fails { DbError } {
+priv fn parse_changes_source_token(sr: str, is_legacy: bool) -> (u64, Option<u64>) fails { bloodb.doc.DbError } {
     let st = sr.trim().clone()
-    if is_legacy && st.starts_with("-") && parse_resume_token(st[1u64..st.len()].clone()) is .Some((_, .None)) {
+    if is_legacy && st.starts_with("-") && bloodb.engine.parse_resume_token(st[1u64..st.len()].clone()) is .Some((_, .None)) {
         return (0u64, .None)
     }
-    match parse_resume_token(st) {
+    match bloodb.engine.parse_resume_token(st) {
         .Some(pair) => pair
-        .None => fail DbError.ValidationFailed { msg: "Invalid resume token '${sr}'" }
+        .None => fail bloodb.doc.DbError.ValidationFailed { msg: "Invalid resume token '${sr}'" }
     }
 }
 
-priv fn parse_changes_cursor_params(req: http.Request, q: [u8]) -> (u64, Option<u64>, u64) fails { DbError } {
+priv fn parse_changes_cursor_params(req: http.Request, q: [u8]) -> (u64, Option<u64>, u64) fails { bloodb.doc.DbError } {
     let sources = collect_changes_cursor_sources(req, q)
     let has_cursor = false
     let s_lsn: u64 = 0u64
@@ -530,21 +530,21 @@ priv fn parse_changes_cursor_params(req: http.Request, q: [u8]) -> (u64, Option<
             s_lsn = p_lsn
             s_op = p_op
         } else if s_lsn != p_lsn || s_op != p_op {
-            fail DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${sname}'" }
+            fail bloodb.doc.DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${sname}'" }
         }
         si = si + 1u64
     }
     if query_param(q, "sinceOpIndex") is .Some(op_raw) {
         let op_t = op_raw.trim().clone()
         if !op_t.is_empty() {
-            match parse_resume_token(op_t) {
+            match bloodb.engine.parse_resume_token(op_t) {
                 .Some((ov, .None)) => {
                     if s_op is .Some(tok_op) && tok_op != ov {
-                        fail DbError.ValidationFailed { msg: "Conflicting sinceOpIndex and resumeToken opIndex" }
+                        fail bloodb.doc.DbError.ValidationFailed { msg: "Conflicting sinceOpIndex and resumeToken opIndex" }
                     }
                     s_op = .Some(ov)
                 }
-                _ => fail DbError.ValidationFailed { msg: "Invalid sinceOpIndex '${op_raw}'" }
+                _ => fail bloodb.doc.DbError.ValidationFailed { msg: "Invalid sinceOpIndex '${op_raw}'" }
             }
         }
     }
@@ -558,8 +558,34 @@ priv fn parse_changes_cursor_params(req: http.Request, q: [u8]) -> (u64, Option<
     (s_lsn, s_op, lim_val)
 }
 
+/// Format change events as standard WHATWG `text/event-stream` (SSE) payload with `lsn:opIndex` event IDs.
+priv fn format_change_stream_sse_token(
+    events: Vec<bloodb.engine.ChangeEvent>,
+    resume_lsn: u64,
+    resume_op: Option<u64>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev = events[i]
+        let id_str = bloodb.engine.format_resume_token(ev.lsn, .Some(ev.op_index))
+        let data_json = bloodb.doc.encode_doc(ev.to_doc())
+        http.sse_event(mut out, ev.op_type, id_str, data_json)
+        i = i + 1u64
+    }
+    if events.is_empty() {
+        let tok = bloodb.engine.format_resume_token(resume_lsn, resume_op)
+        let data = match resume_op {
+            .Some(op) => "{\"resumeLsn\":${resume_lsn},\"resumeOpIndex\":${op},\"resumeToken\":\"${tok}\"}"
+            .None => "{\"resumeLsn\":${resume_lsn},\"resumeToken\":\"${tok}\"}"
+        }
+        http.sse_event(mut out, "heartbeat", tok, data)
+    }
+    out.to_str() ?? ""
+}
+
 priv fn handle_changes_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let q = req.query()
@@ -572,18 +598,18 @@ priv fn handle_changes_req(
         .Err(e) => return json_response(e.http_status(), e.to_json())
     }
     let col_filter = query_param(q, "collection")
-    let (st, payload) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
+    let (st, payload) = std.sync.Shared.with_mutex<bloodb.engine.Engine, (u16, str)>(state, { mut eng =>
         try {
-            let lock_fd = acquire_lock(eng, false)?
+            let lock_fd = bloodb.engine.acquire_lock(eng, false)?
             defer std.sys.Fs.close_quiet(move lock_fd)
-            sync_state_locked(mut eng, false)?
+            bloodb.engine.sync_state_locked(mut eng, false)?
             let cred = key ?? ""
-            let p = authenticate_request(eng.api_key, eng.state.auth, cred, wall_now_ms())?
-            if !principal_allows(p, PermKind.Read, col_filter) {
-                fail DbError.Forbidden { msg: "Permission denied for /changes" }
+            let p = bloodb.engine.authenticate_request(eng.api_key, eng.state.auth, cred, bloodb.engine.wall_now_ms())?
+            if !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.Read, col_filter) {
+                fail bloodb.doc.DbError.Forbidden { msg: "Permission denied for /changes" }
             }
-            let events = load_change_events_hot(eng.state, eng.data_dir, since_lsn, since_op, col_filter, limit)?
-            let (r_lsn, r_op) = compute_change_resume(events, since_lsn, since_op, eng.state.last_lsn, limit)
+            let events = bloodb.engine.load_change_events_hot(eng.state, eng.data_dir, since_lsn, since_op, col_filter, limit)?
+            let (r_lsn, r_op) = bloodb.engine.compute_change_resume(events, since_lsn, since_op, eng.state.last_lsn, limit)
             (200u16, format_change_stream_sse_token(events, r_lsn, r_op))
         } catch {
             e => (e.http_status(), e.to_json())
@@ -594,7 +620,7 @@ priv fn handle_changes_req(
 }
 
 priv fn handle_repl_wal_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let q = req.query()
@@ -605,26 +631,26 @@ priv fn handle_repl_wal_req(
     let from_raw = query_param(q, "fromLsn") ?? "0"
     let from_opt: Option<u64> = try std.num.parse_u64(from_raw)
     let from_lsn: u64 = from_opt ?? 0u64
-    let lim_raw = query_param(q, "limit") ?? "${REPL_DEFAULT_LIMIT}"
+    let lim_raw = query_param(q, "limit") ?? "${bloodb.engine.REPL_DEFAULT_LIMIT}"
     let lim_opt: Option<u64> = try std.num.parse_u64(lim_raw)
-    let limit: u64 = lim_opt ?? REPL_DEFAULT_LIMIT
-    let max_b_raw = query_param(q, "maxBytes") ?? "${REPL_DEFAULT_MAX_BYTES}"
+    let limit: u64 = lim_opt ?? bloodb.engine.REPL_DEFAULT_LIMIT
+    let max_b_raw = query_param(q, "maxBytes") ?? "${bloodb.engine.REPL_DEFAULT_MAX_BYTES}"
     let max_b_opt: Option<u64> = try std.num.parse_u64(max_b_raw)
-    let max_bytes: u64 = max_b_opt ?? REPL_DEFAULT_MAX_BYTES
+    let max_bytes: u64 = max_b_opt ?? bloodb.engine.REPL_DEFAULT_MAX_BYTES
     let req_db_id = query_param(q, "dbId")
     let req_last_digest = query_param(q, "lastDigest")
-    let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
+    let reply = std.sync.Shared.with_mutex<bloodb.engine.Engine, CommandReply>(state, { mut eng =>
         try {
-            let lock_fd = acquire_lock(eng, false)?
+            let lock_fd = bloodb.engine.acquire_lock(eng, false)?
             defer std.sys.Fs.close_quiet(move lock_fd)
-            sync_state_locked(mut eng, false)?
+            bloodb.engine.sync_state_locked(mut eng, false)?
             let cred = key ?? ""
-            let p = authenticate_request(eng.api_key, eng.state.auth, cred, wall_now_ms())?
-            if !principal_allows(p, PermKind.DbAdmin, .None) {
-                fail DbError.Forbidden { msg: "Permission denied for /repl/wal" }
+            let p = bloodb.engine.authenticate_request(eng.api_key, eng.state.auth, cred, bloodb.engine.wall_now_ms())?
+            if !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.DbAdmin, .None) {
+                fail bloodb.doc.DbError.Forbidden { msg: "Permission denied for /repl/wal" }
             }
-            let doc = repl_pull_doc_opts(eng.data_dir, from_lsn, limit, max_bytes, req_db_id, req_last_digest)?
-            CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(move doc)) }
+            let doc = bloodb.engine.repl_pull_doc_opts(eng.data_dir, from_lsn, limit, max_bytes, req_db_id, req_last_digest)?
+            CommandReply { status: 200u16, body_json: bloodb.doc.encode_doc(ok_envelope(move doc)) }
         } catch {
             e => CommandReply { status: e.http_status(), body_json: e.to_json() }
         }
@@ -643,10 +669,10 @@ priv fn precheck_cred_off_lock(
     rt: view std.sync.Shared<BloodbServerState>,
     cred: str,
     now_ms: i64,
-) -> Option<DbError> needs { std.sys.Fs } {
+) -> Option<bloodb.doc.DbError> needs { std.sys.Fs } {
     if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
         if auth_req {
-            if (try { authenticate_request(legacy_key, store, cred, now_ms)? }) is .Err(e) {
+            if (try { bloodb.engine.authenticate_request(legacy_key, store, cred, now_ms)? }) is .Err(e) {
                 return .Some(e)
             }
         }
@@ -662,14 +688,14 @@ priv fn precheck_get_route_auth(
         .Some(k) => Option.Some(k)
         .None => query_param(req.query(), "apiKey")
     }
-    if precheck_cred_off_lock(rt, key ?? "", wall_now_ms()) is .Some(e) {
+    if precheck_cred_off_lock(rt, key ?? "", bloodb.engine.wall_now_ms()) is .Some(e) {
         return .Some(json_response(e.http_status(), e.to_json()))
     }
     .None
 }
 
 priv fn handle_api_rpc_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt: view std.sync.Shared<BloodbServerState>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -679,13 +705,13 @@ priv fn handle_api_rpc_req(
         .Some(a) => a.contains("application/x-ndjson")
         .None => false
     }
-    let tnow = wall_now_ms()
+    let tnow = bloodb.engine.wall_now_ms()
     if precheck_http_body_auth(rt, key, body, !wants_ndjson, tnow) is .Some(err_rep) {
         return ndjson_or_json_response(err_rep.status, err_rep.body_json, wants_ndjson)
     }
     // Parse JSON strictly OUTSIDE Engine mutex
     let parsed = try {
-        parse_doc_bytes(body)?
+        bloodb.doc.parse_doc_bytes(body)?
     } catch {
         e => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
@@ -711,20 +737,20 @@ priv fn handle_api_rpc_req(
 }
 
 priv fn execute_parsed_api_rpc(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt: view std.sync.Shared<BloodbServerState>,
-    parsed: DocValue,
+    parsed: bloodb.doc.DocValue,
     action: str,
     key: Option<str>,
     wants_ndjson: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if wants_ndjson {
-        let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
+        let (st, ndjson) = std.sync.Shared.with_mutex<bloodb.engine.Engine, (u16, str)>(state, { mut eng =>
             execute_ndjson_stream(mut eng, parsed, key)
         })
         return http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
     }
-    let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
+    let reply = std.sync.Shared.with_mutex<bloodb.engine.Engine, CommandReply>(state, { mut eng =>
         execute_command(mut eng, parsed, key)
     })
     if is_auth_mutating_action(action) {
@@ -737,7 +763,7 @@ priv fn execute_parsed_api_rpc(
 }
 
 priv fn handle_rest_db_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt: view std.sync.Shared<BloodbServerState>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -745,31 +771,31 @@ priv fn handle_rest_db_req(
     let op_name = req.param(1u64) ?? ""
     let key = extract_http_key(req)
     let body = req.body_bytes()
-    let tnow = wall_now_ms()
+    let tnow = bloodb.engine.wall_now_ms()
     if precheck_http_body_auth(rt, key, body, false, tnow) is .Some(err_rep) {
         return json_response(err_rep.status, err_rep.body_json)
     }
     let parsed = if body.len == 0u64 {
-        doc_empty_obj()
+        bloodb.doc.doc_empty_obj()
     } else {
         try {
-            parse_doc_bytes(body)?
+            bloodb.doc.parse_doc_bytes(body)?
         } catch {
             e => return json_response(e.http_status(), e.to_json())
         }
     }
     if !(parsed is .Obj(_)) {
-        let err = DbError.InvalidJson { msg: "REST request body must be a JSON object" }
+        let err = bloodb.doc.DbError.InvalidJson { msg: "REST request body must be a JSON object" }
         return json_response(err.http_status(), err.to_json())
     }
     let mapped_action = rest_op_to_action(op_name)
-    set_field(mut parsed, "collection", DocValue.Str(col_name))
-    set_field(mut parsed, "action", DocValue.Str(mapped_action.clone()))
+    bloodb.doc.set_field(mut parsed, "collection", bloodb.doc.DocValue.Str(col_name))
+    bloodb.doc.set_field(mut parsed, "action", bloodb.doc.DocValue.Str(mapped_action.clone()))
     let cred = extract_http_or_body_cred(parsed, key)
     if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
         return json_response(e.http_status(), e.to_json())
     }
-    let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
+    let reply = std.sync.Shared.with_mutex<bloodb.engine.Engine, CommandReply>(state, { mut eng =>
         execute_command(mut eng, parsed, key)
     })
     if is_auth_mutating_action(mapped_action) {
@@ -779,18 +805,18 @@ priv fn handle_rest_db_req(
 }
 
 priv fn handle_api_stream_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt: view std.sync.Shared<BloodbServerState>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let key = extract_http_key(req)
     let body = req.body_bytes()
-    let tnow = wall_now_ms()
+    let tnow = bloodb.engine.wall_now_ms()
     if precheck_http_body_auth(rt, key, body, false, tnow) is .Some(err_rep) {
         return http.Response.text(err_rep.status, "${err_rep.body_json}\n").with_content_type("application/x-ndjson; charset=utf-8")
     }
     let parsed = try {
-        parse_doc_bytes(body)?
+        bloodb.doc.parse_doc_bytes(body)?
     } catch {
         e => return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
     }
@@ -798,7 +824,7 @@ priv fn handle_api_stream_req(
     if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
         return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
     }
-    let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
+    let (st, ndjson) = std.sync.Shared.with_mutex<bloodb.engine.Engine, (u16, str)>(state, { mut eng =>
         execute_ndjson_stream(mut eng, parsed, key)
     })
     http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
@@ -806,7 +832,7 @@ priv fn handle_api_stream_req(
 
 /// Dispatch worker-lane HTTP routes with off-lock pre-auth, off-lock JSON parsing, and off-lock Argon2id login.
 priv fn dispatch_worker_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    state: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt: view std.sync.Shared<BloodbServerState>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -842,12 +868,12 @@ priv fn dispatch_worker_req(
     if rid == 7u32 {
         return handle_api_stream_req(state, rt, req)
     }
-    json_response(404u16, DbError.NotFound { msg: "Route not found" }.to_json())
+    json_response(404u16, bloodb.doc.DbError.NotFound { msg: "Route not found" }.to_json())
 }
 
 /// Worker-lane handler for `BodyPlan.Worker` routes running concurrently on `http.WorkerPool`.
 pub layer BloodbWorkerHandler(
-    eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt: std.sync.Shared<BloodbServerState>,
 ): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -858,7 +884,7 @@ pub layer BloodbWorkerHandler(
 /// Reactor-facing `http.Exchange`: serves `/` and lock-free `/health` inline on the reactor (`BodyPlan.Discard`)
 /// and offloads API/REST/stream/metrics/changes/replication routes to `http.WorkerPool` (`BodyPlan.Worker`).
 pub layer BloodbExchange(
-    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt: view std.sync.Shared<BloodbServerState>,
 ): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -888,18 +914,18 @@ pub layer BloodbExchange(
     }
 }
 
-priv fn run_primary_ticker_sweep(mut eng: Engine) needs { std.sys.Fs, std.sys.Clock } {
+priv fn run_primary_ticker_sweep(mut eng: bloodb.engine.Engine) needs { std.sys.Fs, std.sys.Clock } {
     if eng.state.is_replica { return }
-    let has_ttl = has_any_ttl_index(eng.state)
+    let has_ttl = bloodb.engine.has_any_ttl_index(eng.state)
     let disk_changed = if has_ttl {
         true
     } else {
-        let snap_changed = match (try read_snapshot_header(eng.snap_path())) {
+        let snap_changed = match (try bloodb.engine.read_snapshot_header(eng.snap_path())) {
             .Ok(.Some((dg, _))) => dg != eng.state.checkpoint_gen
             .Ok(.None) => eng.state.checkpoint_gen > 0u64
             .Err(_) => true
         }
-        let wal_changed = match (try { wal_readable_size(eng.wal_path())? }) {
+        let wal_changed = match (try { bloodb.engine.wal_readable_size(eng.wal_path())? }) {
             .Ok(sz) => sz != eng.state.wal_valid_bytes
             .Err(_) => true
         }
@@ -907,11 +933,11 @@ priv fn run_primary_ticker_sweep(mut eng: Engine) needs { std.sys.Fs, std.sys.Cl
     }
     if !(has_ttl || disk_changed) { return }
     let tick_res = try {
-        let lock_fd = acquire_lock(eng, true)?
+        let lock_fd = bloodb.engine.acquire_lock(eng, true)?
         defer std.sys.Fs.close_quiet(move lock_fd)
-        sync_state_locked(mut eng, true)?
-        if has_any_ttl_index(eng.state) {
-            let _ = sweep_ttl_indexes_locked(mut eng, wall_now_ms())?
+        bloodb.engine.sync_state_locked(mut eng, true)?
+        if bloodb.engine.has_any_ttl_index(eng.state) {
+            let _ = bloodb.engine.sweep_ttl_indexes_locked(mut eng, bloodb.engine.wall_now_ms())?
         }
     }
     match tick_res {
@@ -925,16 +951,16 @@ priv fn run_primary_ticker_sweep(mut eng: Engine) needs { std.sys.Fs, std.sys.Cl
 
 /// Periodic reactor tick handling local TTL expiration sweeps on primaries.
 /// Uses non-blocking `try_with_mutex` so periodic sweeps never stall the reactor thread while workers hold `Engine`.
-pub layer BloodbTicker(eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>): http.Ticker needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer BloodbTicker(eng_shared: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>): http.Ticker needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
-        let _ = std.sync.Shared.try_with_mutex<Engine, ()>(eng_shared, { mut eng =>
+        let _ = std.sync.Shared.try_with_mutex<bloodb.engine.Engine, ()>(eng_shared, { mut eng =>
             run_primary_ticker_sweep(mut eng)
         })
         http.TickAction.Continue
     }
 }
 
-priv fn record_repl_sync_err(mut eng: Engine, msg: str) {
+priv fn record_repl_sync_err(mut eng: bloodb.engine.Engine, msg: str) {
     if eng.state.is_replica {
         eng.state.metrics.repl_errors_total = eng.state.metrics.repl_errors_total + 1u64
         eng.state.last_repl_error = .Some(msg.clone())
@@ -943,21 +969,21 @@ priv fn record_repl_sync_err(mut eng: Engine, msg: str) {
 }
 
 priv fn prepare_repl_sync_target(
-    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
 ) -> Option<(str, Option<str>, u64, Option<str>, Option<str>)> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<Engine, Option<(str, Option<str>, u64, Option<str>, Option<str>)>>(eng_shared, { mut eng =>
+    std.sync.Shared.with_mutex<bloodb.engine.Engine, Option<(str, Option<str>, u64, Option<str>, Option<str>)>>(eng_shared, { mut eng =>
         if !eng.state.is_replica {
             return .None
         }
         let info_res = try {
-            let lock_fd = acquire_lock(eng, false)?
+            let lock_fd = bloodb.engine.acquire_lock(eng, false)?
             defer std.sys.Fs.close_quiet(move lock_fd)
-            sync_state_locked(mut eng, false)?
+            bloodb.engine.sync_state_locked(mut eng, false)?
             let cur_lsn = eng.state.last_lsn
-            let db_id = read_db_id_opt(eng.data_dir)?
+            let db_id = bloodb.engine.read_db_id_opt(eng.data_dir)?
             let last_dig: Option<str> = if cur_lsn > 0u64 {
-                match wal_frame_digest_at_lsn(eng.data_dir, cur_lsn)? {
-                    .Some(d) => .Some(hex_encode(d.view_of()))
+                match bloodb.engine.wal_frame_digest_at_lsn(eng.data_dir, cur_lsn)? {
+                    .Some(d) => .Some(bloodb.doc.hex_encode(d.view_of()))
                     .None => .None
                 }
             } else {
@@ -979,11 +1005,11 @@ priv fn prepare_repl_sync_target(
 }
 
 priv fn apply_repl_sync_response(
-    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     purl: str,
-    fetch_res: Result<DocValue, DbError>,
+    fetch_res: Result<bloodb.doc.DocValue, bloodb.doc.DbError>,
 ) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
-    std.sync.Shared.with_mutex<Engine, (bool, bool)>(eng_shared, { mut eng =>
+    std.sync.Shared.with_mutex<bloodb.engine.Engine, (bool, bool)>(eng_shared, { mut eng =>
         match fetch_res {
             .Err(e) => {
                 if eng.state.primary_url is .Some(cur_purl) && cur_purl == purl {
@@ -993,12 +1019,12 @@ priv fn apply_repl_sync_response(
             }
             .Ok(pull_doc) => {
                 let apply_res = try {
-                    let lock_fd = acquire_lock(eng, true)?
+                    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
                     defer std.sys.Fs.close_quiet(move lock_fd)
-                    sync_state_locked(mut eng, true)?
+                    bloodb.engine.sync_state_locked(mut eng, true)?
                     let hm = false
                     if eng.state.is_replica && eng.state.primary_url is .Some(cur_purl) && cur_purl == purl {
-                        let (_, batch_more) = repl_apply_pull_doc_at(mut eng, pull_doc, wall_now_ms())?
+                        let (_, batch_more) = bloodb.engine.repl_apply_pull_doc_at(mut eng, pull_doc, bloodb.engine.wall_now_ms())?
                         eng.state.last_repl_error = .None
                         hm = batch_more
                     }
@@ -1032,7 +1058,7 @@ priv fn next_repl_sync_wait_ms(mut fail_streak: u64, did_fail: bool, has_more: b
 
 /// Dedicated background replication pull loop so slow/down primaries never stall the HTTP reactor.
 priv fn run_repl_sync_loop(
-    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     move srv_handle: http.ServerHandle,
     stop_flag: view std.sync.WaitFlag,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
@@ -1045,7 +1071,7 @@ priv fn run_repl_sync_loop(
         let keep_running = match sync_target {
             .Some((purl, akey, from_lsn, db_id, last_dig)) => {
                 let fetch_res = try {
-                    repl_fetch_pull_doc_opts(purl, from_lsn, REPL_DEFAULT_LIMIT, REPL_DEFAULT_MAX_BYTES, db_id, last_dig, akey)?
+                    repl_fetch_pull_doc_opts(purl, from_lsn, bloodb.engine.REPL_DEFAULT_LIMIT, bloodb.engine.REPL_DEFAULT_MAX_BYTES, db_id, last_dig, akey)?
                 }
                 if srv_handle.is_stopping() || srv_handle.is_done() || std.tasks.scope_cancelled() {
                     false
@@ -1064,7 +1090,7 @@ priv fn run_repl_sync_loop(
         let still_replica = if keep_running {
             true
         } else {
-            std.sync.Shared.with_mutex<Engine, bool>(eng_shared, { mut eng => eng.state.is_replica })
+            std.sync.Shared.with_mutex<bloodb.engine.Engine, bool>(eng_shared, { mut eng => eng.state.is_replica })
         }
         if !still_replica {
             break
@@ -1074,13 +1100,13 @@ priv fn run_repl_sync_loop(
     }
 }
 
-priv fn bind_mongo_listener(addr: u32, mp: u16) -> std.os.Fd needs { std.sys.Net } fails { DbError } {
+priv fn bind_mongo_listener(addr: u32, mp: u16) -> std.os.Fd needs { std.sys.Net } fails { bloodb.doc.DbError } {
     let mfd = try { http.listen_on(addr, mp)? } catch {
-        e => fail io_err("bind mongo wire port ${mp}", e)
+        e => fail bloodb.doc.io_err("bind mongo wire port ${mp}", e)
     }
     if (try { std.sys.Net.set_nonblocking(mfd, true)? }) is .Err(e) {
         std.sys.Net.close_quiet(move mfd)
-        fail io_err("set_nonblocking mongo wire port ${mp}", e)
+        fail bloodb.doc.io_err("set_nonblocking mongo wire port ${mp}", e)
     }
     move mfd
 }
@@ -1089,14 +1115,14 @@ priv fn server_write_banner(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) ?? ()
 }
 
-priv fn init_server_engine(opts: ServeOpts) -> (Engine, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { DbError } {
-    let init_eng = Engine.new(opts.data_dir, opts.api_key)
-    ensure_data_dir(init_eng)?
+priv fn init_server_engine(opts: ServeOpts) -> (bloodb.engine.Engine, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bloodb.doc.DbError } {
+    let init_eng = bloodb.engine.Engine.new(opts.data_dir, opts.api_key)
+    bloodb.engine.ensure_data_dir(init_eng)?
     let has_replica = false
     if opts.replica_of is .Some(purl) {
         if !purl.trim().is_empty() {
             let trimmed_url = purl.trim().clone()
-            write_replica_marker(opts.data_dir, trimmed_url)?
+            bloodb.engine.write_replica_marker(opts.data_dir, trimmed_url)?
             init_eng.state.is_replica = true
             init_eng.state.primary_url = .Some(trimmed_url)
             init_eng.state.replica_lag_lsn = .None
@@ -1104,21 +1130,21 @@ priv fn init_server_engine(opts: ServeOpts) -> (Engine, bool) needs { std.sys.Fs
         }
     }
     if !has_replica {
-        if is_replica_marker_present(opts.data_dir)? {
+        if bloodb.engine.is_replica_marker_present(opts.data_dir)? {
             init_eng.state.is_replica = true
             init_eng.state.replica_lag_lsn = .None
-            if read_replica_marker(opts.data_dir)? is .Some(purl) {
+            if bloodb.engine.read_replica_marker(opts.data_dir)? is .Some(purl) {
                 if !purl.is_empty() {
                     init_eng.state.primary_url = .Some(purl)
                     has_replica = true
                 }
             }
         } else {
-            let _ = ensure_db_id_random(opts.data_dir)?
+            let _ = bloodb.engine.ensure_db_id_random(opts.data_dir)?
         }
     }
-    if (try load_auth_store(opts.data_dir)) is .Ok(init_auth) {
-        let warns = auth_store_scoped_root_warnings(init_auth)
+    if (try bloodb.engine.load_auth_store(opts.data_dir)) is .Ok(init_auth) {
+        let warns = bloodb.engine.auth_store_scoped_root_warnings(init_auth)
         let wi: u64 = 0u64
         while wi < warns.len() {
             std.sys.Stdio.eprintln(warns[wi])
@@ -1140,24 +1166,24 @@ priv fn host_has_ascii_alpha(host: str) -> bool {
     false
 }
 
-priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { DbError } {
+priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if !(opts.tls_cert is .Some(_) && opts.tls_key is .Some(_)) {
         return .None
     }
     let cert_path = opts.tls_cert ?? ""
     let key_path = opts.tls_key ?? ""
     let cert_pem = try { std.sys.Fs.read(cert_path)? } catch {
-        e => fail io_err("read tls cert", e)
+        e => fail bloodb.doc.io_err("read tls cert", e)
     }
     let key_pem = try { std.sys.Fs.read(key_path)? } catch {
-        e => fail io_err("read tls key", e)
+        e => fail bloodb.doc.io_err("read tls key", e)
     }
     let names: Vec<str> = ["localhost", "bloodb.local"]
     if host_has_ascii_alpha(opts.host) && opts.host != "localhost" && opts.host != "bloodb.local" {
         names.push(opts.host.clone())
     }
     let ident = try { tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), move names)? } catch {
-        e => fail DbError.ValidationFailed { msg: "TLS identity error: ${std.text.show(e)}" }
+        e => fail bloodb.doc.DbError.ValidationFailed { msg: "TLS identity error: ${std.text.show(e)}" }
     }
     let tsrv = try {
         tls.TlsServer.from_config(tls.ServerConfig {
@@ -1166,7 +1192,7 @@ priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> need
             alpn: ["http/1.1"],
         })?
     } catch {
-        e => fail DbError.ValidationFailed { msg: "TLS server config error: ${std.text.show(e)}" }
+        e => fail bloodb.doc.DbError.ValidationFailed { msg: "TLS server config error: ${std.text.show(e)}" }
     }
     .Some(move tsrv)
 }
@@ -1183,12 +1209,12 @@ priv fn emit_server_startup_banners(opts: ServeOpts, use_tls: bool) needs { std.
 }
 
 priv fn run_mongo_wire_task(
-    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     mongo_h: http.ServerHandle,
     mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
     ready_flag: view std.sync.WaitFlag,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let eng_m = std.sync.Shared.share<std.sync.Mutex<Engine>>(eng_shared)
+    let eng_m = std.sync.Shared.share<std.sync.Mutex<bloodb.engine.Engine>>(eng_shared)
     let mh = mongo_h.share()
     let mb = std.sync.Shared.share<std.sync.Mutex<Option<std.os.Fd>>>(mfd_box)
     let fd_opt = std.sync.Shared.with_mutex<Option<std.os.Fd>, Option<std.os.Fd>>(mb, { mut slot =>
@@ -1203,17 +1229,17 @@ priv fn run_mongo_wire_task(
     } else {
         mh.release()
     }
-    std.sync.Shared.release_mutex<Engine>(move eng_m)
+    std.sync.Shared.release_mutex<bloodb.engine.Engine>(move eng_m)
 }
 
 priv fn run_bound_http_or_tls(
     move bound_srv: http.BoundServer,
     move tls_srv_opt: Option<tls.TlsServer>,
     sigs: std.sys.SignalWatcher,
-    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt_shared: view std.sync.Shared<BloodbServerState>,
     pool: http.WorkerPool,
-) -> Option<DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random } {
+) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random } {
     provide {
         http.SseHub.None,
         BloodbExchange(eng_shared, rt_shared),
@@ -1228,8 +1254,8 @@ priv fn run_bound_http_or_tls(
             }
             .None
         } catch {
-            std.sys.IoError { kind, .. } => .Some(DbError.Io { msg: "HTTP/TLS server error: ${kind.message()}" })
-            _ => .Some(DbError.Corrupt { msg: "HTTP route registration conflict" })
+            std.sys.IoError { kind, .. } => .Some(bloodb.doc.DbError.Io { msg: "HTTP/TLS server error: ${kind.message()}" })
+            _ => .Some(bloodb.doc.DbError.Corrupt { msg: "HTTP route registration conflict" })
         }
     }
 }
@@ -1238,13 +1264,13 @@ priv fn run_server_task_scope(
     move bound_srv: http.BoundServer,
     move tls_srv_opt: Option<tls.TlsServer>,
     sigs: std.sys.SignalWatcher,
-    eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>,
+    eng_shared: std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>>,
     rt_shared: std.sync.Shared<BloodbServerState>,
     pool: http.WorkerPool,
     has_mongo: bool,
     has_replica: bool,
     mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
-) -> Option<DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let stop_h = bound_srv.handle()
     defer stop_h.release()
     let repl_stop = std.sync.WaitFlag.new()
@@ -1278,10 +1304,10 @@ priv fn run_server_task_scope(
             }
             let rt_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_replica {
                 let t = fork {
-                    let eng_r = std.sync.Shared.share<std.sync.Mutex<Engine>>(eng_shared)
+                    let eng_r = std.sync.Shared.share<std.sync.Mutex<bloodb.engine.Engine>>(eng_shared)
                     let rh = repl_h.share()
                     run_repl_sync_loop(eng_r, move rh, repl_stop)
-                    std.sync.Shared.release_mutex<Engine>(move eng_r)
+                    std.sync.Shared.release_mutex<bloodb.engine.Engine>(move eng_r)
                 }
                 Option.Some<std.tasks.Task<(), std.tasks.NoError>>(move t)
             } else {
@@ -1302,7 +1328,7 @@ priv fn run_server_task_scope(
 
 /// Start BlooDB HTTP/TLS server with bounded `WorkerPool` offload, optional `--mongo-port` TCP wire gateway,
 /// and `--replica-of` streaming sync.
-pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { DbError } {
+pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { bloodb.doc.DbError } {
     let addr = parse_bind_addr(opts.host)?
     let (init_eng, has_replica) = init_server_engine(opts)?
     let srv_cfg = http.ServerConfig {
@@ -1316,13 +1342,13 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
     let (bound_srv, caller_handle) = try {
         http.BoundServer.bind(srv_cfg)?
     } catch {
-        e => fail io_err("bind HTTP on ${opts.host}:${opts.port}", e)
+        e => fail bloodb.doc.io_err("bind HTTP on ${opts.host}:${opts.port}", e)
     }
     defer caller_handle.release()
     let sigs = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
         e => {
             bound_srv.close()
-            fail io_err("open signal watcher", e)
+            fail bloodb.doc.io_err("open signal watcher", e)
         }
     }
     defer { std.sys.Signals.close(move sigs) ?? () }
@@ -1357,14 +1383,14 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
         http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 128u64, retry_after_secs: Option.Some(1u64) },
             workers: n_workers,
-            max_response_bytes: MAX_RESPONSE_BYTES,
+            max_response_bytes: bloodb.doc.MAX_RESPONSE_BYTES,
         })?
     } catch {
         _ => {
             if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
             if move mongo_fd_opt is .Some(f) { std.sys.Net.close_quiet(move f) }
             bound_srv.close()
-            fail DbError.Io { msg: "Failed to initialize HTTP worker pool" }
+            fail bloodb.doc.DbError.Io { msg: "Failed to initialize HTTP worker pool" }
         }
     }
     defer pool.release()
@@ -1375,8 +1401,8 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
     let rt_shared = bloodb_server_state_new(opts.data_dir, opts.api_key, is_rep_init, max_argon2)
     defer bloodb_server_state_release(move rt_shared)
 
-    let eng_shared: std.sync.Shared<std.sync.Mutex<Engine>> = std.sync.Shared.new_mutex<Engine>(move init_eng)
-    defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
+    let eng_shared: std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>> = std.sync.Shared.new_mutex<bloodb.engine.Engine>(move init_eng)
+    defer std.sync.Shared.release_mutex<bloodb.engine.Engine>(move eng_shared)
 
     emit_server_startup_banners(opts, use_tls)
 

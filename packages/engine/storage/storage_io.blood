@@ -1,0 +1,119 @@
+namespace bloodb.engine
+
+// Single disk I/O gateway for `bloodb.engine`.
+// All production filesystem operations inside `packages/engine/` route through this module.
+
+priv fn sio_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+priv fn sio_read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn sio_read_regular_bounded_nofollow(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+}
+
+priv fn sio_read_exact_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_exact_at(fd, at, len)?
+}
+
+priv fn sio_write_durable(path: str, bytes: [u8], mode: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(path, bytes, mode)?
+}
+
+priv fn sio_write_all(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn sio_open(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open(path, how)?
+}
+
+priv fn sio_lock(fd: std.os.Fd, how: std.os.FlockMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd, how)?
+}
+
+priv fn sio_close_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn sio_sync(fd: std.os.Fd, how: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(fd, how)?
+}
+
+priv fn sio_sync_dir_os(dir: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(dir)?
+}
+
+priv fn sio_truncate(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(fd, len)?
+}
+
+priv fn sio_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.size(fd)?
+}
+
+priv fn sio_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+priv fn sio_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?
+}
+
+priv fn sio_lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?
+}
+
+priv fn sio_stat_fd(fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_fd(fd)?
+}
+
+priv fn sio_make_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+priv fn sio_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(dir)?
+}
+
+priv fn sio_remove(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+}
+
+priv fn sio_remove_tree(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(path)?
+}
+
+priv fn sio_resolve(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn sio_temp_seed(leaf: str) -> (i32, u64) needs { std.sys.Fs } {
+    std.sys.Fs.temp_seed(leaf)
+}
+
+/// Acquire an advisory lock descriptor and return it (closing it releases the lock).
+pub fn acquire_lock(eng: Engine, exclusive: bool) -> std.os.Fd needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    try { sio_make_dir_all(eng.data_dir)? } catch {
+        e => fail bloodb.doc.io_err("create data_dir", e)
+    }
+    let lp = eng.lock_path()
+    let fd = try { sio_open(lp, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch {
+        e => fail bloodb.doc.io_err("open lock file", e)
+    }
+    let mode = if exclusive { std.os.FlockMode.Exclusive } else { std.os.FlockMode.Shared }
+    let res = try { sio_lock(fd, mode)? }
+    if res is .Err(e) {
+        sio_close_quiet(move fd)
+        fail bloodb.doc.io_err("acquire flock", e)
+    }
+    let dir_res = try { ensure_data_dir(eng)? }
+    if dir_res is .Err(e) {
+        sio_close_quiet(move fd)
+        fail e
+    }
+    fd
+}

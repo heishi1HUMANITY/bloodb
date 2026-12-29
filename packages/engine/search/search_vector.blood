@@ -1,0 +1,1440 @@
+namespace bloodb.engine
+
+/// Max outgoing neighbor edges per node in the NSW vector graph.
+pub const NSW_MAX_NEIGHBORS: u64 = 16u64
+/// Collection size threshold above which vector search switches from exact scan to NSW beam search.
+priv const NSW_THRESHOLD: u64 = 256u64
+/// Proximity slots reserved inside `NSW_MAX_NEIGHBORS`.
+priv const NSW_PROX_NEIGHBORS: u64 = 12u64
+/// Deterministic hash-ring bridge slots reserved inside `NSW_MAX_NEIGHBORS`.
+priv const NSW_BRIDGE_NEIGHBORS: u64 = 4u64
+/// Quarter turn of the 64-bit hash ring (`2^62`).
+priv const NSW_RING_QUARTER: u64 = 0x4000_0000_0000_0000u64
+
+/// Extract numeric vector from `DocValue.Arr`.
+pub fn parse_vec_f64(v: bloodb.doc.DocValue) -> Option<Vec<f64>> {
+    match v {
+        .Arr(items) => {
+            if items.is_empty() { return .None }
+            let out: Vec<f64> = Vec.with_capacity<f64>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].as_f64() {
+                    .Some(f) => out.push(f)
+                    .None => return .None
+                }
+                i = i + 1u64
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// 4-way unrolled dot product + norm similarity score (`cosine`, `l2`, or `dot`).
+pub fn vec_similarity(a: [f64], b: [f64], metric: str) -> f64 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    if metric == "l2" {
+        let acc0 = 0.0
+        let acc1 = 0.0
+        let acc2 = 0.0
+        let acc3 = 0.0
+        let i: u64 = 0u64
+        while i + 4u64 <= n {
+            let d0 = a[i] - b[i]
+            let d1 = a[i + 1u64] - b[i + 1u64]
+            let d2 = a[i + 2u64] - b[i + 2u64]
+            let d3 = a[i + 3u64] - b[i + 3u64]
+            acc0 = acc0 + d0 * d0
+            acc1 = acc1 + d1 * d1
+            acc2 = acc2 + d2 * d2
+            acc3 = acc3 + d3 * d3
+            i = i + 4u64
+        }
+        let dist2 = acc0 + acc1 + acc2 + acc3
+        while i < n {
+            let d = a[i] - b[i]
+            dist2 = dist2 + d * d
+            i = i + 1u64
+        }
+        return 1.0 / (1.0 + std.f64.sqrt(dist2))
+    }
+    let dot0 = 0.0
+    let dot1 = 0.0
+    let na = 0.0
+    let nb = 0.0
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        let x0 = a[i]
+        let y0 = b[i]
+        let x1 = a[i + 1u64]
+        let y1 = b[i + 1u64]
+        dot0 = dot0 + x0 * y0
+        dot1 = dot1 + x1 * y1
+        na = na + x0 * x0 + x1 * x1
+        nb = nb + y0 * y0 + y1 * y1
+        i = i + 2u64
+    }
+    let dot = dot0 + dot1
+    while i < n {
+        let x = a[i]
+        let y = b[i]
+        dot = dot + x * y
+        na = na + x * x
+        nb = nb + y * y
+        i = i + 1u64
+    }
+    if metric == "dot" { return dot }
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
+/// Vector index backed by an NSW proximity graph (`cosine`, `l2`, or `dot`).
+pub struct VectorIndex {
+    pub name: str,
+    pub path: str,
+    pub dimensions: u64,
+    pub metric: str,
+    pub vectors: std.Map<str, Vec<f64>>,
+    pub graph: std.Map<str, Vec<str>>,
+    pub rev_graph: std.Map<str, Vec<str>>,
+    pub id_hashes: std.Map<str, u64>,
+    pub loaded: bool,
+    pub sidecar_file: Option<str>,
+    pub sidecar_gen: u64,
+    pub sidecar_lsn: u64,
+    pub sidecar_dirty: bool,
+}
+
+/// Create an empty `VectorIndex`.
+pub fn VectorIndex.new(name: str, path: str, dimensions: u64, metric: str) -> VectorIndex {
+    VectorIndex {
+        name: name.clone(),
+        path: path.clone(),
+        dimensions,
+        metric: metric.clone(),
+        vectors: std.Map.new<str, Vec<f64>>(),
+        graph: std.Map.new<str, Vec<str>>(),
+        rev_graph: std.Map.new<str, Vec<str>>(),
+        id_hashes: std.Map.new<str, u64>(),
+        loaded: true,
+        sidecar_file: .None,
+        sidecar_gen: 0u64,
+        sidecar_lsn: 0u64,
+        sidecar_dirty: true,
+    }
+}
+
+/// Zero-allocation placeholder for O(1) `Vec.replace` move-out/mutate/move-back updates.
+pub fn VectorIndex.empty_slot() -> VectorIndex {
+    VectorIndex.new("", "", 0u64, "")
+}
+
+/// Serialize `VectorIndex` definition for WAL & snapshot manifest persistence.
+pub fn VectorIndex.to_def_doc(idx: VectorIndex) -> bloodb.doc.DocValue {
+    let o = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut o, "name", bloodb.doc.DocValue.Str(idx.name.clone()))
+    bloodb.doc.set_field(mut o, "path", bloodb.doc.DocValue.Str(idx.path.clone()))
+    bloodb.doc.set_field(mut o, "dimensions", bloodb.doc.DocValue.Int(idx.dimensions.to_i64()))
+    bloodb.doc.set_field(mut o, "metric", bloodb.doc.DocValue.Str(idx.metric.clone()))
+    o
+}
+
+/// Deserialize a `VectorIndex` definition document.
+pub fn vector_index_from_def_doc(d: bloodb.doc.DocValue) -> VectorIndex fails { bloodb.doc.DbError } {
+    if d.get("collation") is .Some(_) {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Index 'collation' option is not supported" }
+    }
+    let path = match d.get("path") {
+        .Some(.Str(s)) => s
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Vector index requires string 'path'" }
+    }
+    let dims = (d.get("dimensions") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+    if dims <= 0i64 || dims > 4096i64 {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Vector index 'dimensions' must be 1..4096" }
+    }
+    let metric = (d.get("metric") ?? bloodb.doc.DocValue.Str("cosine")).as_str() ?? "cosine"
+    if metric != "cosine" && metric != "l2" && metric != "dot" {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported vector metric '${metric}' (use cosine, l2, or dot)" }
+    }
+    let name = match d.get("name") {
+        .Some(.Str(s)) => { if s.is_empty() { "vec_${path}" } else { s.clone() } }
+        _ => "vec_${path}"
+    }
+    VectorIndex.new(name, path, dims.to_u64(), metric)
+}
+
+/// Deterministic descending similarity comparator placing `NaN` strictly after
+/// all finite, `+Inf`, and `-Inf` values, breaking ties by `id_key` bytes ascending.
+pub fn sim_desc_cmp(sa: f64, ka: str, sb: f64, kb: str) -> Ordering {
+    let na = std.f64.is_nan(sa)
+    let nb = std.f64.is_nan(sb)
+    if na && !nb { .Greater }
+    else if !na && nb { .Less }
+    else if sb < sa { .Less }
+    else if sb > sa { .Greater }
+    else { std.bytes.cmp(ka, kb) }
+}
+
+/// Deterministic 64-bit hash (FNV-1a with SplitMix64 avalanche) for prefix-independent NSW ordering.
+pub fn vec_id_hash(id: str) -> u64 {
+    let b = std.bytes.of_str(id)
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        h = h ^ b.byte(i).to_u64()
+        h = std.u64.wrapping_mul(h, 0x00000100000001b3u64)
+        i = i + 1u64
+    }
+    h = h ^ (h >> 30u64)
+    h = std.u64.wrapping_mul(h, 0xbf58476d1ce4e5b9u64)
+    h = h ^ (h >> 27u64)
+    h = std.u64.wrapping_mul(h, 0x94d049bb133111ebu64)
+    h ^ (h >> 31u64)
+}
+
+priv fn vec_bridge_target(h: u64, slot: u64) -> u64 {
+    let off = if slot == 0u64 { 1u64 } else { std.u64.wrapping_mul(slot, NSW_RING_QUARTER) }
+    std.u64.wrapping_add(h, off)
+}
+
+priv fn vec_ring_dist_cw(from: u64, to: u64) -> u64 {
+    std.u64.wrapping_sub(to, from)
+}
+
+/// Validate a document's vector field against `idx` dimensions without mutating `idx`.
+pub fn validate_doc_vector(doc: bloodb.doc.DocValue, idx: VectorIndex) fails { bloodb.doc.DbError } {
+    let raw = match bloodb.doc.get_path(doc, idx.path) {
+        .Some(v) => v
+        .None => return
+    }
+    let vec = match parse_vec_f64(raw) {
+        .Some(v) => v
+        .None => fail bloodb.doc.DbError.ValidationFailed { msg: "Vector field '${idx.path}' must be a non-empty numeric array" }
+    }
+    if vec.len() != idx.dimensions {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Vector dimension mismatch on '${idx.name}': expected ${idx.dimensions}, got ${vec.len()}" }
+    }
+}
+
+priv fn vec_cached_id_hash(idx: VectorIndex, id: str) -> u64 {
+    idx.id_hashes.lookup(id) ?? vec_id_hash(id)
+}
+
+priv fn rev_add_edge(mut rev_graph: std.Map<str, Vec<str>>, target: str, src: str) {
+    let rslot = rev_graph.ensure_str(target, [])
+    std.Map.with_value_mut<str, Vec<str>>(mut rev_graph, rslot, { mut srcs =>
+        if !srcs.contains(src) {
+            srcs.push(src.clone())
+        }
+    })
+}
+
+priv fn rev_remove_edge(mut rev_graph: std.Map<str, Vec<str>>, target: str, src: str) {
+    let has_entry = match rev_graph.get_view(target) {
+        .Some(_) => true
+        .None => false
+    }
+    if !has_entry {
+        return
+    }
+    let rslot = rev_graph.ensure_str(target, [])
+    std.Map.with_value_mut<str, Vec<str>>(mut rev_graph, rslot, { mut srcs =>
+        let j: u64 = 0u64
+        while j < srcs.len() {
+            if srcs[j] == src {
+                let last = srcs.len() - 1u64
+                if j < last {
+                    srcs[j] = srcs[last].clone()
+                }
+                srcs = if last == 0u64 { [] } else { srcs.slice(0u64, last) }
+                break
+            }
+            j = j + 1u64
+        }
+    })
+    let now_empty = match rev_graph.get_view(target) {
+        .Some(v) => v.is_empty()
+        .None => false
+    }
+    if now_empty {
+        let _ = rev_graph.remove(target)
+    }
+}
+
+priv fn select_protected_bridges_and_replacement(
+    h_nb: u64,
+    adj_v: Vec<str>,
+    nb_hashes: Vec<u64>,
+    id_key: str,
+    h_new: u64,
+) -> (u64, Option<u64>) {
+    let alen = adj_v.len()
+    let prot_mask: u64 = 0u64
+    let b_slot: u64 = 0u64
+    let bridge_replace: Option<u64> = .None
+    while b_slot < NSW_BRIDGE_NEIGHBORS {
+        let tb = vec_bridge_target(h_nb, b_slot)
+        let best_j: u64 = 0u64
+        let best_d: u64 = 0u64
+        let has_best = false
+        let aj: u64 = 0u64
+        while aj < alen {
+            let already_prot = if aj < 64u64 { (prot_mask & (1u64 << aj)) != 0u64 } else { false }
+            if !already_prot {
+                let d = vec_ring_dist_cw(tb, nb_hashes[aj])
+                if bridge_cand_better(d, adj_v[aj], has_best, best_d, if has_best { adj_v[best_j] } else { "" }) {
+                    best_j = aj
+                    best_d = d
+                    has_best = true
+                }
+            }
+            aj = aj + 1u64
+        }
+        if has_best {
+            if best_j < 64u64 {
+                prot_mask = prot_mask | (1u64 << best_j)
+            }
+            if bridge_replace is .None {
+                let di = vec_ring_dist_cw(tb, h_new)
+                if di < best_d || (di == best_d && std.bytes.cmp(id_key, adj_v[best_j]) is .Less) {
+                    bridge_replace = .Some(best_j)
+                }
+            }
+        }
+        b_slot = b_slot + 1u64
+    }
+    (prot_mask, bridge_replace)
+}
+
+priv fn find_worst_unprotected_neighbor(
+    idx: VectorIndex,
+    nb_v: Vec<f64>,
+    adj_v: Vec<str>,
+    prot_mask: u64,
+    new_sim: f64,
+) -> Option<u64> {
+    let alen = adj_v.len()
+    let worst_idx: u64 = 0u64
+    let worst_sim: f64 = 0.0
+    let worst_bad = false
+    let has_worst = false
+    let aj: u64 = 0u64
+    while aj < alen {
+        let is_prot = if aj < 64u64 { (prot_mask & (1u64 << aj)) != 0u64 } else { false }
+        if !is_prot {
+            if idx.vectors.get_view(adj_v[aj]) is .Some(env) {
+                let es = vec_similarity(nb_v.view_of(), env.view_of(), idx.metric)
+                if std.f64.is_nan(es) {
+                    if !worst_bad {
+                        worst_idx = aj
+                        worst_bad = true
+                        has_worst = true
+                    }
+                } else if !worst_bad && (!has_worst || es < worst_sim || (es == worst_sim && std.bytes.cmp(adj_v[aj], adj_v[worst_idx]) is .Greater)) {
+                    worst_idx = aj
+                    worst_sim = es
+                    has_worst = true
+                }
+            } else {
+                worst_idx = aj
+                worst_bad = true
+                has_worst = true
+                break
+            }
+        }
+        aj = aj + 1u64
+    }
+    if has_worst && (worst_bad || new_sim > worst_sim) {
+        .Some(worst_idx)
+    } else {
+        .None
+    }
+}
+
+priv fn apply_reverse_edge_mutation(
+    mut idx: VectorIndex,
+    nb_id: str,
+    id_key: str,
+    should_push: bool,
+    replace_idx: Option<u64>,
+    evicted_opt: Option<str>,
+) {
+    if !should_push && replace_idx is .None { return }
+    let gslot = idx.graph.ensure_str(nb_id, [])
+    if should_push {
+        std.Map.with_value_mut<str, Vec<str>>(mut idx.graph, gslot, { mut adj =>
+            if adj.len() < NSW_MAX_NEIGHBORS && !adj.contains(id_key) {
+                adj.push(id_key.clone())
+            }
+        })
+        rev_add_edge(mut idx.rev_graph, id_key, nb_id)
+    } else if replace_idx is .Some(ridx) {
+        std.Map.with_value_mut<str, Vec<str>>(mut idx.graph, gslot, { mut adj =>
+            if ridx < adj.len() && !adj.contains(id_key) {
+                adj[ridx] = id_key.clone()
+            }
+        })
+        if evicted_opt is .Some(evicted) {
+            rev_remove_edge(mut idx.rev_graph, evicted, nb_id)
+            rev_add_edge(mut idx.rev_graph, id_key, nb_id)
+        }
+    }
+}
+
+priv fn offer_reverse_edge(
+    mut idx: VectorIndex,
+    nb_id: str,
+    id_key: str,
+    h_new: u64,
+    new_sim: f64,
+    allow_prox: bool,
+) {
+    let should_push = false
+    let replace_idx: Option<u64> = .None
+    let evicted_opt: Option<str> = .None
+    if idx.graph.get_view(nb_id) is .Some(adj_v) {
+        if adj_v.contains(id_key) {
+            return
+        }
+        let alen = adj_v.len()
+        if alen < NSW_MAX_NEIGHBORS {
+            should_push = true
+        } else {
+            let h_nb = vec_cached_id_hash(idx, nb_id)
+            let nb_hashes: Vec<u64> = Vec.with_capacity<u64>(alen)
+            let ci: u64 = 0u64
+            while ci < alen {
+                nb_hashes.push(vec_cached_id_hash(idx, adj_v[ci]))
+                ci = ci + 1u64
+            }
+            let (prot_mask, bridge_replace) = select_protected_bridges_and_replacement(h_nb, adj_v, nb_hashes, id_key, h_new)
+            if bridge_replace is .Some(bidx) {
+                replace_idx = .Some(bidx)
+            } else if allow_prox && !std.f64.is_nan(new_sim) {
+                if idx.vectors.get_view(nb_id) is .Some(nb_v) {
+                    replace_idx = find_worst_unprotected_neighbor(idx, nb_v, adj_v, prot_mask, new_sim)
+                }
+            }
+            if replace_idx is .Some(ridx) {
+                if ridx < adj_v.len() {
+                    evicted_opt = .Some(adj_v[ridx].clone())
+                }
+            }
+        }
+    } else {
+        should_push = true
+    }
+    apply_reverse_edge_mutation(mut idx, nb_id, id_key, should_push, replace_idx, evicted_opt)
+}
+
+/// Remove a document vector and all incoming/outgoing graph references from `VectorIndex`.
+pub fn VectorIndex.remove_doc(mut idx: VectorIndex, id_key: str) {
+    let removed_vec = idx.vectors.remove(id_key) is .Some(_)
+    let _ = idx.id_hashes.remove(id_key)
+    let removed_graph = false
+    if idx.graph.remove(id_key) is .Some(out_nbs) {
+        removed_graph = true
+        let i: u64 = 0u64
+        while i < out_nbs.len() {
+            rev_remove_edge(mut idx.rev_graph, out_nbs[i], id_key)
+            i = i + 1u64
+        }
+    }
+    let removed_rev = false
+    if idx.rev_graph.remove(id_key) is .Some(in_srcs) {
+        removed_rev = true
+        let i: u64 = 0u64
+        while i < in_srcs.len() {
+            let src = in_srcs[i]
+            let src_exists = match idx.graph.get_view(src) {
+                .Some(_) => true
+                .None => false
+            }
+            if src_exists {
+                let gslot = idx.graph.ensure_str(src, [])
+                std.Map.with_value_mut<str, Vec<str>>(mut idx.graph, gslot, { mut adj =>
+                    let kept: Vec<str> = Vec.with_capacity<str>(adj.len())
+                    let j: u64 = 0u64
+                    while j < adj.len() {
+                        if adj[j] != id_key {
+                            kept.push(adj[j].clone())
+                        }
+                        j = j + 1u64
+                    }
+                    adj = move kept
+                })
+            }
+            i = i + 1u64
+        }
+    }
+    if removed_vec || removed_graph || removed_rev {
+        idx.sidecar_dirty = true
+    }
+}
+
+priv fn bridge_cand_better(
+    d: u64,
+    ek: str,
+    has_best: bool,
+    best_d: u64,
+    best_ek: str,
+) -> bool {
+    !has_best || d < best_d || (d == best_d && std.bytes.cmp(ek, best_ek) is .Less)
+}
+
+priv fn vec_gcd(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+/// Return a stride coprime to `elen` (never sharing parity with even `elen`) for unbiased cyclic sampling.
+priv fn vec_coprime_step(raw_step: u64, elen: u64) -> u64 {
+    if elen <= 2u64 { return 1u64 }
+    let s = if raw_step <= 1u64 { 2u64 } else { raw_step }
+    if (elen % 2u64) == 0u64 && (s % 2u64) == 0u64 {
+        s = s + 1u64
+    }
+    while vec_gcd(s, elen) != 1u64 {
+        s = s + 1u64
+    }
+    if s >= elen { 1u64 } else { s }
+}
+
+priv fn sample_and_score_candidates(
+    idx: VectorIndex,
+    vec: Vec<f64>,
+    h_self: u64,
+) -> Vec<(str, u64, f64)> {
+    let scored: Vec<(str, u64, f64)> = []
+    let existing = idx.vectors.keys_view()
+    let elen = existing.len()
+    let n_samp = if elen > 128u64 { 128u64 } else { elen }
+    let step = if elen > 128u64 { vec_coprime_step((elen + 127u64) / 128u64, elen) } else { 1u64 }
+    let pos: u64 = if elen > 128u64 { h_self % elen } else { 0u64 }
+    let s_i: u64 = 0u64
+    while s_i < n_samp {
+        let ek = existing[pos]
+        if idx.vectors.get_view(ek) is .Some(ev) {
+            let sc = vec_similarity(vec.view_of(), ev.view_of(), idx.metric)
+            let he = vec_cached_id_hash(idx, ek)
+            scored.push((ek.clone(), he, sc))
+        }
+        pos = pos + step
+        if pos >= elen { pos = pos - elen }
+        s_i = s_i + 1u64
+    }
+    scored.sort_by({ (a: (str, u64, f64), b: (str, u64, f64)) -> Ordering =>
+        let (ka, _, sa) = a
+        let (kb, _, sb) = b
+        sim_desc_cmp(sa, ka, sb, kb)
+    })
+    scored
+}
+
+priv fn scan_insert_bridge_candidates(
+    scored: Vec<(str, u64, f64)>,
+    n_prox: u64,
+    h_self: u64,
+) -> (Vec<u64>, Vec<bool>, Vec<u64>, Vec<bool>) {
+    let targets: Vec<u64> = [
+        vec_bridge_target(h_self, 0u64),
+        vec_bridge_target(h_self, 1u64),
+        vec_bridge_target(h_self, 2u64),
+        vec_bridge_target(h_self, 3u64),
+    ]
+    let f_idx: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let f_dist: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let f_has: Vec<bool> = [false, false, false, false]
+    let p_idx: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let p_dist: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let p_has: Vec<bool> = [false, false, false, false]
+    let ci: u64 = 0u64
+    while ci < scored.len() {
+        let (ek, he, _) = scored[ci]
+        let slot: u64 = 0u64
+        while slot < NSW_BRIDGE_NEIGHBORS {
+            if ci >= n_prox {
+                let d = vec_ring_dist_cw(targets[slot], he)
+                let f_prev_ek = if f_has[slot] { scored[f_idx[slot]].0 } else { "" }
+                if bridge_cand_better(d, ek, f_has[slot], f_dist[slot], f_prev_ek) {
+                    f_idx[slot] = ci
+                    f_dist[slot] = d
+                    f_has[slot] = true
+                }
+            }
+            let r = vec_ring_dist_cw(vec_bridge_target(he, slot), h_self)
+            let p_prev_ek = if p_has[slot] { scored[p_idx[slot]].0 } else { "" }
+            if bridge_cand_better(r, ek, p_has[slot], p_dist[slot], p_prev_ek) {
+                p_idx[slot] = ci
+                p_dist[slot] = r
+                p_has[slot] = true
+            }
+            slot = slot + 1u64
+        }
+        ci = ci + 1u64
+    }
+    (f_idx, f_has, p_idx, p_has)
+}
+
+priv fn u64_list_contains(items: Vec<u64>, target: u64) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn pick_alt_insert_forward_bridge(
+    scored: Vec<(str, u64, f64)>,
+    n_prox: u64,
+    tb: u64,
+    fwd_picks: Vec<u64>,
+) -> Option<u64> {
+    let best_ci: u64 = 0u64
+    let best_d: u64 = 0u64
+    let has_alt = false
+    let ri: u64 = n_prox
+    while ri < scored.len() {
+        if !u64_list_contains(fwd_picks, ri) {
+            let (ek, he, _) = scored[ri]
+            let d = vec_ring_dist_cw(tb, he)
+            if bridge_cand_better(d, ek, has_alt, best_d, if has_alt { scored[best_ci].0 } else { "" }) {
+                best_ci = ri
+                best_d = d
+                has_alt = true
+            }
+        }
+        ri = ri + 1u64
+    }
+    if has_alt { .Some(best_ci) } else { .None }
+}
+
+priv fn append_insert_forward_bridges(
+    scored: Vec<(str, u64, f64)>,
+    n_prox: u64,
+    h_self: u64,
+    f_raw: Vec<u64>,
+    f_has: Vec<bool>,
+    mut nbs: Vec<str>,
+    mut nb_sims: Vec<f64>,
+) -> Vec<u64> {
+    let fwd_picks: Vec<u64> = Vec.with_capacity<u64>(NSW_BRIDGE_NEIGHBORS)
+    let b_slot: u64 = 0u64
+    while b_slot < NSW_BRIDGE_NEIGHBORS {
+        if f_has[b_slot] {
+            let cand_idx = f_raw[b_slot]
+            let chosen_opt: Option<u64> = if !u64_list_contains(fwd_picks, cand_idx) {
+                .Some(cand_idx)
+            } else {
+                pick_alt_insert_forward_bridge(scored, n_prox, vec_bridge_target(h_self, b_slot), fwd_picks)
+            }
+            if chosen_opt is .Some(picked) {
+                fwd_picks.push(picked)
+                let (ek, _, sc) = scored[picked]
+                nbs.push(ek.clone())
+                nb_sims.push(sc)
+            }
+        }
+        b_slot = b_slot + 1u64
+    }
+    fwd_picks
+}
+
+priv fn offer_insert_predecessor_bridges(
+    mut idx: VectorIndex,
+    scored: Vec<(str, u64, f64)>,
+    n_prox: u64,
+    id_key: str,
+    h_self: u64,
+    fwd_picks: Vec<u64>,
+    p_raw: Vec<u64>,
+    p_has: Vec<bool>,
+) {
+    let offered_prev: Vec<u64> = Vec.with_capacity<u64>(NSW_BRIDGE_NEIGHBORS)
+    let pb: u64 = 0u64
+    while pb < NSW_BRIDGE_NEIGHBORS {
+        if p_has[pb] {
+            let pidx = p_raw[pb]
+            if pidx >= n_prox && !u64_list_contains(fwd_picks, pidx) && !u64_list_contains(offered_prev, pidx) {
+                offered_prev.push(pidx)
+                offer_reverse_edge(mut idx, scored[pidx].0, id_key, h_self, 0.0, false)
+            }
+        }
+        pb = pb + 1u64
+    }
+}
+
+/// Insert or replace a document's vector inside `VectorIndex` and connect NSW neighbors.
+pub fn VectorIndex.insert_doc(mut idx: VectorIndex, doc: bloodb.doc.DocValue, id_key: str) fails { bloodb.doc.DbError } {
+    let raw = match bloodb.doc.get_path(doc, idx.path) {
+        .Some(v) => v
+        .None => {
+            idx.remove_doc(id_key)
+            return
+        }
+    }
+    let vec = match parse_vec_f64(raw) {
+        .Some(v) => v
+        .None => fail bloodb.doc.DbError.ValidationFailed { msg: "Vector field '${idx.path}' must be a non-empty numeric array" }
+    }
+    if vec.len() != idx.dimensions {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Vector dimension mismatch on '${idx.name}': expected ${idx.dimensions}, got ${vec.len()}" }
+    }
+    idx.remove_doc(id_key)
+    let h_self = vec_id_hash(id_key)
+    let scored = sample_and_score_candidates(idx, vec, h_self)
+    let n_prox = if scored.len() < NSW_PROX_NEIGHBORS { scored.len() } else { NSW_PROX_NEIGHBORS }
+    let nbs: Vec<str> = Vec.with_capacity<str>(NSW_MAX_NEIGHBORS)
+    let nb_sims: Vec<f64> = Vec.with_capacity<f64>(NSW_MAX_NEIGHBORS)
+    let m: u64 = 0u64
+    while m < n_prox {
+        let (nb_id, _, new_sim) = scored[m]
+        nbs.push(nb_id.clone())
+        nb_sims.push(new_sim)
+        m = m + 1u64
+    }
+    let (f_raw, f_has, p_raw, p_has) = scan_insert_bridge_candidates(scored, n_prox, h_self)
+    let fwd_picks = append_insert_forward_bridges(scored, n_prox, h_self, f_raw, f_has, mut nbs, mut nb_sims)
+    let ni: u64 = 0u64
+    while ni < nbs.len() {
+        offer_reverse_edge(mut idx, nbs[ni], id_key, h_self, nb_sims[ni], true)
+        ni = ni + 1u64
+    }
+    offer_insert_predecessor_bridges(mut idx, scored, n_prox, id_key, h_self, fwd_picks, p_raw, p_has)
+    let rn: u64 = 0u64
+    while rn < nbs.len() {
+        rev_add_edge(mut idx.rev_graph, nbs[rn], id_key)
+        rn = rn + 1u64
+    }
+    idx.vectors.insert(id_key.clone(), move vec)
+    idx.id_hashes.insert(id_key.clone(), h_self)
+    idx.graph.insert(id_key.clone(), move nbs)
+    idx.sidecar_dirty = true
+}
+
+priv fn arena_select_bridge_replacement(
+    h_nb: u64,
+    u: u64,
+    h_new: u64,
+    adj: Vec<u64>,
+    keys: Vec<str>,
+    hashes: Vec<u64>,
+) -> (u64, Option<u64>) {
+    let alen = adj.len()
+    let prot_mask: u64 = 0u64
+    let b_slot: u64 = 0u64
+    let bridge_replace: Option<u64> = .None
+    while b_slot < NSW_BRIDGE_NEIGHBORS {
+        let tb = vec_bridge_target(h_nb, b_slot)
+        let best_j: u64 = 0u64
+        let best_d: u64 = 0u64
+        let has_best = false
+        let aj: u64 = 0u64
+        while aj < alen {
+            let already_prot = (prot_mask & (1u64 << aj)) != 0u64
+            if !already_prot {
+                let d = vec_ring_dist_cw(tb, hashes[adj[aj]])
+                if bridge_cand_better(d, keys[adj[aj]], has_best, best_d, if has_best { keys[adj[best_j]] } else { "" }) {
+                    best_j = aj
+                    best_d = d
+                    has_best = true
+                }
+            }
+            aj = aj + 1u64
+        }
+        if has_best {
+            prot_mask = prot_mask | (1u64 << best_j)
+            if bridge_replace is .None {
+                let di = vec_ring_dist_cw(tb, h_new)
+                if di < best_d || (di == best_d && std.bytes.cmp(keys[u], keys[adj[best_j]]) is .Less) {
+                    bridge_replace = .Some(best_j)
+                }
+            }
+        }
+        b_slot = b_slot + 1u64
+    }
+    (prot_mask, bridge_replace)
+}
+
+priv fn arena_find_worst_prox_slot(
+    adj: Vec<u64>,
+    sims: Vec<f64>,
+    keys: Vec<str>,
+    prot_mask: u64,
+    new_sim: f64,
+) -> Option<u64> {
+    let alen = adj.len()
+    let worst_idx: u64 = 0u64
+    let worst_sim: f64 = 0.0
+    let worst_bad = false
+    let has_worst = false
+    let aj: u64 = 0u64
+    while aj < alen {
+        let is_prot = (prot_mask & (1u64 << aj)) != 0u64
+        if !is_prot {
+            let es = sims[aj]
+            if std.f64.is_nan(es) {
+                if !worst_bad {
+                    worst_idx = aj
+                    worst_bad = true
+                    has_worst = true
+                }
+            } else if !worst_bad && (!has_worst || es < worst_sim || (es == worst_sim && std.bytes.cmp(keys[adj[aj]], keys[adj[worst_idx]]) is .Greater)) {
+                worst_idx = aj
+                worst_sim = es
+                has_worst = true
+            }
+        }
+        aj = aj + 1u64
+    }
+    if has_worst && (worst_bad || new_sim > worst_sim) {
+        .Some(worst_idx)
+    } else {
+        .None
+    }
+}
+
+priv fn arena_mutate_neighbor_lists(
+    mut adj: Vec<u64>,
+    mut sims: Vec<f64>,
+    keys: Vec<str>,
+    hashes: Vec<u64>,
+    vecs: Vec<Vec<f64>>,
+    metric: str,
+    nb: u64,
+    u: u64,
+    h_new: u64,
+    new_sim: f64,
+    allow_prox: bool,
+) {
+    if u64_list_contains(adj, u) {
+        return
+    }
+    if adj.len() < NSW_MAX_NEIGHBORS {
+        adj.push(u)
+        let s_val = if allow_prox { new_sim } else { vec_similarity(vecs[nb].view_of(), vecs[u].view_of(), metric) }
+        sims.push(s_val)
+        return
+    }
+    let (prot_mask, bridge_replace) = arena_select_bridge_replacement(hashes[nb], u, h_new, adj, keys, hashes)
+    if bridge_replace is .Some(bidx) {
+        let s_val = if allow_prox { new_sim } else { vec_similarity(vecs[nb].view_of(), vecs[u].view_of(), metric) }
+        adj[bidx] = u
+        sims[bidx] = s_val
+    } else if allow_prox && !std.f64.is_nan(new_sim) {
+        if arena_find_worst_prox_slot(adj, sims, keys, prot_mask, new_sim) is .Some(worst_idx) {
+            adj[worst_idx] = u
+            sims[worst_idx] = new_sim
+        }
+    }
+}
+
+priv fn arena_offer_reverse_edge(
+    mut adjs: Vec<Vec<u64>>,
+    mut adj_sims: Vec<Vec<f64>>,
+    keys: Vec<str>,
+    hashes: Vec<u64>,
+    vecs: Vec<Vec<f64>>,
+    metric: str,
+    nb: u64,
+    u: u64,
+    h_new: u64,
+    new_sim: f64,
+    allow_prox: bool,
+) {
+    let adj_opt: Option<Vec<u64>> = try std.Vec.replace<Vec<u64>>(mut adjs, nb, [])
+    let sim_opt: Option<Vec<f64>> = try std.Vec.replace<Vec<f64>>(mut adj_sims, nb, [])
+    if adj_opt is .Some(adj) {
+        if sim_opt is .Some(sims) {
+            arena_mutate_neighbor_lists(mut adj, mut sims, keys, hashes, vecs, metric, nb, u, h_new, new_sim, allow_prox)
+            adj_sims[nb] = move sims
+        }
+        adjs[nb] = move adj
+    } else if sim_opt is .Some(s) {
+        adj_sims[nb] = move s
+    }
+}
+
+priv fn arena_cand_beats(sa: f64, ka: str, sb: f64, kb: str) -> bool {
+    let na = std.f64.is_nan(sa)
+    let nb = std.f64.is_nan(sb)
+    if na && !nb { false }
+    else if !na && nb { true }
+    else if sa > sb { true }
+    else if sa < sb { false }
+    else { std.bytes.cmp(ka, kb) is .Less }
+}
+
+priv fn arena_insert_top_prox(
+    keys: Vec<str>,
+    s_i: u64,
+    pos: u64,
+    sc: f64,
+    mut top_si: Vec<u64>,
+    mut top_u: Vec<u64>,
+    mut top_s: Vec<f64>,
+) {
+    let tlen = top_u.len()
+    if tlen >= NSW_PROX_NEIGHBORS && !arena_cand_beats(sc, keys[pos], top_s[tlen - 1u64], keys[top_u[tlen - 1u64]]) {
+        return
+    }
+    let ins: u64 = tlen
+    while ins > 0u64 && arena_cand_beats(sc, keys[pos], top_s[ins - 1u64], keys[top_u[ins - 1u64]]) {
+        ins = ins - 1u64
+    }
+    if tlen < NSW_PROX_NEIGHBORS {
+        top_si.push(0u64)
+        top_u.push(0u64)
+        top_s.push(0.0)
+    }
+    let mv: u64 = top_u.len() - 1u64
+    while mv > ins {
+        top_si[mv] = top_si[mv - 1u64]
+        top_u[mv] = top_u[mv - 1u64]
+        top_s[mv] = top_s[mv - 1u64]
+        mv = mv - 1u64
+    }
+    top_si[ins] = s_i
+    top_u[ins] = pos
+    top_s[ins] = sc
+}
+
+priv fn arena_in_prox_mask(idx: u64, top_lo: u64, top_hi: u64) -> bool {
+    if idx < 64u64 {
+        (top_lo & (1u64 << idx)) != 0u64
+    } else {
+        (top_hi & (1u64 << (idx - 64u64))) != 0u64
+    }
+}
+
+priv fn arena_sample_node_candidates(
+    u: u64,
+    h_self: u64,
+    keys: Vec<str>,
+    hashes: Vec<u64>,
+    vecs: Vec<Vec<f64>>,
+    metric: str,
+) -> (Vec<u64>, Vec<u64>, Vec<f64>, Vec<u64>, Vec<f64>, u64, u64) {
+    let u_vec = vecs[u]
+    let n_samp = if u > 128u64 { 128u64 } else { u }
+    let scored_u: Vec<u64> = Vec.with_capacity<u64>(n_samp)
+    let scored_h: Vec<u64> = Vec.with_capacity<u64>(n_samp)
+    let scored_s: Vec<f64> = Vec.with_capacity<f64>(n_samp)
+    let top_si: Vec<u64> = Vec.with_capacity<u64>(NSW_PROX_NEIGHBORS)
+    let top_u: Vec<u64> = Vec.with_capacity<u64>(NSW_PROX_NEIGHBORS)
+    let top_s: Vec<f64> = Vec.with_capacity<f64>(NSW_PROX_NEIGHBORS)
+    let step = if u > 128u64 { vec_coprime_step((u + 127u64) / 128u64, u) } else { 1u64 }
+    let pos: u64 = if u > 128u64 { h_self % u } else { 0u64 }
+    let s_i: u64 = 0u64
+    while s_i < n_samp {
+        let sc = vec_similarity(u_vec.view_of(), vecs[pos].view_of(), metric)
+        scored_u.push(pos)
+        scored_h.push(hashes[pos])
+        scored_s.push(sc)
+        arena_insert_top_prox(keys, s_i, pos, sc, mut top_si, mut top_u, mut top_s)
+        pos = pos + step
+        if pos >= u { pos = pos - u }
+        s_i = s_i + 1u64
+    }
+    let n_prox = top_u.len()
+    let nbs: Vec<u64> = Vec.with_capacity<u64>(NSW_MAX_NEIGHBORS)
+    let nb_sims: Vec<f64> = Vec.with_capacity<f64>(NSW_MAX_NEIGHBORS)
+    let top_lo: u64 = 0u64
+    let top_hi: u64 = 0u64
+    let nm: u64 = 0u64
+    while nm < n_prox {
+        nbs.push(top_u[nm])
+        nb_sims.push(top_s[nm])
+        let tsi = top_si[nm]
+        if tsi < 64u64 {
+            top_lo = top_lo | (1u64 << tsi)
+        } else {
+            top_hi = top_hi | (1u64 << (tsi - 64u64))
+        }
+        nm = nm + 1u64
+    }
+    (scored_u, scored_h, scored_s, nbs, nb_sims, top_lo, top_hi)
+}
+
+priv fn arena_scan_bridge_candidates(
+    h_self: u64,
+    keys: Vec<str>,
+    scored_u: Vec<u64>,
+    scored_h: Vec<u64>,
+    top_lo: u64,
+    top_hi: u64,
+) -> (Vec<u64>, Vec<bool>, Vec<u64>, Vec<bool>) {
+    let targets: Vec<u64> = [
+        vec_bridge_target(h_self, 0u64),
+        vec_bridge_target(h_self, 1u64),
+        vec_bridge_target(h_self, 2u64),
+        vec_bridge_target(h_self, 3u64),
+    ]
+    let f_idx: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let f_dist: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let f_has: Vec<bool> = [false, false, false, false]
+    let p_idx: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let p_dist: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let p_has: Vec<bool> = [false, false, false, false]
+    let ci: u64 = 0u64
+    while ci < scored_u.len() {
+        let es = scored_u[ci]
+        let he = scored_h[ci]
+        let in_prox = arena_in_prox_mask(ci, top_lo, top_hi)
+        let slot: u64 = 0u64
+        while slot < NSW_BRIDGE_NEIGHBORS {
+            if !in_prox {
+                let d = vec_ring_dist_cw(targets[slot], he)
+                let f_prev = if f_has[slot] { keys[scored_u[f_idx[slot]]] } else { "" }
+                if bridge_cand_better(d, keys[es], f_has[slot], f_dist[slot], f_prev) {
+                    f_idx[slot] = ci
+                    f_dist[slot] = d
+                    f_has[slot] = true
+                }
+            }
+            let r = vec_ring_dist_cw(vec_bridge_target(he, slot), h_self)
+            let p_prev = if p_has[slot] { keys[scored_u[p_idx[slot]]] } else { "" }
+            if bridge_cand_better(r, keys[es], p_has[slot], p_dist[slot], p_prev) {
+                p_idx[slot] = ci
+                p_dist[slot] = r
+                p_has[slot] = true
+            }
+            slot = slot + 1u64
+        }
+        ci = ci + 1u64
+    }
+    (f_idx, f_has, p_idx, p_has)
+}
+
+priv fn arena_pick_alt_forward_bridge(
+    tb: u64,
+    keys: Vec<str>,
+    scored_u: Vec<u64>,
+    scored_h: Vec<u64>,
+    top_lo: u64,
+    top_hi: u64,
+    fwd_picks: Vec<u64>,
+) -> Option<u64> {
+    let best_ci: u64 = 0u64
+    let best_d: u64 = 0u64
+    let has_alt = false
+    let ri: u64 = 0u64
+    while ri < scored_u.len() {
+        if !arena_in_prox_mask(ri, top_lo, top_hi) && !u64_list_contains(fwd_picks, ri) {
+            let es = scored_u[ri]
+            let d = vec_ring_dist_cw(tb, scored_h[ri])
+            if bridge_cand_better(d, keys[es], has_alt, best_d, if has_alt { keys[scored_u[best_ci]] } else { "" }) {
+                best_ci = ri
+                best_d = d
+                has_alt = true
+            }
+        }
+        ri = ri + 1u64
+    }
+    if has_alt { .Some(best_ci) } else { .None }
+}
+
+priv fn arena_append_forward_bridges(
+    h_self: u64,
+    keys: Vec<str>,
+    scored_u: Vec<u64>,
+    scored_h: Vec<u64>,
+    scored_s: Vec<f64>,
+    top_lo: u64,
+    top_hi: u64,
+    f_raw: Vec<u64>,
+    f_has: Vec<bool>,
+    mut nbs: Vec<u64>,
+    mut nb_sims: Vec<f64>,
+) -> Vec<u64> {
+    let fwd_picks: Vec<u64> = Vec.with_capacity<u64>(NSW_BRIDGE_NEIGHBORS)
+    let b_slot: u64 = 0u64
+    while b_slot < NSW_BRIDGE_NEIGHBORS {
+        if f_has[b_slot] {
+            let cand_idx = f_raw[b_slot]
+            let chosen_opt: Option<u64> = if !u64_list_contains(fwd_picks, cand_idx) {
+                .Some(cand_idx)
+            } else {
+                arena_pick_alt_forward_bridge(vec_bridge_target(h_self, b_slot), keys, scored_u, scored_h, top_lo, top_hi, fwd_picks)
+            }
+            if chosen_opt is .Some(picked) {
+                fwd_picks.push(picked)
+                nbs.push(scored_u[picked])
+                nb_sims.push(scored_s[picked])
+            }
+        }
+        b_slot = b_slot + 1u64
+    }
+    fwd_picks
+}
+
+priv fn arena_connect_node(
+    u: u64,
+    keys: Vec<str>,
+    hashes: Vec<u64>,
+    vecs: Vec<Vec<f64>>,
+    metric: str,
+    mut adjs: Vec<Vec<u64>>,
+    mut adj_sims: Vec<Vec<f64>>,
+) {
+    let h_self = hashes[u]
+    let (scored_u, scored_h, scored_s, nbs, nb_sims, top_lo, top_hi) = arena_sample_node_candidates(u, h_self, keys, hashes, vecs, metric)
+    let (f_raw, f_has, p_raw, p_has) = arena_scan_bridge_candidates(h_self, keys, scored_u, scored_h, top_lo, top_hi)
+    let fwd_picks = arena_append_forward_bridges(h_self, keys, scored_u, scored_h, scored_s, top_lo, top_hi, f_raw, f_has, mut nbs, mut nb_sims)
+    let ni: u64 = 0u64
+    while ni < nbs.len() {
+        arena_offer_reverse_edge(mut adjs, mut adj_sims, keys, hashes, vecs, metric, nbs[ni], u, h_self, nb_sims[ni], true)
+        ni = ni + 1u64
+    }
+    let offered_prev: Vec<u64> = Vec.with_capacity<u64>(NSW_BRIDGE_NEIGHBORS)
+    let pb: u64 = 0u64
+    while pb < NSW_BRIDGE_NEIGHBORS {
+        if p_has[pb] {
+            let pidx = p_raw[pb]
+            if !arena_in_prox_mask(pidx, top_lo, top_hi) && !u64_list_contains(fwd_picks, pidx) && !u64_list_contains(offered_prev, pidx) {
+                offered_prev.push(pidx)
+                arena_offer_reverse_edge(mut adjs, mut adj_sims, keys, hashes, vecs, metric, scored_u[pidx], u, h_self, 0.0, false)
+            }
+        }
+        pb = pb + 1u64
+    }
+    adjs[u] = move nbs
+    adj_sims[u] = move nb_sims
+}
+
+priv fn arena_build_rev_adjs(m: u64, adjs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let rev_adjs: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(m)
+    let rz: u64 = 0u64
+    while rz < m {
+        rev_adjs.push(Vec.with_capacity<u64>(NSW_MAX_NEIGHBORS))
+        rz = rz + 1u64
+    }
+    let ri_src: u64 = 0u64
+    while ri_src < m {
+        let a: u64 = 0u64
+        while a < adjs[ri_src].len() {
+            rev_adjs[adjs[ri_src][a]].push(ri_src)
+            a = a + 1u64
+        }
+        ri_src = ri_src + 1u64
+    }
+    rev_adjs
+}
+
+priv fn arena_materialize_maps(
+    mut idx: VectorIndex,
+    keys: Vec<str>,
+    hashes: Vec<u64>,
+    mut vecs: Vec<Vec<f64>>,
+    adjs: Vec<Vec<u64>>,
+    rev_adjs: Vec<Vec<u64>>,
+) {
+    let m = keys.len()
+    idx.vectors = std.Map.new<str, Vec<f64>>()
+    idx.id_hashes = std.Map.new<str, u64>()
+    idx.graph = std.Map.new<str, Vec<str>>()
+    idx.rev_graph = std.Map.new<str, Vec<str>>()
+    let out_i: u64 = 0u64
+    while out_i < m {
+        let k = keys[out_i]
+        let nb_ids: Vec<str> = Vec.with_capacity<str>(adjs[out_i].len())
+        let a: u64 = 0u64
+        while a < adjs[out_i].len() {
+            nb_ids.push(keys[adjs[out_i][a]].clone())
+            a = a + 1u64
+        }
+        let rev_len = rev_adjs[out_i].len()
+        if rev_len > 0u64 {
+            let src_ids: Vec<str> = Vec.with_capacity<str>(rev_len)
+            let ra: u64 = 0u64
+            while ra < rev_len {
+                src_ids.push(keys[rev_adjs[out_i][ra]].clone())
+                ra = ra + 1u64
+            }
+            idx.rev_graph.insert(k.clone(), move src_ids)
+        }
+        let v_opt: Option<Vec<f64>> = try std.Vec.replace<Vec<f64>>(mut vecs, out_i, [])
+        if v_opt is .Some(v) {
+            idx.vectors.insert(k.clone(), move v)
+        }
+        idx.id_hashes.insert(k.clone(), hashes[out_i])
+        idx.graph.insert(k.clone(), move nb_ids)
+        out_i = out_i + 1u64
+    }
+    idx.sidecar_dirty = true
+    idx.loaded = true
+}
+
+priv fn bulk_build_arena(
+    mut idx: VectorIndex,
+    keys: Vec<str>,
+    hashes: Vec<u64>,
+    mut vecs: Vec<Vec<f64>>,
+) {
+    let m = keys.len()
+    let adjs: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(m)
+    let adj_sims: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(m)
+    let z: u64 = 0u64
+    while z < m {
+        adjs.push(Vec.with_capacity<u64>(NSW_MAX_NEIGHBORS))
+        adj_sims.push(Vec.with_capacity<f64>(NSW_MAX_NEIGHBORS))
+        z = z + 1u64
+    }
+    let u: u64 = 0u64
+    while u < m {
+        arena_connect_node(u, keys, hashes, vecs, idx.metric, mut adjs, mut adj_sims)
+        u = u + 1u64
+    }
+    let rev_adjs = arena_build_rev_adjs(m, adjs)
+    arena_materialize_maps(mut idx, keys, hashes, mut vecs, adjs, rev_adjs)
+}
+
+/// Bulk-build an empty `VectorIndex` in canonical `order` using dense integer slots and cached edge similarities.
+pub fn VectorIndex.bulk_build_from_docs(
+    mut idx: VectorIndex,
+    docs: Vec<(str, u64, bloodb.doc.DocValue)>,
+    order: Vec<u64>,
+) fails { bloodb.doc.DbError } {
+    let keys: Vec<str> = Vec.with_capacity<str>(order.len())
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(order.len())
+    let vecs: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(order.len())
+    let p: u64 = 0u64
+    while p < order.len() {
+        let (idk, _, doc) = docs[order[p]]
+        if bloodb.doc.get_path(doc, idx.path) is .Some(raw) {
+            let v = match parse_vec_f64(raw) {
+                .Some(fv) => fv
+                .None => fail bloodb.doc.DbError.ValidationFailed { msg: "Vector field '${idx.path}' must be a non-empty numeric array" }
+            }
+            if v.len() != idx.dimensions {
+                fail bloodb.doc.DbError.ValidationFailed { msg: "Vector dimension mismatch on '${idx.name}': expected ${idx.dimensions}, got ${v.len()}" }
+            }
+            keys.push(idk.clone())
+            hashes.push(vec_id_hash(idk))
+            vecs.push(move v)
+        }
+        p = p + 1u64
+    }
+    bulk_build_arena(mut idx, keys, hashes, mut vecs)
+}
+
+/// Validate and stage a document's vector into `idx.vectors` without updating NSW graph edges.
+/// Caller must invoke `rebuild_graph_from_vectors` before searching or persisting.
+pub fn VectorIndex.stage_doc_vec(mut idx: VectorIndex, doc: bloodb.doc.DocValue, id_key: str) -> bool fails { bloodb.doc.DbError } {
+    let raw = match bloodb.doc.get_path(doc, idx.path) {
+        .Some(v) => v
+        .None => return idx.remove_doc_vec_only(id_key)
+    }
+    let vec = match parse_vec_f64(raw) {
+        .Some(v) => v
+        .None => fail bloodb.doc.DbError.ValidationFailed { msg: "Vector field '${idx.path}' must be a non-empty numeric array" }
+    }
+    if vec.len() != idx.dimensions {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Vector dimension mismatch on '${idx.name}': expected ${idx.dimensions}, got ${vec.len()}" }
+    }
+    let h_self = idx.id_hashes.lookup(id_key) ?? vec_id_hash(id_key)
+    idx.vectors.insert(id_key.clone(), move vec)
+    idx.id_hashes.insert(id_key.clone(), h_self)
+    idx.sidecar_dirty = true
+    true
+}
+
+/// Remove a document from `idx.vectors`/`idx.id_hashes` without updating NSW graph edges.
+/// Caller must invoke `rebuild_graph_from_vectors` before searching or persisting.
+pub fn VectorIndex.remove_doc_vec_only(mut idx: VectorIndex, id_key: str) -> bool {
+    let removed = idx.vectors.remove(id_key) is .Some(_)
+    let _ = idx.id_hashes.remove(id_key)
+    if removed {
+        idx.sidecar_dirty = true
+    }
+    removed
+}
+
+/// Rebuild `idx.graph` and `idx.rev_graph` canonically from `idx.vectors` using the dense integer arena.
+pub fn VectorIndex.rebuild_graph_from_vectors(mut idx: VectorIndex) {
+    let raw_keys = idx.vectors.keys_view()
+    let keyed: Vec<(u64, str)> = Vec.with_capacity<(u64, str)>(raw_keys.len())
+    let i: u64 = 0u64
+    while i < raw_keys.len() {
+        let k = raw_keys[i]
+        keyed.push((vec_cached_id_hash(idx, k), k.clone()))
+        i = i + 1u64
+    }
+    keyed.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering =>
+        let (ha, ka) = a
+        let (hb, kb) = b
+        if ha < hb { .Less }
+        else if ha > hb { .Greater }
+        else { std.bytes.cmp(ka, kb) }
+    })
+    let m = keyed.len()
+    let keys: Vec<str> = Vec.with_capacity<str>(m)
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(m)
+    let vecs: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(m)
+    let j: u64 = 0u64
+    while j < m {
+        let (hk, k) = keyed[j]
+        if idx.vectors.remove(k) is .Some(v) {
+            keys.push(k.clone())
+            hashes.push(hk)
+            vecs.push(move v)
+        }
+        j = j + 1u64
+    }
+    bulk_build_arena(mut idx, keys, hashes, mut vecs)
+}
+
+priv fn exact_vector_scan(
+    idx: VectorIndex,
+    query_vec: Vec<f64>,
+    allowed_ids: Option<std.Set<str>>,
+) -> Vec<(str, f64)> {
+    let results: Vec<(str, f64)> = []
+    let keys = idx.vectors.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let dk = keys[i].clone()
+        let ok = match allowed_ids {
+            .Some(allow) => allow.contains(dk)
+            .None => true
+        }
+        if ok {
+            if idx.vectors.get_view(dk) is .Some(dv) {
+                let sc = vec_similarity(query_vec.view_of(), dv.view_of(), idx.metric)
+                results.push((dk, sc))
+            }
+        }
+        i = i + 1u64
+    }
+    results
+}
+
+priv fn select_nsw_beam_seeds(idx: VectorIndex) -> Vec<str> {
+    let keys = idx.vectors.keys_view()
+    let hashed_keys: Vec<(u64, str)> = Vec.with_capacity<(u64, str)>(keys.len())
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        let hk = vec_cached_id_hash(idx, k)
+        hashed_keys.push((hk, move k))
+        ki = ki + 1u64
+    }
+    hashed_keys.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering =>
+        let (ha, ka) = a
+        let (hb, kb) = b
+        if ha < hb { .Less }
+        else if ha > hb { .Greater }
+        else { std.bytes.cmp(ka, kb) }
+    })
+    let seeds: Vec<str> = Vec.with_capacity<str>(8u64)
+    let n = hashed_keys.len()
+    if n <= 8u64 {
+        let sk_i: u64 = 0u64
+        while sk_i < n {
+            let (_, sk) = hashed_keys[sk_i]
+            seeds.push(sk.clone())
+            sk_i = sk_i + 1u64
+        }
+    } else {
+        let sk_i: u64 = 0u64
+        while sk_i < 8u64 {
+            let pos = (sk_i * (n - 1u64)) / 7u64
+            let (_, sk) = hashed_keys[pos]
+            if seeds.is_empty() || seeds[seeds.len() - 1u64] != sk {
+                seeds.push(sk.clone())
+            }
+            sk_i = sk_i + 1u64
+        }
+    }
+    seeds
+}
+
+priv fn nsw_beam_search(idx: VectorIndex, query_vec: Vec<f64>, limit: u64) -> Vec<(str, f64)> {
+    let n_vecs = idx.vectors.len()
+    let eff_limit = if limit < n_vecs { limit } else { n_vecs }
+    let ef_raw = std.u64.saturating_mul(eff_limit, 4u64)
+    let ef = if ef_raw > 32u64 { ef_raw } else { 32u64 }
+    let max_exp = std.u64.saturating_mul(ef, 4u64)
+    let visited: std.Set<str> = std.Set.new<str>()
+    let frontier: Vec<(str, f64)> = []
+    let results: Vec<(str, f64)> = []
+    let seeds = select_nsw_beam_seeds(idx)
+    let si: u64 = 0u64
+    while si < seeds.len() {
+        let sk = seeds[si].clone()
+        if visited.insert(sk.clone()) {
+            if idx.vectors.get_view(sk) is .Some(sv) {
+                let sc = vec_similarity(query_vec.view_of(), sv.view_of(), idx.metric)
+                frontier.push((sk.clone(), sc))
+                results.push((sk, sc))
+            }
+        }
+        si = si + 1u64
+    }
+    let expansions: u64 = 0u64
+    while !frontier.is_empty() && expansions < max_exp {
+        frontier.sort_by({ (a: (str, f64), b: (str, f64)) -> Ordering =>
+            let (ka, sa) = a
+            let (kb, sb) = b
+            // Exact reverse of sim_desc_cmp so pop() takes best non-NaN first and NaN sits at index 0
+            sim_desc_cmp(sb, kb, sa, ka)
+        })
+        let best_opt: Option<(str, f64)> = try frontier.pop()
+        if best_opt is .Some((cur, _)) {
+            expansions = expansions + 1u64
+            if idx.graph.get_view(cur) is .Some(nbs) {
+                let j: u64 = 0u64
+                while j < nbs.len() {
+                    let nb = nbs[j].clone()
+                    if visited.insert(nb.clone()) {
+                        if idx.vectors.get_view(nb) is .Some(nv) {
+                            let sc = vec_similarity(query_vec.view_of(), nv.view_of(), idx.metric)
+                            results.push((nb.clone(), sc))
+                            frontier.push((nb, sc))
+                        }
+                    }
+                    j = j + 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+    results
+}
+
+/// Top-K similarity search using exact scan for small/filtered sets or NSW greedy beam search.
+pub fn VectorIndex.search(
+    idx: VectorIndex,
+    query_vec: Vec<f64>,
+    limit: u64,
+    allowed_ids: Option<std.Set<str>>,
+) -> Vec<(str, f64)> fails { bloodb.doc.DbError } {
+    if query_vec.len() != idx.dimensions {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "queryVector dimension mismatch: expected ${idx.dimensions}, got ${query_vec.len()}" }
+    }
+    if limit == 0u64 || idx.vectors.is_empty() { return [] }
+    let use_exact = idx.vectors.len() < NSW_THRESHOLD || allowed_ids is .Some(_)
+    let results = if use_exact {
+        exact_vector_scan(idx, query_vec, allowed_ids)
+    } else {
+        nsw_beam_search(idx, query_vec, limit)
+    }
+    results.sort_by({ (a: (str, f64), b: (str, f64)) -> Ordering =>
+        let (ka, sa) = a
+        let (kb, sb) = b
+        sim_desc_cmp(sa, ka, sb, kb)
+    })
+    if limit < results.len() {
+        results = results.slice(0u64, limit)
+    }
+    results
+}

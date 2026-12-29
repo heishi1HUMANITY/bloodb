@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn int_exec_raw(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     json: str,
     key: Option<str>,
 ) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -9,37 +9,37 @@ priv fn int_exec_raw(
 }
 
 priv fn int_exec_ok(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     json: str,
     key: Option<str>,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let rep = int_exec_raw(mut eng, json, key)
     if rep.status != 200u16 {
-        fail DbError.InvalidQuery { msg: "Expected 200, got ${rep.status}: ${rep.body_json}" }
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Expected 200, got ${rep.status}: ${rep.body_json}" }
     }
-    parse_doc(rep.body_json)?
+    bloodb.doc.parse_doc(rep.body_json)?
 }
 
-priv fn int_res(resp: DocValue) -> DocValue {
-    resp.get("result") ?? doc_empty_obj()
+priv fn int_res(resp: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
+    resp.get("result") ?? bloodb.doc.doc_empty_obj()
 }
 
-priv fn int_docs(resp: DocValue) -> Vec<DocValue> {
+priv fn int_docs(resp: bloodb.doc.DocValue) -> Vec<bloodb.doc.DocValue> {
     match int_res(resp).get("documents") {
         .Some(.Arr(xs)) => xs
         _ => []
     }
 }
 
-priv fn int_str(obj: DocValue, k: str) -> str {
-    (obj.get(k) ?? DocValue.Str("")).as_str() ?? ""
+priv fn int_str(obj: bloodb.doc.DocValue, k: str) -> str {
+    (obj.get(k) ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
 }
 
-priv fn int_i64(obj: DocValue, k: str) -> i64 {
-    (obj.get(k) ?? DocValue.Int(-1i64)).as_i64() ?? -1i64
+priv fn int_i64(obj: bloodb.doc.DocValue, k: str) -> i64 {
+    (obj.get(k) ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() ?? -1i64
 }
 
-priv fn int_col_names(resp: DocValue) -> Vec<str> {
+priv fn int_col_names(resp: bloodb.doc.DocValue) -> Vec<str> {
     let out: Vec<str> = []
     if int_res(resp).get("collections") is .Some(.Arr(xs)) {
         let i: u64 = 0u64
@@ -54,7 +54,7 @@ priv fn int_col_names(resp: DocValue) -> Vec<str> {
 test "int p1-10 auth scoped root session invalidation ttl cap api keys and listCollections" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
-        let eng = Engine.new("/int_p1_10", .None)
+        let eng = bloodb.engine.Engine.new("/int_p1_10", .None)
 
         let sa = int_exec_ok(mut eng, r#"{"action":"setupAuth","username":"admin","password":"strongpassword"}"#, .None)?
         let root_tok = int_str(int_res(sa), "token")
@@ -69,17 +69,17 @@ test "int p1-10 auth scoped root session invalidation ttl cap api keys and listC
         assert bad_root_c.status == 400u16
 
         // Startup warning helper flags persisted collection-scoped root grants
-        let warn_store = AuthStore.empty()
+        let warn_store = bloodb.engine.AuthStore.empty()
         warn_store.initialized = true
-        warn_store.users.insert("legacy_root", UserRecord {
+        warn_store.users.insert("legacy_root", bloodb.engine.UserRecord {
             username: "legacy_root",
             salt_hex: "",
             pw_hash_hex: "",
             api_key: .None,
-            roles: [RoleGrant { role: "root", collection: .Some("orders") }],
+            roles: [bloodb.engine.RoleGrant { role: "root", collection: .Some("orders") }],
             token_gen: 1u64,
         })
-        let warns = auth_store_scoped_root_warnings(warn_store)
+        let warns = bloodb.engine.auth_store_scoped_root_warnings(warn_store)
         assert warns.len() == 1u64
         assert warns[0].contains("legacy_root") && warns[0].contains("orders")
 
@@ -95,7 +95,7 @@ test "int p1-10 auth scoped root session invalidation ttl cap api keys and listC
         assert bad_root_u.status == 400u16
 
         // TTL bounds enforced on login
-        let over_ttl = MAX_TOKEN_TTL_MS + 1i64
+        let over_ttl = bloodb.engine.MAX_TOKEN_TTL_MS + 1i64
         let bad_ttls: Vec<str> = [
             r#"{"action":"login","username":"alice","password":"alicepass1","ttlMs":0}"#,
             r#"{"action":"login","username":"alice","password":"alicepass1","ttlMs":-5}"#,
@@ -176,21 +176,21 @@ test "int p1-10 auth scoped root session invalidation ttl cap api keys and listC
 
 test "int p1-13 array projection exclusion inclusion and $unset" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p1_13", .None)
+        let eng = bloodb.engine.Engine.new("/int_p1_13", .None)
         let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"teams","document":{"_id":"t1","users":[{"name":"ada","age":36,"password":"s1"},{"name":"lin","password":"s2"}],"arr":[10,20,30]}}"#, .None)?
 
         let exc = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"users.password":0}}"#, .None)?)
         assert exc.len() == 1u64
-        assert doc_eq(exc[0], parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin"}],"arr":[10,20,30]}"#)?)
+        assert bloodb.doc.doc_eq(exc[0], bloodb.doc.parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin"}],"arr":[10,20,30]}"#)?)
 
         let inc1 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"users.name":1}}"#, .None)?)
-        assert doc_eq(inc1[0], parse_doc(r#"{"_id":"t1","users":[{"name":"ada"},{"name":"lin"}]}"#)?)
+        assert bloodb.doc.doc_eq(inc1[0], bloodb.doc.parse_doc(r#"{"_id":"t1","users":[{"name":"ada"},{"name":"lin"}]}"#)?)
 
         let inc2 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"users.name":1,"users.age":1}}"#, .None)?)
-        assert doc_eq(inc2[0], parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin"}]}"#)?)
+        assert bloodb.doc.doc_eq(inc2[0], bloodb.doc.parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin"}]}"#)?)
 
         let id_only = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"teams","filter":{"_id":"t1"},"projection":{"_id":1}}"#, .None)?)
-        assert doc_eq(id_only[0], parse_doc(r#"{"_id":"t1"}"#)?)
+        assert bloodb.doc.doc_eq(id_only[0], bloodb.doc.parse_doc(r#"{"_id":"t1"}"#)?)
 
         // updateOne $unset on numeric array index paths
         let u1 = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"teams","filter":{"_id":"t1"},"update":{"$unset":{"users.0.password":""}}}"#, .None)?
@@ -198,19 +198,19 @@ test "int p1-13 array projection exclusion inclusion and $unset" {
         let u2 = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"teams","filter":{"_id":"t1"},"update":{"$unset":{"arr.1":""}}}"#, .None)?
         assert int_i64(int_res(u2), "modifiedCount") == 1i64
 
-        let after_u = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"teams","filter":{"_id":"t1"}}"#, .None)?).get("document") ?? DocValue.Null
-        assert doc_eq(after_u, parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin","password":"s2"}],"arr":[10,null,30]}"#)?)
+        let after_u = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"teams","filter":{"_id":"t1"}}"#, .None)?).get("document") ?? bloodb.doc.DocValue.Null
+        assert bloodb.doc.doc_eq(after_u, bloodb.doc.parse_doc(r#"{"_id":"t1","users":[{"name":"ada","age":36},{"name":"lin","password":"s2"}],"arr":[10,null,30]}"#)?)
 
         // Aggregation $unset traverses array subfields
         let agg = int_docs(int_exec_ok(mut eng, r#"{"action":"aggregate","collection":"teams","pipeline":[{"$unset":"users.password"}]}"#, .None)?)
         assert agg.len() == 1u64
-        assert doc_eq(agg[0].get("users") ?? DocValue.Null, parse_doc(r#"[{"name":"ada","age":36},{"name":"lin"}]"#)?)
+        assert bloodb.doc.doc_eq(agg[0].get("users") ?? bloodb.doc.DocValue.Null, bloodb.doc.parse_doc(r#"[{"name":"ada","age":36},{"name":"lin"}]"#)?)
     }
 }
 
 test "int p1-14 schema $jsonSchema unwrap keyword rejection and unicode length" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p1_14", .None)
+        let eng = bloodb.engine.Engine.new("/int_p1_14", .None)
 
         let _ = int_exec_ok(mut eng, r#"{"action":"createCollection","collection":"profiles","validationLevel":"strict","validator":{"$jsonSchema":{"bsonType":"object","required":["name"],"properties":{"name":{"bsonType":"string","minLength":2,"maxLength":5}}}}}"#, .None)?
 
@@ -241,7 +241,7 @@ test "int p1-14 schema $jsonSchema unwrap keyword rejection and unicode length" 
 
 test "int p1-15 aggregation Decimal unknown ops $$ROOT array paths and find $slice" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p1_15", .None)
+        let eng = bloodb.engine.Engine.new("/int_p1_15", .None)
 
         let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"orders","documents":[{"_id":"o1","g":"a","name":"first","amt":{"$numberDecimal":"0.10"},"items":[{"q":1},{"q":2}],"tags":["x","y","z"]},{"_id":"o2","g":"a","name":"second","amt":{"$numberDecimal":"0.20"},"items":[{"q":3}],"tags":["m","n"]}]}"#, .None)?
 
@@ -264,11 +264,11 @@ test "int p1-15 aggregation Decimal unknown ops $$ROOT array paths and find $sli
         match proj[0].get("add1") { .Some(.Decimal(d)) => assert d.to_str() == "1.1", _ => assert false }
         match proj[0].get("sub") { .Some(.Decimal(d)) => assert d.to_str() == "0.9", _ => assert false }
         match proj[0].get("div") { .Some(.Decimal(d)) => assert d.to_str() == "0.15", _ => assert false }
-        assert (proj[0].get("rname") ?? DocValue.Null) == DocValue.Str("first")
-        assert doc_eq(proj[0].get("qs") ?? DocValue.Null, parse_doc(r#"[1,2]"#)?)
-        let root_doc = proj[0].get("root") ?? DocValue.Null
-        assert (root_doc.get("_id") ?? DocValue.Null) == DocValue.Str("o1")
-        assert (root_doc.get("name") ?? DocValue.Null) == DocValue.Str("first")
+        assert (proj[0].get("rname") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("first")
+        assert bloodb.doc.doc_eq(proj[0].get("qs") ?? bloodb.doc.DocValue.Null, bloodb.doc.parse_doc(r#"[1,2]"#)?)
+        let root_doc = proj[0].get("root") ?? bloodb.doc.DocValue.Null
+        assert (root_doc.get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("o1")
+        assert (root_doc.get("name") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("first")
 
         // Unknown operator & unsupported $$ var fail on BOTH non-empty and empty collections
         let bad_aggs: Vec<str> = [
@@ -288,8 +288,8 @@ test "int p1-15 aggregation Decimal unknown ops $$ROOT array paths and find $sli
         // find projection $slice works and unknown $ projection operator fails even on 0 matched docs
         let sl = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"orders","filter":{"_id":"o1"},"projection":{"tags":{"$slice":1}}}"#, .None)?)
         assert sl.len() == 1u64
-        assert doc_eq(sl[0].get("tags") ?? DocValue.Null, parse_doc(r#"["x"]"#)?)
-        assert (sl[0].get("name") ?? DocValue.Null) == DocValue.Str("first")
+        assert bloodb.doc.doc_eq(sl[0].get("tags") ?? bloodb.doc.DocValue.Null, bloodb.doc.parse_doc(r#"["x"]"#)?)
+        assert (sl[0].get("name") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("first")
 
         let bad_p1 = int_exec_raw(mut eng, r#"{"action":"find","collection":"orders","filter":{"_id":"missing"},"projection":{"tags":{"$elemMatch":{"x":1}}}}"#, .None)
         assert bad_p1.status == 400u16 && bad_p1.body_json.contains("INVALID_QUERY")
@@ -300,14 +300,14 @@ test "int p1-15 aggregation Decimal unknown ops $$ROOT array paths and find $sli
 
 test "int p1-16 sort direction index direction and findOneAndUpdate sort projection" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p1_16", .None)
+        let eng = bloodb.engine.Engine.new("/int_p1_16", .None)
 
         let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"nums","documents":[{"_id":"n1","v":1},{"_id":"n2","v":3},{"_id":"n3","v":2}]}"#, .None)?
 
         // CollScan sort with -1.0 sorts descending
         let s1 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"nums","filter":{},"sort":{"v":-1.0}}"#, .None)?)
-        assert (s1[0].get("v") ?? DocValue.Null) == DocValue.Int(3i64)
-        assert (s1[2].get("v") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (s1[0].get("v") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(3i64)
+        assert (s1[2].get("v") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
 
         // createIndex accepts -1.0 (creates v_-1) and rejects "desc"
         let ci = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"nums","key":{"v":-1.0}}"#, .None)?
@@ -316,8 +316,8 @@ test "int p1-16 sort direction index direction and findOneAndUpdate sort project
 
         // Indexed sort with -1.0 sorts descending
         let s2 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"nums","filter":{},"sort":{"v":-1.0}}"#, .None)?)
-        assert (s2[0].get("v") ?? DocValue.Null) == DocValue.Int(3i64)
-        assert (s2[2].get("v") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert (s2[0].get("v") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(3i64)
+        assert (s2[2].get("v") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
 
         // Invalid sort directions rejected on indexed, non-indexed, and empty collections
         let bad_sorts: Vec<str> = [
@@ -336,49 +336,49 @@ test "int p1-16 sort direction index direction and findOneAndUpdate sort project
         let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"tasks","documents":[{"_id":"t0","prio":0,"secret":"k0"},{"_id":"t1","prio":1,"secret":"k1"},{"_id":"t2","prio":2,"secret":"k2"},{"_id":"t3","prio":3,"secret":"k3"}]}"#, .None)?
 
         let f1 = int_exec_ok(mut eng, r#"{"action":"findOneAndUpdate","collection":"tasks","filter":{},"sort":{"prio":-1},"projection":{"_id":0,"prio":1,"done":1},"update":{"$set":{"done":true}},"returnDocument":"before"}"#, .None)?
-        let d1 = int_res(f1).get("document") ?? DocValue.Null
-        assert doc_eq(d1, parse_doc(r#"{"prio":3}"#)?)
-        let stored_t3 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t3"}}"#, .None)?).get("document") ?? DocValue.Null
-        assert (stored_t3.get("secret") ?? DocValue.Null) == DocValue.Str("k3")
-        assert (stored_t3.get("done") ?? DocValue.Null) == DocValue.Bool(true)
-        let stored_t0 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t0"}}"#, .None)?).get("document") ?? DocValue.Null
+        let d1 = int_res(f1).get("document") ?? bloodb.doc.DocValue.Null
+        assert bloodb.doc.doc_eq(d1, bloodb.doc.parse_doc(r#"{"prio":3}"#)?)
+        let stored_t3 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t3"}}"#, .None)?).get("document") ?? bloodb.doc.DocValue.Null
+        assert (stored_t3.get("secret") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("k3")
+        assert (stored_t3.get("done") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(true)
+        let stored_t0 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t0"}}"#, .None)?).get("document") ?? bloodb.doc.DocValue.Null
         assert stored_t0.get("done") is .None
 
         let f2 = int_exec_ok(mut eng, r#"{"action":"findOneAndUpdate","collection":"tasks","filter":{"done":{"$exists":false}},"sort":{"prio":-1},"projection":{"_id":0,"prio":1,"done":1},"update":{"$set":{"done":true}},"returnDocument":"after"}"#, .None)?
-        let d2 = int_res(f2).get("document") ?? DocValue.Null
-        assert doc_eq(d2, parse_doc(r#"{"prio":2,"done":true}"#)?)
-        let stored_t2 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t2"}}"#, .None)?).get("document") ?? DocValue.Null
-        assert (stored_t2.get("secret") ?? DocValue.Null) == DocValue.Str("k2")
+        let d2 = int_res(f2).get("document") ?? bloodb.doc.DocValue.Null
+        assert bloodb.doc.doc_eq(d2, bloodb.doc.parse_doc(r#"{"prio":2,"done":true}"#)?)
+        let stored_t2 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t2"}}"#, .None)?).get("document") ?? bloodb.doc.DocValue.Null
+        assert (stored_t2.get("secret") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("k2")
 
         let f3 = int_exec_ok(mut eng, r#"{"action":"findOneAndUpdate","collection":"tasks","filter":{"_id":"t99"},"projection":{"_id":0,"prio":1},"update":{"$set":{"prio":99,"secret":"ku"}},"upsert":true,"returnDocument":"after"}"#, .None)?
-        let d3 = int_res(f3).get("document") ?? DocValue.Null
-        assert doc_eq(d3, parse_doc(r#"{"prio":99}"#)?)
-        let stored_t99 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t99"}}"#, .None)?).get("document") ?? DocValue.Null
-        assert (stored_t99.get("secret") ?? DocValue.Null) == DocValue.Str("ku")
+        let d3 = int_res(f3).get("document") ?? bloodb.doc.DocValue.Null
+        assert bloodb.doc.doc_eq(d3, bloodb.doc.parse_doc(r#"{"prio":99}"#)?)
+        let stored_t99 = int_res(int_exec_ok(mut eng, r#"{"action":"findOne","collection":"tasks","filter":{"_id":"t99"}}"#, .None)?).get("document") ?? bloodb.doc.DocValue.Null
+        assert (stored_t99.get("secret") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("ku")
     }
 }
 
 test "int p2-20 japanese single char and nfkc full-text search" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p2_20", .None)
+        let eng = bloodb.engine.Engine.new("/int_p2_20", .None)
         let _ = int_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"articles","key":{"title":"text","body":"text"}}"#, .None)?
         let _ = int_exec_ok(mut eng, r#"{"action":"insertMany","collection":"articles","documents":[{"_id":"d1","title":"黒猫が東京都に住む","body":"ＡＢＣ ｶﾀｶﾅ ｶﾞﾗｽ"},{"_id":"d2","title":"料理","body":"今日はカレーを作ります"},{"_id":"d3","title":"Blood DB","body":"高速なドキュメントデータベース"}]}"#, .None)?
 
         let cat = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"猫"}}}"#, .None)?)
-        assert cat.len() == 1u64 && (cat[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+        assert cat.len() == 1u64 && (cat[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("d1")
 
         let db = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"データベース"}}}"#, .None)?)
-        assert db.len() == 1u64 && (db[0].get("_id") ?? DocValue.Null) == DocValue.Str("d3")
+        assert db.len() == 1u64 && (db[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("d3")
 
         let abc1 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ABC"}}}"#, .None)?)
-        assert abc1.len() == 1u64 && (abc1[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+        assert abc1.len() == 1u64 && (abc1[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("d1")
         let abc2 = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ＡＢＣ"}}}"#, .None)?)
-        assert abc2.len() == 1u64 && (abc2[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+        assert abc2.len() == 1u64 && (abc2[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("d1")
 
         let kata = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"カタカナ"}}}"#, .None)?)
-        assert kata.len() == 1u64 && (kata[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+        assert kata.len() == 1u64 && (kata[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("d1")
         let glass = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"articles","filter":{"$text":{"$search":"ガラス"}}}"#, .None)?)
-        assert glass.len() == 1u64 && (glass[0].get("_id") ?? DocValue.Null) == DocValue.Str("d1")
+        assert glass.len() == 1u64 && (glass[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("d1")
 
         // Fast update and delete remove old unigram/bigram NFKC postings cleanly
         let _ = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"articles","filter":{"_id":"d1"},"update":{"$set":{"title":"別の記事","body":"更新後"}}}"#, .None)?
@@ -393,37 +393,37 @@ test "int p2-20 japanese single char and nfkc full-text search" {
 
 test "int p2-21 id in range and secondary in plans vs collscan parity" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p2_21", .None)
+        let eng = bloodb.engine.Engine.new("/int_p2_21", .None)
 
         let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"cat":1}}"#, .None)?
         let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"cat":1,"rank":1}}"#, .None)?
         let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"opt":1},"sparse":true}"#, .None)?
         let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"ix","key":{"rank":1},"partialFilterExpression":{"active":true}}"#, .None)?
 
-        let docs_arr: Vec<DocValue> = []
+        let docs_arr: Vec<bloodb.doc.DocValue> = []
         let i: i64 = 1i64
         while i <= 100i64 {
-            let d = doc_empty_obj()
-            set_field(mut d, "_id", DocValue.Int(i))
-            set_field(mut d, "cat", DocValue.Str("c${i % 10i64}"))
-            set_field(mut d, "rank", DocValue.Int(i))
-            set_field(mut d, "active", DocValue.Bool((i % 2i64) == 0i64))
+            let d = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut d, "_id", bloodb.doc.DocValue.Int(i))
+            bloodb.doc.set_field(mut d, "cat", bloodb.doc.DocValue.Str("c${i % 10i64}"))
+            bloodb.doc.set_field(mut d, "rank", bloodb.doc.DocValue.Int(i))
+            bloodb.doc.set_field(mut d, "active", bloodb.doc.DocValue.Bool((i % 2i64) == 0i64))
             if (i % 2i64) == 0i64 {
-                set_field(mut d, "opt", DocValue.Int(i))
+                bloodb.doc.set_field(mut d, "opt", bloodb.doc.DocValue.Int(i))
             }
             docs_arr.push(move d)
             i = i + 1i64
         }
-        let req_ix = doc_empty_obj()
-        set_field(mut req_ix, "action", DocValue.Str("insertMany"))
-        set_field(mut req_ix, "collection", DocValue.Str("ix"))
-        set_field(mut req_ix, "documents", DocValue.Arr(docs_arr.clone()))
+        let req_ix = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut req_ix, "action", bloodb.doc.DocValue.Str("insertMany"))
+        bloodb.doc.set_field(mut req_ix, "collection", bloodb.doc.DocValue.Str("ix"))
+        bloodb.doc.set_field(mut req_ix, "documents", bloodb.doc.DocValue.Arr(docs_arr.clone()))
         assert execute_command(mut eng, req_ix, .None).status == 200u16
 
-        let req_raw = doc_empty_obj()
-        set_field(mut req_raw, "action", DocValue.Str("insertMany"))
-        set_field(mut req_raw, "collection", DocValue.Str("raw"))
-        set_field(mut req_raw, "documents", DocValue.Arr(docs_arr))
+        let req_raw = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut req_raw, "action", bloodb.doc.DocValue.Str("insertMany"))
+        bloodb.doc.set_field(mut req_raw, "collection", bloodb.doc.DocValue.Str("raw"))
+        bloodb.doc.set_field(mut req_raw, "documents", bloodb.doc.DocValue.Arr(docs_arr))
         assert execute_command(mut eng, req_raw, .None).status == 200u16
 
         // 1. _id $in -> IXSCAN(_id_)
@@ -431,7 +431,7 @@ test "int p2-21 id in range and secondary in plans vs collscan parity" {
         assert int_str(ex_in, "plan") == "IXSCAN(_id_)"
         assert int_i64(ex_in, "docsExamined") <= 3i64
         let r_in = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"ix","filter":{"_id":{"$in":[5,50,95]}},"sort":{"_id":1}}"#, .None)?)
-        assert r_in.len() == 3u64 && (r_in[0].get("_id") ?? DocValue.Null) == DocValue.Int(5i64)
+        assert r_in.len() == 3u64 && (r_in[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(5i64)
 
         // 2. _id range -> IXSCAN(_id_)
         let ex_rng = int_res(int_exec_ok(mut eng, r#"{"action":"explain","collection":"ix","filter":{"_id":{"$gte":10,"$lte":15}}}"#, .None)?)
@@ -467,7 +467,7 @@ test "int p2-21 id in range and secondary in plans vs collscan parity" {
             assert got_ix.len() == got_raw.len()
             let di: u64 = 0u64
             while di < got_ix.len() {
-                assert doc_eq(got_ix[di], got_raw[di])
+                assert bloodb.doc.doc_eq(got_ix[di], got_raw[di])
                 di = di + 1u64
             }
             fi = fi + 1u64
@@ -481,7 +481,7 @@ test "int p2-21 id in range and secondary in plans vs collscan parity" {
 
 test "int p2-22 safe int64 numberLong roundtrip and exact delete" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p2_22", .None)
+        let eng = bloodb.engine.Engine.new("/int_p2_22", .None)
         let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"ids","document":{"_id":{"$numberLong":"9007199254740992"},"v":1}}"#, .None)?
         let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"ids","document":{"_id":{"$numberLong":"9007199254740993"},"v":2}}"#, .None)?
 
@@ -495,19 +495,19 @@ test "int p2-22 safe int64 numberLong roundtrip and exact delete" {
 
         let rem = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"ids","filter":{}}"#, .None)?)
         assert rem.len() == 1u64
-        assert (rem[0].get("_id") ?? DocValue.Null) == DocValue.Int(9_007_199_254_740_992i64)
+        assert (rem[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(9_007_199_254_740_992i64)
     }
 }
 
 test "int p2-23 same-array compound index 2dsphere dropIndex 404 and non-finite floats" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/int_p2_23", .None)
+        let eng = bloodb.engine.Engine.new("/int_p2_23", .None)
 
         // 23a: Compound index on same array succeeds & matches cross-element query; parallel arrays rejected
         let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"carts","key":{"items.a":1,"items.b":1}}"#, .None)?
         let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"carts","document":{"_id":"c1","items":[{"a":1,"b":2},{"a":3,"b":4}]}}"#, .None)?
         let cross = int_docs(int_exec_ok(mut eng, r#"{"action":"find","collection":"carts","filter":{"items.a":1,"items.b":4}}"#, .None)?)
-        assert cross.len() == 1u64 && (cross[0].get("_id") ?? DocValue.Null) == DocValue.Str("c1")
+        assert cross.len() == 1u64 && (cross[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("c1")
 
         let _ = int_exec_ok(mut eng, r#"{"action":"createIndex","collection":"par","key":{"a":1,"b":1}}"#, .None)?
         let par_bad = int_exec_raw(mut eng, r#"{"action":"insertOne","collection":"par","document":{"_id":"p1","a":[1,2],"b":[3,4]}}"#, .None)
@@ -537,9 +537,9 @@ test "int p2-23 same-array compound index 2dsphere dropIndex 404 and non-finite 
         let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":null,"v":4}}"#, .None)?
 
         let f_inf = int_exec_ok(mut eng, r#"{"action":"findOne","collection":"nf","filter":{"_id":{"$numberDouble":"Infinity"}}}"#, .None)?
-        assert int_i64(int_res(f_inf).get("document") ?? doc_empty_obj(), "v") == 1i64
+        assert int_i64(int_res(f_inf).get("document") ?? bloodb.doc.doc_empty_obj(), "v") == 1i64
         let f_null = int_exec_ok(mut eng, r#"{"action":"findOne","collection":"nf","filter":{"_id":null}}"#, .None)?
-        assert int_i64(int_res(f_null).get("document") ?? doc_empty_obj(), "v") == 4i64
+        assert int_i64(int_res(f_null).get("document") ?? bloodb.doc.doc_empty_obj(), "v") == 4i64
 
         let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"nf","document":{"_id":"big","x":1e308}}"#, .None)?
         let _ = int_exec_ok(mut eng, r#"{"action":"updateOne","collection":"nf","filter":{"_id":"big"},"update":{"$mul":{"x":10}}}"#, .None)?

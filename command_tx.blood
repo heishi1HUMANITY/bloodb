@@ -1,14 +1,14 @@
 namespace bloodb
 
 priv fn gc_load_col_if_needed(
-    mut eng: Engine,
-    mut gc_eng: Engine,
+    mut eng: bloodb.engine.Engine,
+    mut gc_eng: bloodb.engine.Engine,
     mut loaded: std.Set<str>,
     mut warmed: std.Set<str>,
     gc_dirty_cols: std.Set<str>,
     cname: str,
     warm: bool,
-) needs { std.sys.Fs } fails { DbError } {
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let need_copy = !loaded.contains(cname)
     let need_warm = warm && !warmed.contains(cname) && !gc_dirty_cols.contains(cname)
     if !need_copy && !need_warm {
@@ -17,7 +17,7 @@ priv fn gc_load_col_if_needed(
     if need_copy {
         let _ = loaded.insert(cname.clone())
         if eng.state.col_ddl_lsns.lookup(cname) is .Some(dl) {
-            record_col_ddl_lsn(mut gc_eng.state.col_ddl_lsns, cname, dl)
+            bloodb.engine.record_col_ddl_lsn(mut gc_eng.state.col_ddl_lsns, cname, dl)
         }
     }
     if need_warm {
@@ -35,7 +35,7 @@ priv fn gc_load_col_if_needed(
         if can_warm {
             if eng.state.cols.remove(cname) is .Some(col) {
                 let rb_r = try {
-                    ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+                    bloodb.engine.ensure_indexes_loaded_counted(mut col, eng.data_dir)?
                 }
                 eng.state.cols.insert(cname.clone(), move col)
                 let warm_rb = rb_r?
@@ -57,10 +57,10 @@ priv fn gc_load_col_if_needed(
     }
 }
 
-priv fn ws_has_col_ops(w: TxWorkspace, cname: str) -> bool {
+priv fn ws_has_col_ops(w: bloodb.engine.TxWorkspace, cname: str) -> bool {
     let i: u64 = 0u64
     while i < w.staged_ops.len() {
-        if tx_op_matches_col(w.staged_ops[i], cname) {
+        if bloodb.engine.tx_op_matches_col(w.staged_ops[i], cname) {
             return true
         }
         i = i + 1u64
@@ -68,7 +68,7 @@ priv fn ws_has_col_ops(w: TxWorkspace, cname: str) -> bool {
     false
 }
 
-priv fn ws_has_col_doc_or_drop_ops(w: TxWorkspace, cname: str) -> bool {
+priv fn ws_has_col_doc_or_drop_ops(w: bloodb.engine.TxWorkspace, cname: str) -> bool {
     let i: u64 = 0u64
     while i < w.staged_ops.len() {
         match w.staged_ops[i] {
@@ -82,7 +82,7 @@ priv fn ws_has_col_doc_or_drop_ops(w: TxWorkspace, cname: str) -> bool {
     false
 }
 
-priv fn tx_op_created_idx_key(op: TxOp) -> Option<(str, str)> {
+priv fn tx_op_created_idx_key(op: bloodb.engine.TxOp) -> Option<(str, str)> {
     match op {
         .CreateIndex { col, def } => .Some((col.clone(), "b:${def.name}"))
         .CreateTextIndex { col, def } => {
@@ -103,7 +103,7 @@ priv fn tx_op_created_idx_key(op: TxOp) -> Option<(str, str)> {
     }
 }
 
-priv fn ws_created_idx_keys(w: TxWorkspace, cname: str) -> std.Set<str> {
+priv fn ws_created_idx_keys(w: bloodb.engine.TxWorkspace, cname: str) -> std.Set<str> {
     let out: std.Set<str> = std.Set.new<str>()
     let i: u64 = 0u64
     while i < w.staged_ops.len() {
@@ -120,17 +120,17 @@ priv fn ws_created_idx_keys(w: TxWorkspace, cname: str) -> std.Set<str> {
 /// Propagate genuinely loaded/rebuilt surviving indexes from a clean HEAD tx overlay back to `eng.state.cols`
 /// before any uncommitted doc mutation runs on `col`, preventing double rebuilds after `dropIndex`/`setSchema`.
 priv fn sync_tx_loaded_indexes_if_safe(
-    mut eng: Engine,
-    w: TxWorkspace,
+    mut eng: bloodb.engine.Engine,
+    w: bloodb.engine.TxWorkspace,
     cname: str,
-    col: Collection,
+    col: bloodb.engine.Collection,
 ) {
     if w.read_lsn != eng.state.last_lsn || ws_has_col_doc_or_drop_ops(w, cname) {
         return
     }
     let excl = ws_created_idx_keys(w, cname)
     if eng.state.cols.remove(cname) is .Some(base_col) {
-        sync_loaded_indexes_into(mut base_col, col, excl)
+        bloodb.engine.sync_loaded_indexes_into(mut base_col, col, excl)
         eng.state.cols.insert(cname.clone(), move base_col)
     }
 }
@@ -138,11 +138,11 @@ priv fn sync_tx_loaded_indexes_if_safe(
 /// Safely warm a committed base collection's indexes during a tx mutation when `ws` is at HEAD
 /// and has no prior staged ops on `cname`, preventing double/O(k) rebuilds without leaking writes.
 priv fn warm_tx_base_col_if_safe(
-    mut eng: Engine,
-    w: TxWorkspace,
+    mut eng: bloodb.engine.Engine,
+    w: bloodb.engine.TxWorkspace,
     cname: str,
-    mut col: Collection,
-) needs { std.sys.Fs } fails { DbError } {
+    mut col: bloodb.engine.Collection,
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if w.read_lsn != eng.state.last_lsn || ws_has_col_ops(w, cname) {
         return
     }
@@ -151,23 +151,23 @@ priv fn warm_tx_base_col_if_safe(
         .None => false
     }
     if needs_warm {
-        let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+        let warm_rb = bloodb.engine.ensure_indexes_loaded_counted(mut col, eng.data_dir)?
         eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
         eng.state.cols.insert(cname.clone(), col.clone())
     }
 }
 
 priv fn overlay_col_for_tx(
-    mut eng: Engine,
-    w: TxWorkspace,
+    mut eng: bloodb.engine.Engine,
+    w: bloodb.engine.TxWorkspace,
     cname: str,
-) -> Collection needs { std.sys.Fs } fails { DbError } {
-    let (ov_col, ov_rb) = overlay_collection_paged_counted(eng.state, eng.data_dir, w, cname)?
+) -> bloodb.engine.Collection needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let (ov_col, ov_rb) = bloodb.engine.overlay_collection_paged_counted(eng.state, eng.data_dir, w, cname)?
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + ov_rb
     ov_col
 }
 
-priv fn tx_op_invalidates_vec(op: TxOp) -> bool {
+priv fn tx_op_invalidates_vec(op: bloodb.engine.TxOp) -> bool {
     match op {
         .PutDoc { .. } => true
         .DelDoc { .. } => true
@@ -179,7 +179,7 @@ priv fn tx_op_invalidates_vec(op: TxOp) -> bool {
 }
 
 priv struct GroupCommitCtx {
-    pub gc_eng: Engine,
+    pub gc_eng: bloodb.engine.Engine,
     pub loaded: std.Set<str>,
     pub warmed: std.Set<str>,
     pub dirty_cols: std.Set<str>,
@@ -191,8 +191,8 @@ priv struct GroupCommitCtx {
     pub shadow_lsn: u64,
 }
 
-priv fn GroupCommitCtx.new(eng: Engine) -> GroupCommitCtx {
-    let gc_eng = Engine.new(eng.data_dir, eng.api_key)
+priv fn GroupCommitCtx.new(eng: bloodb.engine.Engine) -> GroupCommitCtx {
+    let gc_eng = bloodb.engine.Engine.new(eng.data_dir, eng.api_key)
     gc_eng.state.last_lsn = eng.state.last_lsn
     gc_eng.state.next_tx_num = eng.state.next_tx_num
     gc_eng.state.oid_seq = eng.state.oid_seq
@@ -220,9 +220,9 @@ priv fn is_gc_pure_read_action(sa: str) -> bool {
 
 priv fn group_commit_use_base_read(
     sa: str,
-    sub: DocValue,
+    sub: bloodb.doc.DocValue,
     dirty_cols: std.Set<str>,
-) -> bool fails { DbError } {
+) -> bool fails { bloodb.doc.DbError } {
     let is_pure_read = is_gc_pure_read_action(sa)
     let is_hist_cap = is_pure_read || sa == "aggregate"
     let has_valid_read_lsn = match sub.get("readLsn") {
@@ -231,7 +231,7 @@ priv fn group_commit_use_base_read(
         .Some(.Int(n)) => n >= 0i64
         .Some(_) => {
             if is_hist_cap {
-                fail DbError.ValidationFailed { msg: "readLsn must be a non-negative integer" }
+                fail bloodb.doc.DbError.ValidationFailed { msg: "readLsn must be a non-negative integer" }
             }
             false
         }
@@ -244,11 +244,11 @@ priv fn group_commit_use_base_read(
 }
 
 priv fn gc_prepare_shadow_cols_for_op(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     mut ctx: GroupCommitCtx,
     sa: str,
-    sub: DocValue,
-) needs { std.sys.Fs } fails { DbError } {
+    sub: bloodb.doc.DocValue,
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if sa == "listCollections" {
         let all_names_v = eng.state.cols.keys_view()
         let all_names: Vec<str> = Vec.with_capacity<str>(all_names_v.len())
@@ -284,7 +284,7 @@ priv fn gc_prepare_shadow_cols_for_op(
     }
 }
 
-priv fn op_needs_vec_graph_flush(sa: str, sub: DocValue) -> bool {
+priv fn op_needs_vec_graph_flush(sa: str, sub: bloodb.doc.DocValue) -> bool {
     if sa == "vectorSearch" {
         return true
     }
@@ -301,7 +301,7 @@ priv fn op_needs_vec_graph_flush(sa: str, sub: DocValue) -> bool {
 }
 
 priv fn gc_pre_sync_shadow_col(
-    eng: Engine,
+    eng: bloodb.engine.Engine,
     mut ctx: GroupCommitCtx,
     scn: str,
     needs_vec_flush: bool,
@@ -310,7 +310,7 @@ priv fn gc_pre_sync_shadow_col(
         if ctx.dirty_vec.remove(scn) is .Some(mask) {
             let one_dirty: std.Map<str, u64> = std.Map.new<str, u64>()
             one_dirty.insert(scn.clone(), mask)
-            flush_deferred_vec_graphs(mut ctx.gc_eng.state.cols, mut one_dirty)
+            bloodb.engine.flush_deferred_vec_graphs(mut ctx.gc_eng.state.cols, mut one_dirty)
             if !ctx.clean_vec_cols.contains(scn) {
                 ctx.clean_vec_cols.push(scn.clone())
             }
@@ -320,7 +320,7 @@ priv fn gc_pre_sync_shadow_col(
         let empty_excl: std.Set<str> = std.Set.new<str>()
         if eng.state.cols.get_view(scn) is .Some(base_c) {
             if ctx.gc_eng.state.cols.remove(scn) is .Some(gc_c) {
-                sync_loaded_indexes_into(mut gc_c, base_c, empty_excl)
+                bloodb.engine.sync_loaded_indexes_into(mut gc_c, base_c, empty_excl)
                 ctx.gc_eng.state.cols.insert(scn.clone(), move gc_c)
             }
         }
@@ -330,22 +330,22 @@ priv fn gc_pre_sync_shadow_col(
 }
 
 priv fn exec_group_commit_shadow_op(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     mut ctx: GroupCommitCtx,
-    principal: Principal,
+    principal: bloodb.engine.Principal,
     sa: str,
-    sub: DocValue,
+    sub: bloodb.doc.DocValue,
     mut pending_cursors: Vec<PendingCursor>,
     tnow: i64,
-) -> (DocValue, Vec<TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+) -> (bloodb.doc.DocValue, Vec<bloodb.engine.TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
     gc_prepare_shadow_cols_for_op(mut eng, mut ctx, sa, sub)?
     let needs_vec_flush = op_needs_vec_graph_flush(sa, sub)
     let sync_col_opt: Option<str> = match sub.get("collection") {
         .Some(.Str(scn)) => gc_pre_sync_shadow_col(eng, mut ctx, scn, needs_vec_flush)
         _ => .None
     }
-    let no_ws: Option<TxWorkspace> = .None
-    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let no_ws: Option<bloodb.engine.TxWorkspace> = .None
+    let no_tx_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()
     let view_res = try {
         run_action_on_view(mut ctx.gc_eng, principal, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
     }
@@ -353,7 +353,7 @@ priv fn exec_group_commit_shadow_op(
         let excl = ctx.created_idx_map.lookup(scn) ?? std.Set.new<str>()
         if ctx.gc_eng.state.cols.get_view(scn) is .Some(gc_c) {
             if eng.state.cols.remove(scn) is .Some(base_c) {
-                sync_loaded_indexes_into(mut base_c, gc_c, excl)
+                bloodb.engine.sync_loaded_indexes_into(mut base_c, gc_c, excl)
                 eng.state.cols.insert(scn.clone(), move base_c)
             }
         }
@@ -378,13 +378,13 @@ priv fn remove_clean_vec_col(mut cols: Vec<str>, target: str) {
 }
 
 priv fn apply_shadow_intermediate_op(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     mut ctx: GroupCommitCtx,
-    eop: TxOp,
+    eop: bloodb.engine.TxOp,
     op_col: str,
     batch_lsn: u64,
     batch_defer: bool,
-) needs { std.sys.Fs } fails { DbError } {
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let is_doc_op = match eop {
         .PutDoc { .. } => true
         .DelDoc { .. } => true
@@ -392,10 +392,10 @@ priv fn apply_shadow_intermediate_op(
     }
     if is_doc_op && ctx.dirty_cols.contains(op_col) && !ctx.dropped_cols.contains(op_col) && !ctx.doc_mutated_cols.contains(op_col) {
         if ctx.gc_eng.state.cols.remove(op_col) is .Some(gc_c) {
-            let wres = try { ensure_indexes_loaded_counted(mut gc_c, ctx.gc_eng.data_dir)? }
+            let wres = try { bloodb.engine.ensure_indexes_loaded_counted(mut gc_c, ctx.gc_eng.data_dir)? }
             let excl = ctx.created_idx_map.lookup(op_col) ?? std.Set.new<str>()
             if eng.state.cols.remove(op_col) is .Some(base_c) {
-                sync_loaded_indexes_into(mut base_c, gc_c, excl)
+                bloodb.engine.sync_loaded_indexes_into(mut base_c, gc_c, excl)
                 eng.state.cols.insert(op_col.clone(), move base_c)
             }
             ctx.gc_eng.state.cols.insert(op_col.clone(), move gc_c)
@@ -403,7 +403,7 @@ priv fn apply_shadow_intermediate_op(
         }
     }
     let op_defer = batch_defer || ctx.dirty_vec.contains(op_col)
-    let (_, rb) = apply_op_to_cols_paged_ddl_counted_defer(mut ctx.gc_eng.state.cols, mut ctx.gc_eng.state.col_ddl_lsns, ctx.gc_eng.data_dir, eop, Option.Some(batch_lsn), op_defer, mut ctx.dirty_vec)?
+    let (_, rb) = bloodb.engine.apply_op_to_cols_paged_ddl_counted_defer(mut ctx.gc_eng.state.cols, mut ctx.gc_eng.state.col_ddl_lsns, ctx.gc_eng.data_dir, eop, Option.Some(batch_lsn), op_defer, mut ctx.dirty_vec)?
     ctx.gc_eng.state.metrics.index_rebuilds_total = ctx.gc_eng.state.metrics.index_rebuilds_total + rb
     let _ = ctx.dirty_cols.insert(op_col.clone())
     if tx_op_created_idx_key(eop) is .Some((ccol, ckey)) {
@@ -420,18 +420,18 @@ priv fn apply_shadow_intermediate_op(
 }
 
 priv fn apply_group_commit_emitted_ops(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     mut ctx: GroupCommitCtx,
-    emitted: Vec<TxOp>,
+    emitted: Vec<bloodb.engine.TxOp>,
     batch_lsn: u64,
     is_last_op: bool,
-    mut b_ops: Vec<TxOp>,
-) needs { std.sys.Fs } fails { DbError } {
+    mut b_ops: Vec<bloodb.engine.TxOp>,
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let batch_defer = emitted.len() >= 16u64
     let ei: u64 = 0u64
     while ei < emitted.len() {
         let eop = emitted[ei]
-        let op_col = extract_tx_op_col(eop)
+        let op_col = bloodb.engine.extract_tx_op_col(eop)
         if !is_last_op {
             apply_shadow_intermediate_op(mut eng, mut ctx, eop, op_col, batch_lsn, batch_defer)?
         }
@@ -443,8 +443,8 @@ priv fn apply_group_commit_emitted_ops(
     }
 }
 
-priv fn collect_gc_prebuilt_vecs(mut ctx: GroupCommitCtx) -> std.Map<str, Vec<VectorIndex>> {
-    let prebuilt_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+priv fn collect_gc_prebuilt_vecs(mut ctx: GroupCommitCtx) -> std.Map<str, Vec<bloodb.engine.VectorIndex>> {
+    let prebuilt_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()
     let cvi: u64 = 0u64
     while cvi < ctx.clean_vec_cols.len() {
         let cvn = ctx.clean_vec_cols[cvi].clone()
@@ -459,34 +459,34 @@ priv fn collect_gc_prebuilt_vecs(mut ctx: GroupCommitCtx) -> std.Map<str, Vec<Ve
 }
 
 priv fn run_group_commit_batch(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     mut ctx: GroupCommitCtx,
-    principal: Principal,
-    op_list: Vec<DocValue>,
+    principal: bloodb.engine.Principal,
+    op_list: Vec<bloodb.doc.DocValue>,
     is_last_batch: bool,
     mut pending_cursors: Vec<PendingCursor>,
     tnow: i64,
-) -> (Vec<TxOp>, DocValue) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
-    let b_ops: Vec<TxOp> = []
-    let b_res: Vec<DocValue> = []
+) -> (Vec<bloodb.engine.TxOp>, bloodb.doc.DocValue) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let b_ops: Vec<bloodb.engine.TxOp> = []
+    let b_res: Vec<bloodb.doc.DocValue> = []
     let batch_lsn = ctx.shadow_lsn + 1u64
     let oi: u64 = 0u64
     while oi < op_list.len() {
         let sub = op_list[oi]
         let sa = match sub.get("action") {
             .Some(.Str(s)) => s
-            _ => fail DbError.InvalidQuery { msg: "Each batch op must have string 'action'" }
+            _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Each batch op must have string 'action'" }
         }
         if is_forbidden_nested_action(sa) {
-            fail DbError.InvalidQuery { msg: "Action '${sa}' is not permitted inside groupCommit batch" }
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Action '${sa}' is not permitted inside groupCommit batch" }
         }
         check_perm_for_action(principal, sa, sub)?
         let (res, emitted) = if group_commit_use_base_read(sa, sub, ctx.dirty_cols)? {
             if ctx.gc_eng.state.cursor_seq > eng.state.cursor_seq {
                 eng.state.cursor_seq = ctx.gc_eng.state.cursor_seq
             }
-            let no_ws: Option<TxWorkspace> = .None
-            let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+            let no_ws: Option<bloodb.engine.TxWorkspace> = .None
+            let no_tx_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()
             let r_pair = run_action_on_view(mut eng, principal, sa, sub, mut no_ws, mut pending_cursors, true, tnow, false, mut no_tx_vecs)?
             if eng.state.cursor_seq > ctx.gc_eng.state.cursor_seq {
                 ctx.gc_eng.state.cursor_seq = eng.state.cursor_seq
@@ -504,24 +504,24 @@ priv fn run_group_commit_batch(
         ctx.shadow_lsn = batch_lsn
         ctx.gc_eng.state.last_lsn = batch_lsn
     }
-    (move b_ops, DocValue.Arr(b_res))
+    (move b_ops, bloodb.doc.DocValue.Arr(b_res))
 }
 
 // Group Commit: serialize batches against a lazy shadow state and coalesce into ONE WAL fsync
 priv fn exec_group_commit_command(
-    mut eng: Engine,
-    principal: Principal,
-    req: DocValue,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
     let batch_list = match req.get("batches") {
         .Some(.Arr(arr)) => arr
-        _ => fail DbError.InvalidQuery { msg: "groupCommit requires 'batches' array" }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "groupCommit requires 'batches' array" }
     }
     let saved_metrics = eng.state.metrics.clone()
     let ctx = GroupCommitCtx.new(eng)
-    let tx_batches: Vec<Vec<TxOp>> = []
-    let all_results: Vec<DocValue> = []
+    let tx_batches: Vec<Vec<bloodb.engine.TxOp>> = []
+    let all_results: Vec<bloodb.doc.DocValue> = []
     let pending_cursors: Vec<PendingCursor> = []
     let cp_errs_before = eng.state.metrics.checkpoint_errors_total
     let gc_run = try {
@@ -530,7 +530,7 @@ priv fn exec_group_commit_command(
             let bobj = batch_list[bi]
             let op_list = match bobj.get("ops") {
                 .Some(.Arr(ops)) => ops
-                _ => fail DbError.InvalidQuery { msg: "Each groupCommit batch requires 'ops' array" }
+                _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Each groupCommit batch requires 'ops' array" }
             }
             let is_last_batch = bi + 1u64 == batch_list.len()
             let (b_ops, b_res_arr) = run_group_commit_batch(mut eng, mut ctx, principal, op_list, is_last_batch, mut pending_cursors, tnow)?
@@ -539,7 +539,7 @@ priv fn exec_group_commit_command(
             bi = bi + 1u64
         }
         let prebuilt_vecs = collect_gc_prebuilt_vecs(mut ctx)
-        commit_ops_group_locked_with_vecs(mut eng, tx_batches, tnow, mut prebuilt_vecs)?
+        bloodb.engine.commit_ops_group_locked_with_vecs(mut eng, tx_batches, tnow, mut prebuilt_vecs)?
     }
     let lsns = match gc_run {
         .Ok(ls) => ls
@@ -566,43 +566,43 @@ priv fn exec_group_commit_command(
             .Some(msg)
         }
     }
-    let lsn_arr: Vec<DocValue> = []
+    let lsn_arr: Vec<bloodb.doc.DocValue> = []
     let li: u64 = 0u64
     while li < lsns.len() {
-        lsn_arr.push(DocValue.Int(lsns[li].to_i64()))
+        lsn_arr.push(bloodb.doc.DocValue.Int(lsns[li].to_i64()))
         li = li + 1u64
     }
-    let r = doc_empty_obj()
-    set_field(mut r, "committedBatches", DocValue.Int(lsns.len().to_i64()))
-    set_field(mut r, "lsns", DocValue.Arr(lsn_arr))
-    set_field(mut r, "results", DocValue.Arr(all_results))
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "committedBatches", bloodb.doc.DocValue.Int(lsns.len().to_i64()))
+    bloodb.doc.set_field(mut r, "lsns", bloodb.doc.DocValue.Arr(lsn_arr))
+    bloodb.doc.set_field(mut r, "results", bloodb.doc.DocValue.Arr(all_results))
     if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
-        set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        bloodb.doc.set_field(mut r, "checkpointWarning", bloodb.doc.DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
     }
     if cursor_warn_opt is .Some(cw) {
-        set_field(mut r, "cursorWarning", DocValue.Str(cw))
+        bloodb.doc.set_field(mut r, "cursorWarning", bloodb.doc.DocValue.Str(cw))
     }
     ok_envelope(move r)
 }
 
 // Single-roundtrip atomic multi-op transaction batch
 priv fn exec_transaction_command(
-    mut eng: Engine,
-    principal: Principal,
-    req: DocValue,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
     let op_list = match req.get("ops") {
         .Some(.Arr(arr)) => arr
-        _ => fail DbError.InvalidQuery { msg: "transaction requires 'ops' array" }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "transaction requires 'ops' array" }
     }
     let saved_metrics = eng.state.metrics.clone()
-    let ws = TxWorkspace.new_with_owner("batch", eng.state.last_lsn, tnow, DEFAULT_TX_TTL_MS, if principal.is_open_mode { "" } else { principal.username.clone() })
-    let ws_opt: Option<TxWorkspace> = .Some(ws)
-    let results: Vec<DocValue> = []
-    let all_ops: Vec<TxOp> = []
+    let ws = bloodb.engine.TxWorkspace.new_with_owner("batch", eng.state.last_lsn, tnow, bloodb.engine.DEFAULT_TX_TTL_MS, if principal.is_open_mode { "" } else { principal.username.clone() })
+    let ws_opt: Option<bloodb.engine.TxWorkspace> = .Some(ws)
+    let results: Vec<bloodb.doc.DocValue> = []
+    let all_ops: Vec<bloodb.engine.TxOp> = []
     let pending_cursors: Vec<PendingCursor> = []
-    let tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let tx_prebuilt_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()
     let cp_errs_before = eng.state.metrics.checkpoint_errors_total
     let tx_run = try {
         let i: u64 = 0u64
@@ -610,10 +610,10 @@ priv fn exec_transaction_command(
             let sub = op_list[i]
             let sub_action = match sub.get("action") {
                 .Some(.Str(s)) => s
-                _ => fail DbError.InvalidQuery { msg: "Each transaction op must have string 'action'" }
+                _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Each transaction op must have string 'action'" }
             }
             if is_forbidden_nested_action(sub_action) {
-                fail DbError.InvalidQuery { msg: "Action '${sub_action}' is not permitted inside transaction batch" }
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Action '${sub_action}' is not permitted inside transaction batch" }
             }
             check_perm_for_action(principal, sub_action, sub)?
             let (res, emitted) = run_action_on_view(mut eng, principal, sub_action, sub, mut ws_opt, mut pending_cursors, true, tnow, true, mut tx_prebuilt_vecs)?
@@ -622,14 +622,14 @@ priv fn exec_transaction_command(
             while j < emitted.len() {
                 let eop = emitted[j]
                 if tx_op_invalidates_vec(eop) {
-                    let _ = tx_prebuilt_vecs.remove(extract_tx_op_col(eop))
+                    let _ = tx_prebuilt_vecs.remove(bloodb.engine.extract_tx_op_col(eop))
                 }
                 all_ops.push(eop.clone())
                 j = j + 1u64
             }
             i = i + 1u64
         }
-        commit_ops_locked_ts_with_vecs(mut eng, all_ops, tnow, mut tx_prebuilt_vecs)?
+        bloodb.engine.commit_ops_locked_ts_with_vecs(mut eng, all_ops, tnow, mut tx_prebuilt_vecs)?
     }
     let commit_lsn = match tx_run {
         .Ok(lsn) => lsn
@@ -650,55 +650,219 @@ priv fn exec_transaction_command(
             .Some(msg)
         }
     }
-    let r = doc_empty_obj()
-    set_field(mut r, "committed", DocValue.Bool(true))
-    set_field(mut r, "commitLsn", DocValue.Int(commit_lsn.to_i64()))
-    set_field(mut r, "opCount", DocValue.Int(results.len().to_i64()))
-    set_field(mut r, "results", DocValue.Arr(results))
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "committed", bloodb.doc.DocValue.Bool(true))
+    bloodb.doc.set_field(mut r, "commitLsn", bloodb.doc.DocValue.Int(commit_lsn.to_i64()))
+    bloodb.doc.set_field(mut r, "opCount", bloodb.doc.DocValue.Int(results.len().to_i64()))
+    bloodb.doc.set_field(mut r, "results", bloodb.doc.DocValue.Arr(results))
     if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
-        set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        bloodb.doc.set_field(mut r, "checkpointWarning", bloodb.doc.DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
     }
     if cursor_warn_opt is .Some(cw) {
-        set_field(mut r, "cursorWarning", DocValue.Str(cw))
+        bloodb.doc.set_field(mut r, "cursorWarning", bloodb.doc.DocValue.Str(cw))
     }
     ok_envelope(move r)
 }
 
 priv fn exec_begin_transaction_command(
-    mut eng: Engine,
-    principal: Principal,
-    req: DocValue,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
-    let ttl_ms = (req.get("ttlMs") ?? DocValue.Int(DEFAULT_TX_TTL_MS)).as_i64() ?? DEFAULT_TX_TTL_MS
-    gc_expired_txs(eng.data_dir, tnow)
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let ttl_ms = (req.get("ttlMs") ?? bloodb.doc.DocValue.Int(bloodb.engine.DEFAULT_TX_TTL_MS)).as_i64() ?? bloodb.engine.DEFAULT_TX_TTL_MS
+    bloodb.engine.gc_expired_txs(eng.data_dir, tnow)
     let (pid, nonce) = std.sys.Fs.temp_seed("tx")
     let seq = eng.state.oid_seq
     eng.state.oid_seq = seq + 1u64
-    let tx_id = "tx_${new_object_id(seq, pid.to_u64() ^ nonce)}"
+    let tx_id = "tx_${bloodb.doc.new_object_id(seq, pid.to_u64() ^ nonce)}"
     let owner = if principal.is_open_mode { "" } else { principal.username.clone() }
-    let ws = TxWorkspace.new_with_owner(tx_id, eng.state.last_lsn, tnow, ttl_ms, owner)
-    save_tx_workspace(eng.data_dir, ws)?
-    let r = doc_empty_obj()
-    set_field(mut r, "txId", DocValue.Str(tx_id))
-    set_field(mut r, "readLsn", DocValue.Int(eng.state.last_lsn.to_i64()))
-    set_field(mut r, "expiresAtMs", DocValue.Int(ws.expires_at_ms))
+    let ws = bloodb.engine.TxWorkspace.new_with_owner(tx_id, eng.state.last_lsn, tnow, ttl_ms, owner)
+    bloodb.engine.save_tx_workspace(eng.data_dir, ws)?
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "txId", bloodb.doc.DocValue.Str(tx_id))
+    bloodb.doc.set_field(mut r, "readLsn", bloodb.doc.DocValue.Int(eng.state.last_lsn.to_i64()))
+    bloodb.doc.set_field(mut r, "expiresAtMs", bloodb.doc.DocValue.Int(ws.expires_at_ms))
     ok_envelope(move r)
 }
 
+priv fn map_set_contains(m: view std.Map<str, std.Set<str>>, col: str, k: str) -> bool {
+    match m.get_view(col) {
+        .Some(s) => s.contains(k)
+        .None => false
+    }
+}
+
+priv fn map_set_insert(mut m: std.Map<str, std.Set<str>>, col: str, k: str) {
+    let s = match m.remove(col) {
+        .Some(prev) => prev
+        .None => std.Set.new<str>()
+    }
+    let _ = s.insert(k.clone())
+    m.insert(col.clone(), move s)
+}
+
+priv fn map_set_remove(mut m: std.Map<str, std.Set<str>>, col: str, k: str) {
+    if m.remove(col) is .Some(s) {
+        let _ = s.remove(k)
+        if !s.is_empty() {
+            m.insert(col.clone(), move s)
+        }
+    }
+}
+
+priv fn staged_live_del(mut m: std.Map<str, std.Map<str, str>>, col: str, k: str) {
+    if m.remove(col) is .Some(cm) {
+        let _ = cm.remove(k)
+        if !cm.is_empty() {
+            m.insert(col.clone(), move cm)
+        }
+    }
+}
+
+priv struct StagedPutId {
+    col: str,
+    id_key: str,
+    doc_id: bloodb.doc.DocValue,
+    doc_sk: str,
+    canon_key: str,
+}
+
+priv fn staged_live_check_dup(
+    m: view std.Map<str, std.Map<str, str>>,
+    sid: view StagedPutId,
+) fails { bloodb.doc.DbError } {
+    if m.get_view(sid.col) is .Some(cm) {
+        let ks = cm.keys_view()
+        let i: u64 = 0u64
+        while i < ks.len() {
+            let ek = ks[i]
+            if ek != sid.id_key && (cm.lookup(ek) ?? "") == sid.doc_sk {
+                fail bloodb.doc.DbError.DuplicateKey { msg: "Duplicate _id ${sid.canon_key} in collection '${sid.col}'" }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn staged_live_put(mut m: std.Map<str, std.Map<str, str>>, col: str, id_key: str, doc_sk: str) {
+    let cm = match m.remove(col) {
+        .Some(prev) => prev
+        .None => std.Map.new<str, str>()
+    }
+    cm.insert(id_key.clone(), doc_sk.clone())
+    m.insert(col.clone(), move cm)
+}
+
+priv fn check_col_staged_put_dup_id(
+    mut col: bloodb.engine.Collection,
+    data_dir: str,
+    sid: view StagedPutId,
+    read_lsn: u64,
+    deleted_keys: view std.Map<str, std.Set<str>>,
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    bloodb.engine.ensure_id_tree_loaded(mut col, data_dir)?
+    let ks = bloodb.engine.id_tree_lookup_exact(col.id_tree, sid.doc_id)
+    let ki: u64 = 0u64
+    while ki < ks.len() {
+        let ak = ks[ki].clone()
+        if ak != sid.id_key && !map_set_contains(deleted_keys, sid.col, ak) {
+            if bloodb.engine.col_get_doc(mut col, data_dir, ak)? is .Some(existing) {
+                let existing_id = existing.get("_id") ?? bloodb.doc.DocValue.Null
+                if bloodb.doc.strict_doc_key(existing_id) == sid.doc_sk {
+                    if (col.key_lsns.lookup(ak) ?? 0u64) > read_lsn {
+                        fail bloodb.doc.DbError.TxConflict { msg: "Write-write conflict on ${sid.col}/${ak}" }
+                    }
+                    fail bloodb.doc.DbError.DuplicateKey { msg: "Duplicate _id ${sid.canon_key} in collection '${sid.col}'" }
+                }
+            }
+        }
+        ki = ki + 1u64
+    }
+}
+
+priv fn check_existing_col_staged_put(
+    mut eng: bloodb.engine.Engine,
+    sid: view StagedPutId,
+    read_lsn: u64,
+    deleted_keys: view std.Map<str, std.Set<str>>,
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let need_dollar_scan = false
+    if eng.state.cols.get_view(sid.col) is .Some(c) {
+        if sid.canon_key != sid.id_key && !map_set_contains(deleted_keys, sid.col, sid.canon_key) {
+            if c.docs.contains(sid.canon_key) || c.doc_locs.contains(sid.canon_key) {
+                if (c.key_lsns.lookup(sid.canon_key) ?? 0u64) > read_lsn {
+                    fail bloodb.doc.DbError.TxConflict { msg: "Write-write conflict on ${sid.col}/${sid.canon_key}" }
+                }
+                fail bloodb.doc.DbError.DuplicateKey { msg: "Duplicate _id ${sid.canon_key} in collection '${sid.col}'" }
+            }
+        }
+        need_dollar_scan = bloodb.engine.col_has_dollar_id_keys(c)
+    }
+    if need_dollar_scan {
+        if eng.state.cols.remove(sid.col) is .Some(c) {
+            let chk = try {
+                check_col_staged_put_dup_id(mut c, eng.data_dir, sid, read_lsn, deleted_keys)?
+            }
+            eng.state.cols.insert(sid.col.clone(), move c)
+            chk?
+        }
+    }
+}
+
+priv fn check_staged_tx_legacy_dup_ids(mut eng: bloodb.engine.Engine, ws: bloodb.engine.TxWorkspace) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let dropped_cols: std.Set<str> = std.Set.new<str>()
+    let deleted_keys: std.Map<str, std.Set<str>> = std.Map.new<str, std.Set<str>>()
+    let staged_live: std.Map<str, std.Map<str, str>> = std.Map.new<str, std.Map<str, str>>()
+    let i: u64 = 0u64
+    while i < ws.staged_ops.len() {
+        match ws.staged_ops[i] {
+            .DropCol { col } => {
+                let _ = dropped_cols.insert(col.clone())
+                let _ = deleted_keys.remove(col)
+                let _ = staged_live.remove(col)
+            }
+            .DelDoc { col, id_key } => {
+                staged_live_del(mut staged_live, col, id_key)
+                if !dropped_cols.contains(col) {
+                    map_set_insert(mut deleted_keys, col, id_key)
+                }
+            }
+            .PutDoc { col, id_key, doc, .. } => {
+                let doc_id = doc.get("_id") ?? bloodb.doc.DocValue.Null
+                let sid = StagedPutId {
+                    col: col.clone(),
+                    id_key: id_key.clone(),
+                    doc_sk: bloodb.doc.strict_doc_key(doc_id),
+                    canon_key: bloodb.engine.id_to_key(doc_id),
+                    doc_id,
+                }
+                staged_live_check_dup(staged_live, sid)?
+                if !dropped_cols.contains(col) {
+                    check_existing_col_staged_put(mut eng, sid, ws.read_lsn, deleted_keys)?
+                }
+                map_set_remove(mut deleted_keys, col, id_key)
+                staged_live_put(mut staged_live, col, id_key, sid.doc_sk)
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+}
+
 priv fn exec_commit_transaction_command(
-    mut eng: Engine,
-    principal: Principal,
-    req: DocValue,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
     tnow: i64,
     needs_excl: bool,
     needs_writer: bool,
-) -> DocValue needs { std.sys.Fs } fails { DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let tx_id = match req.get("txId") {
         .Some(.Str(s)) => s
-        _ => fail DbError.InvalidQuery { msg: "commitTransaction requires string 'txId'" }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "commitTransaction requires string 'txId'" }
     }
-    let ws = load_tx_workspace(eng.data_dir, tx_id)?
+    let ws = bloodb.engine.load_tx_workspace(eng.data_dir, tx_id)?
     // Check owner and per-op RBAC BEFORE expiry deletion or conflict probing.
     check_tx_owner_or_admin(principal, ws)?
     let pi: u64 = 0u64
@@ -707,105 +871,115 @@ priv fn exec_commit_transaction_command(
         pi = pi + 1u64
     }
     if tnow > ws.expires_at_ms {
-        remove_tx_workspace(eng.data_dir, tx_id)
-        fail DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
+        bloodb.engine.remove_tx_workspace(eng.data_dir, tx_id)
+        fail bloodb.doc.DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
     }
-    let conflict = try { check_osi_conflicts(eng.state, ws)? }
+    let conflict = try { bloodb.engine.check_osi_conflicts(eng.state, ws)? }
     if conflict is .Err(e) {
-        remove_tx_workspace(eng.data_dir, tx_id)
-        eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+        if e is .TxConflict {
+            bloodb.engine.remove_tx_workspace(eng.data_dir, tx_id)
+            eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+        }
+        fail e
+    }
+    let dup_chk = try { check_staged_tx_legacy_dup_ids(mut eng, ws)? }
+    if dup_chk is .Err(e) {
+        if e is .TxConflict {
+            bloodb.engine.remove_tx_workspace(eng.data_dir, tx_id)
+            eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+        }
         fail e
     }
     let cp_errs_before = eng.state.metrics.checkpoint_errors_total
     if !ws.staged_ops.is_empty() && (!needs_excl || !needs_writer) {
-        fail DbError.TxConflict { msg: "Transaction lock mode changed during commitTransaction; retry" }
+        fail bloodb.doc.DbError.TxConflict { msg: "Transaction lock mode changed during commitTransaction; retry" }
     }
-    let commit_lsn = commit_ops_locked_ts(mut eng, ws.staged_ops, tnow)?
+    let commit_lsn = bloodb.engine.commit_ops_locked_ts(mut eng, ws.staged_ops, tnow)?
     eng.state.metrics.tx_commits_total = eng.state.metrics.tx_commits_total + 1u64
-    remove_tx_workspace(eng.data_dir, tx_id)
-    let r = doc_empty_obj()
-    set_field(mut r, "committed", DocValue.Bool(true))
-    set_field(mut r, "txId", DocValue.Str(tx_id))
-    set_field(mut r, "commitLsn", DocValue.Int(commit_lsn.to_i64()))
+    bloodb.engine.remove_tx_workspace(eng.data_dir, tx_id)
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "committed", bloodb.doc.DocValue.Bool(true))
+    bloodb.doc.set_field(mut r, "txId", bloodb.doc.DocValue.Str(tx_id))
+    bloodb.doc.set_field(mut r, "commitLsn", bloodb.doc.DocValue.Int(commit_lsn.to_i64()))
     if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
-        set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        bloodb.doc.set_field(mut r, "checkpointWarning", bloodb.doc.DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
     }
     ok_envelope(move r)
 }
 
 priv fn exec_abort_transaction_command(
-    eng: Engine,
-    principal: Principal,
-    req: DocValue,
-) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let tx_id = match req.get("txId") {
         .Some(.Str(s)) => s
-        _ => fail DbError.InvalidQuery { msg: "abortTransaction requires string 'txId'" }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "abortTransaction requires string 'txId'" }
     }
-    validate_tx_id(tx_id)?
-    let existed = path_exists(tx_staging_path(eng.data_dir, tx_id))
+    bloodb.engine.validate_tx_id(tx_id)?
+    let existed = bloodb.engine.path_exists(bloodb.engine.tx_staging_path(eng.data_dir, tx_id))
     if existed {
-        let loaded = try { load_tx_workspace(eng.data_dir, tx_id)? }
+        let loaded = try { bloodb.engine.load_tx_workspace(eng.data_dir, tx_id)? }
         match loaded {
             .Ok(ws) => check_tx_owner_or_admin(principal, ws)?
             .Err(_) => {
-                if !principal_allows(principal, PermKind.DbAdmin, .None) {
-                    fail DbError.Forbidden { msg: "Transaction metadata unreadable; requires dbAdmin or root role" }
+                if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.DbAdmin, .None) {
+                    fail bloodb.doc.DbError.Forbidden { msg: "Transaction metadata unreadable; requires dbAdmin or root role" }
                 }
             }
         }
-        remove_tx_workspace(eng.data_dir, tx_id)
+        bloodb.engine.remove_tx_workspace(eng.data_dir, tx_id)
     }
-    let r = doc_empty_obj()
-    set_field(mut r, "aborted", DocValue.Bool(existed))
-    set_field(mut r, "txId", DocValue.Str(tx_id))
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "aborted", bloodb.doc.DocValue.Bool(existed))
+    bloodb.doc.set_field(mut r, "txId", bloodb.doc.DocValue.Str(tx_id))
     ok_envelope(move r)
 }
 
 // Active stateful txId session
 priv fn exec_stateful_tx_action(
-    mut eng: Engine,
-    principal: Principal,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
     action: str,
-    req: DocValue,
+    req: bloodb.doc.DocValue,
     tx_id: str,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
-    let ws = load_tx_workspace(eng.data_dir, tx_id)?
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let ws = bloodb.engine.load_tx_workspace(eng.data_dir, tx_id)?
     check_tx_owner_or_admin(principal, ws)?
     if tnow > ws.expires_at_ms {
-        remove_tx_workspace(eng.data_dir, tx_id)
-        fail DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
+        bloodb.engine.remove_tx_workspace(eng.data_dir, tx_id)
+        fail bloodb.doc.DbError.TxExpired { msg: "Transaction '${tx_id}' expired" }
     }
-    let ws_opt: Option<TxWorkspace> = .Some(ws)
+    let ws_opt: Option<bloodb.engine.TxWorkspace> = .Some(ws)
     let no_pending: Vec<PendingCursor> = []
-    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let no_tx_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()
     let (res, _) = run_action_on_view(mut eng, principal, action, req, mut ws_opt, mut no_pending, false, tnow, false, mut no_tx_vecs)?
     if ws_opt is .Some(updated_ws) {
-        save_tx_workspace(eng.data_dir, updated_ws)?
+        bloodb.engine.save_tx_workspace(eng.data_dir, updated_ws)?
     }
     ok_envelope(move res)
 }
 
 // Auto-commit single operation
 priv fn exec_autocommit_action(
-    mut eng: Engine,
-    principal: Principal,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
     action: str,
-    req: DocValue,
+    req: bloodb.doc.DocValue,
     read_only: bool,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
-    let no_ws: Option<TxWorkspace> = .None
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let no_ws: Option<bloodb.engine.TxWorkspace> = .None
     let no_pending: Vec<PendingCursor> = []
-    let no_tx_vecs: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+    let no_tx_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()
     let (res, emitted) = run_action_on_view(mut eng, principal, action, req, mut no_ws, mut no_pending, false, tnow, false, mut no_tx_vecs)?
     if !read_only && !emitted.is_empty() {
         let cp_errs_before = eng.state.metrics.checkpoint_errors_total
-        let lsn = commit_ops_locked_ts(mut eng, emitted, tnow)?
-        set_field(mut res, "lsn", DocValue.Int(lsn.to_i64()))
+        let lsn = bloodb.engine.commit_ops_locked_ts(mut eng, emitted, tnow)?
+        bloodb.doc.set_field(mut res, "lsn", bloodb.doc.DocValue.Int(lsn.to_i64()))
         if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
-            set_field(mut res, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+            bloodb.doc.set_field(mut res, "checkpointWarning", bloodb.doc.DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
         }
     }
     ok_envelope(move res)

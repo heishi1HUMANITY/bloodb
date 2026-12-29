@@ -226,7 +226,258 @@ def scoped_lint(raw, defs, rows, root=Path(".")):
     return dict(counts=counts, reachability=reach, findings=buckets)
 
 
-def check_zero_gate(report, lint, raw):
+DEPS_LIMIT = 10000
+
+ALLOWED_PACKAGE_DEPS = {
+    "packages/doc": set(),
+    "packages/engine": {"packages/doc"},
+    "packages/command": {"packages/doc", "packages/engine"},
+    "packages/wire": {"packages/doc", "packages/command"},
+    ".": {"packages/doc", "packages/engine", "packages/command", "packages/wire"},
+    "app/bloodb": {"packages/doc", "packages/engine", "packages/command", "packages/wire"},
+}
+
+DIRECT_FS_RE = re.compile(
+    r"\bstd\s*\.\s*(?:"
+    r"sys\s*\.\s*(?:Fs\s*\.|(?:AtomicFile|write_text|close_quiet|set_file_mode|set_file_nocache|advise_file|mmap_shm_rw_fd|write_at_non_append_fd|cwd|which|which_for|pal_watch_\w+)\b)"
+    r"|fs_ops\s*\."
+    r"|os\s*\.\s*Libc\s*\."
+    r")"
+)
+
+
+def read_toolchain_pin(root=Path(".")):
+    ws = root / "workspace.blood"
+    manifest_path = ws if ws.is_file() else (root / "package.blood")
+    manifest = manifest_path.read_text(encoding="utf-8")
+    pins = re.findall(r'(?m)^\s*toolchain:\s*"([^"]+)"', manifest)
+    if len(pins) != 1:
+        raise ValueError(f"Expected a single matching toolchain in {manifest_path.name}")
+    return pins[0]
+
+
+def package_root_of(path):
+    norm = Path(path).as_posix()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm == ".":
+        return "."
+    if norm.startswith((".blood/", ".blood-generic-db/", "scripts/", ".agents/")) or norm in (
+        ".blood",
+        ".blood-generic-db",
+        "scripts",
+        ".agents",
+    ):
+        return None
+    parts = norm.split("/")
+    if len(parts) >= 2 and parts[0] in ("packages", "app"):
+        return f"{parts[0]}/{parts[1]}"
+    return "."
+
+
+def check_package_dag(deps_data, root=Path(".")):
+    errors = []
+    if deps_data.get("skipped") or len(deps_data.get("deps", [])) >= DEPS_LIMIT:
+        errors.append(
+            f"Dependency graph incomplete or truncated (skipped={deps_data.get('skipped')}, "
+            f"edges={len(deps_data.get('deps', []))}, limit={DEPS_LIMIT})"
+        )
+    if root is not None:
+        for p in sorted(root.rglob("package.blood")):
+            rel_parts = p.relative_to(root).parts
+            if rel_parts[0] in (".blood", ".blood-generic-db", "scripts", ".agents"):
+                continue
+            pkg_dir = p.relative_to(root).parent.as_posix()
+            if pkg_dir == ".":
+                continue
+            if pkg_dir not in ALLOWED_PACKAGE_DEPS:
+                errors.append(f"Unexpected workspace package directory: {pkg_dir}")
+
+    adj = defaultdict(set)
+    seen_edges = set()
+    for edge in deps_data.get("deps", []):
+        src = package_root_of(edge.get("from", ""))
+        dst = package_root_of(edge.get("to", ""))
+        if src is None or dst is None or src == dst:
+            continue
+        adj[src].add(dst)
+        if (src, dst) in seen_edges:
+            continue
+        seen_edges.add((src, dst))
+        allowed = ALLOWED_PACKAGE_DEPS.get(src)
+        if allowed is None:
+            errors.append(f"Unknown package root in dependency graph: {src} -> {dst}")
+        elif dst not in allowed:
+            errors.append(f"Disallowed package dependency edge: {src} -> {dst}")
+
+    seen_cycles = set()
+    for cyc in deps_data.get("cycles", []):
+        collapsed = []
+        for p in cyc:
+            pkg = package_root_of(p)
+            if pkg is not None and (not collapsed or collapsed[-1] != pkg):
+                collapsed.append(pkg)
+        if len(set(collapsed)) > 1:
+            key_cyc = tuple(collapsed)
+            if key_cyc not in seen_cycles:
+                seen_cycles.add(key_cyc)
+                errors.append(f"Cross-package dependency cycle: {' -> '.join(collapsed)}")
+
+    state = {}
+    stack = []
+    reported_dfs = set()
+
+    def dfs(node):
+        state[node] = 1
+        stack.append(node)
+        for nxt in sorted(adj.get(node, ())):
+            st = state.get(nxt, 0)
+            if st == 1:
+                idx = stack.index(nxt)
+                cyc_nodes = tuple(stack[idx:] + [nxt])
+                if cyc_nodes not in seen_cycles and cyc_nodes not in reported_dfs:
+                    reported_dfs.add(cyc_nodes)
+                    errors.append(f"Cross-package dependency cycle: {' -> '.join(cyc_nodes)}")
+            elif st == 0:
+                dfs(nxt)
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(adj):
+        if state.get(node, 0) == 0:
+            dfs(node)
+    return errors
+
+
+def _strip_blood_comments_and_strings(text):
+    out = []
+    i = 0
+    n = len(text)
+    mode_stack = [("code", 0)]
+    while i < n:
+        mode, depth = mode_stack[-1]
+        if mode == "str":
+            if text[i] == "\\":
+                if i + 1 < n and text[i + 1] == "\n":
+                    out.append("\n")
+                i += 2
+                continue
+            if text[i:i + 2] == "$$":
+                i += 2
+                continue
+            if text[i:i + 2] == "${":
+                out.append("${")
+                i += 2
+                mode_stack.append(("code", 0))
+                continue
+            if text[i] == '"':
+                out.append('"')
+                i += 1
+                mode_stack.pop()
+                continue
+            if text[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+
+        if text[i:i + 2] == "//":
+            j = text.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+            continue
+        if text[i:i + 2] == "/*":
+            i += 2
+            cdepth = 1
+            while i < n and cdepth > 0:
+                if text[i:i + 2] == "/*":
+                    cdepth += 1
+                    i += 2
+                elif text[i:i + 2] == "*/":
+                    cdepth -= 1
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        if text[i] == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            m = re.match(r'r(#*)"', text[i:])
+            if m:
+                hashes = m.group(1)
+                i += len(m.group(0))
+                end_tok = '"' + hashes
+                k = text.find(end_tok, i)
+                out.append('""')
+                if k == -1:
+                    out.append("\n" * text[i:].count("\n"))
+                    break
+                out.append("\n" * text[i:k].count("\n"))
+                i = k + len(end_tok)
+                continue
+        if text[i] == "'":
+            if i + 1 < n and text[i + 1] == "\\":
+                out.append("  ")
+                i += 2
+                if i < n and text[i] != "\n":
+                    out.append(" ")
+                    i += 1
+                while i < n and text[i] != "'" and text[i] != "\n":
+                    out.append(" ")
+                    i += 1
+                if i < n and text[i] == "'":
+                    out.append(" ")
+                    i += 1
+                elif i < n and text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                continue
+            if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                out.append("   ")
+                i += 3
+                continue
+        if text[i] == '"':
+            out.append('"')
+            i += 1
+            mode_stack.append(("str", None))
+            continue
+        if text[i] == "{":
+            mode_stack[-1] = ("code", depth + 1)
+            out.append("{")
+            i += 1
+            continue
+        if text[i] == "}":
+            if len(mode_stack) > 1 and depth == 0:
+                out.append("}")
+                mode_stack.pop()
+            else:
+                mode_stack[-1] = ("code", max(0, depth - 1))
+                out.append("}")
+            i += 1
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def check_storage_io_gateway(root=Path(".")):
+    engine_dir = root / "packages" / "engine"
+    if not engine_dir.is_dir():
+        return []
+    errors = []
+    gateway = "packages/engine/storage/storage_io.blood"
+    for p in sorted(engine_dir.rglob("*.blood")):
+        rel = p.relative_to(root).as_posix()
+        if rel == gateway or test_path(rel):
+            continue
+        stripped = _strip_blood_comments_and_strings(p.read_text(encoding="utf-8"))
+        for m in DIRECT_FS_RE.finditer(stripped):
+            lineno = stripped.count("\n", 0, m.start()) + 1
+            errors.append(f"Direct std.sys.Fs / filesystem access outside {gateway}: {rel}:{lineno}")
+    return errors
+
+
+def check_zero_gate(report, lint, raw, deps_data=None, root=None):
     """Verify zero functions above threshold, zero production/unknown lints, and zero local dead/test-only items."""
     errors = []
     threshold = report["threshold"]
@@ -257,6 +508,10 @@ def check_zero_gate(report, lint, raw):
         if combined_ids:
             preview = ", ".join(combined_ids[:10])
             errors.append(f"Reachability '{label}' non-zero ({len(combined_ids)}): {preview}")
+    if deps_data is not None:
+        errors.extend(check_package_dag(deps_data, root=root if root is not None else Path(".")))
+    if root is not None:
+        errors.extend(check_storage_io_gateway(root))
     return errors
 
 
@@ -298,11 +553,10 @@ def main():
     head, dirty = source_state()
     if dirty and (a.gate or a.zero_gate):
         p.error("Gate requires a clean checkout")
-    manifest = Path("package.blood").read_text(encoding="utf-8")
-    pins = re.findall(r'(?m)^\s*toolchain:\s*"([^"]+)"', manifest)
+    pin = read_toolchain_pin()
     version = run("blood", "--version").split()[1]
-    if pins != [version]:
-        p.error("Expected a single matching toolchain in package.blood")
+    if pin != version:
+        p.error(f"Expected matching toolchain {version}, found {pin}")
     data = json.loads(run("blood", "--json", "map", "--outline", "--limit", "10000"))
     if data["skipped"]:
         p.error("Blood skipped definitions")
@@ -332,7 +586,10 @@ def main():
         raw = read_lint()
         lint = dict(**meta, **scoped_lint(raw, defs, rows))
         if a.zero_gate:
-            report["zero_gate_failures"] = check_zero_gate(report, lint, raw)
+            deps_data = json.loads(run("blood", "--json", "map", "--deps", "--limit", str(DEPS_LIMIT)))
+            if deps_data.get("skipped") or len(deps_data.get("deps", [])) >= DEPS_LIMIT:
+                p.error("Blood skipped or truncated dependency edges")
+            report["zero_gate_failures"] = check_zero_gate(report, lint, raw, deps_data=deps_data, root=Path("."))
     if source_state() != (head, dirty):
         p.error("Checkout state changed during measurement")
     if a.lint_out and lint is not None:

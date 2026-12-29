@@ -1,43 +1,43 @@
 namespace bloodb
 
-priv fn st1_exec_raw(mut eng: Engine, json: str, key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn st1_exec_raw(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
 }
 
-priv fn st1_exec_ok(mut eng: Engine, json: str, key: Option<str>) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+priv fn st1_exec_ok(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let reply = st1_exec_raw(mut eng, json, key)
     if reply.status != 200u16 {
-        fail DbError.InvalidQuery { msg: "Stage1 test expected 200, got ${reply.status}: ${reply.body_json}" }
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Stage1 test expected 200, got ${reply.status}: ${reply.body_json}" }
     }
-    parse_doc(reply.body_json)?
+    bloodb.doc.parse_doc(reply.body_json)?
 }
 
-priv fn st1_exec_status(mut eng: Engine, json: str, key: Option<str>, expected: u16) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+priv fn st1_exec_status(mut eng: bloodb.engine.Engine, json: str, key: Option<str>, expected: u16) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let reply = st1_exec_raw(mut eng, json, key)
     if reply.status != expected {
-        fail DbError.InvalidQuery { msg: "Stage1 test expected ${expected}, got ${reply.status}: ${reply.body_json}" }
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Stage1 test expected ${expected}, got ${reply.status}: ${reply.body_json}" }
     }
-    parse_doc(reply.body_json)?
+    bloodb.doc.parse_doc(reply.body_json)?
 }
 
 priv fn st1_cat3(a: str, b: str, c: str) -> str {
     "${a}${b}${c}"
 }
 
-priv fn st1_result_obj(env: DocValue) -> DocValue {
-    env.get("result") ?? doc_empty_obj()
+priv fn st1_result_obj(env: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
+    env.get("result") ?? bloodb.doc.doc_empty_obj()
 }
 
 test "stage1 command read listCollections and RBAC filtering" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/st1_cmd_read_rbac", .None)
+        let eng = bloodb.engine.Engine.new("/st1_cmd_read_rbac", .None)
         let setup_env = st1_exec_ok(mut eng, r#"{"action":"setupAuth","username":"admin","password":"pw-admin-12345"}"#, .None)?
-        let admin_tok = (st1_result_obj(setup_env).get("token") ?? DocValue.Str("")).as_str() ?? ""
+        let admin_tok = (st1_result_obj(setup_env).get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         assert !admin_tok.is_empty()
 
         let _ = st1_exec_ok(mut eng, r#"{"action":"createUser","username":"reader","password":"pw-reader-12345","roles":[{"role":"read","collection":"pub_c"}]}"#, .Some(admin_tok.clone()))?
         let login_env = st1_exec_ok(mut eng, r#"{"action":"login","username":"reader","password":"pw-reader-12345"}"#, .None)?
-        let reader_tok = (st1_result_obj(login_env).get("token") ?? DocValue.Str("")).as_str() ?? ""
+        let reader_tok = (st1_result_obj(login_env).get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         assert !reader_tok.is_empty()
 
         let _ = st1_exec_ok(mut eng, r#"{"action":"insertMany","collection":"pub_c","documents":[{"_id":"a","grp":"x","n":1},{"_id":"b","grp":"x","n":3},{"_id":"c","grp":"y","n":2}]}"#, .Some(admin_tok.clone()))?
@@ -60,7 +60,7 @@ test "stage1 command read listCollections and RBAC filtering" {
             _ => []
         }
         assert fdocs.len() == 2u64
-        assert ((fdocs[0].get("_id") ?? DocValue.Str("")).as_str() ?? "") == "b"
+        assert ((fdocs[0].get("_id") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "b"
 
         let fo_env = st1_exec_ok(mut eng, r#"{"action":"findOne","collection":"pub_c","filter":{"_id":"c"}}"#, .Some(reader_tok.clone()))?
         assert st1_result_obj(fo_env).get("document") is .Some(.Obj(_))
@@ -69,7 +69,7 @@ test "stage1 command read listCollections and RBAC filtering" {
         assert st1_result_obj(ex_env).get("plan") is .Some(.Str(_))
 
         let cnt_env = st1_exec_ok(mut eng, r#"{"action":"countDocuments","collection":"pub_c","filter":{"grp":"x"}}"#, .Some(reader_tok.clone()))?
-        assert (st1_result_obj(cnt_env).get("count") ?? DocValue.Int(-1i64)).as_i64() == .Some(2i64)
+        assert (st1_result_obj(cnt_env).get("count") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(2i64)
 
         let dist_env = st1_exec_ok(mut eng, r#"{"action":"distinct","collection":"pub_c","field":"grp"}"#, .Some(reader_tok.clone()))?
         let dvals = match st1_result_obj(dist_env).get("values") {
@@ -84,7 +84,7 @@ test "stage1 command read listCollections and RBAC filtering" {
             _ => []
         }
         assert adocs.len() == 1u64
-        assert (adocs[0].get("s") ?? DocValue.Int(-1i64)).as_i64() == .Some(4i64)
+        assert (adocs[0].get("s") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(4i64)
 
         let _ = st1_exec_status(mut eng, r#"{"action":"find","collection":"pub_c","filter":{"$bogus":1}}"#, .Some(reader_tok.clone()), 400u16)?
     }
@@ -92,16 +92,16 @@ test "stage1 command read listCollections and RBAC filtering" {
 
 test "stage1 command ddl createCollection vs setSchema and index lifecycle" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/st1_cmd_ddl", .None)
+        let eng = bloodb.engine.Engine.new("/st1_cmd_ddl", .None)
         let _ = st1_exec_status(mut eng, r#"{"action":"createCollection","collection":"items","validationLevel":"invalid"}"#, .None, 400u16)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"createCollection","collection":"items","validator":{"required":["name"]},"validationLevel":"strict"}"#, .None)?
         let gs1 = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"getSchema","collection":"items"}"#, .None)?)
-        assert ((gs1.get("level") ?? DocValue.Str("")).as_str() ?? "") == "strict"
+        assert ((gs1.get("level") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "strict"
 
         let _ = st1_exec_status(mut eng, r#"{"action":"setSchema","collection":"items","schema":{"required":["name"]},"level":"bad"}"#, .None, 400u16)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"setSchema","collection":"items","schema":{"required":["name","qty"]},"level":"moderate"}"#, .None)?
         let gs2 = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"getSchema","collection":"items"}"#, .None)?)
-        assert ((gs2.get("level") ?? DocValue.Str("")).as_str() ?? "") == "moderate"
+        assert ((gs2.get("level") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "moderate"
 
         let _ = st1_exec_ok(mut eng, r#"{"action":"createIndex","collection":"items","name":"qty_1","key":{"qty":1}}"#, .None)?
         let li = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"listIndexes","collection":"items"}"#, .None)?)
@@ -120,7 +120,7 @@ test "stage1 command ddl createCollection vs setSchema and index lifecycle" {
 
 test "stage1 command write upsert delete and tx overlay visibility" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/st1_cmd_write", .None)
+        let eng = bloodb.engine.Engine.new("/st1_cmd_write", .None)
         let _ = st1_exec_ok(mut eng, r#"{"action":"insertOne","collection":"w","document":{"_id":"1","v":10}}"#, .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"insertMany","collection":"w","documents":[{"_id":"2","v":20},{"_id":"3","v":30}]}"#, .None)?
 
@@ -131,96 +131,96 @@ test "stage1 command write upsert delete and tx overlay visibility" {
         let _ = st1_exec_status(mut eng, r#"{"action":"updateOne","collection":"w","filter":{"_id":"5"},"update":{"$set":{"_id":"6"}},"upsert":true}"#, .None, 400u16)?
 
         let fou = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"findOneAndUpdate","collection":"w","filter":{"_id":"2"},"update":{"$set":{"v":22}},"returnDocument":"after"}"#, .None)?)
-        let fou_doc = fou.get("document") ?? doc_empty_obj()
-        assert (fou_doc.get("v") ?? DocValue.Int(-1i64)).as_i64() == .Some(22i64)
+        let fou_doc = fou.get("document") ?? bloodb.doc.doc_empty_obj()
+        assert (fou_doc.get("v") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(22i64)
 
         let um = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"updateMany","collection":"w","filter":{"v":{"$gte":30}},"update":{"$inc":{"v":1}}}"#, .None)?)
-        assert (um.get("modifiedCount") ?? DocValue.Int(-1i64)).as_i64() == .Some(2i64)
+        assert (um.get("modifiedCount") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(2i64)
 
         let b = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .None)?)
-        let tx_id = (b.get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let tx_id = (b.get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = st1_exec_ok(mut eng, st1_cat3(r#"{"action":"insertOne","collection":"w","txId":""#, tx_id.clone(), r#"","document":{"_id":"t1","v":99}}"#), .None)?
         let _ = st1_exec_ok(mut eng, st1_cat3(r#"{"action":"deleteOne","collection":"w","txId":""#, tx_id.clone(), r#"","filter":{"_id":"3"}}"#), .None)?
 
         let inside = st1_result_obj(st1_exec_ok(mut eng, st1_cat3(r#"{"action":"countDocuments","collection":"w","txId":""#, tx_id.clone(), r#""}"#), .None)?)
-        assert (inside.get("count") ?? DocValue.Int(-1i64)).as_i64() == .Some(4i64)
+        assert (inside.get("count") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(4i64)
         let outside = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"findOne","collection":"w","filter":{"_id":"t1"}}"#, .None)?)
         assert outside.get("document") is .Some(.Null) || outside.get("document") is .None
 
         let _ = st1_exec_ok(mut eng, st1_cat3(r#"{"action":"commitTransaction","txId":""#, tx_id.clone(), r#""}"#), .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"deleteMany","collection":"w","filter":{"v":{"$gte":40}}}"#, .None)?
         let final_cnt = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"countDocuments","collection":"w"}"#, .None)?)
-        assert (final_cnt.get("count") ?? DocValue.Int(-1i64)).as_i64() == .Some(2i64)
+        assert (final_cnt.get("count") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(2i64)
     }
 }
 
 test "stage1 command admin watch and cursor lifecycle" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/st1_cmd_admin_cursor", .None)
+        let eng = bloodb.engine.Engine.new("/st1_cmd_admin_cursor", .None)
         let _ = st1_exec_ok(mut eng, r#"{"action":"insertMany","collection":"ev","documents":[{"_id":"1","k":1},{"_id":"2","k":2},{"_id":"3","k":3},{"_id":"4","k":4}]}"#, .None)?
         let cp = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?)
-        assert (cp.get("checkpointGen") ?? DocValue.Int(0i64)).as_i64() == .Some(1i64)
+        assert (cp.get("checkpointGen") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(1i64)
         let st = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"stats"}"#, .None)?)
         assert st.get("collections") is .Some(_)
         let mt = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"metrics"}"#, .None)?)
         assert mt.get("commandsTotal") is .Some(_)
 
         let w = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":0,"collection":"ev","limit":2}"#, .None)?)
-        let tok = (w.get("resumeToken") ?? DocValue.Str("")).as_str() ?? ""
+        let tok = (w.get("resumeToken") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         assert !tok.is_empty()
         let _ = st1_exec_status(mut eng, st1_cat3(r#"{"action":"watch","resumeToken":""#, tok.clone(), r#"","sinceLsn":999}"#), .None, 400u16)?
         let _ = st1_exec_status(mut eng, r#"{"action":"watch","resumeToken":"bad:x:y"}"#, .None, 400u16)?
         let _ = st1_exec_status(mut eng, r#"{"action":"watch","sinceOpIndex":-1}"#, .None, 400u16)?
 
         let f1 = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"find","collection":"ev","sort":{"k":1},"batchSize":2}"#, .None)?)
-        let cid = (f1.get("cursorId") ?? DocValue.Str("")).as_str() ?? ""
+        let cid = (f1.get("cursorId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         assert !cid.is_empty()
         let gm = st1_result_obj(st1_exec_ok(mut eng, st1_cat3(r#"{"action":"getMore","cursorId":""#, cid.clone(), r#"","batchSize":1}"#), .None)?)
-        assert (gm.get("hasMore") ?? DocValue.Bool(false)).as_bool() == .Some(true)
+        assert (gm.get("hasMore") ?? bloodb.doc.DocValue.Bool(false)).as_bool() == .Some(true)
         let kc = st1_result_obj(st1_exec_ok(mut eng, st1_cat3(r#"{"action":"killCursors","cursorIds":[""#, cid.clone(), r#""]}"#), .None)?)
-        assert (kc.get("cursorsKilled") ?? DocValue.Int(0i64)).as_i64() == .Some(1i64)
+        assert (kc.get("cursorsKilled") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(1i64)
     }
 }
 
 test "stage1 command transactions and groupCommit coalescing" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let eng = Engine.new("/st1_cmd_tx_gc", .None)
+        let eng = bloodb.engine.Engine.new("/st1_cmd_tx_gc", .None)
         let _ = st1_exec_ok(mut eng, r#"{"action":"insertOne","collection":"acct","document":{"_id":"a1","bal":100}}"#, .None)?
 
         let b1 = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .None)?)
-        let tx1 = (b1.get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let tx1 = (b1.get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let _ = st1_exec_ok(mut eng, st1_cat3(r#"{"action":"updateOne","collection":"acct","txId":""#, tx1.clone(), r#"","filter":{"_id":"a1"},"update":{"$inc":{"bal":10}}}"#), .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":5}}}"#, .None)?
         let _ = st1_exec_status(mut eng, st1_cat3(r#"{"action":"commitTransaction","txId":""#, tx1.clone(), r#""}"#), .None, 409u16)?
 
         let b2 = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .None)?)
-        let tx2 = (b2.get("txId") ?? DocValue.Str("")).as_str() ?? ""
+        let tx2 = (b2.get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let ab = st1_result_obj(st1_exec_ok(mut eng, st1_cat3(r#"{"action":"abortTransaction","txId":""#, tx2.clone(), r#""}"#), .None)?)
-        assert (ab.get("aborted") ?? DocValue.Bool(false)).as_bool() == .Some(true)
+        assert (ab.get("aborted") ?? bloodb.doc.DocValue.Bool(false)).as_bool() == .Some(true)
 
         let _ = st1_exec_status(mut eng, r#"{"action":"transaction","ops":[{"action":"insertOne","collection":"acct","document":{"_id":"a2","bal":1}},{"action":"insertOne","collection":"acct","document":{"_id":"a1","bal":999}}]}"#, .None, 409u16)?
         let after_rb = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"countDocuments","collection":"acct"}"#, .None)?)
-        assert (after_rb.get("count") ?? DocValue.Int(-1i64)).as_i64() == .Some(1i64)
+        assert (after_rb.get("count") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(1i64)
 
         let gc = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":2}}}]},{"ops":[{"action":"updateOne","collection":"acct","filter":{"_id":"a1"},"update":{"$inc":{"bal":3}}},{"action":"findOne","collection":"acct","filter":{"_id":"a1"}}]}]}"#, .None)?)
-        assert (gc.get("committedBatches") ?? DocValue.Int(0i64)).as_i64() == .Some(2i64)
+        assert (gc.get("committedBatches") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(2i64)
         let cur = st1_result_obj(st1_exec_ok(mut eng, r#"{"action":"findOne","collection":"acct","filter":{"_id":"a1"}}"#, .None)?)
-        let doc = cur.get("document") ?? doc_empty_obj()
-        assert (doc.get("bal") ?? DocValue.Int(-1i64)).as_i64() == .Some(110i64)
+        let doc = cur.get("document") ?? bloodb.doc.doc_empty_obj()
+        assert (doc.get("bal") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() == .Some(110i64)
     }
 }
 
-priv fn st1_docs_ids(docs: Vec<DocValue>) -> Vec<str> {
+priv fn st1_docs_ids(docs: Vec<bloodb.doc.DocValue>) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0u64
     while i < docs.len() {
-        out.push((docs[i].get("_id") ?? DocValue.Str("")).as_str() ?? "")
+        out.push((docs[i].get("_id") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "")
         i = i + 1u64
     }
     out
 }
 
-priv fn st1_assert_positive_score(doc: DocValue) {
+priv fn st1_assert_positive_score(doc: bloodb.doc.DocValue) {
     match doc.get("score") {
         .Some(.Float(sc)) => assert sc > 0.0
         _ => assert false
@@ -228,17 +228,17 @@ priv fn st1_assert_positive_score(doc: DocValue) {
 }
 
 priv fn st1_assert_query_parity(
-    mem_col: Collection,
-    mut paged_col: Collection,
+    mem_col: bloodb.engine.Collection,
+    mut paged_col: bloodb.engine.Collection,
     data_dir: str,
-    qspec: (DocValue, DocValue, DocValue, u64, Option<u64>),
+    qspec: (bloodb.doc.DocValue, bloodb.doc.DocValue, bloodb.doc.DocValue, u64, Option<u64>),
     expect: (str, Vec<str>, Option<u64>),
-) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
+) -> (Vec<bloodb.doc.DocValue>, bloodb.engine.QueryStats) needs { std.sys.Clock, std.sys.Fs } fails { bloodb.doc.DbError } {
     let (filter, sort_spec, proj, skip, limit) = qspec
     let (expected_plan, expected_ids, expected_docs_examined) = expect
     let mc = mem_col.clone()
-    let (md, ms) = query_collection_paged(mut mc, "/nonexistent_resident_only", filter, sort_spec, proj, skip, limit)?
-    let (pd, ps) = query_collection_paged(mut paged_col, data_dir, filter, sort_spec, proj, skip, limit)?
+    let (md, ms) = bloodb.engine.query_collection_paged(mut mc, "/nonexistent_resident_only", filter, sort_spec, proj, skip, limit)?
+    let (pd, ps) = bloodb.engine.query_collection_paged(mut paged_col, data_dir, filter, sort_spec, proj, skip, limit)?
     assert ms.plan == expected_plan
     assert ps.plan == expected_plan
     if expected_docs_examined is .Some(want_de) {
@@ -260,7 +260,7 @@ priv fn st1_assert_query_parity(
     }
     let i: u64 = 0u64
     while i < md.len() {
-        assert encode_doc(md[i]) == encode_doc(pd[i])
+        assert bloodb.doc.encode_doc(md[i]) == bloodb.doc.encode_doc(pd[i])
         i = i + 1u64
     }
     (md, ms)
@@ -273,7 +273,7 @@ priv fn st1_has_magic(bytes: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> bool {
 test "stage1 engine query in-memory vs paged parity" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/st1_eng_query_parity"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
         let _ = st1_exec_ok(mut eng, r#"{"action":"createIndex","collection":"q","name":"grp_n","key":{"grp":1,"n":-1}}"#, .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"createIndex","collection":"q","name":"opt_sp","key":{"opt":1},"sparse":true}"#, .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"createIndex","collection":"q","name":"tags_1","key":{"tags":1}}"#, .None)?
@@ -286,60 +286,60 @@ test "stage1 engine query in-memory vs paged parity" {
         ]}"#, .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
 
-        let lock_fd = acquire_lock(eng, false)?
+        let lock_fd = bloodb.engine.acquire_lock(eng, false)?
         defer std.sys.Fs.close_quiet(move lock_fd)
-        let mem_eng = Engine.new(dir, .None)
-        sync_state_locked(mut mem_eng, false)?
+        let mem_eng = bloodb.engine.Engine.new(dir, .None)
+        bloodb.engine.sync_state_locked(mut mem_eng, false)?
         let mem_col = match mem_eng.state.cols.remove("q") {
             .Some(c) => c
-            .None => fail DbError.NotFound { msg: "missing q" }
+            .None => fail bloodb.doc.DbError.NotFound { msg: "missing q" }
         }
-        let all_docs = col_all_docs_map(mut mem_col, dir)?
+        let all_docs = bloodb.engine.col_all_docs_map(mut mem_col, dir)?
         mem_col.docs = all_docs
         mem_col.doc_locs.clear()
-        let _ = ensure_indexes_loaded_counted(mut mem_col, dir)?
-        ensure_id_tree_loaded(mut mem_col)?
+        let _ = bloodb.engine.ensure_indexes_loaded_counted(mut mem_col, dir)?
+        bloodb.engine.ensure_id_tree_loaded(mut mem_col, dir)?
 
         let paged_col = match eng.state.cols.remove("q") {
             .Some(c) => c
-            .None => fail DbError.NotFound { msg: "missing q paged" }
+            .None => fail bloodb.doc.DbError.NotFound { msg: "missing q paged" }
         }
         // ID_LOOKUP
-        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"_id":"d2"}"#)?, DocValue.Null, DocValue.Null, 0u64, .None), ("ID_LOOKUP", ["d2"], .Some(1u64)))?
+        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"_id":"d2"}"#)?, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, .None), ("ID_LOOKUP", ["d2"], .Some(1u64)))?
         // ID_IN_LOOKUP (label IXSCAN(_id_))
-        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"_id":{"$in":["d3","d1"]}}"#)?, parse_doc(r#"{"_id":1}"#)?, DocValue.Null, 0u64, .None), ("IXSCAN(_id_)", ["d1", "d3"], .Some(2u64)))?
+        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"_id":{"$in":["d3","d1"]}}"#)?, bloodb.doc.parse_doc(r#"{"_id":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None), ("IXSCAN(_id_)", ["d1", "d3"], .Some(2u64)))?
         // IXSCAN + sort pushdown + skip/limit
-        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"grp":"a"}"#)?, parse_doc(r#"{"n":-1}"#)?, DocValue.Null, 1u64, .Some(2u64)), ("IXSCAN(grp_n)", ["d1", "d4"], .Some(3u64)))?
+        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"grp":"a"}"#)?, bloodb.doc.parse_doc(r#"{"n":-1}"#)?, bloodb.doc.DocValue.Null, 1u64, .Some(2u64)), ("IXSCAN(grp_n)", ["d1", "d4"], .Some(3u64)))?
         // IXSCAN_COVERED (0 document fetches)
-        let (cov_docs, _) = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"grp":"a"}"#)?, parse_doc(r#"{"n":-1}"#)?, parse_doc(r#"{"_id":0,"grp":1,"n":1}"#)?, 0u64, .None), ("IXSCAN_COVERED(grp_n)", [], .Some(0u64)))?
+        let (cov_docs, _) = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"grp":"a"}"#)?, bloodb.doc.parse_doc(r#"{"n":-1}"#)?, bloodb.doc.parse_doc(r#"{"_id":0,"grp":1,"n":1}"#)?, 0u64, .None), ("IXSCAN_COVERED(grp_n)", [], .Some(0u64)))?
         assert cov_docs.len() == 3u64
         assert cov_docs[0].get("_id") is .None && cov_docs[1].get("_id") is .None && cov_docs[2].get("_id") is .None
-        assert ((cov_docs[0].get("grp") ?? DocValue.Str("")).as_str() ?? "") == "a"
-        assert (cov_docs[0].get("n") ?? DocValue.Int(0i64)).as_i64() == .Some(20i64)
-        assert (cov_docs[1].get("n") ?? DocValue.Int(0i64)).as_i64() == .Some(10i64)
-        assert (cov_docs[2].get("n") ?? DocValue.Int(0i64)).as_i64() == .Some(5i64)
+        assert ((cov_docs[0].get("grp") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "a"
+        assert (cov_docs[0].get("n") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(20i64)
+        assert (cov_docs[1].get("n") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(10i64)
+        assert (cov_docs[2].get("n") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(5i64)
         // sparse missing vs null + mixed types
-        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"opt":null}"#)?, parse_doc(r#"{"_id":1}"#)?, DocValue.Null, 0u64, .None), ("COLLSCAN", ["d2", "d3", "d4"], .Some(4u64)))?
+        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"opt":null}"#)?, bloodb.doc.parse_doc(r#"{"_id":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None), ("COLLSCAN", ["d2", "d3", "d4"], .Some(4u64)))?
         // OR_INDEX_MERGE (multikey + btree)
-        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"$or":[{"tags":"z"},{"grp":"b"}]}"#)?, parse_doc(r#"{"_id":1}"#)?, DocValue.Null, 0u64, .None), ("OR_INDEX_MERGE", ["d2", "d3"], .Some(2u64)))?
+        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"$or":[{"tags":"z"},{"grp":"b"}]}"#)?, bloodb.doc.parse_doc(r#"{"_id":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None), ("OR_INDEX_MERGE", ["d2", "d3"], .Some(2u64)))?
         // COLLSCAN
-        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"body":{"$regex":"wal"}}"#)?, DocValue.Null, DocValue.Null, 0u64, .None), ("COLLSCAN", ["d4"], .Some(4u64)))?
+        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"body":{"$regex":"wal"}}"#)?, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, .None), ("COLLSCAN", ["d4"], .Some(4u64)))?
         // TEXT_BM25
-        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"$text":{"$search":"alpha"}}"#)?, DocValue.Null, DocValue.Null, 0u64, .Some(2u64)), ("TEXT_BM25(txt_body)", ["d1", "d3"], .Some(2u64)))?
+        let _ = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"$text":{"$search":"alpha"}}"#)?, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, .Some(2u64)), ("TEXT_BM25(txt_body)", ["d1", "d3"], .Some(2u64)))?
         // TEXT_BM25 mixed inclusion projection + $meta: "textScore"
-        let (inc_txt, _) = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"$text":{"$search":"alpha"}}"#)?, parse_doc(r#"{"score":{"$meta":"textScore"}}"#)?, parse_doc(r#"{"_id":1,"grp":1,"score":{"$meta":"textScore"}}"#)?, 0u64, .Some(2u64)), ("TEXT_BM25(txt_body)", ["d1", "d3"], .Some(2u64)))?
-        assert ((inc_txt[0].get("grp") ?? DocValue.Str("")).as_str() ?? "") == "a"
-        assert ((inc_txt[1].get("grp") ?? DocValue.Str("")).as_str() ?? "") == "b"
+        let (inc_txt, _) = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"$text":{"$search":"alpha"}}"#)?, bloodb.doc.parse_doc(r#"{"score":{"$meta":"textScore"}}"#)?, bloodb.doc.parse_doc(r#"{"_id":1,"grp":1,"score":{"$meta":"textScore"}}"#)?, 0u64, .Some(2u64)), ("TEXT_BM25(txt_body)", ["d1", "d3"], .Some(2u64)))?
+        assert ((inc_txt[0].get("grp") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "a"
+        assert ((inc_txt[1].get("grp") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "b"
         assert inc_txt[0].get("body") is .None && inc_txt[0].get("tags") is .None
         assert inc_txt[1].get("body") is .None && inc_txt[1].get("tags") is .None
         st1_assert_positive_score(inc_txt[0])
         st1_assert_positive_score(inc_txt[1])
         // TEXT_BM25 mixed exclusion projection + $meta: "textScore"
-        let (exc_txt, _) = st1_assert_query_parity(mem_col, mut paged_col, dir, (parse_doc(r#"{"$text":{"$search":"alpha"}}"#)?, parse_doc(r#"{"score":{"$meta":"textScore"}}"#)?, parse_doc(r#"{"body":0,"tags":0,"score":{"$meta":"textScore"}}"#)?, 0u64, .Some(2u64)), ("TEXT_BM25(txt_body)", ["d1", "d3"], .Some(2u64)))?
-        assert ((exc_txt[0].get("grp") ?? DocValue.Str("")).as_str() ?? "") == "a"
-        assert (exc_txt[0].get("n") ?? DocValue.Int(0i64)).as_i64() == .Some(10i64)
-        assert ((exc_txt[1].get("grp") ?? DocValue.Str("")).as_str() ?? "") == "b"
-        assert ((exc_txt[1].get("n") ?? DocValue.Str("")).as_str() ?? "") == "mix"
+        let (exc_txt, _) = st1_assert_query_parity(mem_col, mut paged_col, dir, (bloodb.doc.parse_doc(r#"{"$text":{"$search":"alpha"}}"#)?, bloodb.doc.parse_doc(r#"{"score":{"$meta":"textScore"}}"#)?, bloodb.doc.parse_doc(r#"{"body":0,"tags":0,"score":{"$meta":"textScore"}}"#)?, 0u64, .Some(2u64)), ("TEXT_BM25(txt_body)", ["d1", "d3"], .Some(2u64)))?
+        assert ((exc_txt[0].get("grp") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "a"
+        assert (exc_txt[0].get("n") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(10i64)
+        assert ((exc_txt[1].get("grp") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "b"
+        assert ((exc_txt[1].get("n") ?? bloodb.doc.DocValue.Str("")).as_str() ?? "") == "mix"
         assert exc_txt[0].get("body") is .None && exc_txt[0].get("tags") is .None
         assert exc_txt[1].get("body") is .None && exc_txt[1].get("tags") is .None
         st1_assert_positive_score(exc_txt[0])
@@ -353,29 +353,29 @@ test "stage1 engine query in-memory vs paged parity" {
 test "stage1 engine checkpoint staging and deterministic snapshot bytes" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/st1_eng_cp_det"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
         let _ = st1_exec_ok(mut eng, r#"{"action":"createIndex","collection":"c","name":"v_1","key":{"v":1}}"#, .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"insertMany","collection":"c","documents":[{"_id":"a","v":1},{"_id":"b","v":2}]}"#, .None)?
 
-        let lock_fd = acquire_lock(eng, true)?
+        let lock_fd = bloodb.engine.acquire_lock(eng, true)?
         defer std.sys.Fs.close_quiet(move lock_fd)
-        sync_state_locked(mut eng, true)?
-        let cp_res = checkpoint_locked(mut eng)?
-        assert (cp_res.get("checkpointGen") ?? DocValue.Int(0i64)).as_i64() == .Some(1i64)
+        bloodb.engine.sync_state_locked(mut eng, true)?
+        let cp_res = bloodb.engine.checkpoint_locked(mut eng)?
+        assert (cp_res.get("checkpointGen") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(1i64)
 
-        let snap_bytes = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail io_err("read snap", e) }
+        let snap_bytes = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail bloodb.doc.io_err("read snap", e) }
         // BLOODB03
         assert st1_has_magic(snap_bytes.view_of(), 66u8, 76u8, 79u8, 79u8)
         assert snap_bytes.len() >= 8u64 && snap_bytes[4] == 68u8 && snap_bytes[5] == 66u8 && snap_bytes[6] == 48u8 && snap_bytes[7] == 51u8
 
-        let pdir = pages_dir(dir)
-        let pfiles = list_dir_if_exists(pdir, "list pages")?
+        let pdir = bloodb.engine.pages_dir(dir)
+        let pfiles = bloodb.engine.list_dir_if_exists(pdir, "list pages")?
         let saw_bpag = false
         let saw_bidx = false
         let i: u64 = 0u64
         while i < pfiles.len() {
             let nm = pfiles[i].name
-            let raw = try { std.sys.Fs.read(std.path.join(pdir, nm))? } catch { e => fail io_err("read page", e) }
+            let raw = try { std.sys.Fs.read(std.path.join(pdir, nm))? } catch { e => fail bloodb.doc.io_err("read page", e) }
             if nm.ends_with(".pages") {
                 // BPAG
                 assert st1_has_magic(raw.view_of(), 66u8, 80u8, 65u8, 71u8)
@@ -389,21 +389,21 @@ test "stage1 engine checkpoint staging and deterministic snapshot bytes" {
         }
         assert saw_bpag && saw_bidx
 
-        let (_, _, snap_doc1) = read_snapshot_full(eng.snap_path())? ?? (0u64, 0u64, doc_empty_obj())
-        let (_, _, snap_doc1_again) = read_snapshot_full(eng.snap_path())? ?? (0u64, 0u64, doc_empty_obj())
-        let s1 = encode_doc(snap_doc1)
-        let s2 = encode_doc(snap_doc1_again)
+        let (_, _, snap_doc1) = bloodb.engine.read_snapshot_full(eng.snap_path())? ?? (0u64, 0u64, bloodb.doc.doc_empty_obj())
+        let (_, _, snap_doc1_again) = bloodb.engine.read_snapshot_full(eng.snap_path())? ?? (0u64, 0u64, bloodb.doc.doc_empty_obj())
+        let s1 = bloodb.doc.encode_doc(snap_doc1)
+        let s2 = bloodb.doc.encode_doc(snap_doc1_again)
         assert s1 == s2
-        let (cols_rt, ddl_rt) = deserialize_state_snapshot_full(snap_doc1)?
+        let (cols_rt, ddl_rt) = bloodb.engine.deserialize_state_snapshot_full(snap_doc1)?
         assert cols_rt.len() == eng.state.cols.len() && ddl_rt.len() == eng.state.col_ddl_lsns.len()
 
-        let eng2 = Engine.new(dir, .None)
-        sync_state_locked(mut eng2, false)?
-        let _ = checkpoint_locked(mut eng2)?
-        let (_, _, snap_doc2) = read_snapshot_full(eng2.snap_path())? ?? (0u64, 0u64, doc_empty_obj())
-        let s3 = encode_doc(snap_doc2)
+        let eng2 = bloodb.engine.Engine.new(dir, .None)
+        bloodb.engine.sync_state_locked(mut eng2, false)?
+        let _ = bloodb.engine.checkpoint_locked(mut eng2)?
+        let (_, _, snap_doc2) = bloodb.engine.read_snapshot_full(eng2.snap_path())? ?? (0u64, 0u64, bloodb.doc.doc_empty_obj())
+        let s3 = bloodb.doc.encode_doc(snap_doc2)
         assert s1 == s3
-        let (cols_rt2, ddl_rt2) = deserialize_state_snapshot_full(snap_doc2)?
+        let (cols_rt2, ddl_rt2) = bloodb.engine.deserialize_state_snapshot_full(snap_doc2)?
         assert cols_rt2.len() == cols_rt.len() && ddl_rt2.len() == ddl_rt.len()
     }
 }
@@ -411,53 +411,53 @@ test "stage1 engine checkpoint staging and deterministic snapshot bytes" {
 test "stage1 engine sync replay torn tail and corrupt rollback" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/st1_eng_sync"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
         let _ = st1_exec_ok(mut eng, r#"{"action":"insertOne","collection":"s","document":{"_id":"1","v":1}}"#, .None)?
         let _ = st1_exec_ok(mut eng, r#"{"action":"transaction","ops":[{"action":"insertOne","collection":"s","document":{"_id":"2","v":2}},{"action":"updateOne","collection":"s","filter":{"_id":"1"},"update":{"$inc":{"v":9}}}]}"#, .None)?
 
-        let lock_fd = acquire_lock(eng, true)?
+        let lock_fd = bloodb.engine.acquire_lock(eng, true)?
         defer std.sys.Fs.close_quiet(move lock_fd)
         let wp = eng.wal_path()
-        let valid_sz = wal_readable_size(wp)?
+        let valid_sz = bloodb.engine.wal_readable_size(wp)?
 
         // Append 12-byte torn tail and verify writer truncates it cleanly.
-        let raw0 = try { std.sys.Fs.read(wp)? } catch { e => fail io_err("read wal", e) }
+        let raw0 = try { std.sys.Fs.read(wp)? } catch { e => fail bloodb.doc.io_err("read wal", e) }
         let torn = raw0.clone()
         let ti: u64 = 0u64
         while ti < 12u64 {
             torn.push(raw0[ti])
             ti = ti + 1u64
         }
-        try { std.sys.Fs.write(wp, torn)? } catch { e => fail io_err("write torn wal", e) }
+        try { std.sys.Fs.write(wp, torn)? } catch { e => fail bloodb.doc.io_err("write torn wal", e) }
 
-        let eng2 = Engine.new(dir, .None)
-        sync_state_locked(mut eng2, true)?
+        let eng2 = bloodb.engine.Engine.new(dir, .None)
+        bloodb.engine.sync_state_locked(mut eng2, true)?
         assert eng2.state.last_lsn == 2u64
         assert eng2.state.recovered_torn_bytes == 12u64
-        assert wal_readable_size(wp)? == valid_sz
+        assert bloodb.engine.wal_readable_size(wp)? == valid_sz
 
         // Append a valid frame LSN 3 followed by a corrupt full frame LSN 4 -> fail closed & reset sync cache.
-        let d3 = doc_empty_obj()
-        set_field(mut d3, "_id", DocValue.Str("3"))
-        set_field(mut d3, "v", DocValue.Int(3i64))
-        let f3 = encode_wal_frame(3u64, 3u64, 1003i64, [TxOp.PutDoc { col: "s", id_key: id_to_key(DocValue.Str("3")), lsn: 3u64, doc: d3 }])?
-        let d4 = doc_empty_obj()
-        set_field(mut d4, "_id", DocValue.Str("4"))
-        set_field(mut d4, "v", DocValue.Int(4i64))
-        let f4 = encode_wal_frame(4u64, 4u64, 1004i64, [TxOp.PutDoc { col: "s", id_key: id_to_key(DocValue.Str("4")), lsn: 4u64, doc: d4 }])?
+        let d3 = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut d3, "_id", bloodb.doc.DocValue.Str("3"))
+        bloodb.doc.set_field(mut d3, "v", bloodb.doc.DocValue.Int(3i64))
+        let f3 = bloodb.engine.encode_wal_frame(3u64, 3u64, 1003i64, [bloodb.engine.TxOp.PutDoc { col: "s", id_key: bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("3")), lsn: 3u64, doc: d3 }])?
+        let d4 = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut d4, "_id", bloodb.doc.DocValue.Str("4"))
+        bloodb.doc.set_field(mut d4, "v", bloodb.doc.DocValue.Int(4i64))
+        let f4 = bloodb.engine.encode_wal_frame(4u64, 4u64, 1004i64, [bloodb.engine.TxOp.PutDoc { col: "s", id_key: bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("4")), lsn: 4u64, doc: d4 }])?
         let f4_raw = f4.into_vec()
         f4_raw[f4_raw.len() - 1u64] = f4_raw[f4_raw.len() - 1u64] ^ 255u8
 
-        let combined = try { std.sys.Fs.read(wp)? } catch { e => fail io_err("read wal2", e) }
+        let combined = try { std.sys.Fs.read(wp)? } catch { e => fail bloodb.doc.io_err("read wal2", e) }
         let f3_raw = f3.into_vec()
         let k: u64 = 0u64
         while k < f3_raw.len() { combined.push(f3_raw[k]); k = k + 1u64 }
         let m: u64 = 0u64
         while m < f4_raw.len() { combined.push(f4_raw[m]); m = m + 1u64 }
-        try { std.sys.Fs.write(wp, combined)? } catch { e => fail io_err("write corrupt wal", e) }
+        try { std.sys.Fs.write(wp, combined)? } catch { e => fail bloodb.doc.io_err("write corrupt wal", e) }
 
-        let eng3 = Engine.new(dir, .None)
-        let bad = try { sync_state_locked(mut eng3, false)? }
+        let eng3 = bloodb.engine.Engine.new(dir, .None)
+        let bad = try { bloodb.engine.sync_state_locked(mut eng3, false)? }
         assert bad is .Err(_)
         assert eng3.state.wal_valid_bytes == 0u64
     }
@@ -466,39 +466,39 @@ test "stage1 engine sync replay torn tail and corrupt rollback" {
 test "stage1 engine missing snapshot storage fail-closed vs clean gen1" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/st1_eng_missing_snap"
-        let eng = Engine.new(dir, .None)
-        let lock_fd = acquire_lock(eng, true)?
+        let eng = bloodb.engine.Engine.new(dir, .None)
+        let lock_fd = bloodb.engine.acquire_lock(eng, true)?
         defer std.sys.Fs.close_quiet(move lock_fd)
 
-        let d1 = doc_empty_obj()
-        set_field(mut d1, "_id", DocValue.Str("k1"))
-        set_field(mut d1, "v", DocValue.Int(7i64))
-        let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "m", id_key: id_to_key(DocValue.Str("k1")), lsn: 0u64, doc: d1.clone() }], 1000i64)?
+        let d1 = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut d1, "_id", bloodb.doc.DocValue.Str("k1"))
+        bloodb.doc.set_field(mut d1, "v", bloodb.doc.DocValue.Int(7i64))
+        let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "m", id_key: bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("k1")), lsn: 0u64, doc: d1.clone() }], 1000i64)?
 
         // Genuine gen1 page file covering exact WAL doc passes.
-        let entries: Vec<(str, u64, DocValue)> = [(id_to_key(DocValue.Str("k1")), 1u64, d1.clone())]
-        let _ = pager_write_collection_pages_gen(dir, "m", 1u64, entries)?
-        verify_missing_snapshot_storage(dir)?
+        let entries: Vec<(str, u64, bloodb.doc.DocValue)> = [(bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("k1")), 1u64, d1.clone())]
+        let _ = bloodb.engine.pager_write_collection_pages_gen(dir, "m", 1u64, entries)?
+        bloodb.engine.verify_missing_snapshot_storage(dir)?
 
         // Uncovered gen1 page doc fails closed with Corrupt.
-        let d_extra = doc_empty_obj()
-        set_field(mut d_extra, "_id", DocValue.Str("k2"))
-        let bad_entries: Vec<(str, u64, DocValue)> = [(id_to_key(DocValue.Str("k2")), 1u64, d_extra)]
-        let _ = pager_write_collection_pages_gen(dir, "m", 1u64, bad_entries)?
-        let res_uncovered = try { verify_missing_snapshot_storage(dir)? }
+        let d_extra = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut d_extra, "_id", bloodb.doc.DocValue.Str("k2"))
+        let bad_entries: Vec<(str, u64, bloodb.doc.DocValue)> = [(bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("k2")), 1u64, d_extra)]
+        let _ = bloodb.engine.pager_write_collection_pages_gen(dir, "m", 1u64, bad_entries)?
+        let res_uncovered = try { bloodb.engine.verify_missing_snapshot_storage(dir)? }
         assert res_uncovered is .Err(_)
 
         // pitr_base without snapshot.bdb also fails closed.
         let dir2 = "/st1_eng_missing_snap_pitr"
-        let eng2 = Engine.new(dir2, .None)
-        let fd2 = acquire_lock(eng2, true)?
+        let eng2 = bloodb.engine.Engine.new(dir2, .None)
+        let fd2 = bloodb.engine.acquire_lock(eng2, true)?
         defer std.sys.Fs.close_quiet(move fd2)
-        let _ = commit_ops_locked_ts(mut eng2, [TxOp.PutDoc { col: "m", id_key: id_to_key(DocValue.Str("k1")), lsn: 0u64, doc: d1 }], 1000i64)?
-        let _ = checkpoint_locked(mut eng2)?
-        let active = collect_active_page_filenames(eng2.state.snap_active_gens)
-        let _ = write_pitr_base_snapshot(dir2, eng2.state.checkpoint_gen, eng2.state.last_lsn, active, 1000i64)?
-        try { std.sys.Fs.remove(eng2.snap_path())? } catch { e => fail io_err("rm snap", e) }
-        let res_pitr = try { verify_missing_snapshot_storage(dir2)? }
+        let _ = bloodb.engine.commit_ops_locked_ts(mut eng2, [bloodb.engine.TxOp.PutDoc { col: "m", id_key: bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("k1")), lsn: 0u64, doc: d1 }], 1000i64)?
+        let _ = bloodb.engine.checkpoint_locked(mut eng2)?
+        let active = bloodb.engine.collect_active_page_filenames(eng2.state.snap_active_gens)
+        let _ = bloodb.engine.write_pitr_base_snapshot(dir2, eng2.state.checkpoint_gen, eng2.state.last_lsn, active, 1000i64)?
+        try { std.sys.Fs.remove(eng2.snap_path())? } catch { e => fail bloodb.doc.io_err("rm snap", e) }
+        let res_pitr = try { bloodb.engine.verify_missing_snapshot_storage(dir2)? }
         assert res_pitr is .Err(_)
     }
 }
@@ -506,36 +506,36 @@ test "stage1 engine missing snapshot storage fail-closed vs clean gen1" {
 test "stage1 engine restore_pitr full targetLsn targetTs and pruned base" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let src = "/st1_eng_pitr_src"
-        let eng = Engine.new(src, .None)
-        let lock_fd = acquire_lock(eng, true)?
+        let eng = bloodb.engine.Engine.new(src, .None)
+        let lock_fd = bloodb.engine.acquire_lock(eng, true)?
         defer std.sys.Fs.close_quiet(move lock_fd)
 
-        let d1 = doc_empty_obj(); set_field(mut d1, "_id", DocValue.Str("1")); set_field(mut d1, "v", DocValue.Int(1i64))
-        let d2 = doc_empty_obj(); set_field(mut d2, "_id", DocValue.Str("2")); set_field(mut d2, "v", DocValue.Int(2i64))
-        let d3 = doc_empty_obj(); set_field(mut d3, "_id", DocValue.Str("3")); set_field(mut d3, "v", DocValue.Int(3i64))
+        let d1 = bloodb.doc.doc_empty_obj(); bloodb.doc.set_field(mut d1, "_id", bloodb.doc.DocValue.Str("1")); bloodb.doc.set_field(mut d1, "v", bloodb.doc.DocValue.Int(1i64))
+        let d2 = bloodb.doc.doc_empty_obj(); bloodb.doc.set_field(mut d2, "_id", bloodb.doc.DocValue.Str("2")); bloodb.doc.set_field(mut d2, "v", bloodb.doc.DocValue.Int(2i64))
+        let d3 = bloodb.doc.doc_empty_obj(); bloodb.doc.set_field(mut d3, "_id", bloodb.doc.DocValue.Str("3")); bloodb.doc.set_field(mut d3, "v", bloodb.doc.DocValue.Int(3i64))
 
-        let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "p", id_key: id_to_key(DocValue.Str("1")), lsn: 0u64, doc: d1 }], 1000i64)?
-        let _ = checkpoint_locked(mut eng)?
-        let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "p", id_key: id_to_key(DocValue.Str("2")), lsn: 0u64, doc: d2 }], 2000i64)?
-        let _ = checkpoint_locked(mut eng)?
-        let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "p", id_key: id_to_key(DocValue.Str("3")), lsn: 0u64, doc: d3 }], 3000i64)?
+        let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "p", id_key: bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("1")), lsn: 0u64, doc: d1 }], 1000i64)?
+        let _ = bloodb.engine.checkpoint_locked(mut eng)?
+        let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "p", id_key: bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("2")), lsn: 0u64, doc: d2 }], 2000i64)?
+        let _ = bloodb.engine.checkpoint_locked(mut eng)?
+        let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "p", id_key: bloodb.engine.id_to_key(bloodb.doc.DocValue.Str("3")), lsn: 0u64, doc: d3 }], 3000i64)?
 
-        let r_full = restore_pitr(src, "/st1_eng_pitr_full", .None, .None)?
-        assert (r_full.get("restoredLsn") ?? DocValue.Int(0i64)).as_i64() == .Some(3i64)
-        assert (r_full.get("totalDocuments") ?? DocValue.Int(0i64)).as_i64() == .Some(3i64)
+        let r_full = bloodb.engine.restore_pitr(src, "/st1_eng_pitr_full", .None, .None)?
+        assert (r_full.get("restoredLsn") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(3i64)
+        assert (r_full.get("totalDocuments") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(3i64)
 
-        let r_lsn = restore_pitr(src, "/st1_eng_pitr_lsn1", .Some(1u64), .None)?
-        assert (r_lsn.get("restoredLsn") ?? DocValue.Int(0i64)).as_i64() == .Some(1i64)
-        assert (r_lsn.get("totalDocuments") ?? DocValue.Int(0i64)).as_i64() == .Some(1i64)
+        let r_lsn = bloodb.engine.restore_pitr(src, "/st1_eng_pitr_lsn1", .Some(1u64), .None)?
+        assert (r_lsn.get("restoredLsn") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(1i64)
+        assert (r_lsn.get("totalDocuments") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(1i64)
 
-        let r_ts = restore_pitr(src, "/st1_eng_pitr_ts2", .None, .Some(2000i64))?
-        assert (r_ts.get("restoredLsn") ?? DocValue.Int(0i64)).as_i64() == .Some(2i64)
-        assert (r_ts.get("totalDocuments") ?? DocValue.Int(0i64)).as_i64() == .Some(2i64)
+        let r_ts = bloodb.engine.restore_pitr(src, "/st1_eng_pitr_ts2", .None, .Some(2000i64))?
+        assert (r_ts.get("restoredLsn") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(2i64)
+        assert (r_ts.get("totalDocuments") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(2i64)
 
-        let _ = prune_wal_archive_locked(mut eng, 0u64, 4000i64)?
-        let r_base = restore_pitr(src, "/st1_eng_pitr_base", .None, .None)?
-        assert (r_base.get("restoredLsn") ?? DocValue.Int(0i64)).as_i64() == .Some(3i64)
-        assert (r_base.get("totalDocuments") ?? DocValue.Int(0i64)).as_i64() == .Some(3i64)
-        assert (r_base.get("baseSnapshotLsn") ?? DocValue.Int(0i64)).as_i64() == .Some(3i64)
+        let _ = bloodb.engine.prune_wal_archive_locked(mut eng, 0u64, 4000i64)?
+        let r_base = bloodb.engine.restore_pitr(src, "/st1_eng_pitr_base", .None, .None)?
+        assert (r_base.get("restoredLsn") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(3i64)
+        assert (r_base.get("totalDocuments") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(3i64)
+        assert (r_base.get("baseSnapshotLsn") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() == .Some(3i64)
     }
 }
