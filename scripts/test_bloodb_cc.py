@@ -246,6 +246,76 @@ class QualityChecks(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.lint(1, json.dumps(raw))
 
+    def test_non_bloodb_namespace_production_files_enforced(self):
+        bare_fn = dict(file="forgot_ns.blood", name="bare_hot", kind="fn", cc=22)
+        sub_fn = dict(file="helper_ns.blood", name="helper.sub_dead", kind="fn", cc=3)
+        dep_fn = dict(file=".blood/pkgs/http/http.blood", name="http.serve", kind="fn", cc=45)
+        self.assertTrue(cc.local(bare_fn))
+        self.assertTrue(cc.local(sub_fn))
+        self.assertFalse(cc.local(dep_fn))
+        raw = dict(
+            findings=[
+                dict(def_name="bare_hot", severity="warning", span=dict(file="forgot_ns.blood")),
+                dict(def_name="helper.sub_dead", severity="warning", span=None),
+            ],
+            dead=dict(
+                dead=[dict(name="bare_dead", file="forgot_ns.blood", kind="fn"),
+                      dict(name="helper.C", file="helper_ns.blood", kind="const")],
+                test_only=[],
+            ),
+        )
+        rows = [dict(file=d["file"], name=d["name"], cc=d["cc"]) for d in (bare_fn, sub_fn)]
+        lint = cc.scoped_lint(raw, [bare_fn, sub_fn], rows)
+        self.assertEqual(lint["counts"]["production"], {"warning": 2})
+        self.assertEqual(lint["counts"]["dependencies"], {})
+        report = dict(threshold=20, above_threshold=1, excess_cc=2, rows=rows)
+        errs = cc.check_zero_gate(report, lint, raw)
+        self.assertTrue(any("forgot_ns.blood:bare_hot" in e for e in errs))
+        self.assertTrue(any("Production lint findings non-zero" in e for e in errs))
+        self.assertTrue(any("forgot_ns.blood:bare_dead" in e and "helper_ns.blood:helper.C" in e for e in errs))
+
+    def test_null_file_fn_reachability_does_not_crash_scoped_lint(self):
+        rows = [row("main", 1, "main.blood")]
+        raw = dict(
+            findings=[],
+            dead=dict(
+                dead=[dict(name="bloodb.orphan_fn", file=None, kind="fn")],
+                test_only=[dict(name="bloodb.unmapped_fn", file="doc.blood", kind="fn")],
+            ),
+        )
+        lint = cc.scoped_lint(raw, rows, rows)
+        self.assertEqual(len(lint["reachability"]["dead"]), 0)
+        self.assertIsNone(lint["reachability"]["test_only"][0]["cc"])
+        report = dict(threshold=20, above_threshold=0, excess_cc=0, rows=rows)
+        errs = cc.check_zero_gate(report, lint, raw)
+        self.assertTrue(any("bloodb.orphan_fn" in e for e in errs))
+        self.assertTrue(any("doc.blood:bloodb.unmapped_fn" in e for e in errs))
+
+    def test_source_state_flags_untracked_and_ignored_blood_lint_json(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.check_call(["git", "init", "-q"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.email", "t@example.com"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.name", "Test"], cwd=repo)
+            (repo / ".gitignore").write_text(".blood/\ndist/\nblood-lint.json\n", encoding="utf-8")
+            (repo / "main.blood").write_text("namespace bloodb\npub fn main() {}\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", ".gitignore", "main.blood"], cwd=repo)
+            subprocess.check_call(["git", "commit", "-qm", "init"], cwd=repo)
+            (repo / ".blood" / "pkgs" / "http").mkdir(parents=True)
+            (repo / ".blood" / "pkgs" / "http" / "http.blood").write_text("", encoding="utf-8")
+
+            def run_in_repo(*cmd):
+                return subprocess.check_output(cmd, cwd=repo, text=True).strip()
+
+            with patch.object(cc, "run", side_effect=run_in_repo):
+                self.assertFalse(cc.source_state()[1])
+                (repo / "blood-lint.json").write_text('{"allow":["unused"]}', encoding="utf-8")
+                self.assertTrue(cc.source_state()[1])
+                (repo / "blood-lint.json").unlink()
+                (repo / "dist").mkdir()
+                (repo / "dist" / "sneaky.blood").write_text("pub fn bad() {}\n", encoding="utf-8")
+                self.assertTrue(cc.source_state()[1])
+
 
 if __name__ == "__main__":
     unittest.main()

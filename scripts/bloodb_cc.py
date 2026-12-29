@@ -26,8 +26,15 @@ def load(path):
 def source_state():
     head = run("git", "rev-parse", "HEAD")
     tracked = run("git", "status", "--porcelain", "--untracked-files=no")
-    extra = run("git", "ls-files", "--others", "--exclude-standard", "--",
-                "*.blood", "package.lock")
+    others = run(
+        "git", "ls-files", "--others", "--",
+        "*.blood", "package.blood", "workspace.blood", "package.lock",
+        "blood-lint.json", ":(glob)**/blood-lint.json",
+    ).splitlines()
+    extra = [
+        f for f in others
+        if f and not f.startswith((".blood/", ".blood-generic-db/"))
+    ]
     return head, bool(tracked or extra)
 
 
@@ -38,8 +45,8 @@ def test_path(file):
 
 
 def local(d):
-    return (d["name"].startswith("bloodb.") and not test_path(d["file"])
-            and not d["file"].startswith((".blood/", "scripts/", ".agents/")))
+    file = d.get("file")
+    return isinstance(file, str) and bool(file) and scope_of(file) == "production"
 
 
 def key(row):
@@ -145,6 +152,7 @@ def read_lint():
     return raw
 
 
+NS = re.compile(r'^\s*namespace\s+([\w.]+)\b')
 DECL = re.compile(
     r'^\s*(?:@\w+(?:\.\w+)*(?:\([^\n]*?\))?\s+)*(?:(?:priv|pub)\s+)?'
     r'(?:(?:fn|struct|enum|layer|service|const)\s+([\w.]+)\b|test\s+"([^"]+)")'
@@ -162,26 +170,39 @@ def scope_of(file):
 def scoped_lint(raw, defs, rows, root=Path(".")):
     files = defaultdict(set)
     for d in defs:
-        files[d["name"]].add(d["file"])
+        if d.get("file"):
+            files[d["name"]].add(d["file"])
     # Blood map excludes test files. This fallback is a heuristic, not a full parser.
     for p in root.rglob("*.blood"):
         file = p.relative_to(root).as_posix()
         if scope_of(file) != "tests":
             continue
+        ns = "bloodb"
+        saw_ns = False
         for line in p.read_text(encoding="utf-8").splitlines():
+            nm = NS.match(line)
+            if nm:
+                ns = nm[1]
+                saw_ns = True
+                continue
             m = DECL.match(line)
             if m:
-                files["bloodb." + (m[1] or m[2])].add(file)
+                sym = m[1] or m[2]
+                files[f"{ns}.{sym}"].add(file)
+                if not saw_ns:
+                    files[sym].add(file)
     buckets = {s: [] for s in ("production", "tests", "dependencies", "other", "unknown")}
     for f in raw["findings"]:
         name = f["def_name"]
         file = (f.get("span") or {}).get("file")
         candidates = {file} if file else files[name]
         scopes = {scope_of(t) for t in candidates}
-        if not name.startswith("bloodb."):
+        if scopes:
+            scope = next(iter(scopes)) if len(scopes) == 1 else "unknown"
+        elif not name.startswith("bloodb."):
             scope = "dependencies"
         else:
-            scope = next(iter(scopes)) if len(scopes) == 1 else "unknown"
+            scope = "unknown"
         entry = dict(f, file=next(iter(candidates)) if len(candidates) == 1 else None)
         if len(candidates) > 1:
             entry["candidate_files"] = sorted(candidates)
@@ -189,8 +210,8 @@ def scoped_lint(raw, defs, rows, root=Path(".")):
     scores = index(rows)
     reach = {}
     for label in ("dead", "test_only"):
-        reach[label] = [dict(d, cc=scores[key(d)]) for d in raw["dead"][label]
-                        if d["kind"] == "fn" and local(d)]
+        reach[label] = [dict(d, cc=scores.get(key(d))) for d in raw["dead"][label]
+                        if d.get("kind") == "fn" and local(d)]
     counts = {s: dict(Counter(x["severity"] for x in items)) for s, items in buckets.items()}
     return dict(counts=counts, reachability=reach, findings=buckets)
 
@@ -216,7 +237,7 @@ def check_zero_gate(report, lint, raw):
     for label in ("dead", "test_only"):
         local_items = [
             d for d in raw["dead"][label]
-            if d.get("name", "").startswith("bloodb.") and (not d.get("file") or local(d))
+            if (local(d) if d.get("file") else d.get("name", "").startswith("bloodb."))
         ]
         fn_items = lint["reachability"].get(label) or []
         combined_ids = sorted({

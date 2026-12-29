@@ -339,6 +339,15 @@ test "step1 corrupt stored id keys fail closed across all storage boundaries and
         assert (try { parse_stored_id_key("{bad")? }) is .Err(DbError.Corrupt { .. })
         assert (try { parse_stored_id_key(" 1 ")? }) is .Err(DbError.Corrupt { .. })
         assert parse_stored_id_key("null")? is .Null
+        let large_id_fields: Vec<DocField> = Vec.with_capacity<DocField>(MAX_OBJECT_KEYS + 1u64)
+        let li: u64 = 0u64
+        while li <= MAX_OBJECT_KEYS {
+            large_id_fields.push(DocField { key: "k${li}", val: DocValue.Int(1i64) })
+            li = li + 1u64
+        }
+        let large_id_val = DocValue.Obj(large_id_fields)
+        let large_id_key = encode_doc(large_id_val)
+        assert encode_doc(parse_stored_id_key(large_id_key)?) == large_id_key
 
         // 1. Corrupt docLocs and keyLsns keys in snapshot.bdb are rejected fail-closed on load
         let bad_snap_doc = parse_doc(r#"{"cols":[{"name":"c","ddlLsn":0,"maxLsn":1,"pagesGen":1,"pageSpans":[{"off":0,"len":64}],"docLocs":[{"k":"{corrupt_id","p":0,"s":0,"l":1}]}],"colDdlLsns":{}}"#)?

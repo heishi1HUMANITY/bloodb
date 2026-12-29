@@ -2281,9 +2281,6 @@ priv fn parse_stored_key_obj(data: [u8], mut pos: u64, depth: u64) -> DocValue f
         return DocValue.Obj(fields)
     }
     loop {
-        if fields.len() >= MAX_OBJECT_KEYS {
-            fail DbError.InvalidJson { msg: "Stored key object exceeds maximum ${MAX_OBJECT_KEYS} keys" }
-        }
         let key = parse_json_str(data, mut pos)?
         if pos >= data.len || data[pos] != 58u8 {
             fail DbError.InvalidJson { msg: "Expected ':' after stored key field" }
