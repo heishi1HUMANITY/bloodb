@@ -1,7 +1,7 @@
 namespace bloodb
 
 /// CLI usage banner.
-pub const CLI_HELP: str = "BlooDB 0.2.1 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR] [--api-key KEY]                          (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
+pub const CLI_HELP: str = "BlooDB 0.2.1 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data | --in-memory] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR | --in-memory] [--api-key KEY]            (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
 
 /// Write raw bytes to stdout, ignoring broken-pipe / stdout I/O errors.
 priv fn write_stdout_quiet(bytes: [u8]) needs { std.sys.Stdio } {
@@ -149,11 +149,8 @@ priv fn update_shell_active_tx(mut active_tx: Option<str>, act_name: str, reply:
     }
 }
 
-/// Interactive REPL shell supporting raw MQL JSON plus convenience shorthands.
-priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    let eng = bloodb.engine.Engine.new(data_dir, .None)
+priv fn run_shell_loop(mut eng: bloodb.engine.Engine, api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let active_tx: Option<str> = .None
-    println_out("BlooDB 0.2.1 interactive shell (data: ${data_dir}). Type 'help' or JSON command, 'exit' to quit.")
     loop {
         let prompt = match active_tx {
             .Some(tx) => "bloodb [${tx}]> "
@@ -188,8 +185,24 @@ priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs,
     0u8
 }
 
+/// Interactive REPL shell supporting raw MQL JSON plus convenience shorthands.
+priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let eng = bloodb.engine.Engine.new(data_dir, .None)
+    println_out("BlooDB 0.2.1 interactive shell (data: ${data_dir}). Type 'help' or JSON command, 'exit' to quit.")
+    run_shell_loop(mut eng, api_key)
+}
+
+/// Interactive ephemeral REPL shell backed by `std.sys.MemFs`.
+priv fn run_shell_in_memory(api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let eng = bloodb.engine.Engine.new_in_memory(.None)
+    println_out("BlooDB 0.2.1 interactive shell (storage: in-memory). Type 'help' or JSON command, 'exit' to quit.")
+    run_shell_loop(mut eng, api_key)
+}
+
 priv struct CliParsedOpts {
     data_dir: str,
+    data_dir_explicit: bool,
+    in_memory: bool,
     host: str,
     port: u16,
     api_key: Option<str>,
@@ -216,6 +229,8 @@ priv fn default_cli_opts() -> CliParsedOpts needs { std.sys.Env } {
     }
     CliParsedOpts {
         data_dir,
+        data_dir_explicit: false,
+        in_memory: false,
         host: "127.0.0.1",
         port: 7654u16,
         api_key,
@@ -273,6 +288,7 @@ priv fn parse_cli_port_value(raw: str, flag: str) -> Option<u16> needs { std.sys
 priv fn apply_cli_str_option(mut opts: CliParsedOpts, flag: str, val: str) -> bool {
     if flag == "--data" {
         opts.data_dir = val.clone()
+        opts.data_dir_explicit = true
         return true
     }
     if flag == "--dest" {
@@ -353,6 +369,10 @@ priv fn is_valued_cli_flag(flag: str) -> bool {
 }
 
 priv fn apply_cli_bool_flag(mut opts: CliParsedOpts, flag: str) -> bool {
+    if flag == "--in-memory" {
+        opts.in_memory = true
+        return true
+    }
     if flag == "--pretty" {
         opts.pretty = true
         return true
@@ -417,8 +437,9 @@ priv fn parse_cli_options(args: Vec<str>) -> Result<CliParsedOpts, u8> needs { s
 }
 
 priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let eff_dir = if opts.in_memory { bloodb.engine.IN_MEMORY_DATA_DIR } else { opts.data_dir.clone() }
     let sopts = ServeOpts {
-        data_dir: opts.data_dir.clone(),
+        data_dir: eff_dir,
         host: opts.host.clone(),
         port: opts.port,
         api_key: opts.api_key.clone(),
@@ -426,6 +447,7 @@ priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Cl
         tls_key: opts.tls_key.clone(),
         mongo_port: opts.mongo_port,
         replica_of: opts.replica_of.clone(),
+        in_memory: opts.in_memory,
     }
     try {
         run_http_server_opts(sopts)?
@@ -573,9 +595,32 @@ priv fn exec_cli_prune_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sy
     print_reply(bloodb.command.execute_command(mut eng, req, opts.api_key), true)
 }
 
+priv fn validate_cli_in_memory_opts(sub: str, opts: CliParsedOpts) -> Option<u8> needs { std.sys.Stdio } {
+    if !opts.in_memory {
+        return .None
+    }
+    if sub != "serve" && sub != "shell" {
+        std.sys.Stdio.eprintln("error: --in-memory is only supported for 'serve' and 'shell'")
+        return .Some(2u8)
+    }
+    if opts.data_dir_explicit {
+        std.sys.Stdio.eprintln("error: --in-memory cannot be combined with --data")
+        return .Some(2u8)
+    }
+    if opts.replica_of is .Some(_) {
+        std.sys.Stdio.eprintln("error: --in-memory cannot be combined with --replica-of")
+        return .Some(2u8)
+    }
+    .None
+}
+
 priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    if validate_cli_in_memory_opts(sub, opts) is .Some(code) { return code }
     if sub == "serve" { return exec_cli_serve(opts) }
     if sub == "shell" {
+        if opts.in_memory {
+            return provide { std.sys.MemFs() } { run_shell_in_memory(opts.api_key) }
+        }
         warn_scoped_root_if_present(opts.data_dir)
         return run_shell(opts.data_dir, opts.api_key)
     }

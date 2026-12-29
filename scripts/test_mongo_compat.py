@@ -293,6 +293,45 @@ class OrchestrationAndBenchmarkHelpersTests(unittest.TestCase):
         self.assertEqual(parsed["fdatasync_wall_ms"], 20.0)
         self.assertEqual(parsed["sync_wall_ms"], 200.0)
 
+    def test_start_and_stop_bloodb_in_memory_options(self):
+        import tempfile
+
+        captured: dict[str, object] = {}
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.pid = 99999
+
+            def poll(self):
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def communicate(self, timeout=None):
+                return ("", "")
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["cwd"] = kwargs.get("cwd")
+            return FakeProc()
+
+        with patch.object(rc_mod.subprocess, "Popen", side_effect=fake_popen), patch.object(
+            rc_mod, "wait_http_health", return_value=None
+        ):
+            proc, data_dir, _, _, _ = rc_mod.start_bloodb(Path("dist/bloodb"), in_memory=True)
+            self.assertIn("--in-memory", captured["cmd"])
+            self.assertNotIn("--data", captured["cmd"])
+            self.assertEqual(captured["cwd"], str(data_dir))
+            rc_mod.stop_bloodb(proc, data_dir, verify_empty=True)
+            self.assertFalse(data_dir.exists())
+
+        with tempfile.TemporaryDirectory() as td:
+            dirty_dir = Path(td)
+            (dirty_dir / "leak.txt").write_text("oops", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                rc_mod.stop_bloodb(None, dirty_dir, verify_empty=True)
+
 
 class WireFramingTests(unittest.TestCase):
     def test_header_and_op_msg_roundtrip_and_checksum_bounds(self):

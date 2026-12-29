@@ -482,7 +482,7 @@ test "p1_8 mvcc and changefeed byte caps bound memory on large doc updates and e
         assert snap.mvcc_bytes == eng.state.mvcc_bytes && snap.change_ring_bytes == eng.state.change_ring_bytes
 
         // Watch from LSN 0 falls back seamlessly to WAL when ring evicted early events
-        let evs = bloodb.engine.load_change_events_hot(eng.state, dir, 0u64, .None, .None, 100u64)?
+        let evs = bloodb.engine.load_change_events_hot(eng.state, dir, eng.storage_mode, 0u64, .None, .None, 100u64)?
         assert evs.len() == 37u64
     }
 }

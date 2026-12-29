@@ -206,11 +206,12 @@ priv fn dispatch_locked_command(
     exec_autocommit_action(mut eng, principal, action, req, read_only, tnow)?
 }
 
-priv fn build_ping_health_envelope(is_replica: bool) -> bloodb.doc.DocValue {
+priv fn build_ping_health_envelope(is_replica: bool, storage_mode: bloodb.engine.StorageMode) -> bloodb.doc.DocValue {
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "status", bloodb.doc.DocValue.Str("ok"))
     bloodb.doc.set_field(mut r, "engine", bloodb.doc.DocValue.Str("BlooDB 0.2.1"))
     bloodb.doc.set_field(mut r, "role", bloodb.doc.DocValue.Str(if is_replica { "replica" } else { "primary" }))
+    bloodb.doc.set_field(mut r, "storageMode", bloodb.doc.DocValue.Str(storage_mode.as_str()))
     ok_envelope(move r)
 }
 
@@ -229,7 +230,7 @@ pub fn execute_command_result(
     }
     eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
     if action == "ping" || action == "health" {
-        return build_ping_health_envelope(eng.state.is_replica)
+        return build_ping_health_envelope(eng.state.is_replica, eng.storage_mode)
     }
     let tnow = bloodb.engine.wall_now_ms()
     let cred = extract_credential(req, supplied_key)

@@ -3,6 +3,29 @@ namespace bloodb.engine
 // Single disk I/O gateway for `bloodb.engine`.
 // All production filesystem operations inside `packages/engine/` route through this module.
 
+/// Storage backend durability mode for an `Engine`.
+@derive(Copy)
+pub enum StorageMode {
+    Disk,
+    Memory,
+}
+
+/// Canonical virtual root path used when running under `StorageMode.Memory` (`std.sys.MemFs`).
+pub const IN_MEMORY_DATA_DIR: str = "/bloodb_memory"
+
+/// Return true if `m` is `StorageMode.Memory`.
+pub fn StorageMode.is_memory(m: StorageMode) -> bool {
+    m is .Memory
+}
+
+/// Return canonical string representation (`"disk"` or `"memory"`).
+pub fn StorageMode.as_str(m: StorageMode) -> str {
+    match m {
+        .Disk => "disk"
+        .Memory => "memory"
+    }
+}
+
 priv fn sio_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.read(path)?
 }

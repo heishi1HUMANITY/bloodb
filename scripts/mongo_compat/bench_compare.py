@@ -172,12 +172,12 @@ def parse_strace_c(text: str) -> dict[str, Any]:
     }
 
 
-def run_strace_profiler_pass(bloodb_bin: Path) -> dict[str, Any]:
+def run_strace_profiler_pass(bloodb_bin: Path, in_memory: bool = False) -> dict[str, Any]:
     http_port = pick_free_port()
     mongo_port = pick_free_port()
     while mongo_port == http_port:
         mongo_port = pick_free_port()
-    data_dir = Path(tempfile.mkdtemp(prefix="bloodb_strace_"))
+    data_dir = Path(tempfile.mkdtemp(prefix="bloodb_strace_mem_" if in_memory else "bloodb_strace_"))
     strace_out = Path(tempfile.mkdtemp(prefix="bloodb_strace_log_")) / "strace.txt"
     cmd = [
         "strace",
@@ -186,20 +186,24 @@ def run_strace_profiler_pass(bloodb_bin: Path) -> dict[str, Any]:
         "-f",
         "-o",
         str(strace_out),
-        str(bloodb_bin),
+        str(bloodb_bin.resolve()),
         "serve",
         "--host",
         "127.0.0.1",
         "--port",
         str(http_port),
-        "--data",
-        str(data_dir),
         "--mongo-port",
         str(mongo_port),
     ]
+    if in_memory:
+        cmd.append("--in-memory")
+        proc_cwd = str(data_dir)
+    else:
+        cmd.extend(["--data", str(data_dir)])
+        proc_cwd = str(REPO_ROOT)
     proc = subprocess.Popen(
         cmd,
-        cwd=str(REPO_ROOT),
+        cwd=proc_cwd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -208,6 +212,7 @@ def run_strace_profiler_pass(bloodb_bin: Path) -> dict[str, Any]:
     rss_info: dict[str, int | None] = {"vm_rss_kb": None, "vm_hwm_kb": None}
     workload_res: dict[str, Any] = {}
     child_pid: int | None = None
+    leftovers: list[str] = []
     try:
         wait_http_health("127.0.0.1", http_port, proc, timeout_s=20.0)
         child_pid = find_child_pid(proc.pid)
@@ -236,12 +241,17 @@ def run_strace_profiler_pass(bloodb_bin: Path) -> dict[str, Any]:
                 proc.stderr.close()
             except OSError:
                 pass
+        if in_memory and data_dir.exists():
+            leftovers = [p.name for p in data_dir.iterdir()]
         shutil.rmtree(data_dir, ignore_errors=True)
 
     raw_strace = strace_out.read_text(encoding="utf-8", errors="replace") if strace_out.exists() else ""
     shutil.rmtree(strace_out.parent, ignore_errors=True)
+    if leftovers:
+        raise RuntimeError(f"bloodb --in-memory strace pass created host files: {leftovers}")
     parsed = parse_strace_c(raw_strace)
     return {
+        "in_memory": in_memory,
         "workload_ok": bool(workload_res.get("ok")),
         "workload_ms": workload_res.get("elapsed_ms"),
         "rss": rss_info,
@@ -289,22 +299,23 @@ def main() -> int:
         "node_modules_bytes": dir_size_bytes(SCRIPT_DIR / "node_modules"),
     }
 
-    # ---------------- BENCH 1: Startup + Ping + Teardown (interleaved pairs) ----------------
-    print(f"[Bench 1] Startup + Ping + Teardown ({args.pairs} interleaved pairs)...", file=sys.stderr)
+    # ---------------- BENCH 1: Startup + Ping + Teardown (interleaved triplets) ----------------
+    print(f"[Bench 1] Startup + Ping + Teardown ({args.pairs} interleaved triplets: mongoms, bloodb_disk, bloodb_memory)...", file=sys.stderr)
     b1_mongoms: list[dict[str, Any]] = []
-    b1_bloodb: list[dict[str, Any]] = []
+    b1_bloodb_disk: list[dict[str, Any]] = []
+    b1_bloodb_memory: list[dict[str, Any]] = []
 
     for i in range(args.pairs):
         mp, minfo = start_mongoms()
         try:
             ping = run_ping("127.0.0.1", int(minfo["port"]))
             if not ping["ok"]:
-                raise RuntimeError(f"mongoms ping failed on pair {i}: {ping}")
+                raise RuntimeError(f"mongoms ping failed on triplet {i}: {ping}")
         finally:
             m_tear, m_wall_tear = _stop_mongoms_timed(mp)
         b1_mongoms.append(
             {
-                "pair": i,
+                "triplet": i,
                 "startup_ms": float(minfo["startupMs"]),
                 "subprocess_startup_ms": float(minfo.get("subprocessStartupMs", minfo["startupMs"])),
                 "ping_ms": float(ping["elapsed_ms"]),
@@ -315,16 +326,16 @@ def main() -> int:
             }
         )
 
-        bp, bdata, _, b_mport, b_start = start_bloodb(bloodb_bin)
+        bp, bdata, _, b_mport, b_start = start_bloodb(bloodb_bin, in_memory=False)
         try:
             ping_b = run_ping("127.0.0.1", b_mport)
             if not ping_b["ok"]:
-                raise RuntimeError(f"bloodb ping failed on pair {i}: {ping_b}")
+                raise RuntimeError(f"bloodb_disk ping failed on triplet {i}: {ping_b}")
         finally:
             b_tear, _ = stop_bloodb(bp, bdata)
-        b1_bloodb.append(
+        b1_bloodb_disk.append(
             {
-                "pair": i,
+                "triplet": i,
                 "startup_ms": float(b_start),
                 "ping_ms": float(ping_b["elapsed_ms"]),
                 "teardown_ms": float(b_tear or 0.0),
@@ -332,11 +343,29 @@ def main() -> int:
             }
         )
 
-    # ---------------- BENCH 2: Full Lifecycle + OP_MSG CRUD Workload (interleaved triplets) ----------------
-    print(f"[Bench 2] Full Lifecycle + OP_MSG CRUD Workload ({args.pairs} interleaved triplets: mongoms_default, mongoms_j_true, bloodb)...", file=sys.stderr)
+        bm_p, bm_data, _, bm_mport, bm_start = start_bloodb(bloodb_bin, in_memory=True)
+        try:
+            ping_bm = run_ping("127.0.0.1", bm_mport)
+            if not ping_bm["ok"]:
+                raise RuntimeError(f"bloodb_memory ping failed on triplet {i}: {ping_bm}")
+        finally:
+            bm_tear, _ = stop_bloodb(bm_p, bm_data, verify_empty=True)
+        b1_bloodb_memory.append(
+            {
+                "triplet": i,
+                "startup_ms": float(bm_start),
+                "ping_ms": float(ping_bm["elapsed_ms"]),
+                "teardown_ms": float(bm_tear or 0.0),
+                "total_ms": round(float(bm_start) + float(ping_bm["elapsed_ms"]) + float(bm_tear or 0.0), 3),
+            }
+        )
+
+    # ---------------- BENCH 2: Full Lifecycle + OP_MSG CRUD Workload (interleaved quadruplets) ----------------
+    print(f"[Bench 2] Full Lifecycle + OP_MSG CRUD Workload ({args.pairs} interleaved quadruplets: mongoms_default, mongoms_j_true, bloodb_disk, bloodb_memory)...", file=sys.stderr)
     b2_mongoms_default: list[dict[str, Any]] = []
     b2_mongoms_j_true: list[dict[str, Any]] = []
-    b2_bloodb: list[dict[str, Any]] = []
+    b2_bloodb_disk: list[dict[str, Any]] = []
+    b2_bloodb_memory: list[dict[str, Any]] = []
 
     for i in range(args.pairs):
         # 1) mongoms_default (WiredTiger w:1, j:false)
@@ -344,12 +373,12 @@ def main() -> int:
         try:
             w_m = run_crud_workload("127.0.0.1", int(minfo["port"]), db="bloodb", rounds=5, write_concern=None)
             if not w_m["ok"] or len(w_m["errors"]) != 0 or w_m["verified_final_counts"] != [12] * 5:
-                raise RuntimeError(f"mongoms_default workload failed on triplet {i}: {w_m}")
+                raise RuntimeError(f"mongoms_default workload failed on quad {i}: {w_m}")
         finally:
             m_tear, m_wall_tear = _stop_mongoms_timed(mp)
         b2_mongoms_default.append(
             {
-                "triplet": i,
+                "quad": i,
                 "startup_ms": float(minfo["startupMs"]),
                 "subprocess_startup_ms": float(minfo.get("subprocessStartupMs", minfo["startupMs"])),
                 "workload_ms": float(w_m["elapsed_ms"]),
@@ -371,12 +400,12 @@ def main() -> int:
                 "127.0.0.1", int(minfo_j["port"]), db="bloodb", rounds=5, write_concern={"w": 1, "j": True}
             )
             if not w_mj["ok"] or len(w_mj["errors"]) != 0 or w_mj["verified_final_counts"] != [12] * 5:
-                raise RuntimeError(f"mongoms_j_true workload failed on triplet {i}: {w_mj}")
+                raise RuntimeError(f"mongoms_j_true workload failed on quad {i}: {w_mj}")
         finally:
             mj_tear, mj_wall_tear = _stop_mongoms_timed(mp_j)
         b2_mongoms_j_true.append(
             {
-                "triplet": i,
+                "quad": i,
                 "startup_ms": float(minfo_j["startupMs"]),
                 "subprocess_startup_ms": float(minfo_j.get("subprocessStartupMs", minfo_j["startupMs"])),
                 "workload_ms": float(w_mj["elapsed_ms"]),
@@ -391,19 +420,19 @@ def main() -> int:
             }
         )
 
-        # 3) bloodb (SyncMode.Stable WAL fsync)
-        bp, bdata, _, b_mport, b_start = start_bloodb(bloodb_bin)
+        # 3) bloodb_disk (SyncMode.Stable WAL fsync)
+        bp, bdata, _, b_mport, b_start = start_bloodb(bloodb_bin, in_memory=False)
         rss_b = {"vm_rss_kb": None, "vm_hwm_kb": None}
         try:
             w_b = run_crud_workload("127.0.0.1", b_mport, db="bloodb", rounds=5)
             rss_b = read_proc_rss_kb(bp.pid)
             if not w_b["ok"] or len(w_b["errors"]) != 0 or w_b["verified_final_counts"] != [12] * 5:
-                raise RuntimeError(f"bloodb workload failed on triplet {i}: {w_b}")
+                raise RuntimeError(f"bloodb_disk workload failed on quad {i}: {w_b}")
         finally:
             b_tear, _ = stop_bloodb(bp, bdata)
-        b2_bloodb.append(
+        b2_bloodb_disk.append(
             {
-                "triplet": i,
+                "quad": i,
                 "startup_ms": float(b_start),
                 "workload_ms": float(w_b["elapsed_ms"]),
                 "teardown_ms": float(b_tear or 0.0),
@@ -414,6 +443,32 @@ def main() -> int:
                 "verified_final_counts": w_b["verified_final_counts"],
                 "vm_rss_kb": rss_b["vm_rss_kb"],
                 "vm_hwm_kb": rss_b["vm_hwm_kb"],
+            }
+        )
+
+        # 4) bloodb_memory (--in-memory via std.sys.MemFs, zero host disk writes)
+        bm_p, bm_data, _, bm_mport, bm_start = start_bloodb(bloodb_bin, in_memory=True)
+        rss_bm = {"vm_rss_kb": None, "vm_hwm_kb": None}
+        try:
+            w_bm = run_crud_workload("127.0.0.1", bm_mport, db="bloodb", rounds=5)
+            rss_bm = read_proc_rss_kb(bm_p.pid)
+            if not w_bm["ok"] or len(w_bm["errors"]) != 0 or w_bm["verified_final_counts"] != [12] * 5:
+                raise RuntimeError(f"bloodb_memory workload failed on quad {i}: {w_bm}")
+        finally:
+            bm_tear, _ = stop_bloodb(bm_p, bm_data, verify_empty=True)
+        b2_bloodb_memory.append(
+            {
+                "quad": i,
+                "startup_ms": float(bm_start),
+                "workload_ms": float(w_bm["elapsed_ms"]),
+                "teardown_ms": float(bm_tear or 0.0),
+                "total_ms": round(float(bm_start) + float(w_bm["elapsed_ms"]) + float(bm_tear or 0.0), 3),
+                "ops_total": w_bm["ops_total"],
+                "write_cmds": w_bm["write_cmds"],
+                "errors": len(w_bm["errors"]),
+                "verified_final_counts": w_bm["verified_final_counts"],
+                "vm_rss_kb": rss_bm["vm_rss_kb"],
+                "vm_hwm_kb": rss_bm["vm_hwm_kb"],
             }
         )
 
@@ -443,103 +498,163 @@ def main() -> int:
             }
         )
 
-    # ---------------- SEPARATE NON-REPORTED PROFILER PASS (strace -c -w -f) ----------------
-    print("[Profiler] Running separate strace -c -w -f pass on BlooDB Bench 2 workload...", file=sys.stderr)
-    profiler = run_strace_profiler_pass(bloodb_bin)
+    # ---------------- SEPARATE NON-REPORTED PROFILER PASSES (strace -c -w -f) ----------------
+    print("[Profiler] Running separate strace -c -w -f passes on BlooDB disk and --in-memory...", file=sys.stderr)
+    profiler_disk = run_strace_profiler_pass(bloodb_bin, in_memory=False)
+    profiler_memory = run_strace_profiler_pass(bloodb_bin, in_memory=True)
+    if not profiler_memory["workload_ok"]:
+        raise RuntimeError("bloodb --in-memory strace profiler workload failed")
+    if profiler_memory["strace"]["fsync_calls"] != 0 or profiler_memory["strace"]["fdatasync_calls"] != 0:
+        raise RuntimeError(
+            f"Expected 0 fsync/fdatasync calls in --in-memory mode, got {profiler_memory['strace']}"
+        )
 
     b1_sum = {
         "mongoms": summarize_metrics(b1_mongoms, ["startup_ms", "subprocess_startup_ms", "ping_ms", "teardown_ms", "subprocess_teardown_ms", "total_ms", "subprocess_total_ms"]),
-        "bloodb": summarize_metrics(b1_bloodb, ["startup_ms", "ping_ms", "teardown_ms", "total_ms"]),
+        "bloodb_disk": summarize_metrics(b1_bloodb_disk, ["startup_ms", "ping_ms", "teardown_ms", "total_ms"]),
+        "bloodb_memory": summarize_metrics(b1_bloodb_memory, ["startup_ms", "ping_ms", "teardown_ms", "total_ms"]),
     }
     b2_sum = {
         "mongoms_default": summarize_metrics(b2_mongoms_default, ["startup_ms", "subprocess_startup_ms", "workload_ms", "teardown_ms", "subprocess_teardown_ms", "total_ms", "subprocess_total_ms"]),
         "mongoms_j_true": summarize_metrics(b2_mongoms_j_true, ["startup_ms", "subprocess_startup_ms", "workload_ms", "teardown_ms", "subprocess_teardown_ms", "total_ms", "subprocess_total_ms"]),
-        "bloodb": summarize_metrics(b2_bloodb, ["startup_ms", "workload_ms", "teardown_ms", "total_ms", "vm_hwm_kb", "vm_rss_kb"]),
+        "bloodb_disk": summarize_metrics(b2_bloodb_disk, ["startup_ms", "workload_ms", "teardown_ms", "total_ms", "vm_hwm_kb", "vm_rss_kb"]),
+        "bloodb_memory": summarize_metrics(b2_bloodb_memory, ["startup_ms", "workload_ms", "teardown_ms", "total_ms", "vm_hwm_kb", "vm_rss_kb"]),
     }
     b3_sum = summarize_metrics(b3_runs, ["mongod_start_ms", "mongoose_suite_ms", "teardown_ms", "total_ms"])
 
     all_ok = (
-        bool(profiler.get("workload_ok"))
+        bool(profiler_disk.get("workload_ok"))
+        and bool(profiler_memory.get("workload_ok"))
         and all(r["errors"] == 0 for r in b2_mongoms_default)
         and all(r["errors"] == 0 for r in b2_mongoms_j_true)
-        and all(r["errors"] == 0 for r in b2_bloodb)
+        and all(r["errors"] == 0 for r in b2_bloodb_disk)
+        and all(r["errors"] == 0 for r in b2_bloodb_memory)
     )
-    verdict_b1 = compute_range_verdict(b1_sum["bloodb"]["total_ms"], b1_sum["mongoms"]["total_ms"], all_ok=True)
-    verdict_vs_default = compute_range_verdict(b2_sum["bloodb"]["total_ms"], b2_sum["mongoms_default"]["total_ms"], all_ok=all_ok)
-    verdict_vs_j_true = compute_range_verdict(b2_sum["bloodb"]["total_ms"], b2_sum["mongoms_j_true"]["total_ms"], all_ok=all_ok)
-    verdict_workload_vs_default = compute_range_verdict(b2_sum["bloodb"]["workload_ms"], b2_sum["mongoms_default"]["workload_ms"], all_ok=all_ok)
-    verdict_workload_vs_j_true = compute_range_verdict(b2_sum["bloodb"]["workload_ms"], b2_sum["mongoms_j_true"]["workload_ms"], all_ok=all_ok)
+    verdict_b1_disk = compute_range_verdict(b1_sum["bloodb_disk"]["total_ms"], b1_sum["mongoms"]["total_ms"], all_ok=True)
+    verdict_b1_memory = compute_range_verdict(b1_sum["bloodb_memory"]["total_ms"], b1_sum["mongoms"]["total_ms"], all_ok=True)
+    verdict_disk_vs_default = compute_range_verdict(b2_sum["bloodb_disk"]["total_ms"], b2_sum["mongoms_default"]["total_ms"], all_ok=all_ok)
+    verdict_disk_vs_j_true = compute_range_verdict(b2_sum["bloodb_disk"]["total_ms"], b2_sum["mongoms_j_true"]["total_ms"], all_ok=all_ok)
+    verdict_mem_vs_default = compute_range_verdict(b2_sum["bloodb_memory"]["total_ms"], b2_sum["mongoms_default"]["total_ms"], all_ok=all_ok)
+    verdict_mem_vs_j_true = compute_range_verdict(b2_sum["bloodb_memory"]["total_ms"], b2_sum["mongoms_j_true"]["total_ms"], all_ok=all_ok)
+    verdict_disk_workload_vs_default = compute_range_verdict(b2_sum["bloodb_disk"]["workload_ms"], b2_sum["mongoms_default"]["workload_ms"], all_ok=all_ok)
+    verdict_disk_workload_vs_j_true = compute_range_verdict(b2_sum["bloodb_disk"]["workload_ms"], b2_sum["mongoms_j_true"]["workload_ms"], all_ok=all_ok)
+    verdict_mem_workload_vs_default = compute_range_verdict(b2_sum["bloodb_memory"]["workload_ms"], b2_sum["mongoms_default"]["workload_ms"], all_ok=all_ok)
+    verdict_mem_workload_vs_disk = compute_range_verdict(b2_sum["bloodb_memory"]["workload_ms"], b2_sum["bloodb_disk"]["workload_ms"], all_ok=all_ok)
 
-    fsync_calls = profiler["strace"]["fsync_calls"]
-    fdatasync_calls = profiler["strace"]["fdatasync_calls"]
-    fsync_wall_ms = profiler["strace"]["fsync_wall_ms"]
-    fdatasync_wall_ms = profiler["strace"]["fdatasync_wall_ms"]
+    fsync_calls = profiler_disk["strace"]["fsync_calls"]
+    fdatasync_calls = profiler_disk["strace"]["fdatasync_calls"]
+    fsync_wall_ms = profiler_disk["strace"]["fsync_wall_ms"]
+    fdatasync_wall_ms = profiler_disk["strace"]["fdatasync_wall_ms"]
     sync_calls = fsync_calls + fdatasync_calls
-    sync_wall_ms = profiler["strace"]["sync_wall_ms"]
-    unstraced_workload_med = b2_sum["bloodb"]["workload_ms"]["median"]
+    sync_wall_ms = profiler_disk["strace"]["sync_wall_ms"]
+    unstraced_disk_med = b2_sum["bloodb_disk"]["workload_ms"]["median"]
+
+    mem_fsync_calls = profiler_memory["strace"]["fsync_calls"]
+    mem_fdatasync_calls = profiler_memory["strace"]["fdatasync_calls"]
+    mem_sync_calls = mem_fsync_calls + mem_fdatasync_calls
+    mem_sync_wall_ms = profiler_memory["strace"]["sync_wall_ms"]
+    unstraced_mem_med = b2_sum["bloodb_memory"]["workload_ms"]["median"]
 
     idle_syscalls = {"futex", "epoll_pwait2", "epoll_pwait", "epoll_wait", "poll", "ppoll", "nanosleep", "clock_nanosleep"}
-    active_syscalls = sorted(
-        (r for r in profiler["strace"]["rows"] if r["syscall"] not in idle_syscalls),
+    active_disk = sorted(
+        (r for r in profiler_disk["strace"]["rows"] if r["syscall"] not in idle_syscalls),
         key=lambda r: r["seconds"],
         reverse=True,
     )
-    top_active = active_syscalls[0] if active_syscalls else None
-    top_active_note = (
-        f"; top active wall syscall in strace -c -w: {top_active['syscall']} ({top_active['calls']} calls, {top_active['seconds']*1000:.2f} ms)"
-        if top_active
+    active_mem = sorted(
+        (r for r in profiler_memory["strace"]["rows"] if r["syscall"] not in idle_syscalls),
+        key=lambda r: r["seconds"],
+        reverse=True,
+    )
+    top_active_disk = active_disk[0] if active_disk else None
+    top_active_mem = active_mem[0] if active_mem else None
+    top_disk_note = (
+        f"; top disk active syscall: {top_active_disk['syscall']} ({top_active_disk['calls']} calls, {top_active_disk['seconds']*1000:.2f} ms)"
+        if top_active_disk
+        else ""
+    )
+    top_mem_note = (
+        f"; top memory active syscall: {top_active_mem['syscall']} ({top_active_mem['calls']} calls, {top_active_mem['seconds']*1000:.2f} ms)"
+        if top_active_mem
         else ""
     )
     primary_limiter = (
-        f"synchronous single-connection OP_MSG roundtrips + WAL fsync/fdatasync durability "
+        f"disk: synchronous single-connection OP_MSG roundtrips + WAL fsync/fdatasync durability "
         f"({sync_calls} sync calls, {sync_wall_ms:.2f} ms wall time in strace -c -w vs "
-        f"{unstraced_workload_med:.2f} ms un-straced workload){top_active_note}"
+        f"{unstraced_disk_med:.2f} ms un-straced workload){top_disk_note}; "
+        f"in-memory: pure synchronous single-connection OP_MSG TCP/BSON roundtrips with 0 sync calls "
+        f"({unstraced_mem_med:.2f} ms un-straced workload){top_mem_note}"
     )
 
-    speedup_b1 = round(b1_sum["mongoms"]["total_ms"]["median"] / b1_sum["bloodb"]["total_ms"]["median"], 2)
-    speedup_b2_default = round(b2_sum["mongoms_default"]["total_ms"]["median"] / b2_sum["bloodb"]["total_ms"]["median"], 2)
-    speedup_b2_j_true = round(b2_sum["mongoms_j_true"]["total_ms"]["median"] / b2_sum["bloodb"]["total_ms"]["median"], 2)
-    ops_count = b2_bloodb[0]["ops_total"]
+    speedup_b1_disk = round(b1_sum["mongoms"]["total_ms"]["median"] / b1_sum["bloodb_disk"]["total_ms"]["median"], 2)
+    speedup_b1_mem = round(b1_sum["mongoms"]["total_ms"]["median"] / b1_sum["bloodb_memory"]["total_ms"]["median"], 2)
+    speedup_b2_disk_vs_default = round(b2_sum["mongoms_default"]["total_ms"]["median"] / b2_sum["bloodb_disk"]["total_ms"]["median"], 2)
+    speedup_b2_disk_vs_j_true = round(b2_sum["mongoms_j_true"]["total_ms"]["median"] / b2_sum["bloodb_disk"]["total_ms"]["median"], 2)
+    speedup_b2_mem_vs_default = round(b2_sum["mongoms_default"]["total_ms"]["median"] / b2_sum["bloodb_memory"]["total_ms"]["median"], 2)
+    speedup_b2_mem_vs_j_true = round(b2_sum["mongoms_j_true"]["total_ms"]["median"] / b2_sum["bloodb_memory"]["total_ms"]["median"], 2)
+    speedup_b2_mem_workload_vs_default = round(b2_sum["mongoms_default"]["workload_ms"]["median"] / b2_sum["bloodb_memory"]["workload_ms"]["median"], 2)
+    ops_count = b2_bloodb_disk[0]["ops_total"]
 
     report = {
         "pairs": args.pairs,
         "system": sys_info,
-        "bench1": {"summary": b1_sum, "runs": {"mongoms": b1_mongoms, "bloodb": b1_bloodb}, "verdict": verdict_b1},
+        "bench1": {
+            "summary": b1_sum,
+            "runs": {"mongoms": b1_mongoms, "bloodb_disk": b1_bloodb_disk, "bloodb_memory": b1_bloodb_memory},
+            "verdicts": {"bloodb_disk": verdict_b1_disk, "bloodb_memory": verdict_b1_memory},
+        },
         "bench2": {
             "summary": b2_sum,
-            "runs": {"mongoms_default": b2_mongoms_default, "mongoms_j_true": b2_mongoms_j_true, "bloodb": b2_bloodb},
+            "runs": {
+                "mongoms_default": b2_mongoms_default,
+                "mongoms_j_true": b2_mongoms_j_true,
+                "bloodb_disk": b2_bloodb_disk,
+                "bloodb_memory": b2_bloodb_memory,
+            },
             "verdicts": {
-                "total_vs_mongoms_default": verdict_vs_default,
-                "total_vs_mongoms_j_true": verdict_vs_j_true,
-                "workload_vs_mongoms_default": verdict_workload_vs_default,
-                "workload_vs_mongoms_j_true": verdict_workload_vs_j_true,
+                "disk_total_vs_mongoms_default": verdict_disk_vs_default,
+                "disk_total_vs_mongoms_j_true": verdict_disk_vs_j_true,
+                "memory_total_vs_mongoms_default": verdict_mem_vs_default,
+                "memory_total_vs_mongoms_j_true": verdict_mem_vs_j_true,
+                "disk_workload_vs_mongoms_default": verdict_disk_workload_vs_default,
+                "disk_workload_vs_mongoms_j_true": verdict_disk_workload_vs_j_true,
+                "memory_workload_vs_mongoms_default": verdict_mem_workload_vs_default,
+                "memory_workload_vs_bloodb_disk": verdict_mem_workload_vs_disk,
             },
         },
         "bench3": {"summary": b3_sum, "runs": b3_runs},
-        "profiler_strace": profiler,
-        "verdict": verdict_vs_j_true,
-        "verdict_vs_mongoms_default": verdict_vs_default,
-        "verdict_vs_mongoms_j_true": verdict_vs_j_true,
+        "profiler_strace": profiler_disk,
+        "profiler_strace_memory": profiler_memory,
+        "verdict": verdict_disk_vs_j_true,
+        "verdict_vs_mongoms_default": verdict_disk_vs_default,
+        "verdict_vs_mongoms_j_true": verdict_disk_vs_j_true,
+        "verdict_memory_vs_mongoms_default": verdict_mem_vs_default,
         "primary_limiter": primary_limiter,
-        "speedup_bench1_x": speedup_b1,
-        "speedup_bench2_vs_default_x": speedup_b2_default,
-        "speedup_bench2_vs_j_true_x": speedup_b2_j_true,
+        "speedup_bench1_x": speedup_b1_disk,
+        "speedup_bench1_memory_x": speedup_b1_mem,
+        "speedup_bench2_vs_default_x": speedup_b2_disk_vs_default,
+        "speedup_bench2_vs_j_true_x": speedup_b2_disk_vs_j_true,
+        "speedup_bench2_memory_vs_default_x": speedup_b2_mem_vs_default,
+        "speedup_bench2_memory_vs_j_true_x": speedup_b2_mem_vs_j_true,
+        "speedup_bench2_memory_workload_vs_default_x": speedup_b2_mem_workload_vs_default,
     }
 
     md_lines = [
         "# MongoDB Wire Lifecycle & OP_MSG Benchmark Summary",
         "",
-        f"- **Verdict (Total Lifecycle vs `mongoms_default` j:false)**: `{verdict_vs_default}` ({speedup_b2_default:.2f}x)",
-        f"- **Verdict (Total Lifecycle vs `mongoms_j_true` j:true durability parity)**: `{verdict_vs_j_true}` ({speedup_b2_j_true:.2f}x)",
+        f"- **Verdict (`bloodb_disk` Total vs `mongoms_default` j:false)**: `{verdict_disk_vs_default}` ({speedup_b2_disk_vs_default:.2f}x)",
+        f"- **Verdict (`bloodb_disk` Total vs `mongoms_j_true` j:true parity)**: `{verdict_disk_vs_j_true}` ({speedup_b2_disk_vs_j_true:.2f}x)",
+        f"- **Verdict (`bloodb_memory` Total vs `mongoms_default` j:false)**: `{verdict_mem_vs_default}` ({speedup_b2_mem_vs_default:.2f}x); Workload vs `mongoms_default`: `{verdict_mem_workload_vs_default}` ({speedup_b2_mem_workload_vs_default:.2f}x)",
         (
-            f"- **Headline Figure**: Bench 1 Startup+Ping+Teardown ({args.pairs} interleaved pairs): "
-            f"`mongoms` {fmt_stat(b1_sum['mongoms']['total_ms'])} vs `bloodb` {fmt_stat(b1_sum['bloodb']['total_ms'])} "
-            f"(**{speedup_b1:.2f}x**, `{verdict_b1}`); "
-            f"Bench 2 Full Lifecycle+{ops_count}-op OP_MSG CRUD ({args.pairs} interleaved triplets): "
-            f"`mongoms_default` (j:false) {fmt_stat(b2_sum['mongoms_default']['total_ms'])}, "
-            f"`mongoms_j_true` (j:true) {fmt_stat(b2_sum['mongoms_j_true']['total_ms'])}, "
-            f"`bloodb` (`SyncMode.Stable`) {fmt_stat(b2_sum['bloodb']['total_ms'])}; "
-            f"primary limiter: {primary_limiter}."
+            f"- **Headline Figure**: Bench 1 ({args.pairs} triplets): "
+            f"`mongoms` {fmt_stat(b1_sum['mongoms']['total_ms'])} vs "
+            f"`bloodb_disk` {fmt_stat(b1_sum['bloodb_disk']['total_ms'])} (**{speedup_b1_disk:.2f}x**, `{verdict_b1_disk}`) vs "
+            f"`bloodb_memory` {fmt_stat(b1_sum['bloodb_memory']['total_ms'])} (**{speedup_b1_mem:.2f}x**, `{verdict_b1_memory}`); "
+            f"Bench 2 {ops_count}-op OP_MSG CRUD ({args.pairs} quadruplets): "
+            f"`mongoms_default` {fmt_stat(b2_sum['mongoms_default']['total_ms'])}, "
+            f"`mongoms_j_true` {fmt_stat(b2_sum['mongoms_j_true']['total_ms'])}, "
+            f"`bloodb_disk` {fmt_stat(b2_sum['bloodb_disk']['total_ms'])}, "
+            f"`bloodb_memory` {fmt_stat(b2_sum['bloodb_memory']['total_ms'])}."
         ),
         "",
         "## System & Binary Footprint",
@@ -548,7 +663,7 @@ def main() -> int:
         f"- `mongod` ({sys_info['mongo_version']}): {sys_info['mongod_size_bytes'] / (1024*1024):.2f} MiB ({sys_info['mongod_size_bytes']} bytes)",
         f"- Extracted `mongod` binary cache (`.cache/mongo_compat/mongoms`): {sys_info['mongoms_extracted_cache_bytes'] / (1024*1024):.2f} MiB; `node_modules`: {sys_info['node_modules_bytes'] / (1024*1024):.2f} MiB",
         "",
-        f"## Bench 1: Startup + Ping + Teardown ({args.pairs} interleaved pairs)",
+        f"## Bench 1: Startup + Ping + Teardown ({args.pairs} interleaved triplets)",
         "",
         "| Target | Startup | Subprocess Startup | Ping | Teardown | Total (internal start/stop) | Subprocess Wall Total |",
         "|---|---|---|---|---|---|---|",
@@ -559,13 +674,19 @@ def main() -> int:
             f"{fmt_stat(b1_sum['mongoms']['subprocess_total_ms'])} |"
         ),
         (
-            f"| `dist/bloodb` | {fmt_stat(b1_sum['bloodb']['startup_ms'])} | "
-            f"{fmt_stat(b1_sum['bloodb']['startup_ms'])} | {fmt_stat(b1_sum['bloodb']['ping_ms'])} | "
-            f"{fmt_stat(b1_sum['bloodb']['teardown_ms'])} | {fmt_stat(b1_sum['bloodb']['total_ms'])} | "
-            f"{fmt_stat(b1_sum['bloodb']['total_ms'])} |"
+            f"| `dist/bloodb` (`disk`) | {fmt_stat(b1_sum['bloodb_disk']['startup_ms'])} | "
+            f"{fmt_stat(b1_sum['bloodb_disk']['startup_ms'])} | {fmt_stat(b1_sum['bloodb_disk']['ping_ms'])} | "
+            f"{fmt_stat(b1_sum['bloodb_disk']['teardown_ms'])} | {fmt_stat(b1_sum['bloodb_disk']['total_ms'])} | "
+            f"{fmt_stat(b1_sum['bloodb_disk']['total_ms'])} |"
+        ),
+        (
+            f"| `dist/bloodb --in-memory` | {fmt_stat(b1_sum['bloodb_memory']['startup_ms'])} | "
+            f"{fmt_stat(b1_sum['bloodb_memory']['startup_ms'])} | {fmt_stat(b1_sum['bloodb_memory']['ping_ms'])} | "
+            f"{fmt_stat(b1_sum['bloodb_memory']['teardown_ms'])} | {fmt_stat(b1_sum['bloodb_memory']['total_ms'])} | "
+            f"{fmt_stat(b1_sum['bloodb_memory']['total_ms'])} |"
         ),
         "",
-        f"## Bench 2: Start + {ops_count}-op OP_MSG CRUD Workload (5 rounds, ~80 write cmds) + Verify + Stop ({args.pairs} interleaved triplets)",
+        f"## Bench 2: Start + {ops_count}-op OP_MSG CRUD Workload (5 rounds, ~80 write cmds) + Verify + Stop ({args.pairs} interleaved quadruplets)",
         "",
         "| Target | Startup | Workload ({ops_count} ops) | Teardown | Total | Errors | Verified Counts |".format(ops_count=ops_count),
         "|---|---|---|---|---|---|---|",
@@ -580,13 +701,20 @@ def main() -> int:
             f"{fmt_stat(b2_sum['mongoms_j_true']['total_ms'])} | 0/{args.pairs} runs | `[12, 12, 12, 12, 12]` |"
         ),
         (
-            f"| `dist/bloodb` (`SyncMode.Stable`) | {fmt_stat(b2_sum['bloodb']['startup_ms'])} | "
-            f"{fmt_stat(b2_sum['bloodb']['workload_ms'])} | {fmt_stat(b2_sum['bloodb']['teardown_ms'])} | "
-            f"{fmt_stat(b2_sum['bloodb']['total_ms'])} | 0/{args.pairs} runs | `[12, 12, 12, 12, 12]` |"
+            f"| `dist/bloodb` (`disk`, `SyncMode.Stable`) | {fmt_stat(b2_sum['bloodb_disk']['startup_ms'])} | "
+            f"{fmt_stat(b2_sum['bloodb_disk']['workload_ms'])} | {fmt_stat(b2_sum['bloodb_disk']['teardown_ms'])} | "
+            f"{fmt_stat(b2_sum['bloodb_disk']['total_ms'])} | 0/{args.pairs} runs | `[12, 12, 12, 12, 12]` |"
+        ),
+        (
+            f"| `dist/bloodb --in-memory` (`MemFs`) | {fmt_stat(b2_sum['bloodb_memory']['startup_ms'])} | "
+            f"{fmt_stat(b2_sum['bloodb_memory']['workload_ms'])} | {fmt_stat(b2_sum['bloodb_memory']['teardown_ms'])} | "
+            f"{fmt_stat(b2_sum['bloodb_memory']['total_ms'])} | 0/{args.pairs} runs | `[12, 12, 12, 12, 12]` |"
         ),
         "",
-        f"- Workload-only verdicts: vs `mongoms_default` `{verdict_workload_vs_default}`; vs `mongoms_j_true` `{verdict_workload_vs_j_true}`.",
-        f"- BlooDB Peak RSS (`VmHWM` across Bench 2): {fmt_stat(b2_sum['bloodb'].get('vm_hwm_kb'), 'KiB')}",
+        f"- Workload-only verdicts (`bloodb_disk`): vs `mongoms_default` `{verdict_disk_workload_vs_default}`; vs `mongoms_j_true` `{verdict_disk_workload_vs_j_true}`.",
+        f"- Workload-only verdicts (`bloodb_memory`): vs `mongoms_default` `{verdict_mem_workload_vs_default}`; vs `bloodb_disk` `{verdict_mem_workload_vs_disk}`.",
+        f"- BlooDB Disk Peak RSS (`VmHWM` across Bench 2): {fmt_stat(b2_sum['bloodb_disk'].get('vm_hwm_kb'), 'KiB')}",
+        f"- BlooDB In-Memory Peak RSS (`VmHWM` across Bench 2): {fmt_stat(b2_sum['bloodb_memory'].get('vm_hwm_kb'), 'KiB')}",
         "",
         f"## Bench 3: Mongoose App Suite Baseline on `mongodb-memory-server` ({args.pairs} runs)",
         "",
@@ -597,12 +725,18 @@ def main() -> int:
         f"| `teardown_ms` | {fmt_stat(b3_sum['teardown_ms'])} |",
         f"| `total_ms` | {fmt_stat(b3_sum['total_ms'])} |",
         "",
-        "## Separate Profiler Pass (`strace -c -w -f` wall-clock on `dist/bloodb` during Bench 2)",
-        f"- `fsync`: `{fsync_calls}` calls (`{fsync_wall_ms:.2f}` ms wall time); `fdatasync`: `{fdatasync_calls}` calls (`{fdatasync_wall_ms:.2f}` ms wall time); combined sync wall time: `{sync_wall_ms:.2f}` ms vs `{unstraced_workload_med:.2f}` ms un-straced Bench 2 workload median",
-        f"- Profiler run RSS (`VmRSS` / `VmHWM`): {profiler['rss'].get('vm_rss_kb')} KiB / {profiler['rss'].get('vm_hwm_kb')} KiB",
+        "## Separate Profiler Passes (`strace -c -w -f` wall-clock during Bench 2)",
+        f"- `dist/bloodb` (disk): `fsync` `{fsync_calls}` calls (`{fsync_wall_ms:.2f}` ms); `fdatasync` `{fdatasync_calls}` calls (`{fdatasync_wall_ms:.2f}` ms); combined sync `{sync_wall_ms:.2f}` ms vs `{unstraced_disk_med:.2f}` ms un-straced median; RSS (`VmRSS` / `VmHWM`): {profiler_disk['rss'].get('vm_rss_kb')} KiB / {profiler_disk['rss'].get('vm_hwm_kb')} KiB",
+        f"- `dist/bloodb --in-memory`: `fsync` `{mem_fsync_calls}` calls; `fdatasync` `{mem_fdatasync_calls}` calls; combined sync `{mem_sync_wall_ms:.2f}` ms vs `{unstraced_mem_med:.2f}` ms un-straced median; RSS (`VmRSS` / `VmHWM`): {profiler_memory['rss'].get('vm_rss_kb')} KiB / {profiler_memory['rss'].get('vm_hwm_kb')} KiB",
         "",
+        "### `dist/bloodb` (disk) `strace -c -w -f`",
         "```text",
-        profiler["raw_strace_c"].strip(),
+        profiler_disk["raw_strace_c"].strip(),
+        "```",
+        "",
+        "### `dist/bloodb --in-memory` `strace -c -w -f`",
+        "```text",
+        profiler_memory["raw_strace_c"].strip(),
         "```",
         "",
         "## Benchmark Checklist (7 Mandatory Questions)",
@@ -610,20 +744,21 @@ def main() -> int:
         (
             "2. **Both sides tuned identically?**: Fresh tmpdir per run and identical "
             f"{ops_count}-op `OP_MSG` sequence with `TCP_NODELAY`. `mongoms_default` runs WiredTiger's default "
-            "`{w: 1, j: false}` (group-commit journal without per-write `fdatasync`), which beats `bloodb`'s "
-            f"per-write `SyncMode.Stable` WAL `fsync` during the workload (`{verdict_workload_vs_default}`), while "
-            "`mongoms_j_true` enforces `{w: 1, j: true}` per-write journal `fdatasync` parity (`"
-            f"{verdict_workload_vs_j_true}` on workload, `{verdict_vs_j_true}` on full lifecycle)."
+            "`{w: 1, j: false}` (group-commit journal without per-write `fdatasync`); `mongoms_j_true` enforces "
+            "`{w: 1, j: true}` per-write journal `fdatasync` parity with `bloodb_disk` (`SyncMode.Stable`); "
+            "`bloodb_memory` runs opt-in `--in-memory` (`std.sys.MemFs`, `0` host disk files, `0` sync syscalls)."
         ),
         (
-            f"3. **Physical limits arithmetic**: {sync_calls} sync calls ({sync_wall_ms:.2f} ms wall time under `strace -c -w`) "
-            f"for ~80 write commands (~1 sync per durable WAL frame/DDL op), matching the {unstraced_workload_med:.2f} ms un-straced workload within loopback + storage fsync budget."
+            f"3. **Physical limits arithmetic**: `bloodb_disk` executes {sync_calls} sync calls ({sync_wall_ms:.2f} ms wall time under `strace -c -w`) "
+            f"for ~80 write commands (~1 sync per durable WAL frame/DDL op); `bloodb_memory` executes {mem_sync_calls} sync calls "
+            f"(leaving only synchronous TCP/BSON roundtrips in {unstraced_mem_med:.2f} ms)."
         ),
-        f"4. **Errors or silent degradation?**: Verified `errors == 0` on all {args.pairs}/{args.pairs} interleaved triplets for `mongoms_default`, `mongoms_j_true`, and `bloodb`.",
+        f"4. **Errors or silent degradation?**: Verified `errors == 0` on all {args.pairs}/{args.pairs} interleaved quadruplets for `mongoms_default`, `mongoms_j_true`, `bloodb_disk`, and `bloodb_memory`.",
         (
-            f"5. **Reproducibility**: {args.pairs} interleaved triplets reported with median and min–max range; "
-            f"non-overlapping range verdicts: `bloodb` vs `mongoms_default` total=`{verdict_vs_default}`, "
-            f"`bloodb` vs `mongoms_j_true` total=`{verdict_vs_j_true}`."
+            f"5. **Reproducibility**: {args.pairs} interleaved quadruplets reported with median and min–max range; "
+            f"non-overlapping range verdicts: `bloodb_disk` vs `mongoms_default` total=`{verdict_disk_vs_default}`, "
+            f"`bloodb_disk` vs `mongoms_j_true` total=`{verdict_disk_vs_j_true}`, "
+            f"`bloodb_memory` vs `mongoms_default` total=`{verdict_mem_vs_default}`."
         ),
         "6. **End-to-end relevance**: Full subprocess start + real TCP `OP_MSG` wire framing + CRUD + payload verification + teardown measured.",
         "7. **Work inside timer?**: Every round verified `find` `[3, 4, 5, 6, 7]` values, `count == 12`, post-update `n >= 100` & `updated == True`, and post-delete absence inside the timed window before `drop`.",
@@ -635,7 +770,7 @@ def main() -> int:
     json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
 
-    print("\n" + "\n".join(md_lines[:35]), file=sys.stderr)
+    print("\n" + "\n".join(md_lines[:40]), file=sys.stderr)
     print(f"Benchmark reports written:\n  - {json_path}\n  - {md_path}")
     return 0
 
