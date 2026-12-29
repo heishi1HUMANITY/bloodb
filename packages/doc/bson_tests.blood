@@ -1,0 +1,198 @@
+namespace bloodb.doc
+
+priv fn decode_bid_decimal128(lo: u64, hi: u64) -> Decimal128 fails { DbError } {
+    decode_bid_decimal128_mode(lo, hi, BsonMode.Wire)?
+}
+
+priv fn decode_wire_bson(data: [u8]) -> DocValue fails { DbError } {
+    let (doc, used) = decode_wire_bson_prefix(data, 0u64)?
+    if used != data.len {
+        fail DbError.InvalidQuery { msg: "Trailing bytes after BSON document" }
+    }
+    doc
+}
+
+priv fn bt_make_single_dec128_bson(field_name: str, lo: u64, hi: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x13u8)
+    body.push_bytes(std.bytes.of_str(field_name).view_of())
+    body.push_byte(0u8)
+    body.push_u64_le(lo)
+    body.push_u64_le(hi)
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_le((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bt_make_single_regex_bson(field_name: str, pat: str, opts: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x0Bu8)
+    body.push_bytes(std.bytes.of_str(field_name).view_of())
+    body.push_byte(0u8)
+    body.push_bytes(std.bytes.of_str(pat).view_of())
+    body.push_byte(0u8)
+    body.push_bytes(std.bytes.of_str(opts).view_of())
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_le((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "wire bson IEEE 754-2008 BID Decimal128 encode decode vectors and limits" {
+    // Exact PyMongo 4.10.1 IEEE 754-2008 BID byte vectors
+    let (lo_1234, hi_1234) = encode_bid_decimal128(parse_decimal("12.34")?)?
+    assert lo_1234 == 0x0000_0000_0000_04D2u64
+    assert hi_1234 == 0x303C_0000_0000_0000u64
+    let d_1234 = decode_bid_decimal128(lo_1234, hi_1234)?
+    assert d_1234.unscaled == 1234i64 && d_1234.scale == 2i32 && d_1234.to_str() == "12.34"
+
+    let (lo_neg, hi_neg) = encode_bid_decimal128(parse_decimal("-12.34")?)?
+    assert lo_neg == 0x0000_0000_0000_04D2u64
+    assert hi_neg == 0xB03C_0000_0000_0000u64
+    let d_neg = decode_bid_decimal128(lo_neg, hi_neg)?
+    assert d_neg.unscaled == -1234i64 && d_neg.scale == 2i32 && d_neg.to_str() == "-12.34"
+
+    // Zero, -0, 0.00, trailing fractional zero 12.340, positive exponent 1.2E+5, min scale 1E-38
+    let (lo_z, hi_z) = encode_bid_decimal128(Decimal128 { unscaled: 0i64, scale: 0i32 })?
+    assert lo_z == 0u64 && hi_z == 0x3040_0000_0000_0000u64
+    assert decode_bid_decimal128(0u64, 0x3040_0000_0000_0000u64)?.unscaled == 0i64
+    assert decode_bid_decimal128(0u64, 0xB040_0000_0000_0000u64)?.unscaled == 0i64 // -0
+    assert decode_bid_decimal128(0u64, 0x303C_0000_0000_0000u64)?.unscaled == 0i64 // 0.00
+
+    let d_12340 = decode_bid_decimal128(0x0000_0000_0000_3034u64, 0x303A_0000_0000_0000u64)?
+    assert d_12340.unscaled == 1234i64 && d_12340.scale == 2i32
+
+    let d_pos_exp = decode_bid_decimal128(0x0000_0000_0000_000Cu64, 0x3048_0000_0000_0000u64)?
+    assert d_pos_exp.unscaled == 120_000i64 && d_pos_exp.scale == 0i32
+
+    let (lo_e38, hi_e38) = encode_bid_decimal128(Decimal128 { unscaled: 1i64, scale: 38i32 })?
+    assert lo_e38 == 1u64 && hi_e38 == 0x2FF4_0000_0000_0000u64
+    let d_e38 = decode_bid_decimal128(lo_e38, hi_e38)?
+    assert d_e38.unscaled == 1i64 && d_e38.scale == 38i32
+
+    // i64::MAX, -i64::MAX, and trap-free encode of i64::MIN
+    let (lo_max, hi_max) = encode_bid_decimal128(Decimal128 { unscaled: 9_223_372_036_854_775_807i64, scale: 0i32 })?
+    assert lo_max == 0x7FFF_FFFF_FFFF_FFFFu64 && hi_max == 0x3040_0000_0000_0000u64
+    assert decode_bid_decimal128(lo_max, hi_max)?.unscaled == 9_223_372_036_854_775_807i64
+
+    let (lo_nmax, hi_nmax) = encode_bid_decimal128(Decimal128 { unscaled: -9_223_372_036_854_775_807i64, scale: 0i32 })?
+    assert lo_nmax == 0x7FFF_FFFF_FFFF_FFFFu64 && hi_nmax == 0xB040_0000_0000_0000u64
+    assert decode_bid_decimal128(lo_nmax, hi_nmax)?.unscaled == -9_223_372_036_854_775_807i64
+
+    let (lo_imin, hi_imin) = encode_bid_decimal128(Decimal128 { unscaled: -9_223_372_036_854_775_808i64, scale: 0i32 })?
+    assert lo_imin == 0x8000_0000_0000_0000u64 && hi_imin == 0xB040_0000_0000_0000u64
+
+    // Out-of-range scales rejected on encode
+    assert (try { encode_bid_decimal128(Decimal128 { unscaled: 1i64, scale: -1i32 })? }) is .Err(DbError.ValidationFailed { .. })
+    assert (try { encode_bid_decimal128(Decimal128 { unscaled: 1i64, scale: 39i32 })? }) is .Err(DbError.ValidationFailed { .. })
+
+    // 34-digit trailing-zero canonical BID values that fit in i64 + scale <= 38 after stripping zeros
+    let d_34_1234 = decode_bid_decimal128(0x9FA2_D328_8000_0000u64, 0x3000_3CD7_450B_E3F3u64)?
+    assert d_34_1234.unscaled == 1234i64 && d_34_1234.scale == 2i32
+    let d_34_e38 = decode_bid_decimal128(0x38C1_5B0A_0000_0000u64, 0xAFB2_314D_C644_8D93u64)?
+    assert d_34_e38.unscaled == -1i64 && d_34_e38.scale == 38i32
+
+    // Non-canonical BID (sig = 10^34 and G0..G1 = 11 finite form) decode to 0 per IEEE 754-2008 §3.5.2
+    let d_nc1 = decode_bid_decimal128(0x378D_8E64_0000_0000u64, 0x0001_ED09_BEAD_87C0u64)?
+    assert d_nc1.unscaled == 0i64 && d_nc1.scale == 0i32
+    let d_nc2 = decode_bid_decimal128(0u64, 0x6000_0000_0000_0000u64)?
+    assert d_nc2.unscaled == 0i64 && d_nc2.scale == 0i32
+
+    // Unconvertible BID values rejected (ValidationFailed in wire mode, Corrupt in storage mode)
+    let bad_bids: Vec<(u64, u64)> = [
+        (0u64, 0x7800_0000_0000_0000u64), // +Infinity
+        (0u64, 0xF800_0000_0000_0000u64), // -Infinity
+        (0u64, 0x7C00_0000_0000_0000u64), // qNaN
+        (0u64, 0xFC00_0000_0000_0000u64), // -qNaN
+        (0u64, 0x7E00_0000_0000_0000u64), // sNaN
+        (0u64, 0xFE00_0000_0000_0000u64), // -sNaN
+        (1u64, 0x2FF2_0000_0000_0000u64), // 1E-39 (scale > 38)
+        (0x38C1_5B0A_0000_0000u64, 0x2FB0_314D_C644_8D93u64), // 10^33 * 10^-72 = 1E-39
+        (0xAB54_A98C_EB1F_0AD3u64, 0x3040_0000_0000_0000u64), // 20-digit integer > i64::MAX
+        (0x8000_0000_0000_0000u64, 0x3040_0000_0000_0000u64), // i64::MAX + 1
+        (1u64, 0x3066_0000_0000_0000u64), // 1E+19 (exp > 18)
+        (0x0CCC_CCCC_CCCC_CCCDu64, 0x3042_0000_0000_0000u64), // 922337203685477581 * 10 overflows i64
+        (0x04D2u64, 0xBDB1_0001_0000_0002u64), // legacy BSON_DEC_TAG bytes
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_bids.len() {
+        let (blo, bhi) = bad_bids[bi]
+        assert (try { decode_bid_decimal128(blo, bhi)? }) is .Err(DbError.ValidationFailed { .. })
+        let raw_b = bt_make_single_dec128_bson("v", blo, bhi)
+        assert (try { decode_wire_bson(raw_b.view_of())? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { decode_bson(raw_b.view_of())? }) is .Err(DbError.Corrupt { .. })
+        bi = bi + 1u64
+    }
+
+    // Wire & Storage BSON roundtrip produces identical BID bytes
+    let src = parse_doc(r#"{"p":{"$numberDecimal":"12.34"},"n":{"$numberDecimal":"-12.34"}}"#)?
+    let wire_b = encode_wire_bson(src.clone())?
+    let stor_b = encode_bson(src.clone())?
+    assert wire_b.len() == stor_b.len()
+    let dec_w = decode_wire_bson(wire_b.view_of())?
+    let dec_s = decode_bson(stor_b.view_of())?
+    assert doc_eq(src, dec_w) && doc_eq(src, dec_s)
+
+    // BSON Regex (0x0B): Wire decodes to $regex/$options and unwraps explicit $regex key; Storage rejects 0x0B
+    let re_i = bt_make_single_regex_bson("name", "^ada", "i")
+    assert (try { decode_bson(re_i.view_of())? }) is .Err(DbError.Corrupt { .. })
+    let re_doc = decode_wire_bson(re_i.view_of())?
+    let re_obj = re_doc.get("name") ?? doc_empty_obj()
+    assert (re_obj.get(r"$regex") ?? DocValue.Null) == DocValue.Str("^ada")
+    assert (re_obj.get(r"$options") ?? DocValue.Null) == DocValue.Str("i")
+
+    let re_no_opts = decode_wire_bson(bt_make_single_regex_bson("name", "bob", "").view_of())?
+    let re_no_obj = re_no_opts.get("name") ?? doc_empty_obj()
+    assert (re_no_obj.get(r"$regex") ?? DocValue.Null) == DocValue.Str("bob")
+    assert re_no_obj.get(r"$options") is .None
+
+    let re_unwrap = decode_wire_bson(bt_make_single_regex_bson(r"$regex", "foo", "im").view_of())?
+    assert (re_unwrap.get(r"$regex") ?? DocValue.Null) == DocValue.Str("foo")
+    assert (re_unwrap.get(r"$options") ?? DocValue.Null) == DocValue.Str("im")
+
+    // Conflicting BSON regex options + explicit $options rejected on wire
+    let conflict_body = std.bytes.Bytes.new()
+    conflict_body.push_byte(0x0Bu8)
+    conflict_body.push_bytes(std.bytes.of_str(r"$regex").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_bytes(std.bytes.of_str("foo").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_bytes(std.bytes.of_str("i").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_byte(0x02u8)
+    conflict_body.push_bytes(std.bytes.of_str(r"$options").view_of())
+    conflict_body.push_byte(0u8)
+    conflict_body.push_u32_le(2u32)
+    conflict_body.push_byte(109u8) // 'm'
+    conflict_body.push_byte(0u8)
+    conflict_body.push_byte(0u8)
+    let conflict_bson = std.bytes.Bytes.with_capacity(4u64 + conflict_body.len())
+    conflict_bson.push_u32_le((4u64 + conflict_body.len()).to_u32())
+    conflict_bson.push_bytes(conflict_body.view_of())
+    assert (try { decode_wire_bson(conflict_bson.view_of())? }) is .Err(DbError.InvalidQuery { .. })
+
+    // BSON string missing trailing NUL rejected
+    let bad_str_body = std.bytes.Bytes.new()
+    bad_str_body.push_byte(0x02u8)
+    bad_str_body.push_byte(97u8)
+    bad_str_body.push_byte(0u8)
+    bad_str_body.push_u32_le(2u32)
+    bad_str_body.push_byte(120u8)
+    bad_str_body.push_byte(121u8) // missing trailing NUL!
+    bad_str_body.push_byte(0u8)
+    let bad_str = std.bytes.Bytes.with_capacity(4u64 + bad_str_body.len())
+    bad_str.push_u32_le((4u64 + bad_str_body.len()).to_u32())
+    bad_str.push_bytes(bad_str_body.view_of())
+    assert (try { decode_wire_bson(bad_str.view_of())? }) is .Err(DbError.InvalidQuery { .. })
+    assert (try { decode_bson(bad_str.view_of())? }) is .Err(DbError.Corrupt { .. })
+
+    // New DbError variants
+    let wi_err = DbError.WriteIndeterminate { msg: "rollback failed" }
+    assert wi_err.code() == "WRITE_INDETERMINATE" && wi_err.http_status() == 500u16
+    let rl_err = DbError.RateLimited { msg: "too many attempts" }
+    assert rl_err.code() == "RATE_LIMITED" && rl_err.http_status() == 429u16
+}

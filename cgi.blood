@@ -109,31 +109,31 @@ pub fn cgi_validate_data_dir(
     script_filename: Option<str>,
     script_name: Option<str>,
     argv0: str,
-) -> str needs { std.sys.Fs } fails { DbError } {
+) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let raw = match raw_data_dir {
         .Some(s) => s.trim().clone()
         .None => ""
     }
     if raw.is_empty() {
-        fail DbError.Forbidden { msg: "CGI mode requires BLOODB_DATA_DIR environment variable pointing outside the webroot" }
+        fail bloodb.doc.DbError.Forbidden { msg: "CGI mode requires BLOODB_DATA_DIR environment variable pointing outside the webroot" }
     }
     let trimmed = cgi_trim_slashes(raw)
     let resolved_data = match (try { std.sys.Fs.resolve(trimmed)? }) {
         .Ok(r) => cgi_trim_slashes(r)
-        .Err(e) => fail DbError.Forbidden { msg: "Invalid CGI BLOODB_DATA_DIR '${raw}': ${e.kind.message()}" }
+        .Err(e) => fail bloodb.doc.DbError.Forbidden { msg: "Invalid CGI BLOODB_DATA_DIR '${raw}': ${e.kind.message()}" }
     }
     if resolved_data.is_empty() || resolved_data == "/" {
-        fail DbError.Forbidden { msg: "CGI BLOODB_DATA_DIR cannot be filesystem root '/'" }
+        fail bloodb.doc.DbError.Forbidden { msg: "CGI BLOODB_DATA_DIR cannot be filesystem root '/'" }
     }
     match (try { std.sys.Fs.lstat(resolved_data)? }) {
         .Ok(st) => {
             if !(st.kind is std.sys.FileKind.Dir) {
-                fail DbError.Forbidden { msg: "CGI BLOODB_DATA_DIR '${raw}' exists and is not a directory" }
+                fail bloodb.doc.DbError.Forbidden { msg: "CGI BLOODB_DATA_DIR '${raw}' exists and is not a directory" }
             }
         }
         .Err(e) => {
             if !(e.kind is .NotFound) {
-                fail DbError.Forbidden { msg: "Cannot stat CGI BLOODB_DATA_DIR '${raw}': ${e.kind.message()}" }
+                fail bloodb.doc.DbError.Forbidden { msg: "Cannot stat CGI BLOODB_DATA_DIR '${raw}': ${e.kind.message()}" }
             }
         }
     }
@@ -157,7 +157,7 @@ pub fn cgi_validate_data_dir(
     while i < forbidden_roots.len() {
         let (label, root_path) = forbidden_roots[i]
         if cgi_path_is_same_or_under(resolved_data, root_path) {
-            fail DbError.Forbidden { msg: "CGI refuses BLOODB_DATA_DIR '${resolved_data}' inside public ${label} '${root_path}'" }
+            fail bloodb.doc.DbError.Forbidden { msg: "CGI refuses BLOODB_DATA_DIR '${resolved_data}' inside public ${label} '${root_path}'" }
         }
         i = i + 1u64
     }
@@ -165,7 +165,7 @@ pub fn cgi_validate_data_dir(
 }
 
 /// Resolve and validate the required CGI data directory from environment variables and `argv0`.
-pub fn resolve_cgi_data_dir_with_argv0(argv0: str) -> str needs { std.sys.Env, std.sys.Fs } fails { DbError } {
+pub fn resolve_cgi_data_dir_with_argv0(argv0: str) -> str needs { std.sys.Env, std.sys.Fs } fails { bloodb.doc.DbError } {
     cgi_validate_data_dir(
         std.sys.Env.var("BLOODB_DATA_DIR"),
         std.sys.Env.var("DOCUMENT_ROOT"),
@@ -224,7 +224,7 @@ priv fn status_reason(code: u16) -> str {
 }
 
 /// Read CGI request body from stdin respecting `CONTENT_LENGTH` and `MAX_CGI_BODY_BYTES`.
-priv fn read_cgi_body() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Stdio } fails { DbError } {
+priv fn read_cgi_body() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Stdio } fails { bloodb.doc.DbError } {
     let expected: Option<u64> = match std.sys.Env.var("CONTENT_LENGTH") {
         .Some(cl) => {
             let t = cl.trim()
@@ -232,7 +232,7 @@ priv fn read_cgi_body() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Stdio } 
                 let parsed: Option<u64> = try std.num.parse_u64(t)
                 match parsed {
                     .Some(n) => .Some(n)
-                    .None => fail DbError.InvalidQuery { msg: "Invalid CONTENT_LENGTH header" }
+                    .None => fail bloodb.doc.DbError.InvalidQuery { msg: "Invalid CONTENT_LENGTH header" }
                 }
             }
         }
@@ -240,17 +240,17 @@ priv fn read_cgi_body() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Stdio } 
     }
     if expected is .Some(n) {
         if n > MAX_CGI_BODY_BYTES {
-            fail DbError.InvalidQuery { msg: "Request body exceeds ${MAX_CGI_BODY_BYTES} bytes" }
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Request body exceeds ${MAX_CGI_BODY_BYTES} bytes" }
         }
     }
     let buf = std.bytes.Bytes.new()
     loop {
         let got = try { std.sys.Stdio.read_in(mut buf)? } catch {
-            e => fail io_err("read CGI stdin", e)
+            e => fail bloodb.doc.io_err("read CGI stdin", e)
         }
         if got == 0u64 { break }
         if buf.len() > MAX_CGI_BODY_BYTES {
-            fail DbError.InvalidQuery { msg: "Request body exceeds ${MAX_CGI_BODY_BYTES} bytes" }
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Request body exceeds ${MAX_CGI_BODY_BYTES} bytes" }
         }
         if expected is .Some(n) {
             if buf.len() >= n { break }
@@ -283,27 +283,27 @@ priv fn cgi_policy_allows_unauth_action(action: str) -> bool {
 pub fn cgi_check_command_policy(
     data_dir: str,
     env_api_key: Option<str>,
-    req: DocValue,
-) needs { std.sys.Fs } fails { DbError } {
+    req: bloodb.doc.DocValue,
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if !(req is .Obj(_)) { return }
     let action = match req.get("action") {
         .Some(.Str(s)) => s
         _ => return
     }
     if action == "setupAuth" {
-        fail DbError.Forbidden { msg: "setupAuth is disabled in CGI mode; initialize auth via CLI (bloodb query --data <dir> '{\"action\":\"setupAuth\",...}')" }
+        fail bloodb.doc.DbError.Forbidden { msg: "setupAuth is disabled in CGI mode; initialize auth via CLI (bloodb query --data <dir> '{\"action\":\"setupAuth\",...}')" }
     }
     let has_env_key = match env_api_key {
         .Some(k) => !k.is_empty()
         .None => false
     }
-    let has_auth_init = if auth_store_exists(data_dir)? {
-        (load_auth_store(data_dir)?).initialized
+    let has_auth_init = if bloodb.engine.auth_store_exists(data_dir)? {
+        (bloodb.engine.load_auth_store(data_dir)?).initialized
     } else {
         false
     }
     if !has_env_key && !has_auth_init && !cgi_policy_allows_unauth_action(action) {
-        fail DbError.Forbidden { msg: "CGI mode refuses write/admin action '${action}' before authentication is configured; initialize auth via CLI or set BLOODB_API_KEY" }
+        fail bloodb.doc.DbError.Forbidden { msg: "CGI mode refuses write/admin action '${action}' before authentication is configured; initialize auth via CLI or set BLOODB_API_KEY" }
     }
 }
 
@@ -329,7 +329,7 @@ pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.C
         return
     }
     if method != "POST" {
-        write_cgi_response(405u16, "Method Not Allowed", "application/json; charset=utf-8", DbError.InvalidQuery { msg: "Use GET or POST" }.to_json())
+        write_cgi_response(405u16, "Method Not Allowed", "application/json; charset=utf-8", bloodb.doc.DbError.InvalidQuery { msg: "Use GET or POST" }.to_json())
         return
     }
     let body_buf = try { read_cgi_body()? } catch {
@@ -339,7 +339,7 @@ pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.C
             return
         }
     }
-    let req = try { parse_doc_bytes(body_buf.view_of())? } catch {
+    let req = try { bloodb.doc.parse_doc_bytes(body_buf.view_of())? } catch {
         e => {
             let code = e.http_status()
             write_cgi_response(code, status_reason(code), "application/json; charset=utf-8", e.to_json())
@@ -358,7 +358,7 @@ pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.C
         write_cgi_response(code, status_reason(code), "application/json; charset=utf-8", e.to_json())
         return
     }
-    let eng = Engine.new(data_dir, api_key)
+    let eng = bloodb.engine.Engine.new(data_dir, api_key)
     eng.cgi_mode = true
     let supplied_key = extract_cgi_key()
     let reply = execute_command(mut eng, req, supplied_key)

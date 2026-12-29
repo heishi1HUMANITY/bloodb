@@ -1,0 +1,136 @@
+namespace bloodb.engine
+
+/// Aggregate page cache counters across all collections.
+pub fn aggregate_page_cache_stats(state: DbState) -> (u64, u64, u64) {
+    let hits: u64 = 0u64
+    let misses: u64 = 0u64
+    let evictions: u64 = 0u64
+    let cnames = state.cols.keys_view()
+    let i: u64 = 0u64
+    while i < cnames.len() {
+        if state.cols.get_view(cnames[i]) is .Some(c) {
+            hits = hits + c.page_cache.hits
+            misses = misses + c.page_cache.misses
+            evictions = evictions + c.page_cache.evictions
+        }
+        i = i + 1u64
+    }
+    (hits, misses, evictions)
+}
+
+/// Build a `RuntimeMetricsSnapshot` for Prometheus and JSON `/metrics` exposition.
+pub fn build_runtime_metrics_snapshot(eng: Engine) -> RuntimeMetricsSnapshot needs { std.sys.Fs } {
+    let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
+    RuntimeMetricsSnapshot {
+        last_lsn: eng.state.last_lsn,
+        wal_bytes: file_size_or_zero(eng.wal_path()),
+        page_hits: ph,
+        page_misses: pm,
+        page_evictions: pe,
+        is_replica: eng.state.is_replica,
+        replica_lag_lsn: eng.state.replica_lag_lsn,
+        last_successful_sync_ms: eng.state.last_successful_sync_ms,
+        mvcc_entries: eng.state.mvcc_log.len(),
+        mvcc_bytes: eng.state.mvcc_bytes,
+        change_ring_events: eng.state.change_ring.len(),
+        change_ring_bytes: eng.state.change_ring_bytes,
+    }
+}
+
+/// Build JSON database statistics document.
+pub fn build_stats_doc(eng: Engine) -> bloodb.doc.DocValue needs { std.sys.Fs } {
+    let out = bloodb.doc.doc_empty_obj()
+    let cnames = eng.state.cols.keys_view()
+    let total_docs: u64 = 0u64
+    let col_list: Vec<bloodb.doc.DocValue> = []
+    let i: u64 = 0u64
+    while i < cnames.len() {
+        let cn = cnames[i].clone()
+        if eng.state.cols.get_view(cn) is .Some(c) {
+            let dc = c.doc_lsns.len()
+            total_docs = total_docs + dc
+            let co = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut co, "name", bloodb.doc.DocValue.Str(c.name.clone()))
+            bloodb.doc.set_field(mut co, "docs", bloodb.doc.DocValue.Int(dc.to_i64()))
+            bloodb.doc.set_field(mut co, "hotDocs", bloodb.doc.DocValue.Int(c.docs.len().to_i64()))
+            bloodb.doc.set_field(mut co, "pagedDocs", bloodb.doc.DocValue.Int(c.doc_locs.len().to_i64()))
+            bloodb.doc.set_field(mut co, "pages", bloodb.doc.DocValue.Int(c.page_spans.len().to_i64()))
+            bloodb.doc.set_field(mut co, "pagesGen", bloodb.doc.DocValue.Int(c.pages_gen.to_i64()))
+            bloodb.doc.set_field(mut co, "indexes", bloodb.doc.DocValue.Int((c.indexes.len() + c.text_indexes.len() + c.vector_indexes.len() + 1u64).to_i64()))
+            bloodb.doc.set_field(mut co, "hasSchema", bloodb.doc.DocValue.Bool(c.schema is .Some(_)))
+            col_list.push(move co)
+        }
+        i = i + 1u64
+    }
+    let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
+    let (arch_segs, arch_bytes) = wal_archive_stats(eng.data_dir)
+    let db_id = db_id_or_empty(eng.data_dir)
+    bloodb.doc.set_field(mut out, "engine", bloodb.doc.DocValue.Str("BlooDB 0.2.1"))
+    bloodb.doc.set_field(mut out, "dataDir", bloodb.doc.DocValue.Str(eng.data_dir.clone()))
+    if !db_id.is_empty() {
+        bloodb.doc.set_field(mut out, "dbId", bloodb.doc.DocValue.Str(db_id))
+    } else {
+        bloodb.doc.set_field(mut out, "dbId", bloodb.doc.DocValue.Null)
+    }
+    bloodb.doc.set_field(mut out, "lastLsn", bloodb.doc.DocValue.Int(eng.state.last_lsn.to_i64()))
+    bloodb.doc.set_field(mut out, "checkpointGen", bloodb.doc.DocValue.Int(eng.state.checkpoint_gen.to_i64()))
+    bloodb.doc.set_field(mut out, "walBytes", bloodb.doc.DocValue.Int(file_size_or_zero(eng.wal_path()).to_i64()))
+    bloodb.doc.set_field(mut out, "walFrames", bloodb.doc.DocValue.Int(eng.state.wal_frames.to_i64()))
+    bloodb.doc.set_field(mut out, "walArchiveSegments", bloodb.doc.DocValue.Int(arch_segs.to_i64()))
+    bloodb.doc.set_field(mut out, "walArchiveBytes", bloodb.doc.DocValue.Int(arch_bytes.to_i64()))
+    bloodb.doc.set_field(mut out, "pitrBaseLsn", bloodb.doc.DocValue.Int(pitr_base_lsn_or_zero(eng.data_dir).to_i64()))
+    bloodb.doc.set_field(mut out, "walWriteHalted", bloodb.doc.DocValue.Bool(eng.state.wal_write_halted))
+    if eng.state.wal_halt_reason is .Some(hr) {
+        bloodb.doc.set_field(mut out, "walHaltReason", bloodb.doc.DocValue.Str(hr.clone()))
+    }
+    bloodb.doc.set_field(mut out, "recoveredTornBytes", bloodb.doc.DocValue.Int(eng.state.recovered_torn_bytes.to_i64()))
+    bloodb.doc.set_field(mut out, "checkpointErrorsTotal", bloodb.doc.DocValue.Int(eng.state.metrics.checkpoint_errors_total.to_i64()))
+    bloodb.doc.set_field(mut out, "replErrorsTotal", bloodb.doc.DocValue.Int(eng.state.metrics.repl_errors_total.to_i64()))
+    bloodb.doc.set_field(mut out, "tickerErrorsTotal", bloodb.doc.DocValue.Int(eng.state.metrics.ticker_errors_total.to_i64()))
+    bloodb.doc.set_field(mut out, "indexRebuildsTotal", bloodb.doc.DocValue.Int(eng.state.metrics.index_rebuilds_total.to_i64()))
+    if eng.state.last_checkpoint_error is .Some(ce) {
+        bloodb.doc.set_field(mut out, "lastCheckpointError", bloodb.doc.DocValue.Str(ce.clone()))
+    }
+    if eng.state.last_repl_error is .Some(re) {
+        bloodb.doc.set_field(mut out, "lastReplError", bloodb.doc.DocValue.Str(re.clone()))
+    }
+    if eng.state.last_ticker_error is .Some(te) {
+        bloodb.doc.set_field(mut out, "lastTickerError", bloodb.doc.DocValue.Str(te.clone()))
+    }
+    bloodb.doc.set_field(mut out, "mvccEntries", bloodb.doc.DocValue.Int(eng.state.mvcc_log.len().to_i64()))
+    bloodb.doc.set_field(mut out, "mvccBytes", bloodb.doc.DocValue.Int(eng.state.mvcc_bytes.to_i64()))
+    bloodb.doc.set_field(mut out, "mvccMaxEntries", bloodb.doc.DocValue.Int(MAX_MVCC_ENTRIES.to_i64()))
+    bloodb.doc.set_field(mut out, "mvccMaxBytes", bloodb.doc.DocValue.Int(MAX_MVCC_BYTES.to_i64()))
+    bloodb.doc.set_field(mut out, "changeRingEvents", bloodb.doc.DocValue.Int(eng.state.change_ring.len().to_i64()))
+    bloodb.doc.set_field(mut out, "changeRingBytes", bloodb.doc.DocValue.Int(eng.state.change_ring_bytes.to_i64()))
+    bloodb.doc.set_field(mut out, "changeRingMaxEvents", bloodb.doc.DocValue.Int(MAX_CHANGE_EVENTS.to_i64()))
+    bloodb.doc.set_field(mut out, "changeRingMaxBytes", bloodb.doc.DocValue.Int(MAX_CHANGE_RING_BYTES.to_i64()))
+    bloodb.doc.set_field(mut out, "totalCollections", bloodb.doc.DocValue.Int(cnames.len().to_i64()))
+    bloodb.doc.set_field(mut out, "totalDocuments", bloodb.doc.DocValue.Int(total_docs.to_i64()))
+    bloodb.doc.set_field(mut out, "pageCacheHits", bloodb.doc.DocValue.Int(ph.to_i64()))
+    bloodb.doc.set_field(mut out, "pageCacheMisses", bloodb.doc.DocValue.Int(pm.to_i64()))
+    bloodb.doc.set_field(mut out, "pageCacheEvictions", bloodb.doc.DocValue.Int(pe.to_i64()))
+    bloodb.doc.set_field(mut out, "authInitialized", bloodb.doc.DocValue.Bool(eng.state.auth.initialized))
+    bloodb.doc.set_field(mut out, "role", bloodb.doc.DocValue.Str(if eng.state.is_replica { "replica" } else { "primary" }))
+    if !eng.state.is_replica {
+        bloodb.doc.set_field(mut out, "replicaLagLsn", bloodb.doc.DocValue.Int(0i64))
+        bloodb.doc.set_field(mut out, "replicaLagKnown", bloodb.doc.DocValue.Bool(true))
+    } else {
+        match eng.state.replica_lag_lsn {
+            .Some(lag) => {
+                bloodb.doc.set_field(mut out, "replicaLagLsn", bloodb.doc.DocValue.Int(lag.to_i64()))
+                bloodb.doc.set_field(mut out, "replicaLagKnown", bloodb.doc.DocValue.Bool(true))
+            }
+            .None => {
+                bloodb.doc.set_field(mut out, "replicaLagLsn", bloodb.doc.DocValue.Null)
+                bloodb.doc.set_field(mut out, "replicaLagKnown", bloodb.doc.DocValue.Bool(false))
+            }
+        }
+    }
+    match eng.state.last_successful_sync_ms {
+        .Some(ms) => bloodb.doc.set_field(mut out, "lastSuccessfulSyncMs", bloodb.doc.DocValue.Int(ms))
+        .None => bloodb.doc.set_field(mut out, "lastSuccessfulSyncMs", bloodb.doc.DocValue.Null)
+    }
+    bloodb.doc.set_field(mut out, "collections", bloodb.doc.DocValue.Arr(col_list))
+    out
+}

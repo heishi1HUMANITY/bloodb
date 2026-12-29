@@ -7,45 +7,45 @@ test "step7 bidx sidecars text postingsvector rev_graph and max_lsn verification
     let dir = tmp.join("db")?
 
     let fields: Vec<(str, f64)> = [("title", 2.0), ("body", 1.0)]
-    let tidx = TextIndex.new("txt_idx", fields)
-    tidx.insert_doc(parse_doc(r#"{"_id":"d1","title":"Rust Blood DBMS","body":"crash safe wal sidecar"}"#)?, "\"d1\"")
-    tidx.insert_doc(parse_doc(r#"{"_id":"d2","title":"全文検索 エンジン","body":"blood sidecar persistence"}"#)?, "\"d2\"")
-    let tfname = save_text_index_sidecar(dir, "Articles", 0u64, 3u64, 15u64, tidx)?
+    let tidx = bloodb.engine.TextIndex.new("txt_idx", fields)
+    tidx.insert_doc(bloodb.doc.parse_doc(r#"{"_id":"d1","title":"Rust Blood DBMS","body":"crash safe wal sidecar"}"#)?, "\"d1\"")
+    tidx.insert_doc(bloodb.doc.parse_doc(r#"{"_id":"d2","title":"全文検索 エンジン","body":"blood sidecar persistence"}"#)?, "\"d2\"")
+    let tfname = bloodb.engine.save_text_index_sidecar(dir, "Articles", 0u64, 3u64, 15u64, tidx)?
 
-    let expected_t = TextIndex.new("txt_idx", fields)
-    let loaded_t = load_text_index_sidecar(dir, tfname, "Articles", 3u64, 15u64, expected_t)?
+    let expected_t = bloodb.engine.TextIndex.new("txt_idx", fields)
+    let loaded_t = bloodb.engine.load_text_index_sidecar(dir, tfname, "Articles", 3u64, 15u64, expected_t)?
     assert loaded_t.loaded && !loaded_t.sidecar_dirty
     assert loaded_t.doc_lens.len() == 2u64
     assert std.f64.to_bits(loaded_t.total_len) == std.f64.to_bits(tidx.total_len)
 
     // verify_bidx_file_max_lsn accepts max_lsn >= 15 and rejects max_lsn < 15
-    let t_target = BidxFileTarget {
+    let t_target = bloodb.engine.BidxFileTarget {
         data_dir: dir.clone(),
         filename: tfname.clone(),
         col_name: "Articles",
         kind_ch: "t",
     }
-    verify_bidx_file_max_lsn(t_target, BIDX_KIND_TEXT, 3u64, 15u64)?
-    let t_target2 = BidxFileTarget {
+    bloodb.engine.verify_bidx_file_max_lsn(t_target, bloodb.engine.BIDX_KIND_TEXT, 3u64, 15u64)?
+    let t_target2 = bloodb.engine.BidxFileTarget {
         data_dir: dir.clone(),
         filename: tfname.clone(),
         col_name: "Articles",
         kind_ch: "t",
     }
-    assert (try verify_bidx_file_max_lsn(t_target2, BIDX_KIND_TEXT, 3u64, 14u64)) is .Err(_)
+    assert (try bloodb.engine.verify_bidx_file_max_lsn(t_target2, bloodb.engine.BIDX_KIND_TEXT, 3u64, 14u64)) is .Err(_)
 
     // Wrong kind and wrong generation fail closed
-    assert (try load_text_index_sidecar(dir, tfname, "Articles", 4u64, 15u64, expected_t)) is .Err(_)
+    assert (try bloodb.engine.load_text_index_sidecar(dir, tfname, "Articles", 4u64, 15u64, expected_t)) is .Err(_)
 
     // Vector sidecar roundtrip reconstructs bidirectional rev_graph
-    let vidx = VectorIndex.new("vec_idx", "emb", 3u64, "cosine")
-    vidx.insert_doc(parse_doc(r#"{"_id":"v1","emb":[1.0,0.0,0.0]}"#)?, "\"v1\"")?
-    vidx.insert_doc(parse_doc(r#"{"_id":"v2","emb":[0.8,0.6,0.0]}"#)?, "\"v2\"")?
-    vidx.insert_doc(parse_doc(r#"{"_id":"v3","emb":[0.0,1.0,0.0]}"#)?, "\"v3\"")?
-    let vfname = save_vector_index_sidecar(dir, "Articles", 0u64, 3u64, 15u64, vidx)?
+    let vidx = bloodb.engine.VectorIndex.new("vec_idx", "emb", 3u64, "cosine")
+    vidx.insert_doc(bloodb.doc.parse_doc(r#"{"_id":"v1","emb":[1.0,0.0,0.0]}"#)?, "\"v1\"")?
+    vidx.insert_doc(bloodb.doc.parse_doc(r#"{"_id":"v2","emb":[0.8,0.6,0.0]}"#)?, "\"v2\"")?
+    vidx.insert_doc(bloodb.doc.parse_doc(r#"{"_id":"v3","emb":[0.0,1.0,0.0]}"#)?, "\"v3\"")?
+    let vfname = bloodb.engine.save_vector_index_sidecar(dir, "Articles", 0u64, 3u64, 15u64, vidx)?
 
-    let expected_v = VectorIndex.new("vec_idx", "emb", 3u64, "cosine")
-    let loaded_v = load_vector_index_sidecar(dir, vfname, "Articles", 3u64, 15u64, expected_v)?
+    let expected_v = bloodb.engine.VectorIndex.new("vec_idx", "emb", 3u64, "cosine")
+    let loaded_v = bloodb.engine.load_vector_index_sidecar(dir, vfname, "Articles", 3u64, 15u64, expected_v)?
     assert loaded_v.vectors.len() == 3u64 && loaded_v.id_hashes.len() == 3u64
     assert !loaded_v.rev_graph.is_empty()
     let qvec: Vec<f64> = [1.0, 0.0, 0.0]
@@ -61,63 +61,63 @@ test "step7 pager lru eviction col fs encoding blood tmp detection and orphan gc
     let dir = tmp.join("db")?
 
     // Case-insensitive filesystem name encoding & strict decoding
-    let enc = encode_col_fs_name("UserEvents_2")
+    let enc = bloodb.engine.encode_col_fs_name("UserEvents_2")
     assert enc == "~user~events_2"
-    assert decode_col_fs_name(enc) is .Some("UserEvents_2")
-    assert decode_col_fs_name("BadUpper") is .None
-    assert decode_col_fs_name("~") is .None
-    assert decode_col_fs_name("~1") is .None
-    assert decode_col_fs_name("system.users") is .None
+    assert bloodb.engine.decode_col_fs_name(enc) is .Some("UserEvents_2")
+    assert bloodb.engine.decode_col_fs_name("BadUpper") is .None
+    assert bloodb.engine.decode_col_fs_name("~") is .None
+    assert bloodb.engine.decode_col_fs_name("~1") is .None
+    assert bloodb.engine.decode_col_fs_name("system.users") is .None
 
     // .blood-tmp- staging filename detection
-    assert is_blood_tmp_filename(".snapshot.bdb.blood-tmp-12345-0")
-    assert is_blood_tmp_filename(".a.blood-tmp--99-42")
-    assert !is_blood_tmp_filename(".blood-tmp-123-0")
-    assert !is_blood_tmp_filename("snapshot.bdb.blood-tmp-123-0")
-    assert !is_blood_tmp_filename(".snap.blood-tmp-abc-0")
-    assert !is_blood_tmp_filename(".snap.blood-tmp-123-")
+    assert bloodb.engine.is_blood_tmp_filename(".snapshot.bdb.blood-tmp-12345-0")
+    assert bloodb.engine.is_blood_tmp_filename(".a.blood-tmp--99-42")
+    assert !bloodb.engine.is_blood_tmp_filename(".blood-tmp-123-0")
+    assert !bloodb.engine.is_blood_tmp_filename("snapshot.bdb.blood-tmp-123-0")
+    assert !bloodb.engine.is_blood_tmp_filename(".snap.blood-tmp-abc-0")
+    assert !bloodb.engine.is_blood_tmp_filename(".snap.blood-tmp-123-")
 
     // Multi-page write + bounded PageCache (max_pages = 2) LRU touch & eviction
     let big_pad = std.text.repeat("x", 6000u64)
-    let docs: Vec<(str, u64, DocValue)> = []
+    let docs: Vec<(str, u64, bloodb.doc.DocValue)> = []
     let i: u64 = 0u64
     while i < 8u64 {
-        let d = doc_empty_obj()
-        set_field(mut d, "_id", DocValue.Str("d${i}"))
-        set_field(mut d, "pad", DocValue.Str(big_pad.clone()))
+        let d = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut d, "_id", bloodb.doc.DocValue.Str("d${i}"))
+        bloodb.doc.set_field(mut d, "pad", bloodb.doc.DocValue.Str(big_pad.clone()))
         docs.push(("\"d${i}\"", i + 1u64, move d))
         i = i + 1u64
     }
-    let (spans, locs) = pager_write_collection_pages_gen(dir, "BigCol", 2u64, docs)?
+    let (spans, locs) = bloodb.engine.pager_write_collection_pages_gen(dir, "BigCol", 2u64, docs)?
     assert spans.len() >= 3u64 && locs.len() == 8u64
 
-    let cache = PageCache.new(2u64)
-    let _ = pager_read_page(dir, "BigCol", 2u64, spans[0], 0u32, mut cache)?
-    let _ = pager_read_page(dir, "BigCol", 2u64, spans[1], 1u32, mut cache)?
+    let cache = bloodb.engine.PageCache.new(2u64)
+    let _ = bloodb.engine.pager_read_page(dir, "BigCol", 2u64, spans[0], 0u32, mut cache)?
+    let _ = bloodb.engine.pager_read_page(dir, "BigCol", 2u64, spans[1], 1u32, mut cache)?
     // Hit on page 0 promotes page 0 to MRU so page 1 becomes eviction victim
-    let _ = pager_read_page(dir, "BigCol", 2u64, spans[0], 0u32, mut cache)?
+    let _ = bloodb.engine.pager_read_page(dir, "BigCol", 2u64, spans[0], 0u32, mut cache)?
     assert cache.hits == 1u64 && cache.misses == 2u64 && cache.evictions == 0u64
-    let _ = pager_read_page(dir, "BigCol", 2u64, spans[2], 2u32, mut cache)?
+    let _ = bloodb.engine.pager_read_page(dir, "BigCol", 2u64, spans[2], 2u32, mut cache)?
     assert cache.evictions == 1u64 && cache.lru.len() == 2u64
     assert cache.pages.contains(0u32) && !cache.pages.contains(1u32) && cache.pages.contains(2u32)
 
     // Orphan page/sidecar GC and stale .blood-tmp- cleanup
-    let pdir = pages_dir(dir)
-    let stale_pages = col_pages_path_for_gen(dir, "BigCol", 1u64)
+    let pdir = bloodb.engine.pages_dir(dir)
+    let stale_pages = bloodb.engine.col_pages_path_for_gen(dir, "BigCol", 1u64)
     let stale_tmp = std.path.join(pdir, ".~big~col.000000000002.pages.blood-tmp-777-1")
     std.sys.Fs.write(stale_pages, std.bytes.of_str("old"))?
     std.sys.Fs.write(stale_tmp, std.bytes.of_str("tmp"))?
     std.sys.Fs.write(std.path.join(dir, "snapshot.bdb"), std.bytes.of_str("stub"))?
 
-    cleanup_stale_blood_tmp_files(dir)
-    assert !path_exists(stale_tmp)
+    bloodb.engine.cleanup_stale_blood_tmp_files(dir)
+    assert !bloodb.engine.path_exists(stale_tmp)
 
     let active_gens: std.Map<str, u64> = std.Map.new<str, u64>()
     active_gens.insert("BigCol", 2u64)
     let active_sc: std.Set<str> = std.Set.new<str>()
-    gc_orphan_page_and_index_files(dir, active_gens, active_sc)
-    assert !path_exists(stale_pages)
-    assert path_exists(col_pages_path_for_gen(dir, "BigCol", 2u64))
+    bloodb.engine.gc_orphan_page_and_index_files(dir, active_gens, active_sc)
+    assert !bloodb.engine.path_exists(stale_pages)
+    assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "BigCol", 2u64))
     }
 }
 
@@ -126,7 +126,7 @@ test "step7 differential checkpoint group commit osi conflicts and partial ttl s
     let tmp = std.r#test.TempDir.with_prefix("bloodb_step7_eng_")?
     defer tmp.close_quiet()
     let dir = tmp.join("db")?
-    let eng = Engine.new(dir, .None)
+    let eng = bloodb.engine.Engine.new(dir, .None)
 
     // Seed two indexed collections, checkpoint gen=1, mutate only 'active', verify 'cold' carries gen=1 sidecars on gen=2
     let s1 = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"cold","document":{"_id":"c1","tag":"keep","txt":"alpha beta","vec":[1.0,0.0]}}"#), .None)
@@ -141,7 +141,7 @@ test "step7 differential checkpoint group commit osi conflicts and partial ttl s
     assert eng.state.checkpoint_gen == 1u64
 
     // Partial TTL sweep deletes expired a1 (ephemeral:true) and preserves expired a2 (ephemeral:false)
-    let swept = sweep_ttl_indexes_locked(mut eng, 50_000i64)?
+    let swept = bloodb.engine.sweep_ttl_indexes_locked(mut eng, 50_000i64)?
     assert swept == 1u64
     assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .None).status == 200u16
     assert eng.state.checkpoint_gen == 2u64
@@ -149,26 +149,26 @@ test "step7 differential checkpoint group commit osi conflicts and partial ttl s
     assert eng.state.snap_active_gens.lookup("active") is .Some(2u64)
 
     // Group commit across >= 16 ops exercises deferred vector graph flush
-    let batches: Vec<Vec<TxOp>> = []
+    let batches: Vec<Vec<bloodb.engine.TxOp>> = []
     let b: u64 = 0u64
     while b < 4u64 {
-        let ops: Vec<TxOp> = []
+        let ops: Vec<bloodb.engine.TxOp> = []
         let k: u64 = 0u64
         while k < 5u64 {
             let idx_n = b * 5u64 + k + 10u64
-            let d = parse_doc("{\"_id\":\"g${idx_n}\",\"tag\":\"g\",\"txt\":\"group doc\",\"vec\":[1.0,0.5]}")?
-            ops.push(TxOp.PutDoc { col: "cold", id_key: "\"g${idx_n}\"", lsn: 0u64, doc: move d })
+            let d = bloodb.doc.parse_doc("{\"_id\":\"g${idx_n}\",\"tag\":\"g\",\"txt\":\"group doc\",\"vec\":[1.0,0.5]}")?
+            ops.push(bloodb.engine.TxOp.PutDoc { col: "cold", id_key: "\"g${idx_n}\"", lsn: 0u64, doc: move d })
             k = k + 1u64
         }
         batches.push(move ops)
         b = b + 1u64
     }
-    let pb: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
-    let glsns = commit_ops_group_locked_with_vecs(mut eng, batches, 60_000i64, mut pb)?
+    let pb: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()
+    let glsns = bloodb.engine.commit_ops_group_locked_with_vecs(mut eng, batches, 60_000i64, mut pb)?
     assert glsns.len() == 4u64
 
     // OSI conflict checks (read-write, write-write, scan phantom, and DDL tombstone)
-    let ws_rw = TxWorkspace {
+    let ws_rw = bloodb.engine.TxWorkspace {
         tx_id: "t1",
         owner: "",
         read_lsn: 1u64,
@@ -179,9 +179,9 @@ test "step7 differential checkpoint group commit osi conflicts and partial ttl s
         read_scans: [],
         written_cols: [],
     }
-    assert (try check_osi_conflicts(eng.state, ws_rw)) is .Err(_)
+    assert (try bloodb.engine.check_osi_conflicts(eng.state, ws_rw)) is .Err(_)
 
-    let ws_scan = TxWorkspace {
+    let ws_scan = bloodb.engine.TxWorkspace {
         tx_id: "t2",
         owner: "",
         read_lsn: 1u64,
@@ -192,10 +192,10 @@ test "step7 differential checkpoint group commit osi conflicts and partial ttl s
         read_scans: ["active"],
         written_cols: [],
     }
-    assert (try check_osi_conflicts(eng.state, ws_scan)) is .Err(_)
+    assert (try bloodb.engine.check_osi_conflicts(eng.state, ws_scan)) is .Err(_)
 
     // doc_exact_eq distinguishes -0.0 and +0.0 IEEE-754 bits
-    assert !doc_exact_eq(DocValue.Float(-0.0), DocValue.Float(0.0))
-    assert doc_exact_eq(parse_doc(r#"{"a":[1,"x"]}"#)?, parse_doc(r#"{"a":[1,"x"]}"#)?)
+    assert !bloodb.engine.doc_exact_eq(bloodb.doc.DocValue.Float(-0.0), bloodb.doc.DocValue.Float(0.0))
+    assert bloodb.engine.doc_exact_eq(bloodb.doc.parse_doc(r#"{"a":[1,"x"]}"#)?, bloodb.doc.parse_doc(r#"{"a":[1,"x"]}"#)?)
     }
 }

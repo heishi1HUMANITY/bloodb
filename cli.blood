@@ -22,8 +22,8 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 /// Emit startup warnings to stderr if `<data_dir>/auth.bdb` holds any collection-scoped `root` grant.
 priv fn warn_scoped_root_if_present(data_dir: str) needs { std.sys.Fs, std.sys.Stdio } {
-    if (try load_auth_store(data_dir)) is .Ok(st) {
-        let warns = auth_store_scoped_root_warnings(st)
+    if (try bloodb.engine.load_auth_store(data_dir)) is .Ok(st) {
+        let warns = bloodb.engine.auth_store_scoped_root_warnings(st)
         let wi: u64 = 0u64
         while wi < warns.len() {
             std.sys.Stdio.eprintln(warns[wi])
@@ -33,16 +33,16 @@ priv fn warn_scoped_root_if_present(data_dir: str) needs { std.sys.Fs, std.sys.S
 }
 
 /// Read all bytes from stdin.
-priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { DbError } {
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { bloodb.doc.DbError } {
     let buf = std.bytes.Bytes.new()
     loop {
         let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
-            e => fail io_err("read stdin", e)
+            e => fail bloodb.doc.io_err("read stdin", e)
         }
         if n == 0u64 { break }
     }
     try { buf.to_str()? } catch {
-        std.Malformed { .. } => fail DbError.InvalidJson { msg: "Stdin is not valid UTF-8" }
+        std.Malformed { .. } => fail bloodb.doc.DbError.InvalidJson { msg: "Stdin is not valid UTF-8" }
     }
 }
 
@@ -122,13 +122,13 @@ priv fn is_shell_tx_exempt_action(act: str) -> bool {
         || act == "checkpoint"
 }
 
-priv fn inject_shell_active_tx(mut req: DocValue, active_tx: Option<str>) {
+priv fn inject_shell_active_tx(mut req: bloodb.doc.DocValue, active_tx: Option<str>) {
     if !(req is .Obj(_)) { return }
     if active_tx is .Some(tx) {
         if !req.has_field("txId") {
-            let act = (req.get("action") ?? DocValue.Str("")).as_str() ?? ""
+            let act = (req.get("action") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
             if !is_shell_tx_exempt_action(act) {
-                set_field(mut req, "txId", DocValue.Str(tx.clone()))
+                bloodb.doc.set_field(mut req, "txId", bloodb.doc.DocValue.Str(tx.clone()))
             }
         }
     }
@@ -137,7 +137,7 @@ priv fn inject_shell_active_tx(mut req: DocValue, active_tx: Option<str>) {
 priv fn update_shell_active_tx(mut active_tx: Option<str>, act_name: str, reply: CommandReply) {
     if reply.status != 200u16 { return }
     if act_name == "beginTransaction" {
-        if (try parse_doc(reply.body_json)) is .Ok(rdoc) {
+        if (try bloodb.doc.parse_doc(reply.body_json)) is .Ok(rdoc) {
             if rdoc.get("result") is .Some(res) {
                 if res.get("txId") is .Some(.Str(tid)) {
                     active_tx = .Some(tid)
@@ -151,7 +151,7 @@ priv fn update_shell_active_tx(mut active_tx: Option<str>, act_name: str, reply:
 
 /// Interactive REPL shell supporting raw MQL JSON plus convenience shorthands.
 priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    let eng = Engine.new(data_dir, .None)
+    let eng = bloodb.engine.Engine.new(data_dir, .None)
     let active_tx: Option<str> = .None
     println_out("BlooDB 0.2.1 interactive shell (data: ${data_dir}). Type 'help' or JSON command, 'exit' to quit.")
     loop {
@@ -175,12 +175,12 @@ priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs,
             .None => continue
         }
         let req = try {
-            parse_doc(cmd_json)?
+            bloodb.doc.parse_doc(cmd_json)?
         } catch {
             e => { println_out(e.to_json()); continue }
         }
         inject_shell_active_tx(mut req, active_tx)
-        let act_name = (req.get("action") ?? DocValue.Str("")).as_str() ?? ""
+        let act_name = (req.get("action") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         let reply = execute_command(mut eng, req, api_key)
         let _ = print_reply(reply, true)
         update_shell_active_tx(mut active_tx, act_name, reply)
@@ -437,9 +437,9 @@ priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Cl
 
 priv fn exec_cli_simple_rpc(opts: CliParsedOpts, action: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     warn_scoped_root_if_present(opts.data_dir)
-    let eng = Engine.new(opts.data_dir, .None)
-    let req = doc_empty_obj()
-    set_field(mut req, "action", DocValue.Str(action.clone()))
+    let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str(action.clone()))
     print_reply(execute_command(mut eng, req, opts.api_key), true)
 }
 
@@ -450,23 +450,23 @@ priv fn exec_cli_backup_or_pitr(sub: str, opts: CliParsedOpts) -> u8 needs { std
     }
     if sub == "backup" {
         warn_scoped_root_if_present(opts.data_dir)
-        let eng = Engine.new(opts.data_dir, .None)
-        let req = doc_empty_obj()
-        set_field(mut req, "action", DocValue.Str("backup"))
-        set_field(mut req, "destDir", DocValue.Str(opts.dest_dir.clone()))
+        let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
+        let req = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("backup"))
+        bloodb.doc.set_field(mut req, "destDir", bloodb.doc.DocValue.Str(opts.dest_dir.clone()))
         return print_reply(execute_command(mut eng, req, opts.api_key), true)
     }
     let res = try {
-        restore_pitr(opts.data_dir, opts.dest_dir, opts.pitr_lsn, opts.pitr_ts_ms)?
+        bloodb.engine.restore_pitr(opts.data_dir, opts.dest_dir, opts.pitr_lsn, opts.pitr_ts_ms)?
     } catch {
         e => { println_out(e.to_json()); return 1u8 }
     }
-    print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(move res)) }, true)
+    print_reply(CommandReply { status: 200u16, body_json: bloodb.doc.encode_doc(ok_envelope(move res)) }, true)
 }
 
 priv fn exec_cli_repair_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let plan = try {
-        scan_wal_for_repair(opts.data_dir)?
+        bloodb.engine.scan_wal_for_repair(opts.data_dir)?
     } catch {
         e => { println_out(e.to_json()); return 1u8 }
     }
@@ -481,11 +481,11 @@ priv fn exec_cli_repair_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.s
         std.sys.Stdio.eprintln("repair-wal: ${plan.wal_path} is clean (validBytes=${plan.valid_bytes}, lastValidLsn=${plan.last_valid_lsn})")
     }
     let outcome = try {
-        repair_wal_locked(opts.data_dir, wall_now_ms(), opts.dry_run, opts.allow_interior)?
+        bloodb.engine.repair_wal_locked(opts.data_dir, bloodb.engine.wall_now_ms(), bloodb.engine.WalRepairOpts { dry_run: opts.dry_run, allow_interior: opts.allow_interior })?
     } catch {
         e => { println_out(e.to_json()); return 1u8 }
     }
-    print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(WalRepairOutcome.to_doc(outcome))) }, true)
+    print_reply(CommandReply { status: 200u16, body_json: bloodb.doc.encode_doc(ok_envelope(bloodb.engine.WalRepairOutcome.to_doc(outcome))) }, true)
 }
 
 priv fn exec_cli_query(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
@@ -497,7 +497,7 @@ priv fn exec_cli_query(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Cl
             e => { println_out(e.to_json()); return 1u8 }
         }
     }
-    let eng = Engine.new(opts.data_dir, .None)
+    let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
     let reply = execute_json_command(mut eng, std.bytes.of_str(raw).view_of(), opts.api_key)
     print_reply(reply, opts.pretty)
 }
@@ -518,14 +518,14 @@ priv fn exec_cli_import(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.C
             e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
         }
     }
-    let docs = try { parse_ndjson_or_array(content)? } catch {
+    let docs = try { bloodb.doc.parse_ndjson_or_array(content)? } catch {
         e => { println_out(e.to_json()); return 1u8 }
     }
-    let req = doc_empty_obj()
-    set_field(mut req, "action", DocValue.Str("insertMany"))
-    set_field(mut req, "collection", DocValue.Str(opts.col.clone()))
-    set_field(mut req, "documents", DocValue.Arr(docs))
-    let eng = Engine.new(opts.data_dir, .None)
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("insertMany"))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(opts.col.clone()))
+    bloodb.doc.set_field(mut req, "documents", bloodb.doc.DocValue.Arr(docs))
+    let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
     print_reply(execute_command(mut eng, req, opts.api_key), opts.pretty)
 }
 
@@ -535,11 +535,11 @@ priv fn exec_cli_export(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.C
         return 2u8
     }
     warn_scoped_root_if_present(opts.data_dir)
-    let req = doc_empty_obj()
-    set_field(mut req, "action", DocValue.Str("find"))
-    set_field(mut req, "collection", DocValue.Str(opts.col.clone()))
-    set_field(mut req, "filter", doc_empty_obj())
-    let eng = Engine.new(opts.data_dir, .None)
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("find"))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(opts.col.clone()))
+    bloodb.doc.set_field(mut req, "filter", bloodb.doc.doc_empty_obj())
+    let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
     let reply = try {
         if (try { pre_sync_for_command(mut eng, req, opts.api_key)? }) is .Err(e) {
             eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
@@ -556,7 +556,7 @@ priv fn exec_cli_export(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.C
         if res.get("documents") is .Some(.Arr(docs)) {
             let d: u64 = 0u64
             while d < docs.len() {
-                println_out(encode_doc(docs[d]))
+                println_out(bloodb.doc.encode_doc(docs[d]))
                 d = d + 1u64
             }
         }
@@ -566,10 +566,10 @@ priv fn exec_cli_export(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.C
 
 priv fn exec_cli_prune_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     warn_scoped_root_if_present(opts.data_dir)
-    let eng = Engine.new(opts.data_dir, .None)
-    let req = doc_empty_obj()
-    set_field(mut req, "action", DocValue.Str("pruneWalArchive"))
-    set_field(mut req, "keepSegments", DocValue.Int(opts.keep_segments.to_i64()))
+    let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("pruneWalArchive"))
+    bloodb.doc.set_field(mut req, "keepSegments", bloodb.doc.DocValue.Int(opts.keep_segments.to_i64()))
     print_reply(execute_command(mut eng, req, opts.api_key), true)
 }
 

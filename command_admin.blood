@@ -1,40 +1,40 @@
 namespace bloodb
 
-priv fn exec_checkpoint_command(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails { DbError } {
+priv fn exec_checkpoint_command(mut eng: bloodb.engine.Engine) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     eng.state.has_cp_fail = false
     eng.state.last_cp_fail_wal_frames = 0u64
     eng.state.last_cp_fail_wal_bytes = 0u64
-    let res = checkpoint_locked(mut eng)?
+    let res = bloodb.engine.checkpoint_locked(mut eng)?
     ok_envelope(move res)
 }
 
-priv fn exec_sweep_ttl_command(mut eng: Engine, tnow: i64) -> DocValue needs { std.sys.Fs } fails { DbError } {
+priv fn exec_sweep_ttl_command(mut eng: bloodb.engine.Engine, tnow: i64) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let cp_errs_before = eng.state.metrics.checkpoint_errors_total
-    let deleted = sweep_ttl_indexes_locked(mut eng, tnow)?
-    let r = doc_empty_obj()
-    set_field(mut r, "deletedCount", DocValue.Int(deleted.to_i64()))
+    let deleted = bloodb.engine.sweep_ttl_indexes_locked(mut eng, tnow)?
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "deletedCount", bloodb.doc.DocValue.Int(deleted.to_i64()))
     if eng.state.metrics.checkpoint_errors_total > cp_errs_before {
-        set_field(mut r, "checkpointWarning", DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
+        bloodb.doc.set_field(mut r, "checkpointWarning", bloodb.doc.DocValue.Str((eng.state.last_checkpoint_error ?? "Auto-checkpoint failed").clone()))
     }
     ok_envelope(move r)
 }
 
-priv fn exec_backup_command(mut eng: Engine, req: DocValue, tnow: i64) -> DocValue needs { std.sys.Fs } fails { DbError } {
-    let dest = (req.get("destDir") ?? DocValue.Str("")).as_str() ?? ""
-    validate_fresh_dest_dir(eng.data_dir, dest, "Backup")?
-    let _ = checkpoint_locked(mut eng)?
-    let manifest = perform_hot_backup(eng.data_dir, dest, eng.state.last_lsn, eng.state.checkpoint_gen, tnow)?
+priv fn exec_backup_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue, tnow: i64) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let dest = (req.get("destDir") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+    bloodb.engine.validate_fresh_dest_dir(eng.data_dir, dest, "Backup")?
+    let _ = bloodb.engine.checkpoint_locked(mut eng)?
+    let manifest = bloodb.engine.perform_hot_backup(eng.data_dir, dest, eng.state.last_lsn, eng.state.checkpoint_gen, tnow)?
     ok_envelope(move manifest)
 }
 
-priv fn exec_prune_wal_archive_command(mut eng: Engine, req: DocValue, tnow: i64) -> DocValue needs { std.sys.Fs } fails { DbError } {
+priv fn exec_prune_wal_archive_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue, tnow: i64) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     match req {
         .Obj(fields) => {
             let allowed: Vec<str> = ["action", "keepSegments", "apiKey", "token"]
             let fi: u64 = 0u64
             while fi < fields.len() {
                 if !allowed.contains(fields[fi].key) {
-                    fail DbError.InvalidQuery { msg: "Unknown field '${fields[fi].key}' in pruneWalArchive request" }
+                    fail bloodb.doc.DbError.InvalidQuery { msg: "Unknown field '${fields[fi].key}' in pruneWalArchive request" }
                 }
                 fi = fi + 1u64
             }
@@ -46,35 +46,35 @@ priv fn exec_prune_wal_archive_command(mut eng: Engine, req: DocValue, tnow: i64
         .Some(.Null) => 0u64
         .Some(.Int(n)) => {
             if n < 0i64 {
-                fail DbError.ValidationFailed { msg: "keepSegments must be a non-negative integer" }
+                fail bloodb.doc.DbError.ValidationFailed { msg: "keepSegments must be a non-negative integer" }
             }
             n.to_u64()
         }
-        .Some(_) => fail DbError.ValidationFailed { msg: "keepSegments must be a non-negative integer" }
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "keepSegments must be a non-negative integer" }
     }
-    let res = prune_wal_archive_locked(mut eng, keep_segments, tnow)?
+    let res = bloodb.engine.prune_wal_archive_locked(mut eng, keep_segments, tnow)?
     ok_envelope(move res)
 }
 
-priv fn exec_restore_pitr_command(eng: Engine, req: DocValue) -> DocValue needs { std.sys.Fs } fails { DbError } {
-    let src = (req.get("sourceDir") ?? DocValue.Str(eng.data_dir.clone())).as_str() ?? eng.data_dir
-    let dest = (req.get("destDir") ?? DocValue.Str("")).as_str() ?? ""
+priv fn exec_restore_pitr_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let src = (req.get("sourceDir") ?? bloodb.doc.DocValue.Str(eng.data_dir.clone())).as_str() ?? eng.data_dir
+    let dest = (req.get("destDir") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let target_lsn: Option<u64> = match req.get("targetLsn") {
         .None => .None
         .Some(.Null) => .None
         .Some(.Int(n)) => {
             if n < 0i64 {
-                fail DbError.ValidationFailed { msg: "targetLsn must be non-negative" }
+                fail bloodb.doc.DbError.ValidationFailed { msg: "targetLsn must be non-negative" }
             }
             .Some(n.to_u64())
         }
-        .Some(_) => fail DbError.ValidationFailed { msg: "targetLsn must be a non-negative integer" }
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "targetLsn must be a non-negative integer" }
     }
     let target_ts: Option<i64> = match req.get("targetTimestampMs") {
         .Some(v) => v.as_i64()
         .None => .None
     }
-    let res = restore_pitr(src, dest, target_lsn, target_ts)?
+    let res = bloodb.engine.restore_pitr(src, dest, target_lsn, target_ts)?
     ok_envelope(move res)
 }
 
@@ -85,7 +85,7 @@ priv fn merge_watch_cursor(
     l: u64,
     o: Option<u64>,
     param_name: str,
-) fails { DbError } {
+) fails { bloodb.doc.DbError } {
     if !has_cursor {
         has_cursor = true
         since_lsn = l
@@ -93,11 +93,11 @@ priv fn merge_watch_cursor(
         return
     }
     if since_lsn != l || since_op != o {
-        fail DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${param_name}'" }
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${param_name}'" }
     }
 }
 
-priv fn parse_watch_cursor_params(req: DocValue) -> (u64, Option<u64>) fails { DbError } {
+priv fn parse_watch_cursor_params(req: bloodb.doc.DocValue) -> (u64, Option<u64>) fails { bloodb.doc.DbError } {
     let has_cursor = false
     let since_lsn: u64 = 0u64
     let since_op: Option<u64> = .None
@@ -108,11 +108,11 @@ priv fn parse_watch_cursor_params(req: DocValue) -> (u64, Option<u64>) fails { D
         if req.get(tk) is .Some(tv) {
             match tv {
                 .Null => {}
-                .Str(ts) => match parse_resume_token(ts) {
+                .Str(ts) => match bloodb.engine.parse_resume_token(ts) {
                     .Some((l, o)) => merge_watch_cursor(mut has_cursor, mut since_lsn, mut since_op, l, o, tk)?
-                    .None => fail DbError.ValidationFailed { msg: "Invalid ${tk} '${ts}'; expected '<lsn>' or '<lsn>:<opIndex>'" }
+                    .None => fail bloodb.doc.DbError.ValidationFailed { msg: "Invalid ${tk} '${ts}'; expected '<lsn>' or '<lsn>:<opIndex>'" }
                 }
-                _ => fail DbError.ValidationFailed { msg: "${tk} must be a string" }
+                _ => fail bloodb.doc.DbError.ValidationFailed { msg: "${tk} must be a string" }
             }
         }
         ti = ti + 1u64
@@ -121,11 +121,11 @@ priv fn parse_watch_cursor_params(req: DocValue) -> (u64, Option<u64>) fails { D
         let sl_opt: Option<(u64, Option<u64>)> = match sv {
             .Null => .None
             .Int(n) => .Some((if n < 0i64 { 0u64 } else { n.to_u64() }, .None))
-            .Str(ts) => match parse_resume_token(ts) {
+            .Str(ts) => match bloodb.engine.parse_resume_token(ts) {
                 .Some(p) => .Some(p)
-                .None => fail DbError.ValidationFailed { msg: "Invalid sinceLsn '${ts}'" }
+                .None => fail bloodb.doc.DbError.ValidationFailed { msg: "Invalid sinceLsn '${ts}'" }
             }
-            _ => fail DbError.ValidationFailed { msg: "sinceLsn must be an integer or '<lsn>:<opIndex>' string" }
+            _ => fail bloodb.doc.DbError.ValidationFailed { msg: "sinceLsn must be an integer or '<lsn>:<opIndex>' string" }
         }
         if sl_opt is .Some((l, o)) {
             merge_watch_cursor(mut has_cursor, mut since_lsn, mut since_op, l, o, "sinceLsn")?
@@ -136,56 +136,56 @@ priv fn parse_watch_cursor_params(req: DocValue) -> (u64, Option<u64>) fails { D
             .Null => {}
             .Int(n) => {
                 if n < 0i64 {
-                    fail DbError.ValidationFailed { msg: "sinceOpIndex must be a non-negative integer" }
+                    fail bloodb.doc.DbError.ValidationFailed { msg: "sinceOpIndex must be a non-negative integer" }
                 }
                 let op_u = n.to_u64()
                 if since_op is .Some(tok_op) && tok_op != op_u {
-                    fail DbError.ValidationFailed { msg: "Conflicting sinceOpIndex and resumeToken opIndex" }
+                    fail bloodb.doc.DbError.ValidationFailed { msg: "Conflicting sinceOpIndex and resumeToken opIndex" }
                 }
                 since_op = .Some(op_u)
             }
-            _ => fail DbError.ValidationFailed { msg: "sinceOpIndex must be a non-negative integer" }
+            _ => fail bloodb.doc.DbError.ValidationFailed { msg: "sinceOpIndex must be a non-negative integer" }
         }
     }
     (since_lsn, since_op)
 }
 
-priv fn exec_watch_command(eng: Engine, req: DocValue) -> DocValue needs { std.sys.Fs } fails { DbError } {
+priv fn exec_watch_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let (since_lsn, since_op) = parse_watch_cursor_params(req)?
     let col_filter: Option<str> = match req.get("collection") {
         .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
         _ => .None
     }
-    let limit_i = (req.get("limit") ?? DocValue.Int(100i64)).as_i64() ?? 100i64
+    let limit_i = (req.get("limit") ?? bloodb.doc.DocValue.Int(100i64)).as_i64() ?? 100i64
     let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
-    let events = load_change_events_hot(eng.state, eng.data_dir, since_lsn, since_op, col_filter, limit)?
-    let arr: Vec<DocValue> = Vec.with_capacity<DocValue>(events.len())
+    let events = bloodb.engine.load_change_events_hot(eng.state, eng.data_dir, since_lsn, since_op, col_filter, limit)?
+    let arr: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(events.len())
     let i: u64 = 0u64
     while i < events.len() {
         arr.push(events[i].to_doc())
         i = i + 1u64
     }
-    let (resume_lsn, resume_op) = compute_change_resume(events, since_lsn, since_op, eng.state.last_lsn, limit)
+    let (resume_lsn, resume_op) = bloodb.engine.compute_change_resume(events, since_lsn, since_op, eng.state.last_lsn, limit)
     let max_i64_u: u64 = 9223372036854775807u64
     let r_lsn_i = if resume_lsn > max_i64_u { 9223372036854775807i64 } else { resume_lsn.to_i64() }
-    let r = doc_empty_obj()
-    set_field(mut r, "events", DocValue.Arr(arr))
-    set_field(mut r, "resumeLsn", DocValue.Int(r_lsn_i))
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "events", bloodb.doc.DocValue.Arr(arr))
+    bloodb.doc.set_field(mut r, "resumeLsn", bloodb.doc.DocValue.Int(r_lsn_i))
     if resume_op is .Some(rop) {
         let r_op_i = if rop > max_i64_u { 9223372036854775807i64 } else { rop.to_i64() }
-        set_field(mut r, "resumeOpIndex", DocValue.Int(r_op_i))
+        bloodb.doc.set_field(mut r, "resumeOpIndex", bloodb.doc.DocValue.Int(r_op_i))
     }
-    set_field(mut r, "resumeToken", DocValue.Str(format_resume_token(resume_lsn, resume_op)))
+    bloodb.doc.set_field(mut r, "resumeToken", bloodb.doc.DocValue.Str(bloodb.engine.format_resume_token(resume_lsn, resume_op)))
     ok_envelope(move r)
 }
 
-priv fn exec_repl_pull_command(eng: Engine, req: DocValue) -> DocValue needs { std.sys.Fs } fails { DbError } {
-    let from_lsn_i = (req.get("fromLsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+priv fn exec_repl_pull_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let from_lsn_i = (req.get("fromLsn") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
     let from_lsn = if from_lsn_i < 0i64 { 0u64 } else { from_lsn_i.to_u64() }
-    let limit_i = (req.get("limit") ?? DocValue.Int(REPL_DEFAULT_LIMIT.to_i64())).as_i64() ?? REPL_DEFAULT_LIMIT.to_i64()
+    let limit_i = (req.get("limit") ?? bloodb.doc.DocValue.Int(bloodb.engine.REPL_DEFAULT_LIMIT.to_i64())).as_i64() ?? bloodb.engine.REPL_DEFAULT_LIMIT.to_i64()
     let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
-    let max_bytes_i = (req.get("maxBytes") ?? DocValue.Int(REPL_DEFAULT_MAX_BYTES.to_i64())).as_i64() ?? REPL_DEFAULT_MAX_BYTES.to_i64()
-    let max_bytes = if max_bytes_i <= 0i64 { REPL_DEFAULT_MAX_BYTES } else { max_bytes_i.to_u64() }
+    let max_bytes_i = (req.get("maxBytes") ?? bloodb.doc.DocValue.Int(bloodb.engine.REPL_DEFAULT_MAX_BYTES.to_i64())).as_i64() ?? bloodb.engine.REPL_DEFAULT_MAX_BYTES.to_i64()
+    let max_bytes = if max_bytes_i <= 0i64 { bloodb.engine.REPL_DEFAULT_MAX_BYTES } else { max_bytes_i.to_u64() }
     let req_db_id: Option<str> = match req.get("dbId") {
         .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
         _ => .None
@@ -194,23 +194,23 @@ priv fn exec_repl_pull_command(eng: Engine, req: DocValue) -> DocValue needs { s
         .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
         _ => .None
     }
-    ok_envelope(repl_pull_doc_opts(eng.data_dir, from_lsn, limit, max_bytes, req_db_id, req_last_digest)?)
+    ok_envelope(bloodb.engine.repl_pull_doc_opts(eng.data_dir, from_lsn, limit, max_bytes, req_db_id, req_last_digest)?)
 }
 
 priv fn try_exec_admin_command(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     action: str,
-    req: DocValue,
+    req: bloodb.doc.DocValue,
     tnow: i64,
-) -> Option<DocValue> needs { std.sys.Fs } fails { DbError } {
+) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if action == "checkpoint" {
         return .Some(exec_checkpoint_command(mut eng)?)
     }
     if action == "stats" {
-        return .Some(ok_envelope(build_stats_doc(eng)))
+        return .Some(ok_envelope(bloodb.engine.build_stats_doc(eng)))
     }
     if action == "metrics" {
-        let mdoc = eng.state.metrics.to_doc_full(build_runtime_metrics_snapshot(eng))
+        let mdoc = eng.state.metrics.to_doc_full(bloodb.engine.build_runtime_metrics_snapshot(eng))
         return .Some(ok_envelope(move mdoc))
     }
     if action == "sweepTtl" {
@@ -232,7 +232,7 @@ priv fn try_exec_admin_command(
         return .Some(exec_repl_pull_command(eng, req)?)
     }
     if action == "replPromote" {
-        return .Some(ok_envelope(repl_promote_locked(mut eng)?))
+        return .Some(ok_envelope(bloodb.engine.repl_promote_locked(mut eng)?))
     }
     .None
 }

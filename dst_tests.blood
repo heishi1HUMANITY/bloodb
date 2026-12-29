@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn dst_col_pdir_path(data_dir: str, col_name: str) -> str {
-    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pdir")
+    std.path.join(bloodb.engine.pages_dir(data_dir), "${bloodb.engine.encode_col_fs_name(col_name)}.pdir")
 }
 
 /// Simple deterministic xorshift64 PRNG for reproducible simulation testing.
@@ -14,22 +14,22 @@ priv fn dst_next_u64(mut s: u64) -> u64 {
     x
 }
 
-priv fn run_dst_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+priv fn run_dst_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
     let p_dir = "/dst_primary_${seed}"
     let r_dir = "/dst_replica_${seed}"
     let pitr_dir = "/dst_pitr_${seed}"
-    let eng = Engine.new(p_dir, .None)
+    let eng = bloodb.engine.Engine.new(p_dir, .None)
     let oracle: std.Map<str, i64> = std.Map.new<str, i64>()
     let mid_oracle: std.Map<str, i64> = std.Map.new<str, i64>()
     let mid_lsn: u64 = 0u64
 
     let rng = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 0x9E37_79B9_7F4A_7C15u64), 12345u64)
-    let lock_fd = acquire_lock(eng, true)?
+    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
     defer std.sys.Fs.close_quiet(move lock_fd)
 
     // Create secondary index on val
-    let idx_def = index_def_from_doc(parse_doc(r#"{"key":{"val":1}}"#)?)?
-    let _ = commit_ops_locked_ts(mut eng, [TxOp.CreateIndex { col: "kv", def: idx_def }], 1000i64)?
+    let idx_def = bloodb.engine.index_def_from_doc(bloodb.doc.parse_doc(r#"{"key":{"val":1}}"#)?)?
+    let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.CreateIndex { col: "kv", def: idx_def }], 1000i64)?
 
     let step: u64 = 0u64
     while step < 40u64 {
@@ -43,28 +43,28 @@ priv fn run_dst_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { DbEr
         if action <= 1u64 {
             // Upsert deterministic integer value
             let val = ((r >> 16u64) % 1000u64).to_i64()
-            let doc = doc_empty_obj()
-            set_field(mut doc, "_id", DocValue.Str(id_str.clone()))
-            set_field(mut doc, "val", DocValue.Int(val))
-            let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "kv", id_key, lsn: 0u64, doc }], ts_ms)?
+            let doc = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut doc, "_id", bloodb.doc.DocValue.Str(id_str.clone()))
+            bloodb.doc.set_field(mut doc, "val", bloodb.doc.DocValue.Int(val))
+            let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "kv", id_key, lsn: 0u64, doc }], ts_ms)?
             oracle.insert(id_str, val)
         } else if action == 2u64 {
             // Delete
-            let _ = commit_ops_locked_ts(mut eng, [TxOp.DelDoc { col: "kv", id_key, lsn: 0u64 }], ts_ms)?
+            let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.DelDoc { col: "kv", id_key, lsn: 0u64 }], ts_ms)?
             let _ = oracle.remove(id_str)
         } else {
             // Checkpoint + simulated torn WAL tail injection + recovery
-            let _ = checkpoint_locked(mut eng)?
+            let _ = bloodb.engine.checkpoint_locked(mut eng)?
             let wp = eng.wal_path()
-            let fd = try { std.sys.Fs.open(wp, std.sys.OpenHow.Append)? } catch { e => fail io_err("open dst wal", e) }
+            let fd = try { std.sys.Fs.open(wp, std.sys.OpenHow.Append)? } catch { e => fail bloodb.doc.io_err("open dst wal", e) }
             defer std.sys.Fs.close_quiet(move fd)
             let garbage: Vec<u8> = [66u8, 87u8, 50u8, 76u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 1u8, 2u8, 3u8]
             let _ = try std.sys.Fs.write_all(fd, garbage.view_of())
             let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
 
             // Reopen fresh Engine against MemFs and verify recovery truncates torn tail cleanly
-            let reopened = Engine.new(p_dir, .None)
-            sync_state_locked(mut reopened, true)?
+            let reopened = bloodb.engine.Engine.new(p_dir, .None)
+            bloodb.engine.sync_state_locked(mut reopened, true)?
             assert reopened.state.recovered_torn_bytes == 11u64
             eng = reopened
         }
@@ -84,52 +84,52 @@ priv fn run_dst_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { DbEr
     }
 
     // 1. Verify final primary state matches oracle exactly
-    let p_col = eng.state.cols.lookup("kv") ?? Collection.new("kv")
-    let p_all = col_all_docs_map(mut p_col, p_dir)?
+    let p_col = eng.state.cols.lookup("kv") ?? bloodb.engine.Collection.new("kv")
+    let p_all = bloodb.engine.col_all_docs_map(mut p_col, p_dir)?
     assert p_all.len() == oracle.len()
     let ok_keys = oracle.keys_view()
     let i: u64 = 0u64
     while i < ok_keys.len() {
         let k = ok_keys[i]
         let want_v = oracle.lookup(k) ?? -1i64
-        let got_doc = p_all.lookup("\"${k}\"") ?? doc_empty_obj()
-        assert (got_doc.get("val") ?? DocValue.Null) == DocValue.Int(want_v)
+        let got_doc = p_all.lookup("\"${k}\"") ?? bloodb.doc.doc_empty_obj()
+        assert (got_doc.get("val") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(want_v)
         i = i + 1u64
     }
 
     // 2. Verify PITR recovery to midpoint LSN matches mid_oracle exactly
-    let _ = restore_pitr(p_dir, pitr_dir, .Some(mid_lsn), .None)?
-    let pitr_eng = Engine.new(pitr_dir, .None)
-    sync_state_locked(mut pitr_eng, false)?
-    let m_col = pitr_eng.state.cols.lookup("kv") ?? Collection.new("kv")
-    let m_all = col_all_docs_map(mut m_col, pitr_dir)?
+    let _ = bloodb.engine.restore_pitr(p_dir, pitr_dir, .Some(mid_lsn), .None)?
+    let pitr_eng = bloodb.engine.Engine.new(pitr_dir, .None)
+    bloodb.engine.sync_state_locked(mut pitr_eng, false)?
+    let m_col = pitr_eng.state.cols.lookup("kv") ?? bloodb.engine.Collection.new("kv")
+    let m_all = bloodb.engine.col_all_docs_map(mut m_col, pitr_dir)?
     assert m_all.len() == mid_oracle.len()
     let mk_keys = mid_oracle.keys_view()
     let mi: u64 = 0u64
     while mi < mk_keys.len() {
         let k = mk_keys[mi]
         let want_v = mid_oracle.lookup(k) ?? -1i64
-        let got_doc = m_all.lookup("\"${k}\"") ?? doc_empty_obj()
-        assert (got_doc.get("val") ?? DocValue.Null) == DocValue.Int(want_v)
+        let got_doc = m_all.lookup("\"${k}\"") ?? bloodb.doc.doc_empty_obj()
+        assert (got_doc.get("val") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(want_v)
         mi = mi + 1u64
     }
 
     // 3. Verify WAL pull replication converges replica bit-for-bit with primary
-    let pull = repl_pull_doc_opts(p_dir, 0u64, 1000u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
-    let rep_eng = Engine.new(r_dir, .None)
+    let pull = bloodb.engine.repl_pull_doc_opts(p_dir, 0u64, 1000u64, bloodb.engine.REPL_DEFAULT_MAX_BYTES, .None, .None)?
+    let rep_eng = bloodb.engine.Engine.new(r_dir, .None)
     rep_eng.state.is_replica = true
-    let _ = repl_apply_pull_doc_at(mut rep_eng, pull, 0i64)?
+    let _ = bloodb.engine.repl_apply_pull_doc_at(mut rep_eng, pull, 0i64)?
     assert rep_eng.state.last_lsn == eng.state.last_lsn
     assert rep_eng.state.replica_lag_lsn is .Some(0u64)
-    let r_col = rep_eng.state.cols.lookup("kv") ?? Collection.new("kv")
-    let r_all = col_all_docs_map(mut r_col, r_dir)?
+    let r_col = rep_eng.state.cols.lookup("kv") ?? bloodb.engine.Collection.new("kv")
+    let r_all = bloodb.engine.col_all_docs_map(mut r_col, r_dir)?
     assert r_all.len() == oracle.len()
     let ri: u64 = 0u64
     while ri < ok_keys.len() {
         let k = ok_keys[ri]
         let want_v = oracle.lookup(k) ?? -1i64
-        let got_doc = r_all.lookup("\"${k}\"") ?? doc_empty_obj()
-        assert (got_doc.get("val") ?? DocValue.Null) == DocValue.Int(want_v)
+        let got_doc = r_all.lookup("\"${k}\"") ?? bloodb.doc.doc_empty_obj()
+        assert (got_doc.get("val") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(want_v)
         ri = ri + 1u64
     }
 }
@@ -144,38 +144,38 @@ test "deterministic simulation testing across seeds 1..5 over MemFs" {
     }
 }
 
-priv fn dst_exec_ok(mut eng: Engine, json: str, key: Option<str>) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+priv fn dst_exec_ok(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
     if reply.status != 200u16 {
-        fail DbError.InvalidQuery { msg: "DST expected 200, got ${reply.status}: ${reply.body_json}" }
+        fail bloodb.doc.DbError.InvalidQuery { msg: "DST expected 200, got ${reply.status}: ${reply.body_json}" }
     }
-    parse_doc(reply.body_json)?
+    bloodb.doc.parse_doc(reply.body_json)?
 }
 
-priv fn dst_commit_locked(mut eng: Engine, ops: Vec<TxOp>, ts_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
-    let lock_fd = acquire_lock(eng, true)?
+priv fn dst_commit_locked(mut eng: bloodb.engine.Engine, ops: Vec<bloodb.engine.TxOp>, ts_ms: i64) -> u64 needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    commit_ops_locked_ts(mut eng, ops, ts_ms)?
+    bloodb.engine.commit_ops_locked_ts(mut eng, ops, ts_ms)?
 }
 
-priv fn dst_checkpoint_locked(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails { DbError } {
-    let lock_fd = acquire_lock(eng, true)?
+priv fn dst_checkpoint_locked(mut eng: bloodb.engine.Engine) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    checkpoint_locked(mut eng)?
+    bloodb.engine.checkpoint_locked(mut eng)?
 }
 
-priv fn dst_sweep_ttl_locked(mut eng: Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { DbError } {
-    let lock_fd = acquire_lock(eng, true)?
+priv fn dst_sweep_ttl_locked(mut eng: bloodb.engine.Engine, now_ms: i64) -> u64 needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    sweep_ttl_indexes_locked(mut eng, now_ms)?
+    bloodb.engine.sweep_ttl_indexes_locked(mut eng, now_ms)?
 }
 
-priv fn dst_exec_status(mut eng: Engine, json: str) -> (u16, DocValue) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+priv fn dst_exec_status(mut eng: bloodb.engine.Engine, json: str) -> (u16, bloodb.doc.DocValue) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), .None)
-    (reply.status, parse_doc(reply.body_json)?)
+    (reply.status, bloodb.doc.parse_doc(reply.body_json)?)
 }
 
-priv fn dst_assert_rev_graph_eq(idx: VectorIndex) {
+priv fn dst_assert_rev_graph_eq(idx: bloodb.engine.VectorIndex) {
     let fwd_edges: u64 = 0u64
     let gks = idx.graph.keys_view()
     let gi: u64 = 0u64
@@ -230,15 +230,15 @@ priv fn dst_assert_rev_graph_eq(idx: VectorIndex) {
     assert fwd_edges == rev_edges
 }
 
-priv fn dst_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { DbError } {
-    let data = try { std.sys.Fs.read(src)? } catch { e => fail io_err("dst read ${src}", e) }
-    try { std.sys.Fs.write(dst, data)? } catch { e => fail io_err("dst write ${dst}", e) }
+priv fn dst_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let data = try { std.sys.Fs.read(src)? } catch { e => fail bloodb.doc.io_err("dst read ${src}", e) }
+    try { std.sys.Fs.write(dst, data)? } catch { e => fail bloodb.doc.io_err("dst write ${dst}", e) }
 }
 
-priv fn dst_copy_dir_files(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { DbError } {
-    if !path_exists(src_dir) { return }
-    try { std.sys.Fs.make_dir_all(dst_dir)? } catch { e => fail io_err("dst mkdir ${dst_dir}", e) }
-    let entries = try { std.sys.Fs.list(src_dir)? } catch { e => fail io_err("dst list ${src_dir}", e) }
+priv fn dst_copy_dir_files(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if !bloodb.engine.path_exists(src_dir) { return }
+    try { std.sys.Fs.make_dir_all(dst_dir)? } catch { e => fail bloodb.doc.io_err("dst mkdir ${dst_dir}", e) }
+    let entries = try { std.sys.Fs.list(src_dir)? } catch { e => fail bloodb.doc.io_err("dst list ${src_dir}", e) }
     let i: u64 = 0u64
     while i < entries.len() {
         let nm = entries[i].name
@@ -247,31 +247,31 @@ priv fn dst_copy_dir_files(src_dir: str, dst_dir: str) needs { std.sys.Fs } fail
     }
 }
 
-priv fn dst_assert_doc_map_eq(got_map: std.Map<str, DocValue>, oracle: std.Map<str, i64>, field: str) {
+priv fn dst_assert_doc_map_eq(got_map: std.Map<str, bloodb.doc.DocValue>, oracle: std.Map<str, i64>, field: str) {
     assert got_map.len() == oracle.len()
     let ks = oracle.keys_view()
     let i: u64 = 0u64
     while i < ks.len() {
         let k = ks[i]
         let want = oracle.lookup(k) ?? -999999i64
-        let doc = got_map.lookup("\"${k}\"") ?? doc_empty_obj()
-        assert (doc.get(field) ?? DocValue.Null) == DocValue.Int(want)
+        let doc = got_map.lookup("\"${k}\"") ?? bloodb.doc.doc_empty_obj()
+        assert (doc.get(field) ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(want)
         i = i + 1u64
     }
 }
 
-priv fn dst_vec_for_seed(mut rng: u64) -> DocValue {
+priv fn dst_vec_for_seed(mut rng: u64) -> bloodb.doc.DocValue {
     let x = ((dst_next_u64(mut rng) % 200u64).to_f64() - 100.0) / 100.0
     let y = ((dst_next_u64(mut rng) % 200u64).to_f64() - 100.0) / 100.0
     let z = ((dst_next_u64(mut rng) % 200u64).to_f64() + 10.0) / 100.0
-    DocValue.Arr([DocValue.Float(x), DocValue.Float(y), DocValue.Float(z)])
+    bloodb.doc.DocValue.Arr([bloodb.doc.DocValue.Float(x), bloodb.doc.DocValue.Float(y), bloodb.doc.DocValue.Float(z)])
 }
 
-priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let p_dir = "/dstx_p_${seed}"
     let r_dir = "/dstx_r_${seed}"
     let pitr_dir = "/dstx_pitr_${seed}"
-    let eng = Engine.new(p_dir, .None)
+    let eng = bloodb.engine.Engine.new(p_dir, .None)
 
     let oracle_val: std.Map<str, i64> = std.Map.new<str, i64>()
     let oracle_active: std.Map<str, bool> = std.Map.new<str, bool>()
@@ -296,19 +296,19 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
     // Seed accounts for groupCommit $inc and atomic transaction balance conservation
     let _ = dst_exec_ok(mut eng, r#"{"action":"insertMany","collection":"acct","documents":[{"_id":"a0","bal":1000},{"_id":"a1","bal":1000},{"_id":"cnt","n":0}]}"#, .None)?
     // Seed permanent expired doc (temp: false) and temp expired doc (temp: true)
-    let perm_doc = doc_empty_obj()
-    set_field(mut perm_doc, "_id", DocValue.Str("perm_exp"))
-    set_field(mut perm_doc, "temp", DocValue.Bool(false))
-    set_field(mut perm_doc, "expAt", DocValue.DateTime(100i64))
-    set_field(mut perm_doc, "val", DocValue.Int(777i64))
-    let temp_doc = doc_empty_obj()
-    set_field(mut temp_doc, "_id", DocValue.Str("temp_exp"))
-    set_field(mut temp_doc, "temp", DocValue.Bool(true))
-    set_field(mut temp_doc, "expAt", DocValue.DateTime(100i64))
-    set_field(mut temp_doc, "val", DocValue.Int(888i64))
+    let perm_doc = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut perm_doc, "_id", bloodb.doc.DocValue.Str("perm_exp"))
+    bloodb.doc.set_field(mut perm_doc, "temp", bloodb.doc.DocValue.Bool(false))
+    bloodb.doc.set_field(mut perm_doc, "expAt", bloodb.doc.DocValue.DateTime(100i64))
+    bloodb.doc.set_field(mut perm_doc, "val", bloodb.doc.DocValue.Int(777i64))
+    let temp_doc = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut temp_doc, "_id", bloodb.doc.DocValue.Str("temp_exp"))
+    bloodb.doc.set_field(mut temp_doc, "temp", bloodb.doc.DocValue.Bool(true))
+    bloodb.doc.set_field(mut temp_doc, "expAt", bloodb.doc.DocValue.DateTime(100i64))
+    bloodb.doc.set_field(mut temp_doc, "val", bloodb.doc.DocValue.Int(888i64))
     let _ = dst_commit_locked(mut eng, [
-        TxOp.PutDoc { col: "items", id_key: "\"perm_exp\"", lsn: 0u64, doc: perm_doc },
-        TxOp.PutDoc { col: "items", id_key: "\"temp_exp\"", lsn: 0u64, doc: temp_doc },
+        bloodb.engine.TxOp.PutDoc { col: "items", id_key: "\"perm_exp\"", lsn: 0u64, doc: perm_doc },
+        bloodb.engine.TxOp.PutDoc { col: "items", id_key: "\"temp_exp\"", lsn: 0u64, doc: temp_doc },
     ], 1000i64)?
     oracle_val.insert("perm_exp", 777i64)
     oracle_active.insert("perm_exp", false)
@@ -335,25 +335,25 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
             let active = ((r >> 26u64) % 2u64) == 0u64
             let has_opt = ((r >> 27u64) % 2u64) == 0u64
             let cat = if (r >> 28u64) % 2u64 == 0u64 { "alpha" } else { "beta" }
-            let doc = doc_empty_obj()
-            set_field(mut doc, "_id", DocValue.Str(id_str.clone()))
-            set_field(mut doc, "cat", DocValue.Str(cat))
-            set_field(mut doc, "val", DocValue.Int(val))
-            set_field(mut doc, "active", DocValue.Bool(active))
+            let doc = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut doc, "_id", bloodb.doc.DocValue.Str(id_str.clone()))
+            bloodb.doc.set_field(mut doc, "cat", bloodb.doc.DocValue.Str(cat))
+            bloodb.doc.set_field(mut doc, "val", bloodb.doc.DocValue.Int(val))
+            bloodb.doc.set_field(mut doc, "active", bloodb.doc.DocValue.Bool(active))
             if has_opt {
-                set_field(mut doc, "opt", DocValue.Int(val % 37i64))
+                bloodb.doc.set_field(mut doc, "opt", bloodb.doc.DocValue.Int(val % 37i64))
             }
-            set_field(mut doc, "title", DocValue.Str(if active { "blood db fast" } else { "rust storage" }))
-            set_field(mut doc, "body", DocValue.Str(if has_opt { "データベース検索" } else { "snapshot wal" }))
-            set_field(mut doc, "emb", dst_vec_for_seed(mut rng))
-            let _ = dst_commit_locked(mut eng, [TxOp.PutDoc { col: "items", id_key, lsn: 0u64, doc }], ts_ms)?
+            bloodb.doc.set_field(mut doc, "title", bloodb.doc.DocValue.Str(if active { "blood db fast" } else { "rust storage" }))
+            bloodb.doc.set_field(mut doc, "body", bloodb.doc.DocValue.Str(if has_opt { "データベース検索" } else { "snapshot wal" }))
+            bloodb.doc.set_field(mut doc, "emb", dst_vec_for_seed(mut rng))
+            let _ = dst_commit_locked(mut eng, [bloodb.engine.TxOp.PutDoc { col: "items", id_key, lsn: 0u64, doc }], ts_ms)?
             oracle_val.insert(id_str.clone(), val)
             oracle_active.insert(id_str.clone(), active)
             oracle_opt_present.insert(id_str.clone(), has_opt)
             oracle_temp_exp.insert(id_str, false)
         } else if action == 3u64 {
             // Delete
-            let _ = dst_commit_locked(mut eng, [TxOp.DelDoc { col: "items", id_key, lsn: 0u64 }], ts_ms)?
+            let _ = dst_commit_locked(mut eng, [bloodb.engine.TxOp.DelDoc { col: "items", id_key, lsn: 0u64 }], ts_ms)?
             let _ = oracle_val.remove(id_str)
             let _ = oracle_active.remove(id_str)
             let _ = oracle_opt_present.remove(id_str)
@@ -366,7 +366,7 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
             let (st, resp) = dst_exec_status(mut eng, req)?
             if exists {
                 assert st == 409u16
-                assert (resp.get("code") ?? DocValue.Str("")) == DocValue.Str("DUPLICATE_KEY")
+                assert (resp.get("code") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("DUPLICATE_KEY")
             } else {
                 assert st == 200u16
                 oracle_val.insert(id_str.clone(), new_val)
@@ -413,13 +413,13 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
             // Also inject a short torn tail on alternate checkpoints and reopen fresh Engine
             if cp_count % 2u64 == 0u64 {
                 let wp = eng.wal_path()
-                let tfd = try { std.sys.Fs.open(wp, std.sys.OpenHow.Append)? } catch { e => fail io_err("open dstx wal", e) }
+                let tfd = try { std.sys.Fs.open(wp, std.sys.OpenHow.Append)? } catch { e => fail bloodb.doc.io_err("open dstx wal", e) }
                 defer std.sys.Fs.close_quiet(move tfd)
                 let torn: Vec<u8> = [66u8, 87u8, 52u8, 76u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
                 let _ = try std.sys.Fs.write_all(tfd, torn.view_of())
                 let _ = try std.sys.Fs.sync(tfd, std.os.SyncMode.Stable)
-                let re = Engine.new(p_dir, .None)
-                sync_state_locked(mut re, true)?
+                let re = bloodb.engine.Engine.new(p_dir, .None)
+                bloodb.engine.sync_state_locked(mut re, true)?
                 assert re.state.recovered_torn_bytes == 12u64
                 assert re.state.metrics.index_rebuilds_total == 0u64
                 eng = re
@@ -446,19 +446,19 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
 
     // Force final checkpoint and verify clean sidecar reload with zero rebuilds
     let _ = dst_checkpoint_locked(mut eng)?
-    let p_col = eng.state.cols.lookup("items") ?? Collection.new("items")
-    let _ = ensure_indexes_loaded_counted(mut p_col, p_dir)?
+    let p_col = eng.state.cols.lookup("items") ?? bloodb.engine.Collection.new("items")
+    let _ = bloodb.engine.ensure_indexes_loaded_counted(mut p_col, p_dir)?
     assert p_col.vector_indexes.len() == 1u64
     dst_assert_rev_graph_eq(p_col.vector_indexes[0])
     assert eng.state.metrics.index_rebuilds_total == 0u64
 
     // 1. Primary oracle parity + permanent expired doc preserved
-    let p_all = col_all_docs_map(mut p_col, p_dir)?
+    let p_all = bloodb.engine.col_all_docs_map(mut p_col, p_dir)?
     dst_assert_doc_map_eq(p_all, oracle_val, "val")
     assert p_all.contains("\"perm_exp\"")
 
     // 2. Sparse sort-only & partial filter index counts match oracle
-    let (sp_docs, _) = query_collection_paged(mut p_col, p_dir, doc_empty_obj(), parse_doc(r#"{"opt":1}"#)?, doc_empty_obj(), 0u64, .None)?
+    let (sp_docs, _) = bloodb.engine.query_collection_paged(mut p_col, p_dir, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"opt":1}"#)?, bloodb.doc.doc_empty_obj(), 0u64, .None)?
     assert sp_docs.len() == oracle_val.len()
     let act_want: u64 = 0u64
     let aks = oracle_active.keys_view()
@@ -467,22 +467,22 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
         if (oracle_active.lookup(aks[ai]) ?? false) { act_want = act_want + 1u64 }
         ai = ai + 1u64
     }
-    let (part_docs, _) = query_collection_paged(mut p_col, p_dir, parse_doc(r#"{"active":true}"#)?, doc_empty_obj(), doc_empty_obj(), 0u64, .None)?
+    let (part_docs, _) = bloodb.engine.query_collection_paged(mut p_col, p_dir, bloodb.doc.parse_doc(r#"{"active":true}"#)?, bloodb.doc.doc_empty_obj(), bloodb.doc.doc_empty_obj(), 0u64, .None)?
     assert part_docs.len() == act_want
 
     // 3. acct balance conservation, groupCommit counter, ledger count
-    let a_col = eng.state.cols.lookup("acct") ?? Collection.new("acct")
-    let a_all = col_all_docs_map(mut a_col, p_dir)?
-    let b0 = ((a_all.lookup("\"a0\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
-    let b1 = ((a_all.lookup("\"a1\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
-    let cn = ((a_all.lookup("\"cnt\"") ?? doc_empty_obj()).get("n") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64
+    let a_col = eng.state.cols.lookup("acct") ?? bloodb.engine.Collection.new("acct")
+    let a_all = bloodb.engine.col_all_docs_map(mut a_col, p_dir)?
+    let b0 = ((a_all.lookup("\"a0\"") ?? bloodb.doc.doc_empty_obj()).get("bal") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+    let b1 = ((a_all.lookup("\"a1\"") ?? bloodb.doc.doc_empty_obj()).get("bal") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+    let cn = ((a_all.lookup("\"cnt\"") ?? bloodb.doc.doc_empty_obj()).get("n") ?? bloodb.doc.DocValue.Int(-1i64)).as_i64() ?? -1i64
     assert b0 + b1 == expected_acct_sum
     assert cn == expected_cnt
-    let l_col = eng.state.cols.lookup("ledger") ?? Collection.new("ledger")
+    let l_col = eng.state.cols.lookup("ledger") ?? bloodb.engine.Collection.new("ledger")
     assert l_col.doc_lsns.len() == expected_ledger
 
     // 4. Cold reopen verifies persistent BIDX sidecars load cleanly (index_rebuilds_total == 0)
-    let cold = Engine.new(p_dir, .None)
+    let cold = bloodb.engine.Engine.new(p_dir, .None)
     let _ = dst_exec_ok(mut cold, r#"{"action":"find","collection":"items","filter":{"opt":{"$exists":true}}}"#, .None)?
     let _ = dst_exec_ok(mut cold, r#"{"action":"find","collection":"items","filter":{"$text":{"$search":"blood"}}}"#, .None)?
     let _ = dst_exec_ok(mut cold, r#"{"action":"vectorSearch","collection":"items","index":"vec_idx","queryVector":[1.0,0.0,0.5],"limit":3}"#, .None)?
@@ -492,27 +492,27 @@ priv fn run_dst_expanded_seed(seed: u64) needs { std.sys.Fs, std.sys.Clock, std.
     }
 
     // 5. PITR to midpoint checkpoint matches mid_oracle exactly
-    let _ = restore_pitr(p_dir, pitr_dir, .Some(mid_lsn), .None)?
-    let pitr_eng = Engine.new(pitr_dir, .None)
-    sync_state_locked(mut pitr_eng, false)?
-    let m_col = pitr_eng.state.cols.lookup("items") ?? Collection.new("items")
-    let m_all = col_all_docs_map(mut m_col, pitr_dir)?
+    let _ = bloodb.engine.restore_pitr(p_dir, pitr_dir, .Some(mid_lsn), .None)?
+    let pitr_eng = bloodb.engine.Engine.new(pitr_dir, .None)
+    bloodb.engine.sync_state_locked(mut pitr_eng, false)?
+    let m_col = pitr_eng.state.cols.lookup("items") ?? bloodb.engine.Collection.new("items")
+    let m_all = bloodb.engine.col_all_docs_map(mut m_col, pitr_dir)?
     dst_assert_doc_map_eq(m_all, mid_oracle, "val")
-    let ma_col = pitr_eng.state.cols.lookup("acct") ?? Collection.new("acct")
-    let ma_all = col_all_docs_map(mut ma_col, pitr_dir)?
-    let mb0 = ((ma_all.lookup("\"a0\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
-    let mb1 = ((ma_all.lookup("\"a1\"") ?? doc_empty_obj()).get("bal") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+    let ma_col = pitr_eng.state.cols.lookup("acct") ?? bloodb.engine.Collection.new("acct")
+    let ma_all = bloodb.engine.col_all_docs_map(mut ma_col, pitr_dir)?
+    let mb0 = ((ma_all.lookup("\"a0\"") ?? bloodb.doc.doc_empty_obj()).get("bal") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+    let mb1 = ((ma_all.lookup("\"a1\"") ?? bloodb.doc.doc_empty_obj()).get("bal") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
     assert mb0 + mb1 == mid_acct_sum
 
     // 6. Replication from LSN 0 converges replica identically
-    let pull = repl_pull_doc_opts(p_dir, 0u64, 5000u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
-    let rep_eng = Engine.new(r_dir, .None)
+    let pull = bloodb.engine.repl_pull_doc_opts(p_dir, 0u64, 5000u64, bloodb.engine.REPL_DEFAULT_MAX_BYTES, .None, .None)?
+    let rep_eng = bloodb.engine.Engine.new(r_dir, .None)
     rep_eng.state.is_replica = true
-    let _ = repl_apply_pull_doc_at(mut rep_eng, pull, 0i64)?
+    let _ = bloodb.engine.repl_apply_pull_doc_at(mut rep_eng, pull, 0i64)?
     assert rep_eng.state.last_lsn == eng.state.last_lsn
     assert rep_eng.state.replica_lag_lsn is .Some(0u64)
-    let r_col = rep_eng.state.cols.lookup("items") ?? Collection.new("items")
-    let r_all = col_all_docs_map(mut r_col, r_dir)?
+    let r_col = rep_eng.state.cols.lookup("items") ?? bloodb.engine.Collection.new("items")
+    let r_all = bloodb.engine.col_all_docs_map(mut r_col, r_dir)?
     dst_assert_doc_map_eq(r_all, oracle_val, "val")
 }
 
@@ -526,13 +526,13 @@ test "dst expanded seeds 1..12 x 50 ops with groupCommit tx indexes checkpoints 
     }
 }
 
-priv fn dst_make_item_doc(id: str, val: i64, tag: str, x: f64, y: f64) -> DocValue {
-    let d = doc_empty_obj()
-    set_field(mut d, "_id", DocValue.Str(id.clone()))
-    set_field(mut d, "val", DocValue.Int(val))
-    set_field(mut d, "tag", DocValue.Str(tag.clone()))
-    set_field(mut d, "body", DocValue.Str("item ${tag} ${val}"))
-    set_field(mut d, "emb", DocValue.Arr([DocValue.Float(x), DocValue.Float(y)]))
+priv fn dst_make_item_doc(id: str, val: i64, tag: str, x: f64, y: f64) -> bloodb.doc.DocValue {
+    let d = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut d, "_id", bloodb.doc.DocValue.Str(id.clone()))
+    bloodb.doc.set_field(mut d, "val", bloodb.doc.DocValue.Int(val))
+    bloodb.doc.set_field(mut d, "tag", bloodb.doc.DocValue.Str(tag.clone()))
+    bloodb.doc.set_field(mut d, "body", bloodb.doc.DocValue.Str("item ${tag} ${val}"))
+    bloodb.doc.set_field(mut d, "emb", bloodb.doc.DocValue.Arr([bloodb.doc.DocValue.Float(x), bloodb.doc.DocValue.Float(y)]))
     d
 }
 
@@ -546,7 +546,7 @@ test "dst pre-switch and post-switch checkpoint crash recovery orphan GC and tra
             let post_no_trail = "/dst_crash_post_nt_${seed}"
             let post_trail = "/dst_crash_post_tr_${seed}"
 
-            let eng = Engine.new(src_dir, .None)
+            let eng = bloodb.engine.Engine.new(src_dir, .None)
             let _ = dst_exec_ok(mut eng, r#"{"action":"createIndex","collection":"c1","name":"val_1","key":{"val":1}}"#, .None)?
             let _ = dst_exec_ok(mut eng, r#"{"action":"createTextIndex","collection":"c1","name":"t1","key":{"body":"text"}}"#, .None)?
             let _ = dst_exec_ok(mut eng, r#"{"action":"createVectorIndex","collection":"c1","name":"v1","path":"emb","dimensions":2,"metric":"cosine"}"#, .None)?
@@ -554,35 +554,35 @@ test "dst pre-switch and post-switch checkpoint crash recovery orphan GC and tra
             let oracle_cp1: std.Map<str, i64> = std.Map.new<str, i64>()
             let oracle_cp2: std.Map<str, i64> = std.Map.new<str, i64>()
             let oracle_fin: std.Map<str, i64> = std.Map.new<str, i64>()
-            let init_ops: Vec<TxOp> = []
+            let init_ops: Vec<bloodb.engine.TxOp> = []
             let k: u64 = 0u64
             while k < 6u64 {
                 let id = "k${k}"
                 let v = (seed * 100u64 + k).to_i64()
-                init_ops.push(TxOp.PutDoc { col: "c1", id_key: "\"${id}\"", lsn: 0u64, doc: dst_make_item_doc(id.clone(), v, "cp1", 1.0, k.to_f64() * 0.2) })
+                init_ops.push(bloodb.engine.TxOp.PutDoc { col: "c1", id_key: "\"${id}\"", lsn: 0u64, doc: dst_make_item_doc(id.clone(), v, "cp1", 1.0, k.to_f64() * 0.2) })
                 oracle_cp1.insert(id.clone(), v)
                 oracle_cp2.insert(id.clone(), v)
                 oracle_fin.insert(id, v)
                 k = k + 1u64
             }
-            init_ops.push(TxOp.PutDoc { col: "c2", id_key: "\"keep\"", lsn: 0u64, doc: dst_make_item_doc("keep", 42i64, "stable", 0.0, 1.0) })
+            init_ops.push(bloodb.engine.TxOp.PutDoc { col: "c2", id_key: "\"keep\"", lsn: 0u64, doc: dst_make_item_doc("keep", 42i64, "stable", 0.0, 1.0) })
             let _ = dst_commit_locked(mut eng, init_ops, 1000i64)?
             let _ = dst_checkpoint_locked(mut eng)?
             assert eng.state.checkpoint_gen == 1u64
 
             // Snapshot cp1 state and warm cache
-            let snap_cp1 = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail io_err("read snap1", e) }
+            let snap_cp1 = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail bloodb.doc.io_err("read snap1", e) }
             let pages_cp1 = "/dst_crash_pages_cp1_${seed}"
-            dst_copy_dir_files(pages_dir(src_dir), pages_cp1)?
+            dst_copy_dir_files(bloodb.engine.pages_dir(src_dir), pages_cp1)?
             let _ = dst_exec_ok(mut eng, r#"{"action":"findOne","collection":"c1","filter":{"_id":"k0"}}"#, .None)?
 
             // Mutations between cp1 and cp2 (WAL contiguous after cp1)
             let v_upd = (seed * 1000u64 + 22u64).to_i64()
             let v_new = (seed * 1000u64 + 99u64).to_i64()
             let _ = dst_commit_locked(mut eng, [
-                TxOp.PutDoc { col: "c1", id_key: "\"k0\"", lsn: 0u64, doc: dst_make_item_doc("k0", v_upd, "cp2", 0.3, 0.9) },
-                TxOp.DelDoc { col: "c1", id_key: "\"k1\"", lsn: 0u64 },
-                TxOp.PutDoc { col: "c1", id_key: "\"k_cp2\"", lsn: 0u64, doc: dst_make_item_doc("k_cp2", v_new, "cp2", 0.8, 0.2) },
+                bloodb.engine.TxOp.PutDoc { col: "c1", id_key: "\"k0\"", lsn: 0u64, doc: dst_make_item_doc("k0", v_upd, "cp2", 0.3, 0.9) },
+                bloodb.engine.TxOp.DelDoc { col: "c1", id_key: "\"k1\"", lsn: 0u64 },
+                bloodb.engine.TxOp.PutDoc { col: "c1", id_key: "\"k_cp2\"", lsn: 0u64, doc: dst_make_item_doc("k_cp2", v_new, "cp2", 0.8, 0.2) },
             ], 2000i64)?
             oracle_cp2.insert("k0", v_upd)
             let _ = oracle_cp2.remove("k1")
@@ -590,113 +590,113 @@ test "dst pre-switch and post-switch checkpoint crash recovery orphan GC and tra
             oracle_fin.insert("k0", v_upd)
             let _ = oracle_fin.remove("k1")
             oracle_fin.insert("k_cp2", v_new)
-            let wal_pre_cp2 = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail io_err("read wal pre cp2", e) }
+            let wal_pre_cp2 = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail bloodb.doc.io_err("read wal pre cp2", e) }
 
             // Complete checkpoint 2
             let _ = dst_checkpoint_locked(mut eng)?
             assert eng.state.checkpoint_gen == 2u64
-            let snap_cp2 = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail io_err("read snap2", e) }
+            let snap_cp2 = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail bloodb.doc.io_err("read snap2", e) }
             let pages_cp2 = "/dst_crash_pages_cp2_${seed}"
-            dst_copy_dir_files(pages_dir(src_dir), pages_cp2)?
+            dst_copy_dir_files(bloodb.engine.pages_dir(src_dir), pages_cp2)?
             let arch_cp2 = "/dst_crash_arch_cp2_${seed}"
-            dst_copy_dir_files(wal_archive_dir(src_dir), arch_cp2)?
+            dst_copy_dir_files(bloodb.engine.wal_archive_dir(src_dir), arch_cp2)?
 
             // Trailing post-cp2 WAL frames (> cp2.last_lsn)
             let v_tr = (seed * 10000u64 + 77u64).to_i64()
             let _ = dst_commit_locked(mut eng, [
-                TxOp.PutDoc { col: "c1", id_key: "\"k2\"", lsn: 0u64, doc: dst_make_item_doc("k2", v_tr, "post", 0.5, 0.5) },
-                TxOp.PutDoc { col: "c1", id_key: "\"k_tr\"", lsn: 0u64, doc: dst_make_item_doc("k_tr", 333i64, "post", 0.9, 0.1) },
+                bloodb.engine.TxOp.PutDoc { col: "c1", id_key: "\"k2\"", lsn: 0u64, doc: dst_make_item_doc("k2", v_tr, "post", 0.5, 0.5) },
+                bloodb.engine.TxOp.PutDoc { col: "c1", id_key: "\"k_tr\"", lsn: 0u64, doc: dst_make_item_doc("k_tr", 333i64, "post", 0.9, 0.1) },
             ], 3000i64)?
             oracle_fin.insert("k2", v_tr)
             oracle_fin.insert("k_tr", 333i64)
-            let wal_post_cp2 = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail io_err("read wal post cp2", e) }
+            let wal_post_cp2 = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail bloodb.doc.io_err("read wal post cp2", e) }
 
             // Case A: Crash BEFORE snapshot.bdb switch, NO trailing frames
-            try { std.sys.Fs.make_dir_all(pre_no_trail)? } catch { e => fail io_err("mk pre_nt", e) }
-            try { std.sys.Fs.write(std.path.join(pre_no_trail, "snapshot.bdb"), snap_cp1.clone())? } catch { e => fail io_err("w snap pre_nt", e) }
-            try { std.sys.Fs.write(std.path.join(pre_no_trail, "wal.log"), wal_pre_cp2.clone())? } catch { e => fail io_err("w wal pre_nt", e) }
-            dst_copy_dir_files(pages_cp1, pages_dir(pre_no_trail))?
-            dst_copy_dir_files(pages_cp2, pages_dir(pre_no_trail))?
-            dst_copy_dir_files(arch_cp2, wal_archive_dir(pre_no_trail))?
-            let ea = Engine.new(pre_no_trail, .None)
-            sync_state_locked(mut ea, true)?
-            let ca = ea.state.cols.lookup("c1") ?? Collection.new("c1")
-            dst_assert_doc_map_eq(col_all_docs_map(mut ca, pre_no_trail)?, oracle_cp2, "val")
-            assert !path_exists(col_pages_path_for_gen(pre_no_trail, "c1", 2u64))
-            assert !path_exists(index_sidecar_path(pre_no_trail, index_sidecar_filename("c1", 2u64, "b", 0u64)))
-            assert !path_exists(index_sidecar_path(pre_no_trail, index_sidecar_filename("c1", 2u64, "t", 0u64)))
-            assert !path_exists(index_sidecar_path(pre_no_trail, index_sidecar_filename("c1", 2u64, "v", 0u64)))
-            assert path_exists(col_pages_path_for_gen(pre_no_trail, "c1", 1u64))
+            try { std.sys.Fs.make_dir_all(pre_no_trail)? } catch { e => fail bloodb.doc.io_err("mk pre_nt", e) }
+            try { std.sys.Fs.write(std.path.join(pre_no_trail, "snapshot.bdb"), snap_cp1.clone())? } catch { e => fail bloodb.doc.io_err("w snap pre_nt", e) }
+            try { std.sys.Fs.write(std.path.join(pre_no_trail, "wal.log"), wal_pre_cp2.clone())? } catch { e => fail bloodb.doc.io_err("w wal pre_nt", e) }
+            dst_copy_dir_files(pages_cp1, bloodb.engine.pages_dir(pre_no_trail))?
+            dst_copy_dir_files(pages_cp2, bloodb.engine.pages_dir(pre_no_trail))?
+            dst_copy_dir_files(arch_cp2, bloodb.engine.wal_archive_dir(pre_no_trail))?
+            let ea = bloodb.engine.Engine.new(pre_no_trail, .None)
+            bloodb.engine.sync_state_locked(mut ea, true)?
+            let ca = ea.state.cols.lookup("c1") ?? bloodb.engine.Collection.new("c1")
+            dst_assert_doc_map_eq(bloodb.engine.col_all_docs_map(mut ca, pre_no_trail)?, oracle_cp2, "val")
+            assert !bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(pre_no_trail, "c1", 2u64))
+            assert !bloodb.engine.path_exists(bloodb.engine.index_sidecar_path(pre_no_trail, bloodb.engine.index_sidecar_filename("c1", 2u64, "b", 0u64)))
+            assert !bloodb.engine.path_exists(bloodb.engine.index_sidecar_path(pre_no_trail, bloodb.engine.index_sidecar_filename("c1", 2u64, "t", 0u64)))
+            assert !bloodb.engine.path_exists(bloodb.engine.index_sidecar_path(pre_no_trail, bloodb.engine.index_sidecar_filename("c1", 2u64, "v", 0u64)))
+            assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(pre_no_trail, "c1", 1u64))
 
             // Case B: Crash BEFORE snapshot.bdb switch, WITH trailing frames > cp2.last_lsn
-            try { std.sys.Fs.make_dir_all(pre_trail)? } catch { e => fail io_err("mk pre_tr", e) }
-            try { std.sys.Fs.write(std.path.join(pre_trail, "snapshot.bdb"), snap_cp1.clone())? } catch { e => fail io_err("w snap pre_tr", e) }
+            try { std.sys.Fs.make_dir_all(pre_trail)? } catch { e => fail bloodb.doc.io_err("mk pre_tr", e) }
+            try { std.sys.Fs.write(std.path.join(pre_trail, "snapshot.bdb"), snap_cp1.clone())? } catch { e => fail bloodb.doc.io_err("w snap pre_tr", e) }
             let combined_wal: Vec<u8> = wal_pre_cp2.clone()
             let wi: u64 = 0u64
             while wi < wal_post_cp2.len() {
                 combined_wal.push(wal_post_cp2[wi])
                 wi = wi + 1u64
             }
-            try { std.sys.Fs.write(std.path.join(pre_trail, "wal.log"), combined_wal)? } catch { e => fail io_err("w wal pre_tr", e) }
-            dst_copy_dir_files(pages_cp1, pages_dir(pre_trail))?
-            dst_copy_dir_files(pages_cp2, pages_dir(pre_trail))?
-            dst_copy_dir_files(arch_cp2, wal_archive_dir(pre_trail))?
-            let eb = Engine.new(pre_trail, .None)
-            sync_state_locked(mut eb, true)?
-            let cb = eb.state.cols.lookup("c1") ?? Collection.new("c1")
-            dst_assert_doc_map_eq(col_all_docs_map(mut cb, pre_trail)?, oracle_fin, "val")
-            assert !path_exists(col_pages_path_for_gen(pre_trail, "c1", 2u64))
-            assert path_exists(col_pages_path_for_gen(pre_trail, "c1", 1u64))
+            try { std.sys.Fs.write(std.path.join(pre_trail, "wal.log"), combined_wal)? } catch { e => fail bloodb.doc.io_err("w wal pre_tr", e) }
+            dst_copy_dir_files(pages_cp1, bloodb.engine.pages_dir(pre_trail))?
+            dst_copy_dir_files(pages_cp2, bloodb.engine.pages_dir(pre_trail))?
+            dst_copy_dir_files(arch_cp2, bloodb.engine.wal_archive_dir(pre_trail))?
+            let eb = bloodb.engine.Engine.new(pre_trail, .None)
+            bloodb.engine.sync_state_locked(mut eb, true)?
+            let cb = eb.state.cols.lookup("c1") ?? bloodb.engine.Collection.new("c1")
+            dst_assert_doc_map_eq(bloodb.engine.col_all_docs_map(mut cb, pre_trail)?, oracle_fin, "val")
+            assert !bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(pre_trail, "c1", 2u64))
+            assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(pre_trail, "c1", 1u64))
 
             // Case C: Crash AFTER snapshot.bdb switch, NO trailing frames, with stale gen 1 files & legacy .pdir
-            try { std.sys.Fs.make_dir_all(post_no_trail)? } catch { e => fail io_err("mk post_nt", e) }
-            try { std.sys.Fs.write(std.path.join(post_no_trail, "snapshot.bdb"), snap_cp2.clone())? } catch { e => fail io_err("w snap post_nt", e) }
+            try { std.sys.Fs.make_dir_all(post_no_trail)? } catch { e => fail bloodb.doc.io_err("mk post_nt", e) }
+            try { std.sys.Fs.write(std.path.join(post_no_trail, "snapshot.bdb"), snap_cp2.clone())? } catch { e => fail bloodb.doc.io_err("w snap post_nt", e) }
             let empty_or_torn: Vec<u8> = if seed % 2u64 == 0u64 { [66u8, 87u8, 52u8, 76u8, 1u8, 2u8, 3u8, 4u8, 5u8] } else { [] }
-            try { std.sys.Fs.write(std.path.join(post_no_trail, "wal.log"), empty_or_torn)? } catch { e => fail io_err("w wal post_nt", e) }
-            dst_copy_dir_files(pages_cp1, pages_dir(post_no_trail))?
-            dst_copy_dir_files(pages_cp2, pages_dir(post_no_trail))?
+            try { std.sys.Fs.write(std.path.join(post_no_trail, "wal.log"), empty_or_torn)? } catch { e => fail bloodb.doc.io_err("w wal post_nt", e) }
+            dst_copy_dir_files(pages_cp1, bloodb.engine.pages_dir(post_no_trail))?
+            dst_copy_dir_files(pages_cp2, bloodb.engine.pages_dir(post_no_trail))?
             let pdir_dummy: Vec<u8> = [1u8, 2u8, 3u8]
-            try { std.sys.Fs.write(dst_col_pdir_path(post_no_trail, "c1"), pdir_dummy)? } catch { e => fail io_err("w pdir", e) }
-            let ec = Engine.new(post_no_trail, .None)
-            sync_state_locked(mut ec, true)?
+            try { std.sys.Fs.write(dst_col_pdir_path(post_no_trail, "c1"), pdir_dummy)? } catch { e => fail bloodb.doc.io_err("w pdir", e) }
+            let ec = bloodb.engine.Engine.new(post_no_trail, .None)
+            bloodb.engine.sync_state_locked(mut ec, true)?
             if seed % 2u64 == 0u64 {
                 assert ec.state.recovered_torn_bytes == 9u64
             }
-            let cc = ec.state.cols.lookup("c1") ?? Collection.new("c1")
-            let _ = ensure_indexes_loaded_counted(mut cc, post_no_trail)?
+            let cc = ec.state.cols.lookup("c1") ?? bloodb.engine.Collection.new("c1")
+            let _ = bloodb.engine.ensure_indexes_loaded_counted(mut cc, post_no_trail)?
             dst_assert_rev_graph_eq(cc.vector_indexes[0])
-            dst_assert_doc_map_eq(col_all_docs_map(mut cc, post_no_trail)?, oracle_cp2, "val")
+            dst_assert_doc_map_eq(bloodb.engine.col_all_docs_map(mut cc, post_no_trail)?, oracle_cp2, "val")
             assert ec.state.metrics.index_rebuilds_total == 0u64
             // Old gen 1 files & legacy .pdir must be GC'd; untouched c2 stays at gen 1
-            assert !path_exists(col_pages_path_for_gen(post_no_trail, "c1", 1u64))
-            assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "b", 0u64)))
-            assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "t", 0u64)))
-            assert !path_exists(index_sidecar_path(post_no_trail, index_sidecar_filename("c1", 1u64, "v", 0u64)))
-            assert !path_exists(dst_col_pdir_path(post_no_trail, "c1"))
-            assert path_exists(col_pages_path_for_gen(post_no_trail, "c1", 2u64))
-            assert path_exists(col_pages_path_for_gen(post_no_trail, "c2", 1u64))
+            assert !bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(post_no_trail, "c1", 1u64))
+            assert !bloodb.engine.path_exists(bloodb.engine.index_sidecar_path(post_no_trail, bloodb.engine.index_sidecar_filename("c1", 1u64, "b", 0u64)))
+            assert !bloodb.engine.path_exists(bloodb.engine.index_sidecar_path(post_no_trail, bloodb.engine.index_sidecar_filename("c1", 1u64, "t", 0u64)))
+            assert !bloodb.engine.path_exists(bloodb.engine.index_sidecar_path(post_no_trail, bloodb.engine.index_sidecar_filename("c1", 1u64, "v", 0u64)))
+            assert !bloodb.engine.path_exists(dst_col_pdir_path(post_no_trail, "c1"))
+            assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(post_no_trail, "c1", 2u64))
+            assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(post_no_trail, "c2", 1u64))
 
             // Case D: Crash AFTER snapshot.bdb switch, WITH trailing frames > cp2.last_lsn + 12B torn BW4L tail
-            try { std.sys.Fs.make_dir_all(post_trail)? } catch { e => fail io_err("mk post_tr", e) }
-            try { std.sys.Fs.write(std.path.join(post_trail, "snapshot.bdb"), snap_cp2)? } catch { e => fail io_err("w snap post_tr", e) }
+            try { std.sys.Fs.make_dir_all(post_trail)? } catch { e => fail bloodb.doc.io_err("mk post_tr", e) }
+            try { std.sys.Fs.write(std.path.join(post_trail, "snapshot.bdb"), snap_cp2)? } catch { e => fail bloodb.doc.io_err("w snap post_tr", e) }
             let post_wal_torn: Vec<u8> = wal_post_cp2.clone()
             let ti: u64 = 0u64
             while ti < 12u64 {
                 post_wal_torn.push(wal_post_cp2[ti])
                 ti = ti + 1u64
             }
-            try { std.sys.Fs.write(std.path.join(post_trail, "wal.log"), post_wal_torn)? } catch { e => fail io_err("w wal post_tr", e) }
-            dst_copy_dir_files(pages_cp1, pages_dir(post_trail))?
-            dst_copy_dir_files(pages_cp2, pages_dir(post_trail))?
-            let ed = Engine.new(post_trail, .None)
-            sync_state_locked(mut ed, true)?
+            try { std.sys.Fs.write(std.path.join(post_trail, "wal.log"), post_wal_torn)? } catch { e => fail bloodb.doc.io_err("w wal post_tr", e) }
+            dst_copy_dir_files(pages_cp1, bloodb.engine.pages_dir(post_trail))?
+            dst_copy_dir_files(pages_cp2, bloodb.engine.pages_dir(post_trail))?
+            let ed = bloodb.engine.Engine.new(post_trail, .None)
+            bloodb.engine.sync_state_locked(mut ed, true)?
             assert ed.state.recovered_torn_bytes == 12u64
-            let cd = ed.state.cols.lookup("c1") ?? Collection.new("c1")
-            let _ = ensure_indexes_loaded_counted(mut cd, post_trail)?
+            let cd = ed.state.cols.lookup("c1") ?? bloodb.engine.Collection.new("c1")
+            let _ = bloodb.engine.ensure_indexes_loaded_counted(mut cd, post_trail)?
             dst_assert_rev_graph_eq(cd.vector_indexes[0])
-            dst_assert_doc_map_eq(col_all_docs_map(mut cd, post_trail)?, oracle_fin, "val")
-            assert !path_exists(col_pages_path_for_gen(post_trail, "c1", 1u64))
-            assert path_exists(col_pages_path_for_gen(post_trail, "c1", 2u64))
+            dst_assert_doc_map_eq(bloodb.engine.col_all_docs_map(mut cd, post_trail)?, oracle_fin, "val")
+            assert !bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(post_trail, "c1", 1u64))
+            assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(post_trail, "c1", 2u64))
         }
         seed = seed + 1u64
     }
@@ -707,128 +707,128 @@ test "dst fail-closed corrupt final WAL frame BW4L header bit-flip PITR missing 
     while seed <= 4u64 {
         provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let dir = "/dst_fc_${seed}"
-            let eng = Engine.new(dir, .None)
-            let lock_fd = acquire_lock(eng, true)?
+            let eng = bloodb.engine.Engine.new(dir, .None)
+            let lock_fd = bloodb.engine.acquire_lock(eng, true)?
             defer std.sys.Fs.close_quiet(move lock_fd)
 
             // Segment 1 (cp1)
-            let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"a\"", lsn: 0u64, doc: dst_make_item_doc("a", seed.to_i64(), "s1", 1.0, 0.0) }], 1000i64)?
-            let _ = checkpoint_locked(mut eng)?
+            let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"a\"", lsn: 0u64, doc: dst_make_item_doc("a", seed.to_i64(), "s1", 1.0, 0.0) }], 1000i64)?
+            let _ = bloodb.engine.checkpoint_locked(mut eng)?
             // Segment 2 (cp2)
-            let _ = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"b\"", lsn: 0u64, doc: dst_make_item_doc("b", (seed + 10u64).to_i64(), "s2", 0.0, 1.0) }], 2000i64)?
-            let _ = checkpoint_locked(mut eng)?
+            let _ = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"b\"", lsn: 0u64, doc: dst_make_item_doc("b", (seed + 10u64).to_i64(), "s2", 0.0, 1.0) }], 2000i64)?
+            let _ = bloodb.engine.checkpoint_locked(mut eng)?
             // Live frame in wal.log
-            let lsn3 = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "c", id_key: "\"c\"", lsn: 0u64, doc: dst_make_item_doc("c", (seed + 20u64).to_i64(), "s3", 1.0, 1.0) }], 3000i64)?
-            let base_wal = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail io_err("read base wal", e) }
+            let lsn3 = bloodb.engine.commit_ops_locked_ts(mut eng, [bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"c\"", lsn: 0u64, doc: dst_make_item_doc("c", (seed + 20u64).to_i64(), "s3", 1.0, 1.0) }], 3000i64)?
+            let base_wal = try { std.sys.Fs.read(eng.wal_path())? } catch { e => fail bloodb.doc.io_err("read base wal", e) }
 
             // 1. Corrupt full-length final WAL frame (payload last byte flipped) -> fail closed Corrupt
             let bad_payload = base_wal.clone()
             let last_i = bad_payload.len() - 1u64
             bad_payload[last_i] = bad_payload[last_i] ^ 0x5Au8
-            try { std.sys.Fs.write(eng.wal_path(), bad_payload)? } catch { e => fail io_err("write bad payload", e) }
-            let e_corrupt = Engine.new(dir, .None)
-            let r_corrupt = try { sync_state_locked(mut e_corrupt, true)? }
-            assert r_corrupt is .Err(DbError.Corrupt { .. })
+            try { std.sys.Fs.write(eng.wal_path(), bad_payload)? } catch { e => fail bloodb.doc.io_err("write bad payload", e) }
+            let e_corrupt = bloodb.engine.Engine.new(dir, .None)
+            let r_corrupt = try { bloodb.engine.sync_state_locked(mut e_corrupt, true)? }
+            assert r_corrupt is .Err(bloodb.doc.DbError.Corrupt { .. })
 
             // 2. BW4L header bit-flip across timestamp_ms (offset 20) and hdr_hash (offset 64) -> fail closed Corrupt
             let bad_hdr_ts = base_wal.clone()
             bad_hdr_ts[20u64] = bad_hdr_ts[20u64] ^ 0x01u8
-            try { std.sys.Fs.write(eng.wal_path(), bad_hdr_ts)? } catch { e => fail io_err("write bad ts", e) }
-            let e_ts = Engine.new(dir, .None)
-            let r_ts = try { sync_state_locked(mut e_ts, true)? }
-            assert r_ts is .Err(DbError.Corrupt { .. })
+            try { std.sys.Fs.write(eng.wal_path(), bad_hdr_ts)? } catch { e => fail bloodb.doc.io_err("write bad ts", e) }
+            let e_ts = bloodb.engine.Engine.new(dir, .None)
+            let r_ts = try { bloodb.engine.sync_state_locked(mut e_ts, true)? }
+            assert r_ts is .Err(bloodb.doc.DbError.Corrupt { .. })
 
             let bad_hdr_tag = base_wal.clone()
             bad_hdr_tag[64u64] = bad_hdr_tag[64u64] ^ 0x80u8
-            try { std.sys.Fs.write(eng.wal_path(), bad_hdr_tag)? } catch { e => fail io_err("write bad hdr tag", e) }
-            let e_tag = Engine.new(dir, .None)
-            let r_tag = try { sync_state_locked(mut e_tag, true)? }
-            assert r_tag is .Err(DbError.Corrupt { .. })
+            try { std.sys.Fs.write(eng.wal_path(), bad_hdr_tag)? } catch { e => fail bloodb.doc.io_err("write bad hdr tag", e) }
+            let e_tag = bloodb.engine.Engine.new(dir, .None)
+            let r_tag = try { bloodb.engine.sync_state_locked(mut e_tag, true)? }
+            assert r_tag is .Err(bloodb.doc.DbError.Corrupt { .. })
 
             // Restore clean wal.log for PITR and replica checks
-            try { std.sys.Fs.write(eng.wal_path(), base_wal)? } catch { e => fail io_err("restore wal", e) }
+            try { std.sys.Fs.write(eng.wal_path(), base_wal)? } catch { e => fail bloodb.doc.io_err("restore wal", e) }
 
             // 3. Replica LSN gap rejection: replica at lsn 0 receives frames starting at lsn 2
-            let gap_pull = repl_pull_doc_opts(dir, 1u64, 100u64, REPL_DEFAULT_MAX_BYTES, .None, .None)?
-            let rep = Engine.new("/dst_fc_rep_${seed}", .None)
+            let gap_pull = bloodb.engine.repl_pull_doc_opts(dir, 1u64, 100u64, bloodb.engine.REPL_DEFAULT_MAX_BYTES, .None, .None)?
+            let rep = bloodb.engine.Engine.new("/dst_fc_rep_${seed}", .None)
             rep.state.is_replica = true
             rep.state.replica_lag_lsn = .Some(lsn3)
-            let r_gap = try { repl_apply_pull_doc_at(mut rep, gap_pull, 0i64)? }
-            assert r_gap is .Err(DbError.Corrupt { .. })
+            let r_gap = try { bloodb.engine.repl_apply_pull_doc_at(mut rep, gap_pull, 0i64)? }
+            assert r_gap is .Err(bloodb.doc.DbError.Corrupt { .. })
             assert rep.state.last_lsn == 0u64
             assert rep.state.replica_lag_lsn is .None
 
             // 4. Missing first archive segment -> restore_pitr fails closed Corrupt
-            let arch_dir = wal_archive_dir(dir)
-            let segs = try { std.sys.Fs.list(arch_dir)? } catch { e => fail io_err("list arch", e) }
+            let arch_dir = bloodb.engine.wal_archive_dir(dir)
+            let segs = try { std.sys.Fs.list(arch_dir)? } catch { e => fail bloodb.doc.io_err("list arch", e) }
             assert segs.len() >= 2u64
-            let first_seg = std.path.join(arch_dir, "seg_${pad_lsn(1u64)}_${pad_lsn(1u64)}.wal")
-            assert path_exists(first_seg)
-            try { std.sys.Fs.remove(first_seg)? } catch { e => fail io_err("rm first seg", e) }
-            let r_pitr = try { restore_pitr(dir, "/dst_fc_pitr_${seed}", .Some(lsn3), .None)? }
-            assert r_pitr is .Err(DbError.Corrupt { .. })
+            let first_seg = std.path.join(arch_dir, "seg_${bloodb.engine.pad_lsn(1u64)}_${bloodb.engine.pad_lsn(1u64)}.wal")
+            assert bloodb.engine.path_exists(first_seg)
+            try { std.sys.Fs.remove(first_seg)? } catch { e => fail bloodb.doc.io_err("rm first seg", e) }
+            let r_pitr = try { bloodb.engine.restore_pitr(dir, "/dst_fc_pitr_${seed}", .Some(lsn3), .None)? }
+            assert r_pitr is .Err(bloodb.doc.DbError.Corrupt { .. })
 
             // 5. P0-2: BLOODB03 header bit-flips (gen, last_lsn, payload_len) fail Corrupt without truncating torn WAL or GC'ing pages
-            let snap_orig = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail io_err("read snap_orig", e) }
+            let snap_orig = try { std.sys.Fs.read(eng.snap_path())? } catch { e => fail bloodb.doc.io_err("read snap_orig", e) }
             let wal_with_torn = base_wal.clone()
             let tbi: u64 = 0u64
             while tbi < 15u64 {
                 wal_with_torn.push(base_wal[tbi])
                 tbi = tbi + 1u64
             }
-            try { std.sys.Fs.write(eng.wal_path(), wal_with_torn)? } catch { e => fail io_err("write wal_with_torn", e) }
+            try { std.sys.Fs.write(eng.wal_path(), wal_with_torn)? } catch { e => fail bloodb.doc.io_err("write wal_with_torn", e) }
             let torn_size = wal_with_torn.len()
-            let orphan_p = col_pages_path_for_gen(dir, "c", 99u64)
+            let orphan_p = bloodb.engine.col_pages_path_for_gen(dir, "c", 99u64)
             let orphan_b: Vec<u8> = [7u8, 8u8, 9u8]
-            try { std.sys.Fs.write(orphan_p, orphan_b)? } catch { e => fail io_err("write orphan", e) }
+            try { std.sys.Fs.write(orphan_p, orphan_b)? } catch { e => fail bloodb.doc.io_err("write orphan", e) }
             let offsets: Vec<u64> = [8u64, 16u64, 31u64]
             let oi: u64 = 0u64
             while oi < offsets.len() {
                 let bad_snap = snap_orig.clone()
                 bad_snap[offsets[oi]] = bad_snap[offsets[oi]] ^ 0x80u8
-                try { std.sys.Fs.write(eng.snap_path(), bad_snap)? } catch { e => fail io_err("write bad snap", e) }
-                let e_bs = Engine.new(dir, .None)
-                assert (try { sync_state_locked(mut e_bs, true)? }) is .Err(DbError.Corrupt { .. })
-                assert file_size_or_zero(eng.wal_path()) == torn_size
-                assert path_exists(col_pages_path_for_gen(dir, "c", 2u64))
-                assert path_exists(orphan_p)
+                try { std.sys.Fs.write(eng.snap_path(), bad_snap)? } catch { e => fail bloodb.doc.io_err("write bad snap", e) }
+                let e_bs = bloodb.engine.Engine.new(dir, .None)
+                assert (try { bloodb.engine.sync_state_locked(mut e_bs, true)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+                assert bloodb.engine.file_size_or_zero(eng.wal_path()) == torn_size
+                assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "c", 2u64))
+                assert bloodb.engine.path_exists(orphan_p)
                 oi = oi + 1u64
             }
 
             // 6. P0-1: deleted snapshot.bdb fails Corrupt without truncating torn WAL or GC'ing pages
-            try { std.sys.Fs.remove(eng.snap_path())? } catch { e => fail io_err("rm snap", e) }
-            let e_ms = Engine.new(dir, .None)
-            assert (try { sync_state_locked(mut e_ms, true)? }) is .Err(DbError.Corrupt { .. })
-            assert file_size_or_zero(eng.wal_path()) == torn_size
-            assert path_exists(col_pages_path_for_gen(dir, "c", 2u64))
-            assert path_exists(orphan_p)
+            try { std.sys.Fs.remove(eng.snap_path())? } catch { e => fail bloodb.doc.io_err("rm snap", e) }
+            let e_ms = bloodb.engine.Engine.new(dir, .None)
+            assert (try { bloodb.engine.sync_state_locked(mut e_ms, true)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+            assert bloodb.engine.file_size_or_zero(eng.wal_path()) == torn_size
+            assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "c", 2u64))
+            assert bloodb.engine.path_exists(orphan_p)
 
             // 7. P0-3: unreadable wal.log fails Io without truncating WAL or GC'ing pages
-            try { std.sys.Fs.write(eng.snap_path(), snap_orig)? } catch { e => fail io_err("restore snap", e) }
+            try { std.sys.Fs.write(eng.snap_path(), snap_orig)? } catch { e => fail bloodb.doc.io_err("restore snap", e) }
             let wp_dst = eng.wal_path()
             provide { DstFailWalReadFs(wp_dst) } {
-                let e_uw = Engine.new(dir, .None)
-                assert (try { sync_state_locked(mut e_uw, true)? }) is .Err(DbError.Io { .. })
-                assert (try { checkpoint_locked(mut e_uw)? }) is .Err(DbError.Io { .. })
+                let e_uw = bloodb.engine.Engine.new(dir, .None)
+                assert (try { bloodb.engine.sync_state_locked(mut e_uw, true)? }) is .Err(bloodb.doc.DbError.Io { .. })
+                assert (try { bloodb.engine.checkpoint_locked(mut e_uw)? }) is .Err(bloodb.doc.DbError.Io { .. })
             }
-            assert file_size_or_zero(wp_dst) == torn_size
-            assert path_exists(col_pages_path_for_gen(dir, "c", 2u64))
+            assert bloodb.engine.file_size_or_zero(wp_dst) == torn_size
+            assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "c", 2u64))
 
             // 8. P0-4: restore_pitr rejects populated dest, same dir, nonexistent source, and leaves dest uncreated on failure
-            try { std.sys.Fs.write(wp_dst, base_wal)? } catch { e => fail io_err("restore wal p04", e) }
+            try { std.sys.Fs.write(wp_dst, base_wal)? } catch { e => fail bloodb.doc.io_err("restore wal p04", e) }
             let pop_dst = "/dst_fc_pop_${seed}"
-            let epop = Engine.new(pop_dst, .None)
-            let _ = dst_commit_locked(mut epop, [TxOp.PutDoc { col: "keep", id_key: "\"z\"", lsn: 0u64, doc: dst_make_item_doc("z", 99i64, "k", 1.0, 0.0) }], 4000i64)?
-            let _ = checkpoint_locked(mut epop)?
-            let pop_snap_before = try { std.sys.Fs.read(epop.snap_path())? } catch { e => fail io_err("read pop snap", e) }
-            assert (try { restore_pitr(dir, pop_dst, .Some(lsn3), .None)? }) is .Err(DbError.ValidationFailed { .. })
-            assert (try { restore_pitr(dir, dir, .Some(lsn3), .None)? }) is .Err(DbError.ValidationFailed { .. })
+            let epop = bloodb.engine.Engine.new(pop_dst, .None)
+            let _ = dst_commit_locked(mut epop, [bloodb.engine.TxOp.PutDoc { col: "keep", id_key: "\"z\"", lsn: 0u64, doc: dst_make_item_doc("z", 99i64, "k", 1.0, 0.0) }], 4000i64)?
+            let _ = bloodb.engine.checkpoint_locked(mut epop)?
+            let pop_snap_before = try { std.sys.Fs.read(epop.snap_path())? } catch { e => fail bloodb.doc.io_err("read pop snap", e) }
+            assert (try { bloodb.engine.restore_pitr(dir, pop_dst, .Some(lsn3), .None)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+            assert (try { bloodb.engine.restore_pitr(dir, dir, .Some(lsn3), .None)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
             let no_src = "/dst_fc_nosrc_${seed}"
             let no_dst = "/dst_fc_nodst_${seed}"
-            assert (try { restore_pitr(no_src, no_dst, .None, .None)? }) is .Err(DbError.NotFound { .. })
-            assert !path_exists(no_dst)
-            assert !path_exists("/dst_fc_pitr_${seed}")
-            assert bytes_equal((try { std.sys.Fs.read(epop.snap_path())? } catch { e => fail io_err("reread pop snap", e) }).view_of(), pop_snap_before.view_of())
+            assert (try { bloodb.engine.restore_pitr(no_src, no_dst, .None, .None)? }) is .Err(bloodb.doc.DbError.NotFound { .. })
+            assert !bloodb.engine.path_exists(no_dst)
+            assert !bloodb.engine.path_exists("/dst_fc_pitr_${seed}")
+            assert bloodb.doc.bytes_equal((try { std.sys.Fs.read(epop.snap_path())? } catch { e => fail bloodb.doc.io_err("reread pop snap", e) }).view_of(), pop_snap_before.view_of())
         }
         seed = seed + 1u64
     }

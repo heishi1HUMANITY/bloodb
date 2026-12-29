@@ -5,7 +5,7 @@ priv struct PendingCursor {
     pub ns: str,
     pub read_cols: Vec<str>,
     pub read_lsn: u64,
-    pub docs: Vec<DocValue>,
+    pub docs: Vec<bloodb.doc.DocValue>,
 }
 
 priv fn pending_cursor_exists(pending: Vec<PendingCursor>, cid: str) -> bool {
@@ -26,7 +26,7 @@ priv fn flush_pending_cursors(
     while i < pending.len() {
         let pc = pending[i]
         let res = try {
-            cursor_save_cols(data_dir, pc.cid, pc.ns, pc.read_cols, pc.read_lsn, pc.docs, tnow, DEFAULT_CURSOR_TIMEOUT_MS)?
+            bloodb.engine.cursor_save_cols(data_dir, pc.cid, pc.ns, pc.read_cols, pc.read_lsn, pc.docs, tnow, bloodb.engine.DEFAULT_CURSOR_TIMEOUT_MS)?
         }
         if res is .Err(e) {
             return .Some((i, e.message()))
@@ -36,7 +36,7 @@ priv fn flush_pending_cursors(
     .None
 }
 
-priv fn clear_cursor_fields_in_doc(mut d: DocValue, failed_cids: std.Set<str>) {
+priv fn clear_cursor_fields_in_doc(mut d: bloodb.doc.DocValue, failed_cids: std.Set<str>) {
     match d {
         .Obj(fields) => {
             let cid_match = false
@@ -50,20 +50,20 @@ priv fn clear_cursor_fields_in_doc(mut d: DocValue, failed_cids: std.Set<str>) {
                 i = i + 1u64
             }
             if cid_match {
-                let kept: Vec<DocField> = []
+                let kept: Vec<bloodb.doc.DocField> = []
                 let j: u64 = 0u64
                 while j < fields.len() {
                     let fk = fields[j].key
                     if fk == "cursorId" {
                         // Drop dangling cursorId that failed to persist
                     } else if fk == "hasMore" {
-                        kept.push(DocField { key: "hasMore", val: DocValue.Bool(false) })
+                        kept.push(bloodb.doc.DocField { key: "hasMore", val: bloodb.doc.DocValue.Bool(false) })
                     } else {
                         kept.push(fields[j].clone())
                     }
                     j = j + 1u64
                 }
-                d = DocValue.Obj(kept)
+                d = bloodb.doc.DocValue.Obj(kept)
             }
         }
         .Arr(items) => {
@@ -75,13 +75,13 @@ priv fn clear_cursor_fields_in_doc(mut d: DocValue, failed_cids: std.Set<str>) {
                 next_items[i] = move item
                 i = i + 1u64
             }
-            d = DocValue.Arr(next_items)
+            d = bloodb.doc.DocValue.Arr(next_items)
         }
         _ => {}
     }
 }
 
-priv fn clear_pending_cursor_flags_from(mut results: Vec<DocValue>, pending: Vec<PendingCursor>, start_idx: u64) {
+priv fn clear_pending_cursor_flags_from(mut results: Vec<bloodb.doc.DocValue>, pending: Vec<PendingCursor>, start_idx: u64) {
     if start_idx >= pending.len() { return }
     let failed: std.Set<str> = std.Set.new<str>()
     let i: u64 = start_idx
@@ -99,10 +99,10 @@ priv fn clear_pending_cursor_flags_from(mut results: Vec<DocValue>, pending: Vec
 }
 
 priv fn alloc_cursor_id_decimal(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     pending: Vec<PendingCursor>,
     tnow: i64,
-) -> str needs { std.sys.Fs } fails { DbError } {
+) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let (pid, nonce) = std.sys.Fs.temp_seed("cur")
     let attempt: u64 = 0u64
     while attempt < 64u64 {
@@ -110,34 +110,34 @@ priv fn alloc_cursor_id_decimal(
         eng.state.cursor_seq = seq + 1u64
         let seed_bytes = std.bytes.of_str("${pid}:${nonce}:${seq}:${tnow}:${attempt}")
         let digest = std.crypto.sha256(seed_bytes.view_of())
-        let raw_u64 = read_u64_le(digest[0u64..8u64], 0u64)?
+        let raw_u64 = bloodb.doc.read_u64_le(digest[0u64..8u64], 0u64)?
         let masked = raw_u64 & 0x7fff_ffff_ffff_ffffu64
         let id_u63 = if masked == 0u64 { 1u64 } else { masked }
         let cand = "cur_${id_u63}"
-        if !cursor_exists(eng.data_dir, cand) && !pending_cursor_exists(pending, cand) {
+        if !bloodb.engine.cursor_exists(eng.data_dir, cand) && !pending_cursor_exists(pending, cand) {
             return cand
         }
         attempt = attempt + 1u64
     }
-    fail DbError.Io { msg: "Failed to allocate unique cursor ID" }
+    fail bloodb.doc.DbError.Io { msg: "Failed to allocate unique cursor ID" }
 }
 
 priv fn save_cursor_if_needed_cols(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     ns: str,
     read_cols: Vec<str>,
     read_lsn: u64,
     batch_size_opt: Option<u64>,
-    docs: Vec<DocValue>,
+    docs: Vec<bloodb.doc.DocValue>,
     mut pending_cursors: Vec<PendingCursor>,
     defer_cursors: bool,
     in_stateful_tx: bool,
     tnow: i64,
-) -> (Vec<DocValue>, Option<str>, bool) needs { std.sys.Fs } fails { DbError } {
+) -> (Vec<bloodb.doc.DocValue>, Option<str>, bool) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if batch_size_opt is .Some(bs) {
         if bs > 0u64 && bs < docs.len() {
             if in_stateful_tx {
-                fail DbError.InvalidQuery { msg: "Cursor pagination with batchSize is not supported inside an active txId session; omit batchSize or increase it" }
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Cursor pagination with batchSize is not supported inside an active txId session; omit batchSize or increase it" }
             }
             let cid = alloc_cursor_id_decimal(mut eng, pending_cursors, tnow)?
             let first = docs.slice(0u64, bs)
@@ -151,7 +151,7 @@ priv fn save_cursor_if_needed_cols(
                     docs: rest,
                 })
             } else {
-                cursor_save_cols(eng.data_dir, cid, ns, read_cols, read_lsn, rest, tnow, DEFAULT_CURSOR_TIMEOUT_MS)?
+                bloodb.engine.cursor_save_cols(eng.data_dir, cid, ns, read_cols, read_lsn, rest, tnow, bloodb.engine.DEFAULT_CURSOR_TIMEOUT_MS)?
             }
             return (first, .Some(cid), true)
         }
@@ -160,31 +160,31 @@ priv fn save_cursor_if_needed_cols(
 }
 
 priv fn exec_get_more_command(
-    eng: Engine,
-    principal: Principal,
-    req: DocValue,
+    eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs } fails { DbError } {
-    let cid = (req.get("cursorId") ?? DocValue.Str("")).as_str() ?? ""
-    let bs_i = (req.get("batchSize") ?? DocValue.Int(100i64)).as_i64() ?? 100i64
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let cid = (req.get("cursorId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+    let bs_i = (req.get("batchSize") ?? bloodb.doc.DocValue.Int(100i64)).as_i64() ?? 100i64
     let bs = if bs_i < 0i64 { 0u64 } else { bs_i.to_u64() }
-    check_cursor_peek_auth(principal, cursor_peek_cols(eng.data_dir, cid))?
-    let (ns, batch, has_more, rem, read_lsn) = cursor_get_more(eng.data_dir, cid, bs, tnow)?
-    let r = doc_empty_obj()
-    set_field(mut r, "ns", DocValue.Str(ns))
-    set_field(mut r, "documents", DocValue.Arr(batch))
-    set_field(mut r, "hasMore", DocValue.Bool(has_more))
-    set_field(mut r, "remaining", DocValue.Int(rem.to_i64()))
-    set_field(mut r, "readLsn", DocValue.Int(read_lsn.to_i64()))
-    if has_more { set_field(mut r, "cursorId", DocValue.Str(cid)) }
+    check_cursor_peek_auth(principal, bloodb.engine.cursor_peek_cols(eng.data_dir, cid))?
+    let (ns, batch, has_more, rem, read_lsn) = bloodb.engine.cursor_get_more(eng.data_dir, cid, bs, tnow)?
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "ns", bloodb.doc.DocValue.Str(ns))
+    bloodb.doc.set_field(mut r, "documents", bloodb.doc.DocValue.Arr(batch))
+    bloodb.doc.set_field(mut r, "hasMore", bloodb.doc.DocValue.Bool(has_more))
+    bloodb.doc.set_field(mut r, "remaining", bloodb.doc.DocValue.Int(rem.to_i64()))
+    bloodb.doc.set_field(mut r, "readLsn", bloodb.doc.DocValue.Int(read_lsn.to_i64()))
+    if has_more { bloodb.doc.set_field(mut r, "cursorId", bloodb.doc.DocValue.Str(cid)) }
     ok_envelope(move r)
 }
 
 priv fn exec_kill_cursors_command(
-    eng: Engine,
-    principal: Principal,
-    req: DocValue,
-) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let ids: Vec<str> = []
     if req.get("cursorIds") is .Some(.Arr(arr)) {
         let i: u64 = 0u64
@@ -196,11 +196,11 @@ priv fn exec_kill_cursors_command(
     // Check authorization for ALL target cursors (including unreadable files) before killing any.
     let ki: u64 = 0u64
     while ki < ids.len() {
-        check_cursor_peek_auth(principal, cursor_peek_cols(eng.data_dir, ids[ki]))?
+        check_cursor_peek_auth(principal, bloodb.engine.cursor_peek_cols(eng.data_dir, ids[ki]))?
         ki = ki + 1u64
     }
-    let killed = cursor_kill(eng.data_dir, ids)
-    let r = doc_empty_obj()
-    set_field(mut r, "cursorsKilled", DocValue.Int(killed.to_i64()))
+    let killed = bloodb.engine.cursor_kill(eng.data_dir, ids)
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "cursorsKilled", bloodb.doc.DocValue.Int(killed.to_i64()))
     ok_envelope(move r)
 }
