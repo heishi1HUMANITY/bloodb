@@ -1,6 +1,6 @@
-namespace bloodb
+namespace bloodb.command
 
-priv struct UpsertIdSeedState {
+pub struct UpsertIdSeedState {
     pub has_whole_id: bool,
     pub has_sub_id: bool,
     pub seen_id_paths: Vec<str>,
@@ -82,7 +82,7 @@ priv fn check_upsert_id_conflict(
     skip_set
 }
 
-priv fn seed_upsert_base_rec(
+pub fn seed_upsert_base_rec(
     filter: bloodb.doc.DocValue,
     mut base: bloodb.doc.DocValue,
     mut st: UpsertIdSeedState,
@@ -117,7 +117,7 @@ priv fn seed_upsert_base_rec(
     }
 }
 
-priv fn seed_upsert_base(filter: bloodb.doc.DocValue, mut base: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+pub fn seed_upsert_base(filter: bloodb.doc.DocValue, mut base: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
     let st = UpsertIdSeedState {
         has_whole_id: false,
         has_sub_id: false,
@@ -224,7 +224,8 @@ priv fn exec_insert_one(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let doc = match req.get("document") {
         .Some(d) => d
         .None => fail bloodb.doc.DbError.InvalidQuery { msg: "insertOne requires 'document' object" }
@@ -232,7 +233,7 @@ priv fn exec_insert_one(
     let (idk, id_val) = bloodb.engine.ensure_doc_id(mut eng, mut doc)?
     let (existed, col) = match ws_opt {
         .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-        .None => match eng.state.cols.remove(cname) {
+        .None => match eng.take_col(ns) {
             .Some(c) => (true, c)
             .None => (false, bloodb.engine.Collection.new(cname))
         }
@@ -253,7 +254,7 @@ priv fn exec_insert_one(
         bloodb.engine.col_validate_put_doc_in_mem(col, doc, idk)?
     }
     if existed {
-        eng.state.cols.insert(cname.clone(), move col)
+        eng.put_col(ns, move col)
     }
     if val_res is .Err(e) { fail e }
     let op = bloodb.engine.TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc }
@@ -291,14 +292,15 @@ priv fn exec_insert_many(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let docs_val = match req.get("documents") {
         .Some(.Arr(ds)) => ds
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "insertMany requires 'documents' array" }
     }
     let (existed, col) = match ws_opt {
         .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-        .None => match eng.state.cols.remove(cname) {
+        .None => match eng.take_col(ns) {
             .Some(c) => (true, c)
             .None => (false, bloodb.engine.Collection.new(cname))
         }
@@ -331,7 +333,7 @@ priv fn exec_insert_many(
         }
     }
     if existed {
-        eng.state.cols.insert(cname.clone(), move col)
+        eng.put_col(ns, move col)
     }
     if ins_res is .Err(e) { fail e }
     stage_put_ops_into_ws(mut ws_opt, cname, ops_out)
@@ -345,12 +347,13 @@ priv fn exec_update_upsert(
     mut eng: bloodb.engine.Engine,
     mut col: bloodb.engine.Collection,
     mut saved_back: bool,
-    cname: str,
+    ns: bloodb.engine.Namespace,
     filter: bloodb.doc.DocValue,
     update: bloodb.doc.DocValue,
     ws_opt: Option<bloodb.engine.TxWorkspace>,
     tnow: i64,
 ) -> (bloodb.doc.DocValue, bloodb.doc.DocValue, bloodb.engine.TxOp) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let cname = ns.col.clone()
     let base = bloodb.doc.doc_empty_obj()
     seed_upsert_base(filter, mut base)?
     let _ = bloodb.engine.apply_update(mut base, update, true, tnow)?
@@ -362,7 +365,7 @@ priv fn exec_update_upsert(
     if !saved_back {
         let warm_rb = bloodb.engine.ensure_indexes_loaded_counted(mut col, eng.data_dir)?
         eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
-        eng.state.cols.insert(cname.clone(), col.clone())
+        eng.put_col(ns, col.clone())
         saved_back = true
     } else if ws_opt is .Some(w) {
         warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
@@ -407,7 +410,7 @@ priv fn exec_update_matched_docs(
     mut eng: bloodb.engine.Engine,
     mut col: bloodb.engine.Collection,
     mut saved_back: bool,
-    cname: str,
+    ns: bloodb.engine.Namespace,
     matched: Vec<bloodb.doc.DocValue>,
     matched_keys: Vec<str>,
     update: bloodb.doc.DocValue,
@@ -416,6 +419,7 @@ priv fn exec_update_matched_docs(
     tnow: i64,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> (i64, bloodb.doc.DocValue) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let cname = ns.col.clone()
     let modified_count: i64 = 0i64
     let found_ret: bloodb.doc.DocValue = bloodb.doc.DocValue.Null
     let synced_tx_base = false
@@ -438,7 +442,7 @@ priv fn exec_update_matched_docs(
             if !saved_back {
                 let warm_rb = bloodb.engine.ensure_indexes_loaded_counted(mut col, eng.data_dir)?
                 eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
-                eng.state.cols.insert(cname.clone(), col.clone())
+                eng.put_col(ns, col.clone())
                 saved_back = true
             } else if !synced_tx_base {
                 if ws_opt is .Some(w) {
@@ -460,6 +464,7 @@ priv fn exec_update_matched_docs(
 }
 
 priv struct ParsedUpdateReq {
+    pub ns: bloodb.engine.Namespace,
     pub cname: str,
     pub filter: bloodb.doc.DocValue,
     pub update: bloodb.doc.DocValue,
@@ -471,7 +476,8 @@ priv struct ParsedUpdateReq {
 }
 
 priv fn parse_update_action_req(action: str, req: bloodb.doc.DocValue) -> ParsedUpdateReq fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let is_find_and_upd = action == "findOneAndUpdate"
     let allowed_keys: Vec<str> = if is_find_and_upd {
         ["action", "collection", "filter", "update", "upsert", "returnDocument", "returnNew", "sort", "projection", "txId", "apiKey", "token"]
@@ -508,6 +514,7 @@ priv fn parse_update_action_req(action: str, req: bloodb.doc.DocValue) -> Parsed
         }
     }
     ParsedUpdateReq {
+        ns: ns,
         cname: cname,
         filter: filter,
         update: update,
@@ -531,7 +538,7 @@ priv fn exec_update_action(
     let is_find_and_upd = action == "findOneAndUpdate"
     let (existed, col) = match ws_opt {
         .Some(w) => (false, overlay_col_for_tx(mut eng, w, p.cname)?)
-        .None => match eng.state.cols.remove(p.cname) {
+        .None => match eng.take_col(p.ns) {
             .Some(c) => (true, c)
             .None => (false, bloodb.engine.Collection.new(p.cname))
         }
@@ -554,7 +561,7 @@ priv fn exec_update_action(
         matched_count = matched.len().to_i64()
         record_tx_mutation_reads(mut ws_opt, p.cname, qstats, matched.is_empty())
         if matched.is_empty() && p.upsert {
-            let (id_val, base, op) = exec_update_upsert(mut eng, mut col, mut saved_back, p.cname, p.filter, p.update, ws_opt, tnow)?
+            let (id_val, base, op) = exec_update_upsert(mut eng, mut col, mut saved_back, p.ns, p.filter, p.update, ws_opt, tnow)?
             ops_out.push(move op)
             upserted_id = .Some(id_val)
             if is_find_and_upd && p.return_after {
@@ -566,14 +573,14 @@ priv fn exec_update_action(
             } else {
                 .None
             }
-            let (mc, fr) = exec_update_matched_docs(mut eng, mut col, mut saved_back, p.cname, matched, qstats.matched_keys, p.update, proj_ret_opt, ws_opt, tnow, mut ops_out)?
+            let (mc, fr) = exec_update_matched_docs(mut eng, mut col, mut saved_back, p.ns, matched, qstats.matched_keys, p.update, proj_ret_opt, ws_opt, tnow, mut ops_out)?
             modified_count = mc
             found_ret = fr
         }
     }
     // Zero-clone writeback on no-match, no-op, or pre-mutation errors; clean copy already restored before mutation.
     if !saved_back {
-        eng.state.cols.insert(p.cname.clone(), move col)
+        eng.put_col(p.ns, move col)
     }
     if upd_res is .Err(e) { fail e }
     stage_put_ops_into_ws(mut ws_opt, p.cname, ops_out)
@@ -596,12 +603,13 @@ priv fn exec_delete_action(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let filter = validate_req_keys_and_filter(req, action, ["action", "collection", "filter", "txId", "apiKey", "token"])?
     let is_many = action == "deleteMany"
     let (existed, col) = match ws_opt {
         .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-        .None => match eng.state.cols.remove(cname) {
+        .None => match eng.take_col(ns) {
             .Some(c) => (true, c)
             .None => (false, bloodb.engine.Collection.new(cname))
         }
@@ -620,7 +628,7 @@ priv fn exec_delete_action(
             }
         }
     } else {
-        eng.state.cols.insert(cname.clone(), move col)
+        eng.put_col(ns, move col)
     }
     let (matched, qstats) = res_r?
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds

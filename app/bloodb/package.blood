@@ -5,8 +5,9 @@ Package {
     deps: [
         Dep { name: "bloodb.doc", caps: [] }
         Dep { name: "bloodb.engine", caps: [.Fs, .Clock, .Random] }
+        Dep { name: "bloodb.command", caps: [.Fs, .Clock, .Random] }
+        Dep { name: "bloodb.wire", caps: [.Net, .Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
-    unloaded: ["scripts"]
 }

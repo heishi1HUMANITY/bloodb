@@ -18,7 +18,7 @@ priv fn build_test_op_msg_kind0_and_kind1(body: bloodb.doc.DocValue, seq_ident: 
     out.push_u32_le(total_len)
     out.push_u32_le(42u32)
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(bloodb.wire.OP_MSG.to_u32())
     out.push_u32_le(flags)
     out.push_byte(0u8)
     out.push_bytes(b0.view_of())
@@ -39,7 +39,7 @@ priv fn build_test_op_query(ns: str, skip_v: i32, ret_v: i32, qdoc: bloodb.doc.D
     out.push_u32_le(total_len)
     out.push_u32_le(55u32)
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_QUERY.to_u32())
+    out.push_u32_le(bloodb.wire.OP_QUERY.to_u32())
     out.push_u32_le(0u32)
     out.push_bytes(nsb.view_of())
     out.push_byte(0u8)
@@ -57,18 +57,18 @@ test "step4 wire_mongo decomposed command dispatch and OP_MSG / OP_QUERY framing
     let eng = bloodb.engine.Engine.new(dir, .None)
 
     // Meta commands on primary vs replica
-    let h_prim = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"hello":1,"$db":"admin"}"#)?)
+    let h_prim = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"hello":1,"$db":"admin"}"#)?)
     assert h_prim.get("isWritablePrimary") is .Some(.Bool(true))
     assert h_prim.get("readOnly") is .Some(.Bool(false))
     eng.state.is_replica = true
-    let h_rep = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"isMaster":1,"$db":"admin"}"#)?)
+    let h_rep = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"isMaster":1,"$db":"admin"}"#)?)
     assert h_rep.get("isWritablePrimary") is .Some(.Bool(false))
     assert h_rep.get("readOnly") is .Some(.Bool(true))
     eng.state.is_replica = false
 
-    let binfo = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"buildInfo":1,"$db":"admin"}"#)?)
+    let binfo = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"buildInfo":1,"$db":"admin"}"#)?)
     assert binfo.get("bloodbVersion") is .Some(.Str("0.2.1"))
-    let wuri = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"whatsmyuri":1,"$db":"admin"}"#)?)
+    let wuri = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"whatsmyuri":1,"$db":"admin"}"#)?)
     assert wuri.get("you") is .Some(.Str("127.0.0.1:0"))
 
     // OP_MSG with kind 0 + kind 1 document sequence + checksum flag
@@ -82,12 +82,12 @@ test "step4 wire_mongo decomposed command dispatch and OP_MSG / OP_QUERY framing
         ],
         1u32,
     )?
-    let r_ins_bytes = handle_mongo_wire_packet(mut eng, pkt_ins.view_of(), 1i32)?
+    let r_ins_bytes = test_handle_mongo_wire_packet(mut eng, pkt_ins.view_of(), 1i32)?
     let (r_ins_doc, _) = bloodb.doc.decode_wire_bson_prefix(r_ins_bytes.view_of(), 21u64)?
     assert r_ins_doc.get("n") is .Some(.Int(3i64))
 
     // Unordered insert fallback with non-object + duplicate + valid doc
-    let fb_ins = dispatch_mongo_cmd(
+    let fb_ins = test_dispatch_mongo_cmd(
         mut eng,
         bloodb.doc.parse_doc(r#"{"insert":"items","$db":"bloodb","ordered":false,"documents":[123,{"_id":"a","n":99},{"_id":"d","g":"y","n":40}]}"#)?,
     )
@@ -98,28 +98,28 @@ test "step4 wire_mongo decomposed command dispatch and OP_MSG / OP_QUERY framing
     }
 
     // Indexes, aggregate, distinct, count, listCollections, OP_QUERY skip/limit
-    let cidx = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"n":1},"name":"idx_n"}]}"#)?)
+    let cidx = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"n":1},"name":"idx_n"}]}"#)?)
     assert cidx.get("numIndexesAfter") is .Some(.Int(2i64))
-    let dist = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"distinct":"items","$db":"bloodb","key":"g"}"#)?)
+    let dist = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"distinct":"items","$db":"bloodb","key":"g"}"#)?)
     match dist.get("values") {
         .Some(.Arr(vs)) => assert vs.len() == 2u64
         _ => assert false
     }
-    let agg = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"aggregate":"items","$db":"bloodb","pipeline":[{"$match":{"g":"y"}},{"$count":"cnt"}]}"#)?)
+    let agg = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"aggregate":"items","$db":"bloodb","pipeline":[{"$match":{"g":"y"}},{"$count":"cnt"}]}"#)?)
     assert (agg.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") is .Some(.Arr(_))
 
     let oq_find = build_test_op_query("bloodb.items", 1i32, 2i32, bloodb.doc.parse_doc(r#"{}"#)?)?
-    let oq_bytes = handle_mongo_wire_packet(mut eng, oq_find.view_of(), 2i32)?
+    let oq_bytes = test_handle_mongo_wire_packet(mut eng, oq_find.view_of(), 2i32)?
     assert bloodb.doc.read_i32_le(oq_bytes.view_of(), 32u64)? == 2i32
 
     let oq_mismatch = build_test_op_query(r"bloodb.$cmd", 0i32, 1i32, bloodb.doc.parse_doc(r#"{"ping":1,"$db":"other"}"#)?)?
-    let oq_err_bytes = handle_mongo_wire_packet(mut eng, oq_mismatch.view_of(), 3i32)?
+    let oq_err_bytes = test_handle_mongo_wire_packet(mut eng, oq_mismatch.view_of(), 3i32)?
     let (oq_err_doc, _) = bloodb.doc.decode_wire_bson_prefix(oq_err_bytes.view_of(), 36u64)?
     assert oq_err_doc.get("code") is .Some(.Int(73i64))
 
-    let didx = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"dropIndexes":"items","$db":"bloodb","index":"idx_n"}"#)?)
+    let didx = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"dropIndexes":"items","$db":"bloodb","index":"idx_n"}"#)?)
     assert (didx.get("ok") ?? bloodb.doc.DocValue.Float(0.0)).as_f64() is .Some(f) && f == 1.0
-    let lcols = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"listCollections":1,"$db":"bloodb"}"#)?)
+    let lcols = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"listCollections":1,"$db":"bloodb"}"#)?)
     assert (lcols.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("ns") is .Some(.Str(r"bloodb.$cmd.listCollections"))
     }
 }
@@ -165,9 +165,9 @@ test "step4 backup path invariants, pitr manifest tamper guard, replication erro
         let rep_dir = tmp.join("replica")?
 
         let prim = bloodb.engine.Engine.new(prim_dir, .None)
-        assert execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"t","document":{"_id":"k1","v":10}}"#)?, .None).status == 200u16
-        assert execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
-        assert execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"t","document":{"_id":"k2","v":20}}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"t","document":{"_id":"k1","v":10}}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"insertOne","collection":"t","document":{"_id":"k2","v":20}}"#)?, .None).status == 200u16
 
         // Backup destination path invariants
         assert (try { bloodb.engine.validate_fresh_dest_dir(prim_dir, prim_dir, "Backup")? }) is .Err(_)
@@ -203,7 +203,7 @@ test "step4 backup path invariants, pitr manifest tamper guard, replication erro
 
         // PITR base verification before & after pruneWalArchive, plus tamper detection
         assert bloodb.engine.verify_pitr_base_snapshot(prim_dir)? is .None
-        assert execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"pruneWalArchive","keepSegments":1}"#)?, .None).status == 200u16
+        assert bloodb.command.execute_command(mut prim, bloodb.doc.parse_doc(r#"{"action":"pruneWalArchive","keepSegments":1}"#)?, .None).status == 200u16
         let pinfo = match bloodb.engine.verify_pitr_base_snapshot(prim_dir)? {
             .Some(i) => i
             .None => { assert false; bloodb.engine.PitrBaseInfo { checkpoint_gen: 0u64, base_lsn: 0u64, gen_dir: "", created_at_ms: 0i64 } }

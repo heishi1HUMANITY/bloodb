@@ -1,4 +1,4 @@
-namespace bloodb
+namespace bloodb.command
 
 priv fn key_doc_is_text(key_doc: bloodb.doc.DocValue) -> bool {
     if key_doc is .Obj(fields) {
@@ -161,14 +161,15 @@ priv fn exec_create_vector_index(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let vidx = bloodb.engine.vector_index_from_def_doc(req)?
     let vname = vidx.name.clone()
     let def_doc = vidx.to_def_doc()
     bloodb.doc.validate_storable_index_def(def_doc)?
     let (existed, col) = match ws_opt {
         .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-        .None => match eng.state.cols.remove(cname) {
+        .None => match eng.take_col(ns) {
             .Some(c) => (true, c)
             .None => (false, bloodb.engine.Collection.new(cname))
         }
@@ -177,7 +178,7 @@ priv fn exec_create_vector_index(
         bloodb.engine.col_validate_vector_index_paged(mut col, eng.data_dir, vidx)?
     }
     if existed {
-        eng.state.cols.insert(cname.clone(), move col)
+        eng.put_col(ns, move col)
     }
     if val_res is .Err(e) { fail e }
     let op = bloodb.engine.TxOp.CreateVectorIndex { col: cname.clone(), def: def_doc }

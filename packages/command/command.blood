@@ -1,4 +1,4 @@
-namespace bloodb
+namespace bloodb.command
 
 /// HTTP-ready reply produced by executing a single BlooDB command.
 pub struct CommandReply {
@@ -6,19 +6,21 @@ pub struct CommandReply {
     pub body_json: str,
 }
 
-/// Extract required collection name from request.
-priv fn req_col(req: bloodb.doc.DocValue) -> str fails { bloodb.doc.DbError } {
+/// Extract required collection namespace from request (defaulting database to `bloodb.engine.DEFAULT_DB_NAME`).
+priv fn req_ns(req: bloodb.doc.DocValue) -> bloodb.engine.Namespace fails { bloodb.doc.DbError } {
     match req.get("collection") {
-        .Some(.Str(s)) => {
-            bloodb.engine.validate_col_name(s)?
-            s
-        }
+        .Some(.Str(s)) => bloodb.engine.Namespace.default_db(s)?
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Missing or invalid 'collection' string" }
     }
 }
 
+/// Extract required collection name from request.
+priv fn req_col(req: bloodb.doc.DocValue) -> str fails { bloodb.doc.DbError } {
+    req_ns(req)?.col
+}
+
 /// Build an OK response envelope `{"ok":true,"result":...}`.
-priv fn ok_envelope(move result: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
+pub fn ok_envelope(move result: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
     let out = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut out, "ok", bloodb.doc.DocValue.Bool(true))
     bloodb.doc.set_field(mut out, "result", result)
@@ -474,3 +476,47 @@ pub fn execute_ndjson_stream(
     }
     (200u16, "${line}\n")
 }
+
+/// Command-layer host wrapping `Engine` so protocol packages (`bloodb.wire`) call ONLY `bloodb.command`
+/// without directly depending on `bloodb.engine`.
+pub struct CommandHost {
+    pub eng: bloodb.engine.Engine,
+}
+
+/// Construct a new `CommandHost` owning `eng`.
+pub fn CommandHost.new(move eng: bloodb.engine.Engine) -> CommandHost {
+    CommandHost { eng }
+}
+
+/// Execute a wire-protocol command through `CommandHost` without exposing `bloodb.engine`.
+pub fn wire_exec_command(
+    mut host: CommandHost,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    if (try { pre_sync_for_command(mut host.eng, req, .None)? }) is .Err(e) {
+        host.eng.state.metrics.commands_total = host.eng.state.metrics.commands_total + 1u64
+        fail e
+    }
+    execute_command_result(mut host.eng, req, .None)?
+}
+
+/// Return true if the underlying engine is currently in read-only replica mode.
+pub fn wire_is_replica(host: CommandHost) -> bool {
+    host.eng.state.is_replica
+}
+
+/// Return true if authentication is enabled via legacy key or `auth.bdb` (propagating I/O/corruption errors).
+pub fn wire_has_auth_enabled(host: CommandHost) -> bool needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let has_legacy = match host.eng.api_key {
+        .Some(k) => !k.is_empty()
+        .None => false
+    }
+    let has_auth_file = bloodb.engine.auth_store_exists(host.eng.data_dir)?
+    host.eng.state.auth.initialized || has_auth_file || has_legacy
+}
+
+/// Validate a collection name for the wire protocol using `bloodb.engine.Namespace`.
+pub fn wire_validate_col_name(col: str) fails { bloodb.doc.DbError } {
+    let _ = bloodb.engine.Namespace.default_db(col)?
+}
+

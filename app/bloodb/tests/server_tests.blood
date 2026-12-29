@@ -10,8 +10,9 @@ test "http exchange serves studio health api and rest routes" {
         bloodb.engine.ensure_data_dir(eng)?
         let rt_shared = bloodb_server_state_new(dir, .None, false, 2u64)
         defer bloodb_server_state_release(move rt_shared)
-        let eng_shared: std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>> = std.sync.Shared.new_mutex<bloodb.engine.Engine>(move eng)
-        defer std.sync.Shared.release_mutex<bloodb.engine.Engine>(move eng_shared)
+        let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
+            std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))
+        defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
 
         let pool = http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: Option.Some(1u64) },
@@ -33,7 +34,7 @@ test "http exchange serves studio health api and rest routes" {
         let h_cli = bound_srv.handle()
         defer h_cli.release()
 
-        provide { http.SseHub.None, BloodbWorkerHandler(eng_shared, rt_shared) } {
+        provide { http.SseHub.None, BloodbWorkerHandler(host_shared, rt_shared) } {
             scope {
                 let t_pool = fork {
                     let p_run = pool.share()
@@ -75,8 +76,8 @@ test "http exchange serves studio health api and rest routes" {
                     ok
                 }
                 let srv_res: Option<()> = provide {
-                    BloodbExchange(eng_shared, rt_shared),
-                    BloodbTicker(eng_shared),
+                    BloodbExchange(host_shared, rt_shared),
+                    BloodbTicker(host_shared),
                     http.WorkerLane.FromPool(pool),
                     http.PipeLane.None,
                 } {
@@ -240,8 +241,9 @@ test "p1_9 BloodbExchange + WorkerPool serves lock-free health pre-auth fast rej
         let _ = bloodb.engine.auth_setup_root(dir, "admin", "strongpass", bloodb.engine.wall_now_ms())?
         let rt_shared = bloodb_server_state_new(dir, .Some("rootkey"), false, 2u64)
         defer bloodb_server_state_release(move rt_shared)
-        let eng_shared: std.sync.Shared<std.sync.Mutex<bloodb.engine.Engine>> = std.sync.Shared.new_mutex<bloodb.engine.Engine>(move eng)
-        defer std.sync.Shared.release_mutex<bloodb.engine.Engine>(move eng_shared)
+        let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
+            std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))
+        defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
 
         let pool = http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: Option.Some(1u64) },
@@ -263,7 +265,7 @@ test "p1_9 BloodbExchange + WorkerPool serves lock-free health pre-auth fast rej
         let h_cli = bound_srv.handle()
         defer h_cli.release()
 
-        provide { http.SseHub.None, BloodbWorkerHandler(eng_shared, rt_shared) } {
+        provide { http.SseHub.None, BloodbWorkerHandler(host_shared, rt_shared) } {
             scope {
                 let t_pool = fork {
                     let p_run = pool.share()
@@ -319,8 +321,8 @@ test "p1_9 BloodbExchange + WorkerPool serves lock-free health pre-auth fast rej
                     ok
                 }
                 let srv_ok: bool = provide {
-                    BloodbExchange(eng_shared, rt_shared),
-                    BloodbTicker(eng_shared),
+                    BloodbExchange(host_shared, rt_shared),
+                    BloodbTicker(host_shared),
                     http.WorkerLane.FromPool(pool),
                     http.PipeLane.None,
                 } {

@@ -67,7 +67,7 @@ priv fn read_repl_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 /// Print reply JSON (optionally pretty-printed) and return process exit code.
-priv fn print_reply(reply: CommandReply, pretty: bool) -> u8 needs { std.sys.Stdio } {
+priv fn print_reply(reply: bloodb.command.CommandReply, pretty: bool) -> u8 needs { std.sys.Stdio } {
     let text = if pretty {
         std.json.format_pretty(reply.body_json) ?? reply.body_json
     } else {
@@ -134,7 +134,7 @@ priv fn inject_shell_active_tx(mut req: bloodb.doc.DocValue, active_tx: Option<s
     }
 }
 
-priv fn update_shell_active_tx(mut active_tx: Option<str>, act_name: str, reply: CommandReply) {
+priv fn update_shell_active_tx(mut active_tx: Option<str>, act_name: str, reply: bloodb.command.CommandReply) {
     if reply.status != 200u16 { return }
     if act_name == "beginTransaction" {
         if (try bloodb.doc.parse_doc(reply.body_json)) is .Ok(rdoc) {
@@ -181,7 +181,7 @@ priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs,
         }
         inject_shell_active_tx(mut req, active_tx)
         let act_name = (req.get("action") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
-        let reply = execute_command(mut eng, req, api_key)
+        let reply = bloodb.command.execute_command(mut eng, req, api_key)
         let _ = print_reply(reply, true)
         update_shell_active_tx(mut active_tx, act_name, reply)
     }
@@ -440,7 +440,7 @@ priv fn exec_cli_simple_rpc(opts: CliParsedOpts, action: str) -> u8 needs { std.
     let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
     let req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str(action.clone()))
-    print_reply(execute_command(mut eng, req, opts.api_key), true)
+    print_reply(bloodb.command.execute_command(mut eng, req, opts.api_key), true)
 }
 
 priv fn exec_cli_backup_or_pitr(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
@@ -454,14 +454,14 @@ priv fn exec_cli_backup_or_pitr(sub: str, opts: CliParsedOpts) -> u8 needs { std
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("backup"))
         bloodb.doc.set_field(mut req, "destDir", bloodb.doc.DocValue.Str(opts.dest_dir.clone()))
-        return print_reply(execute_command(mut eng, req, opts.api_key), true)
+        return print_reply(bloodb.command.execute_command(mut eng, req, opts.api_key), true)
     }
     let res = try {
         bloodb.engine.restore_pitr(opts.data_dir, opts.dest_dir, opts.pitr_lsn, opts.pitr_ts_ms)?
     } catch {
         e => { println_out(e.to_json()); return 1u8 }
     }
-    print_reply(CommandReply { status: 200u16, body_json: bloodb.doc.encode_doc(ok_envelope(move res)) }, true)
+    print_reply(bloodb.command.CommandReply { status: 200u16, body_json: bloodb.doc.encode_doc(bloodb.command.ok_envelope(move res)) }, true)
 }
 
 priv fn exec_cli_repair_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -485,7 +485,7 @@ priv fn exec_cli_repair_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.s
     } catch {
         e => { println_out(e.to_json()); return 1u8 }
     }
-    print_reply(CommandReply { status: 200u16, body_json: bloodb.doc.encode_doc(ok_envelope(bloodb.engine.WalRepairOutcome.to_doc(outcome))) }, true)
+    print_reply(bloodb.command.CommandReply { status: 200u16, body_json: bloodb.doc.encode_doc(bloodb.command.ok_envelope(bloodb.engine.WalRepairOutcome.to_doc(outcome))) }, true)
 }
 
 priv fn exec_cli_query(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
@@ -498,7 +498,7 @@ priv fn exec_cli_query(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Cl
         }
     }
     let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
-    let reply = execute_json_command(mut eng, std.bytes.of_str(raw).view_of(), opts.api_key)
+    let reply = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(raw).view_of(), opts.api_key)
     print_reply(reply, opts.pretty)
 }
 
@@ -526,7 +526,7 @@ priv fn exec_cli_import(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.C
     bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(opts.col.clone()))
     bloodb.doc.set_field(mut req, "documents", bloodb.doc.DocValue.Arr(docs))
     let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
-    print_reply(execute_command(mut eng, req, opts.api_key), opts.pretty)
+    print_reply(bloodb.command.execute_command(mut eng, req, opts.api_key), opts.pretty)
 }
 
 priv fn exec_cli_export(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
@@ -541,11 +541,11 @@ priv fn exec_cli_export(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.C
     bloodb.doc.set_field(mut req, "filter", bloodb.doc.doc_empty_obj())
     let eng = bloodb.engine.Engine.new(opts.data_dir, .None)
     let reply = try {
-        if (try { pre_sync_for_command(mut eng, req, opts.api_key)? }) is .Err(e) {
+        if (try { bloodb.command.pre_sync_for_command(mut eng, req, opts.api_key)? }) is .Err(e) {
             eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
             fail e
         }
-        execute_command_result(mut eng, req, opts.api_key)?
+        bloodb.command.execute_command_result(mut eng, req, opts.api_key)?
     } catch {
         e => {
             println_out(e.to_json())
@@ -570,7 +570,7 @@ priv fn exec_cli_prune_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sy
     let req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("pruneWalArchive"))
     bloodb.doc.set_field(mut req, "keepSegments", bloodb.doc.DocValue.Int(opts.keep_segments.to_i64()))
-    print_reply(execute_command(mut eng, req, opts.api_key), true)
+    print_reply(bloodb.command.execute_command(mut eng, req, opts.api_key), true)
 }
 
 priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {

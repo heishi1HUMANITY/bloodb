@@ -1,0 +1,8 @@
+Package {
+    name: "bloodb.wire"
+    caps: [.Net, .Fs, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodb.doc", caps: [] }
+        Dep { name: "bloodb.command", caps: [.Fs, .Clock, .Random] }
+    ]
+}

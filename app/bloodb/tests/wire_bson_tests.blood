@@ -1,5 +1,21 @@
 namespace bloodb
 
+priv fn test_dispatch_mongo_cmd(mut eng: bloodb.engine.Engine, cmd: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let saved = std.mem.replace<bloodb.engine.Engine>(mut eng, bloodb.engine.Engine.new("", .None))
+    let host = bloodb.command.CommandHost.new(move saved)
+    let res = bloodb.wire.dispatch_mongo_cmd(mut host, cmd)
+    let _ = std.mem.replace<bloodb.engine.Engine>(mut eng, move host.eng)
+    res
+}
+
+priv fn test_handle_mongo_wire_packet(mut eng: bloodb.engine.Engine, packet: [u8], next_resp_id: i32) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let saved = std.mem.replace<bloodb.engine.Engine>(mut eng, bloodb.engine.Engine.new("", .None))
+    let host = bloodb.command.CommandHost.new(move saved)
+    let res = try { bloodb.wire.handle_mongo_wire_packet(mut host, packet, next_resp_id)? }
+    let _ = std.mem.replace<bloodb.engine.Engine>(mut eng, move host.eng)
+    res?
+}
+
 priv fn wbt_make_single_regex_bson(field_name: str, pat: str, opts: str) -> Vec<u8> {
     let body = std.bytes.Bytes.new()
     body.push_byte(0x0Bu8)
@@ -22,7 +38,7 @@ priv fn wbt_wrap_op_msg_flags(req_id: i32, flags: u32, bson_body: [u8]) -> Vec<u
     out.push_u32_le(total_len)
     out.push_u32_le(req_id.to_u32())
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(bloodb.wire.OP_MSG.to_u32())
     out.push_u32_le(flags)
     out.push_byte(0u8)
     out.push_bytes(bson_body)
@@ -36,7 +52,7 @@ priv fn wbt_wrap_op_query_raw(req_id: i32, ns: str, bson_body: [u8]) -> Vec<u8> 
     out.push_u32_le(total_len)
     out.push_u32_le(req_id.to_u32())
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_QUERY.to_u32())
+    out.push_u32_le(bloodb.wire.OP_QUERY.to_u32())
     out.push_u32_le(0u32)
     out.push_bytes(ns_bytes.view_of())
     out.push_byte(0u8)
@@ -144,20 +160,20 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
         // Insert PyMongo-exact BID Decimal128("12.34") and "-12.34" via OP_MSG
         let ins1_bson = wbt_make_insert_dec128_cmd_bson("prices", "p1", "amount", 0x0000_0000_0000_04D2u64, 0x303C_0000_0000_0000u64)
         let ins1_pkt = wbt_wrap_op_msg_flags(1i32, 0u32, ins1_bson.view_of())
-        let r1 = handle_mongo_wire_packet(mut eng, ins1_pkt.view_of(), 1i32)?
+        let r1 = test_handle_mongo_wire_packet(mut eng, ins1_pkt.view_of(), 1i32)?
         let (d1, _) = bloodb.doc.decode_wire_bson_prefix(r1.view_of(), 21u64)?
         assert (d1.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (d1.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
 
         let ins2_bson = wbt_make_insert_dec128_cmd_bson("prices", "p2", "amount", 0x0000_0000_0000_04D2u64, 0xB03C_0000_0000_0000u64)
         let ins2_pkt = wbt_wrap_op_msg_flags(2i32, 0u32, ins2_bson.view_of())
-        let r2 = handle_mongo_wire_packet(mut eng, ins2_pkt.view_of(), 2i32)?
+        let r2 = test_handle_mongo_wire_packet(mut eng, ins2_pkt.view_of(), 2i32)?
         let (d2, _) = bloodb.doc.decode_wire_bson_prefix(r2.view_of(), 21u64)?
         assert (d2.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
 
         // Verify OP_MSG find returns exact BID Decimal128("12.34")
         let find_pkt = wbt_wrap_op_msg_flags(3i32, 0u32, bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"find":"prices","$db":"bloodb","filter":{"_id":"p1"}}"#)?)?.view_of())
-        let rf = handle_mongo_wire_packet(mut eng, find_pkt.view_of(), 3i32)?
+        let rf = test_handle_mongo_wire_packet(mut eng, find_pkt.view_of(), 3i32)?
         let (df, _) = bloodb.doc.decode_wire_bson_prefix(rf.view_of(), 21u64)?
         let fbatch = match (df.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
         assert fbatch.len() == 1u64
@@ -171,7 +187,7 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
         }
 
         // Verify HTTP JSON sees {"$numberDecimal":"12.34"}
-        let http_rep = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"find","collection":"prices","filter":{"_id":"p1"}}"#).view_of(), .None)
+        let http_rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"find","collection":"prices","filter":{"_id":"p1"}}"#).view_of(), .None)
         assert http_rep.status == 200u16 && http_rep.body_json.contains(r#""$numberDecimal":"12.34""#)
 
         // Unconvertible Decimal128 (+Inf, qNaN, 1E-39, 1E+19) rejected BEFORE saving without advancing LSN or WAL
@@ -189,7 +205,7 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
             let (blo, bhi) = bad_wire_decs[bi]
             let bcmd = wbt_make_insert_dec128_cmd_bson("prices", "bad_${bi}", "amount", blo, bhi)
             let bpkt = wbt_wrap_op_msg_flags((10u64 + bi).to_i32(), 0u32, bcmd.view_of())
-            let br = handle_mongo_wire_packet(mut eng, bpkt.view_of(), (10u64 + bi).to_i32())?
+            let br = test_handle_mongo_wire_packet(mut eng, bpkt.view_of(), (10u64 + bi).to_i32())?
             let (bd, _) = bloodb.doc.decode_wire_bson_prefix(br.view_of(), 21u64)?
             assert (bd.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
             assert (bd.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(121i64)
@@ -199,11 +215,11 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
         assert bloodb.engine.file_size_or_zero(eng.wal_path()) == wal_before
 
         // Checkpoint, reopen cold, and verify OP_QUERY + OP_MSG still return exact BID Decimal128
-        let cp_rep = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
+        let cp_rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
         assert cp_rep.status == 200u16
         let eng2 = bloodb.engine.Engine.new(dir, .None)
         let oq_pkt = wbt_wrap_op_query_raw(20i32, "bloodb.prices", bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"_id":"p2"}"#)?)?.view_of())
-        let oq_r = handle_mongo_wire_packet(mut eng2, oq_pkt.view_of(), 20i32)?
+        let oq_r = test_handle_mongo_wire_packet(mut eng2, oq_pkt.view_of(), 20i32)?
         let (oq_d, _) = bloodb.doc.decode_wire_bson_prefix(oq_r.view_of(), 36u64)?
         match oq_d.get("amount") {
             .Some(.Decimal(dv)) => assert dv.unscaled == -1234i64 && dv.scale == 2i32
@@ -229,7 +245,7 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         ]
         let ti: u64 = 0u64
         while ti < tx_cmds.len() {
-            let r = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(tx_cmds[ti])?)
+            let r = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(tx_cmds[ti])?)
             assert (r.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
             assert (r.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(20i64)
             assert (r.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("IllegalOperation")
@@ -238,20 +254,20 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         assert eng.state.last_lsn == 0u64
 
         // Non-transactional command carrying lsid + writeConcern still succeeds
-        let lsid_ok = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u1","name":"Ada"},{"_id":"u2","name":"Bob"},{"_id":"u3","name":"ADAM"}],"lsid":{"id":"s1"},"writeConcern":{"w":1}}"#)?)
+        let lsid_ok = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u1","name":"Ada"},{"_id":"u2","name":"Bob"},{"_id":"u3","name":"ADAM"}],"lsid":{"id":"s1"},"writeConcern":{"w":1}}"#)?)
         assert (lsid_ok.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (lsid_ok.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(3i64)
 
         // --- #17b: OP_MSG moreToCome (0x02) executes write and returns empty bytes ---
         let mtc_cmd = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u4","name":"Grace"}]}"#)?)?
         let mtc_pkt = wbt_wrap_op_msg_flags(10i32, 2u32, mtc_cmd.view_of())
-        let mtc_resp = handle_mongo_wire_packet(mut eng, mtc_pkt.view_of(), 10i32)?
+        let mtc_resp = test_handle_mongo_wire_packet(mut eng, mtc_pkt.view_of(), 10i32)?
         assert mtc_resp.is_empty()
 
         // Follow-up find sees u4 and gets its own reply
         let cnt_cmd = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb"}"#)?)?
         let cnt_pkt = wbt_wrap_op_msg_flags(11i32, 0u32, cnt_cmd.view_of())
-        let cnt_resp = handle_mongo_wire_packet(mut eng, cnt_pkt.view_of(), 11i32)?
+        let cnt_resp = test_handle_mongo_wire_packet(mut eng, cnt_pkt.view_of(), 11i32)?
         let (cnt_doc, _) = bloodb.doc.decode_wire_bson_prefix(cnt_resp.view_of(), 21u64)?
         assert (cnt_doc.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(4i64)
 
@@ -265,18 +281,18 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         bad_type_bson.push_u32_le((4u64 + bad_type_body.len()).to_u32())
         bad_type_bson.push_bytes(bad_type_body.view_of())
         let mtc_err_pkt = wbt_wrap_op_msg_flags(12i32, 2u32, bad_type_bson.view_of())
-        let mtc_err_resp = handle_mongo_wire_packet(mut eng, mtc_err_pkt.view_of(), 12i32)?
+        let mtc_err_resp = test_handle_mongo_wire_packet(mut eng, mtc_err_pkt.view_of(), 12i32)?
         assert mtc_err_resp.is_empty()
 
         // Unknown required flag bit (0x04) rejected; optional bit 16 (exhaustAllowed 0x10000) accepted
         let bad_flag_pkt = wbt_wrap_op_msg_flags(13i32, 4u32, cnt_cmd.view_of())
-        let bad_flag_resp = handle_mongo_wire_packet(mut eng, bad_flag_pkt.view_of(), 13i32)?
+        let bad_flag_resp = test_handle_mongo_wire_packet(mut eng, bad_flag_pkt.view_of(), 13i32)?
         let (bad_flag_doc, _) = bloodb.doc.decode_wire_bson_prefix(bad_flag_resp.view_of(), 21u64)?
         assert (bad_flag_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (bad_flag_doc.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
 
         let opt_flag_pkt = wbt_wrap_op_msg_flags(14i32, 0x10000u32, cnt_cmd.view_of())
-        let opt_flag_resp = handle_mongo_wire_packet(mut eng, opt_flag_pkt.view_of(), 14i32)?
+        let opt_flag_resp = test_handle_mongo_wire_packet(mut eng, opt_flag_pkt.view_of(), 14i32)?
         let (opt_flag_doc, _) = bloodb.doc.decode_wire_bson_prefix(opt_flag_resp.view_of(), 21u64)?
         assert (opt_flag_doc.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
 
@@ -284,26 +300,26 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         let re_filter = wbt_make_single_regex_bson("name", "^ada", "i")
         let re_find_cmd = wbt_make_find_raw_filter_bson("users", re_filter.view_of())
         let re_pkt = wbt_wrap_op_msg_flags(20i32, 0u32, re_find_cmd.view_of())
-        let re_resp = handle_mongo_wire_packet(mut eng, re_pkt.view_of(), 20i32)?
+        let re_resp = test_handle_mongo_wire_packet(mut eng, re_pkt.view_of(), 20i32)?
         let (re_doc, _) = bloodb.doc.decode_wire_bson_prefix(re_resp.view_of(), 21u64)?
         let re_batch = match (re_doc.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
         assert re_batch.len() == 2u64 // "Ada" and "ADAM"
 
         // Direct OP_QUERY with BSON Regex 0x0B
         let oq_re_pkt = wbt_wrap_op_query_raw(21i32, "bloodb.users", wbt_make_single_regex_bson("name", "^Grace$", "").view_of())
-        let oq_re_resp = handle_mongo_wire_packet(mut eng, oq_re_pkt.view_of(), 21i32)?
+        let oq_re_resp = test_handle_mongo_wire_packet(mut eng, oq_re_pkt.view_of(), 21i32)?
         let (oq_re_doc, _) = bloodb.doc.decode_wire_bson_prefix(oq_re_resp.view_of(), 36u64)?
         assert (oq_re_doc.get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("u4")
 
         // Unsupported BSON type 0x0F in OP_MSG and OP_QUERY returns wire error reply (does not fail/drop)
         let err_msg_pkt = wbt_wrap_op_msg_flags(22i32, 0u32, bad_type_bson.view_of())
-        let err_msg_resp = handle_mongo_wire_packet(mut eng, err_msg_pkt.view_of(), 22i32)?
+        let err_msg_resp = test_handle_mongo_wire_packet(mut eng, err_msg_pkt.view_of(), 22i32)?
         let (err_msg_doc, _) = bloodb.doc.decode_wire_bson_prefix(err_msg_resp.view_of(), 21u64)?
         assert (err_msg_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (err_msg_doc.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
 
         let err_oq_pkt = wbt_wrap_op_query_raw(23i32, "bloodb.users", bad_type_bson.view_of())
-        let err_oq_resp = handle_mongo_wire_packet(mut eng, err_oq_pkt.view_of(), 23i32)?
+        let err_oq_resp = test_handle_mongo_wire_packet(mut eng, err_oq_pkt.view_of(), 23i32)?
         let (err_oq_doc, _) = bloodb.doc.decode_wire_bson_prefix(err_oq_resp.view_of(), 36u64)?
         assert (err_oq_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (err_oq_doc.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
@@ -313,10 +329,10 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         short_pkt.push_u32_le(18u32)
         short_pkt.push_u32_le(24u32)
         short_pkt.push_u32_le(0u32)
-        short_pkt.push_u32_le(OP_MSG.to_u32())
+        short_pkt.push_u32_le(bloodb.wire.OP_MSG.to_u32())
         short_pkt.push_byte(0u8)
         short_pkt.push_byte(0u8)
-        let short_resp = handle_mongo_wire_packet(mut eng, short_pkt.view_of(), 24i32)?
+        let short_resp = test_handle_mongo_wire_packet(mut eng, short_pkt.view_of(), 24i32)?
         let (short_doc, _) = bloodb.doc.decode_wire_bson_prefix(short_resp.view_of(), 21u64)?
         assert (short_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
 
@@ -325,18 +341,18 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         neg_sec.push_u32_le(25u32)
         neg_sec.push_u32_le(25u32)
         neg_sec.push_u32_le(0u32)
-        neg_sec.push_u32_le(OP_MSG.to_u32())
+        neg_sec.push_u32_le(bloodb.wire.OP_MSG.to_u32())
         neg_sec.push_u32_le(0u32)
         neg_sec.push_byte(1u8) // section kind 1
         neg_sec.push_u32_le((-1i32).to_u32())
-        let neg_resp = handle_mongo_wire_packet(mut eng, neg_sec.view_of(), 25i32)?
+        let neg_resp = test_handle_mongo_wire_packet(mut eng, neg_sec.view_of(), 25i32)?
         let (neg_doc, _) = bloodb.doc.decode_wire_bson_prefix(neg_resp.view_of(), 21u64)?
         assert (neg_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (neg_doc.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
 
         // --- #17d: Wire insert respects ordered (default true) and returns per-doc writeErrors ---
         // Default ordered:true stops at index 1 duplicate ("u1"), inserting "ord_ok1" but NOT "ord_skip"
-        let ins_ord = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"ord_ok1","name":"O1"},{"_id":"u1","name":"Dup"},{"_id":"ord_skip","name":"Skip"}]}"#)?)
+        let ins_ord = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"ord_ok1","name":"O1"},{"_id":"u1","name":"Dup"},{"_id":"ord_skip","name":"Skip"}]}"#)?)
         assert (ins_ord.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (ins_ord.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(1i64)
         let ord_errs = match ins_ord.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
@@ -345,11 +361,11 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         assert (ord_errs[0].get("code") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(11000i64)
         assert (ord_errs[0].get("codeName") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("DUPLICATE_KEY")
 
-        let chk_skip = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb","query":{"_id":"ord_skip"}}"#)?)
+        let chk_skip = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb","query":{"_id":"ord_skip"}}"#)?)
         assert (chk_skip.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
 
         // ordered:false continues past index 1 duplicate and inserts both "un_ok1" and "un_ok2"
-        let ins_unord = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":false,"documents":[{"_id":"un_ok1","name":"U1"},{"_id":"u1","name":"Dup"},{"_id":"un_ok2","name":"U2"}]}"#)?)
+        let ins_unord = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":false,"documents":[{"_id":"un_ok1","name":"U1"},{"_id":"u1","name":"Dup"},{"_id":"un_ok2","name":"U2"}]}"#)?)
         assert (ins_unord.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (ins_unord.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(2i64)
         let un_errs = match ins_unord.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
@@ -357,25 +373,25 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         assert (un_errs[0].get("index") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
         assert (un_errs[0].get("code") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(11000i64)
 
-        let chk_u2 = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb","query":{"_id":"un_ok2"}}"#)?)
+        let chk_u2 = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb","query":{"_id":"un_ok2"}}"#)?)
         assert (chk_u2.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(1i64)
 
         // Intra-batch duplicate with ordered:false inserts index 0 and index 2, errors index 1
-        let ins_intra = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":false,"documents":[{"_id":"intra1"},{"_id":"intra1"},{"_id":"intra2"}]}"#)?)
+        let ins_intra = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":false,"documents":[{"_id":"intra1"},{"_id":"intra1"},{"_id":"intra2"}]}"#)?)
         assert (ins_intra.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (ins_intra.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(2i64)
         let intra_errs = match ins_intra.get("writeErrors") { .Some(.Arr(a)) => a, _ => [] }
         assert intra_errs.len() == 1u64 && (intra_errs[0].get("index") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
 
         // Invalid insert options return command-level ok: 0.0
-        let ins_no_docs = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb"}"#)?)
+        let ins_no_docs = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb"}"#)?)
         assert (ins_no_docs.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
-        let ins_bad_ord = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":"no","documents":[{"_id":"x"}]}"#)?)
+        let ins_bad_ord = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","ordered":"no","documents":[{"_id":"x"}]}"#)?)
         assert (ins_bad_ord.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
 
         // Auth-enabled engine still returns command-level ok: 0.0 UNAUTHORIZED (not writeErrors)
         let e_auth = bloodb.engine.Engine.new("/wbt_p1_17_auth", .Some("secret"))
-        let unauth_ins = dispatch_mongo_cmd(mut e_auth, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"a1"}]}"#)?)
+        let unauth_ins = test_dispatch_mongo_cmd(mut e_auth, bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"a1"}]}"#)?)
         assert (unauth_ins.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (unauth_ins.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(13i64)
         assert (unauth_ins.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("UNAUTHORIZED")

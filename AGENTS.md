@@ -1,15 +1,15 @@
-This is a Blood package (`package.blood` + `.blood` files).
+This is a Blood workspace (`workspace.blood` + `packages/*` + `app/bloodb/package.blood`).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Environment & Toolchain
 
 - Ensure `~/.blood/bin` is on `PATH` in shell commands: `export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"`.
-- Pinned toolchain: **Blood `0.0.25`** ([`package.blood`](package.blood)). Do not upgrade toolchain or add external dependencies without explicit approval.
+- Pinned toolchain: **Blood `0.0.25`** ([`workspace.blood`](workspace.blood)). Do not upgrade toolchain or add external dependencies without explicit approval.
 
 ## Non-Negotiable Invariants
 
-1. **Pure Safe Blood**: Zero `unsafe`, zero raw C FFI, and explicit capability declarations (`needs { ... }`, `fails { DbError }`, and `grants` in `package.blood`).
+1. **Pure Safe Blood**: Zero `unsafe`, zero raw C FFI, and explicit capability declarations (`needs { ... }`, `fails { DbError }`, and `grants` in `workspace.blood` / `package.blood`).
 2. **Fail-Closed Durability**:
    - WAL writes use `std.os.SyncMode.Stable` (`fsync`). A failed `fsync` must roll back so retries never double-apply a frame.
    - Checksums and headers (`BLOODB03` snapshot, `BPAG` Zstd slotted pages, `BW4L` WAL frames + `wal_archive/*.wal`, `BlooDB-Backup-1` manifest, `.idx` sidecars) must verify on read. Only a short torn EOF tail in `wal.log` truncates automatically; interior or full-frame payload/header corruption must fail closed unless explicitly repaired via `bloodb repair-wal`.
@@ -21,9 +21,16 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Module Map
 
-- **Entry & Modes**: `main.blood` (argv0/CGI dispatch), `cli.blood` (CLI), `repl.blood` (`bloodb shell`), `cgi.blood` (RFC 3875 CGI), `server.blood` (HTTP/TLS 1.3), `wire_mongo.blood` (`OP_MSG`/`OP_QUERY`), `studio.blood` (embedded web UI).
-- **Engine & Storage**: `command.blood` (RPC router), `engine.blood` (state, checkpoints, locks), `pager.blood` (`BPAG` Zstd slotted pages + LRU), `wal.blood` (`BW4L` WAL + archive), `tx.blood` & `mvcc.blood` (Snapshot Isolation + undo), `backup.blood` (hot backup + PITR + `repl/wal` consumer).
-- **Data, Query & Ops**: `doc.blood` & `bson.blood` (Extended JSON / BSON / IEEE 754-2008 BID Decimal128), `query.blood` (MQL filters/updates), `agg.blood` (12-stage pipeline), `index.blood` & `index_store.blood` (B-tree + `.idx` persistence), `search.blood` (EN/JA BM25 + NSW vector), `schema.blood` (`$jsonSchema`), `auth.blood` (Argon2id RBAC + sessions/API keys), `changes.blood` (resume tokens + SSE), `cursor.blood`, `metrics.blood`, `error.blood`.
+- **`packages/doc/` (`bloodb.doc`)**: `doc.blood` & `bson.blood` (Extended JSON / BSON / IEEE 754-2008 BID Decimal128), `error.blood`.
+- **`packages/engine/` (`bloodb.engine`)**:
+  - `core/`: `engine.blood` (`Namespace`, `Engine`, state, locks), `engine_*.blood` (ops, queries, overlay, commit, checkpoint, recovery, stats, sync).
+  - `storage/`: `storage_io.blood` (filesystem I/O gateway), `pager.blood` (`BPAG` Zstd slotted pages + LRU), `wal.blood` (`BW4L` WAL + archive), `tx.blood` & `mvcc.blood` (Snapshot Isolation + undo), `backup.blood` (hot backup + PITR), `repl_wal.blood` (replication WAL stream).
+  - `query/`: `query.blood` & `query_eval.blood` & `query_update.blood` (MQL filters/updates), `agg.blood` (12-stage pipeline).
+  - `index/` & `search/`: `index.blood`, `index_plan.blood`, `index_store.blood` (B-tree + `.idx` persistence), `search.blood` & `search_vector.blood` (EN/JA BM25 + NSW vector).
+  - Root engine modules: `auth.blood` (Argon2id RBAC + sessions/API keys), `schema.blood` (`$jsonSchema`), `changes.blood` (resume tokens + SSE), `cursor.blood`, `metrics.blood`.
+- **`packages/command/` (`bloodb.command`)**: `command.blood` (RPC router + `CommandHost` facade), `command_read.blood`, `command_write.blood`, `command_ddl.blood`, `command_tx.blood`, `command_auth.blood`, `command_cursor.blood`, `command_admin.blood`.
+- **`packages/wire/` (`bloodb.wire`)**: `wire_mongo.blood` (`OP_MSG`/`OP_QUERY` gateway via `bloodb.command.CommandHost`).
+- **`app/bloodb/` (`bloodb`)**: `main.blood` (argv0/CGI dispatch), `cli.blood` (CLI & `bloodb shell`), `cgi.blood` (RFC 3875 CGI), `server.blood` (HTTP/TLS 1.3), `repl_client.blood` (replica HTTP client), `studio.blood` (embedded web UI), and `tests/` (integration & DST suites).
 
 ## Engineering Principles (pstack Core)
 
