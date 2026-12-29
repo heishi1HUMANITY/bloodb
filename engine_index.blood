@@ -1,18 +1,7 @@
 namespace bloodb
 
-priv fn resolve_paged_id_tree_val(mut col: Collection, data_dir: str, lk: str) -> DocValue needs { std.sys.Fs } fails { DbError } {
-    let parsed = parse_stored_id_key(lk)?
-    if stored_id_val_is_ambiguous(parsed) && !data_dir.is_empty() && !col.page_spans.is_empty() {
-        if col_get_doc(mut col, data_dir, lk)? is .Some(d) {
-            return d.get("_id") ?? parsed
-        }
-    }
-    parsed
-}
-
-/// Lazily build `col.id_tree` from `col.docs` and `col.doc_locs` (zero disk I/O for unambiguous keys;
-/// consults `.pages` only when a stored key matches an ambiguous Extended JSON wrapper shape).
-pub fn ensure_id_tree_loaded(mut col: Collection, data_dir: str) needs { std.sys.Fs } fails { DbError } {
+/// Lazily build `col.id_tree` purely in RAM from `col.docs` and `col.doc_locs` (zero disk I/O).
+pub fn ensure_id_tree_loaded(mut col: Collection) fails { DbError } {
     if col.id_tree_ready { return }
     col.id_tree.clear()
     let dkeys = col.docs.keys_view()
@@ -30,7 +19,7 @@ pub fn ensure_id_tree_loaded(mut col: Collection, data_dir: str) needs { std.sys
     while li < lkeys.len() {
         let lk = lkeys[li].clone()
         if !col.docs.contains(lk) {
-            let id_v = match (try { resolve_paged_id_tree_val(mut col, data_dir, lk)? }) {
+            let id_v = match (try { parse_stored_id_key(lk)? }) {
                 .Ok(v) => v
                 .Err(e) => {
                     col.id_tree.clear()
@@ -44,251 +33,7 @@ pub fn ensure_id_tree_loaded(mut col: Collection, data_dir: str) needs { std.sys
     col.id_tree_ready = true
 }
 
-/// Return true if `v` can ever be the coerced `DocValue` result of legacy v0.2.1 JSON Extended-JSON parsing
-/// (`$numberLong`, `$numberDouble`, `$numberDecimal`, `$date`, `$binary`, or nested inside arrays/objects).
-/// Plain strings (including auto-generated ObjectIds), booleans, and null return `false` immediately in O(1).
-pub fn id_val_can_be_legacy_coerced(v: DocValue) -> bool {
-    match v {
-        .Int(_) | .Float(_) | .Decimal(_) | .DateTime(_) | .Bytes(_) => true
-        .Arr(items) => {
-            let i: u64 = 0u64
-            while i < items.len() {
-                if id_val_can_be_legacy_coerced(items[i]) { return true }
-                i = i + 1u64
-            }
-            false
-        }
-        .Obj(fields) => {
-            let i: u64 = 0u64
-            while i < fields.len() {
-                if id_val_can_be_legacy_coerced(fields[i].val) { return true }
-                i = i + 1u64
-            }
-            false
-        }
-        _ => false
-    }
-}
-
-priv fn is_canonical_int_key_str(sk: str) -> bool {
-    if sk.is_empty() { return false }
-    if sk == "0" { return true }
-    let start: u64 = if sk.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
-    let dlen = sk.len() - start
-    if dlen == 0u64 || dlen > 19u64 { return false }
-    let first = sk.byte(start)
-    if first < 49u8 || first > 57u8 { return false }
-    let i = start + 1u64
-    while i < sk.len() {
-        let c = sk.byte(i)
-        if c < 48u8 || c > 57u8 { return false }
-        i = i + 1u64
-    }
-    if dlen == 19u64 {
-        let parsed: Option<i64> = try std.num.parse_i64(sk)
-        return parsed.is_some()
-    }
-    true
-}
-
-priv fn is_canonical_date_key_str(sk: str) -> bool {
-    if sk.len() < 11u64 || !sk.starts_with(r#"{"$date":"#) || !sk.ends_with("}") {
-        return false
-    }
-    is_canonical_int_key_str(sk[9u64..sk.len() - 1u64])
-}
-
-priv fn is_canonical_binary_key_str(sk: str) -> bool {
-    if sk.len() < 14u64 || !sk.starts_with(r#"{"$binary":""#) || !sk.ends_with(r#""}"#) {
-        return false
-    }
-    let hex_len = sk.len() - 14u64
-    if (hex_len & 1u64) != 0u64 { return false }
-    let i: u64 = 12u64
-    let end = sk.len() - 2u64
-    while i < end {
-        let c = sk.byte(i)
-        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
-        if !ok { return false }
-        i = i + 1u64
-    }
-    true
-}
-
-priv fn key_str_is_alt_numeric_or_obj(sk: str) -> bool {
-    if sk.is_empty() { return false }
-    let b0 = sk.byte(0u64)
-    if b0 == 34u8 || b0 == 116u8 || b0 == 102u8 || b0 == 110u8 {
-        return false
-    }
-    if b0 == 123u8 {
-        return !is_canonical_date_key_str(sk) && !is_canonical_binary_key_str(sk)
-    }
-    if b0 == 91u8 {
-        return true
-    }
-    !is_canonical_int_key_str(sk)
-}
-
-priv fn key_str_may_have_legacy_ext_json(sk: str) -> bool {
-    if sk.len() < 2u64 { return false }
-    let b0 = sk.byte(0u64)
-    if b0 != 123u8 && b0 != 91u8 { return false }
-    if !sk.contains(r#""$"#) { return false }
-    !is_canonical_date_key_str(sk) && !is_canonical_binary_key_str(sk)
-}
-
-priv fn add_legacy_alias_unique(mut aliases: std.Map<str, Vec<str>>, ck: str, sk: str) {
-    let list = aliases.remove(ck) ?? []
-    if !list.contains(sk) {
-        list.push(sk.clone())
-    }
-    aliases.insert(ck.clone(), move list)
-}
-
-priv fn remove_legacy_alias_entry(mut aliases: std.Map<str, Vec<str>>, ck: str, sk: str) {
-    if aliases.remove(ck) is .Some(list) {
-        let kept: Vec<str> = []
-        let i: u64 = 0u64
-        while i < list.len() {
-            if list[i] != sk {
-                kept.push(list[i].clone())
-            }
-            i = i + 1u64
-        }
-        if !kept.is_empty() {
-            aliases.insert(ck.clone(), move kept)
-        }
-    }
-}
-
-/// Lazily build `col.legacy_id_aliases` (`canonical_coerced_key -> [stored_key]`) and `col.has_alt_numeric_or_obj_keys`
-/// in a single zero-I/O pass over in-memory key tables (probing `parse_doc` only on non-canonical dollar-keyed entries).
-pub fn ensure_legacy_id_aliases(mut col: Collection) {
-    if col.legacy_aliases_ready { return }
-    col.legacy_alias_builds = col.legacy_alias_builds + 1u64
-    col.legacy_id_aliases.clear()
-    col.has_alt_numeric_or_obj_keys = false
-    let dkeys = col.docs.keys_view()
-    let di: u64 = 0u64
-    while di < dkeys.len() {
-        col.legacy_key_scans = col.legacy_key_scans + 1u64
-        let dk = dkeys[di]
-        if !col.has_alt_numeric_or_obj_keys && key_str_is_alt_numeric_or_obj(dk) {
-            col.has_alt_numeric_or_obj_keys = true
-        }
-        if key_str_may_have_legacy_ext_json(dk) {
-            col.legacy_key_probes = col.legacy_key_probes + 1u64
-            if col.docs.get_view(dk) is .Some(d) {
-                let ck = encode_doc(d.get("_id") ?? DocValue.Null)
-                if ck != dk {
-                    add_legacy_alias_unique(mut col.legacy_id_aliases, ck, dk)
-                }
-            }
-        }
-        di = di + 1u64
-    }
-    let lkeys = col.doc_locs.keys_view()
-    let li: u64 = 0u64
-    while li < lkeys.len() {
-        let lk = lkeys[li]
-        if !col.docs.contains(lk) {
-            col.legacy_key_scans = col.legacy_key_scans + 1u64
-            if !col.has_alt_numeric_or_obj_keys && key_str_is_alt_numeric_or_obj(lk) {
-                col.has_alt_numeric_or_obj_keys = true
-            }
-            if key_str_may_have_legacy_ext_json(lk) {
-                col.legacy_key_probes = col.legacy_key_probes + 1u64
-                if (try parse_doc(lk)) is .Ok(coerced) {
-                    let ck = encode_doc(coerced)
-                    if ck != lk {
-                        add_legacy_alias_unique(mut col.legacy_id_aliases, ck, lk)
-                    }
-                }
-            }
-        }
-        li = li + 1u64
-    }
-    col.legacy_aliases_ready = true
-}
-
-priv fn legacy_aliases_put_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>, new_doc: DocValue) {
-    if !col.legacy_aliases_ready { return }
-    if !col.has_alt_numeric_or_obj_keys && key_str_is_alt_numeric_or_obj(id_key) {
-        col.has_alt_numeric_or_obj_keys = true
-    }
-    if old_opt is .Some(old_doc) {
-        let old_ck = encode_doc(old_doc.get("_id") ?? DocValue.Null)
-        if old_ck != id_key {
-            remove_legacy_alias_entry(mut col.legacy_id_aliases, old_ck, id_key)
-        }
-    }
-    let new_ck = encode_doc(new_doc.get("_id") ?? DocValue.Null)
-    if new_ck != id_key {
-        add_legacy_alias_unique(mut col.legacy_id_aliases, new_ck, id_key)
-    }
-}
-
-priv fn legacy_aliases_del_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>) {
-    if !col.legacy_aliases_ready || col.legacy_id_aliases.is_empty() { return }
-    match old_opt {
-        .Some(old_doc) => {
-            let old_ck = encode_doc(old_doc.get("_id") ?? DocValue.Null)
-            if old_ck != id_key {
-                remove_legacy_alias_entry(mut col.legacy_id_aliases, old_ck, id_key)
-            }
-        }
-        .None => {
-            if key_str_may_have_legacy_ext_json(id_key) {
-                if (try parse_doc(id_key)) is .Ok(coerced) {
-                    let ck = encode_doc(coerced)
-                    if ck != id_key {
-                        remove_legacy_alias_entry(mut col.legacy_id_aliases, ck, id_key)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Return all live legacy staged-transaction stored keys `sk != canonical_k` in `col` whose actual BSON
-/// `doc._id` encodes to `canonical_k` in O(1) amortized time (zero work for strings/ObjectIds/booleans/null).
-pub fn lookup_verified_legacy_coerced_keys(
-    mut col: Collection,
-    data_dir: str,
-    id_val: DocValue,
-    canonical_k: str,
-) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
-    if !id_val_can_be_legacy_coerced(id_val) {
-        return []
-    }
-    ensure_legacy_id_aliases(mut col)
-    let cands = match col.legacy_id_aliases.lookup(canonical_k) {
-        .Some(cs) => cs
-        .None => return []
-    }
-    let verified: Vec<str> = []
-    let i: u64 = 0u64
-    while i < cands.len() {
-        let sk = cands[i]
-        if col_get_doc(mut col, data_dir, sk)? is .Some(d) {
-            let did = d.get("_id") ?? DocValue.Null
-            if encode_doc(did) == canonical_k {
-                verified.push(sk.clone())
-            }
-        }
-        i = i + 1u64
-    }
-    if verified.is_empty() {
-        let _ = col.legacy_id_aliases.remove(canonical_k)
-    } else if verified.len() < cands.len() {
-        col.legacy_id_aliases.insert(canonical_k.clone(), verified.clone())
-    }
-    verified
-}
-
 priv fn id_tree_put_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>, new_doc: DocValue) {
-    legacy_aliases_put_doc(mut col, id_key, old_opt, new_doc)
     if !col.id_tree_ready { return }
     if old_opt is .Some(old_doc) {
         let old_id = old_doc.get("_id") ?? DocValue.Null
@@ -313,7 +58,6 @@ priv fn remove_id_tree_by_doc_key(mut id_tree: std.BTreeMap<IdIndexKey, str>, id
 }
 
 priv fn id_tree_del_doc(mut col: Collection, id_key: str, old_opt: Option<DocValue>) {
-    legacy_aliases_del_doc(mut col, id_key, old_opt)
     if !col.id_tree_ready { return }
     match old_opt {
         .Some(old_doc) => {
@@ -322,11 +66,7 @@ priv fn id_tree_del_doc(mut col: Collection, id_key: str, old_opt: Option<DocVal
         }
         .None => match (try { parse_stored_id_key(id_key)? }) {
             .Ok(old_id) => {
-                if col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id.clone()), doc_id_key: id_key.clone() }) is .None {
-                    if stored_id_val_is_ambiguous(old_id) {
-                        remove_id_tree_by_doc_key(mut col.id_tree, id_key)
-                    }
-                }
+                let _ = col.id_tree.remove(IdIndexKey { val: KeyAtom.Val(old_id), doc_id_key: id_key.clone() })
             }
             .Err(_) => remove_id_tree_by_doc_key(mut col.id_tree, id_key)
         }
@@ -335,15 +75,10 @@ priv fn id_tree_del_doc(mut col: Collection, id_key: str, old_opt: Option<DocVal
 
 priv fn id_val_needs_id_tree(v: DocValue) -> bool {
     match v {
-        .Int(_) | .Float(_) | .Decimal(_) | .Obj(_) => true
-        .Arr(items) => {
-            let i: u64 = 0u64
-            while i < items.len() {
-                if id_val_needs_id_tree(items[i]) { return true }
-                i = i + 1u64
-            }
-            false
-        }
+        .Int(_) => true
+        .Float(_) => true
+        .Decimal(_) => true
+        .Obj(_) => true
         _ => false
     }
 }

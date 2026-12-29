@@ -1,7 +1,7 @@
 namespace bloodb
 
 /// CLI usage banner.
-pub const CLI_HELP: str = "BlooDB 0.2.1 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb migrate-legacy-ids [--data DIR] [--dry-run] [--mode rekey|restore-key-object]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR] [--api-key KEY]                          (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
+pub const CLI_HELP: str = "BlooDB 0.2.1 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR] [--api-key KEY]                          (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
 
 /// Write raw bytes to stdout, ignoring broken-pipe / stdout I/O errors.
 priv fn write_stdout_quiet(bytes: [u8]) needs { std.sys.Stdio } {
@@ -204,7 +204,6 @@ priv struct CliParsedOpts {
     pretty: bool,
     dry_run: bool,
     allow_interior: bool,
-    migrate_mode: str,
     keep_segments: u64,
     positionals: Vec<str>,
 }
@@ -231,7 +230,6 @@ priv fn default_cli_opts() -> CliParsedOpts needs { std.sys.Env } {
         pretty: false,
         dry_run: false,
         allow_interior: false,
-        migrate_mode: "rekey",
         keep_segments: 0u64,
         positionals: [],
     }
@@ -305,10 +303,6 @@ priv fn apply_cli_str_option(mut opts: CliParsedOpts, flag: str, val: str) -> bo
         opts.col = val.clone()
         return true
     }
-    if flag == "--mode" {
-        opts.migrate_mode = val.clone()
-        return true
-    }
     false
 }
 
@@ -355,7 +349,7 @@ priv fn is_valued_cli_flag(flag: str) -> bool {
         || flag == "--tls-cert" || flag == "--tls-key" || flag == "--replica-of"
         || flag == "--lsn" || flag == "--timestamp-ms"
         || flag == "--api-key" || flag == "--collection" || flag == "-c"
-        || flag == "--keep-segments" || flag == "--mode"
+        || flag == "--keep-segments"
 }
 
 priv fn apply_cli_bool_flag(mut opts: CliParsedOpts, flag: str) -> bool {
@@ -494,20 +488,6 @@ priv fn exec_cli_repair_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.s
     print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(WalRepairOutcome.to_doc(outcome))) }, true)
 }
 
-priv fn exec_cli_migrate_legacy_ids(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    if opts.migrate_mode != "rekey" && opts.migrate_mode != "restore-key-object" {
-        std.sys.Stdio.eprintln("error: --mode must be 'rekey' or 'restore-key-object'")
-        return 2u8
-    }
-    let restore_obj = opts.migrate_mode == "restore-key-object"
-    let outcome = try {
-        migrate_legacy_ids_locked(opts.data_dir, opts.dry_run, restore_obj, wall_now_ms())?
-    } catch {
-        e => { println_out(e.to_json()); return 1u8 }
-    }
-    print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(move outcome)) }, true)
-}
-
 priv fn exec_cli_query(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     warn_scoped_root_if_present(opts.data_dir)
     let raw = if !opts.positionals.is_empty() {
@@ -598,7 +578,6 @@ priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { 
     if sub == "stats" || sub == "checkpoint" { return exec_cli_simple_rpc(opts, sub) }
     if sub == "backup" || sub == "pitr" { return exec_cli_backup_or_pitr(sub, opts) }
     if sub == "repair-wal" { return exec_cli_repair_wal(opts) }
-    if sub == "migrate-legacy-ids" { return exec_cli_migrate_legacy_ids(opts) }
     if sub == "prune-wal" { return exec_cli_prune_wal(opts) }
     if sub == "query" { return exec_cli_query(opts) }
     if sub == "import" { return exec_cli_import(opts) }

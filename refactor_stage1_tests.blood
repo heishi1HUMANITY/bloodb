@@ -298,7 +298,7 @@ test "stage1 engine query in-memory vs paged parity" {
         mem_col.docs = all_docs
         mem_col.doc_locs.clear()
         let _ = ensure_indexes_loaded_counted(mut mem_col, dir)?
-        ensure_id_tree_loaded(mut mem_col, dir)?
+        ensure_id_tree_loaded(mut mem_col)?
 
         let paged_col = match eng.state.cols.remove("q") {
             .Some(c) => c

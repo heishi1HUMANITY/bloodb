@@ -415,7 +415,7 @@ test "step1 corrupt stored id keys fail closed across all storage boundaries and
         let col_mem = Collection.new("c")
         col_mem.docs.insert("null", parse_doc(r#"{"_id":null,"v":"real_null"}"#)?)
         col_mem.doc_locs.insert("{bad_loc_key", PageLoc { page_id: 0u32, slot: 0u16, lsn: 1u64 })
-        assert (try { ensure_id_tree_loaded(mut col_mem, "")? }) is .Err(DbError.Corrupt { .. })
+        assert (try { ensure_id_tree_loaded(mut col_mem)? }) is .Err(DbError.Corrupt { .. })
         assert !col_mem.id_tree_ready && col_mem.id_tree.len() == 0u64
 
         // 4. Legitimate null _id coexists with mixed BSON _id types in exact BSON order and is untouched by unrelated deletes
@@ -434,7 +434,7 @@ test "step1 corrupt stored id keys fail closed across all storage boundaries and
         let cold = Engine.new(dir_ord, .None)
         sync_state_locked(mut cold, false)?
         let c_ord = cold.state.cols.lookup("ord") ?? Collection.new("ord")
-        ensure_id_tree_loaded(mut c_ord, dir_ord)?
+        ensure_id_tree_loaded(mut c_ord)?
         assert c_ord.id_tree.len() == 6u64
 
         // Deleting a non-JSON key when old_opt is .None must NOT touch the legitimate "_id": null entry
@@ -579,4 +579,23 @@ test "step1 sort_docs_limit selected indices are non-empty in-bounds duplicate-f
     assert empty_sort_two.len() == 2u64
     assert (empty_sort_two[0].get("_id") ?? DocValue.Null) == DocValue.Int(1i64)
     assert (empty_sort_two[1].get("_id") ?? DocValue.Null) == DocValue.Int(2i64)
+}
+
+test "step1 literal dollar-keyed object ids survive WAL replay and checkpoint reload" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/s1_literal_id"
+        let eng = Engine.new(dir, .None)
+        let upsert = parse_doc(r#"{"action":"updateOne","collection":"c","filter":{"_id.$numberLong":"42"},"update":{"$set":{"a":1}},"upsert":true}"#)?
+        assert execute_command(mut eng, upsert, .None).status == 200u16
+
+        let find = parse_doc(r#"{"action":"find","collection":"c"}"#)?
+        let wal = Engine.new(dir, .None)
+        let first = execute_command(mut wal, find, .None)
+        assert first.status == 200u16 && first.body_json.contains(r#""_id":{"$numberLong":"42"}"#)
+        assert execute_command(mut wal, parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
+
+        let snapshot = Engine.new(dir, .None)
+        let second = execute_command(mut snapshot, find, .None)
+        assert second.status == 200u16 && second.body_json.contains(r#""_id":{"$numberLong":"42"}"#)
+    }
 }

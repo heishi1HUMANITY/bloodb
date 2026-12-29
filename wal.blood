@@ -128,20 +128,6 @@ priv fn decode_wal_id_key(it: DocValue, op_name: str) -> str fails { DbError } {
     s
 }
 
-priv fn decode_wal_put_doc_op(move col: str, it: DocValue) -> TxOp fails { DbError } {
-    let id_key = match it.get("idKey") {
-        .Some(.Str(k)) => k
-        _ => fail DbError.Corrupt { msg: "WAL putDoc missing 'idKey'" }
-    }
-    let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
-    let doc = match it.get("doc") {
-        .Some(d) => d
-        .None => fail DbError.Corrupt { msg: "WAL putDoc missing 'doc'" }
-    }
-    verify_stored_doc_id_key_on_read(id_key, doc, "WAL putDoc")?
-    TxOp.PutDoc { col, id_key, lsn: lsn.to_u64(), doc }
-}
-
 /// Deserialize a `DocValue.Arr` back into `Vec<TxOp>`.
 pub fn decode_tx_ops(v: DocValue) -> Vec<TxOp> fails { DbError } {
     match v {
@@ -159,7 +145,13 @@ pub fn decode_tx_ops(v: DocValue) -> Vec<TxOp> fails { DbError } {
                     _ => fail DbError.Corrupt { msg: "WAL op missing string 'col'" }
                 }
                 if kind == "putDoc" {
-                    out.push(decode_wal_put_doc_op(move col, it)?)
+                    let id_key = decode_wal_id_key(it, "putDoc")?
+                    let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
+                    let doc = match it.get("doc") {
+                        .Some(d) => d
+                        .None => fail DbError.Corrupt { msg: "WAL putDoc missing 'doc'" }
+                    }
+                    out.push(TxOp.PutDoc { col, id_key, lsn: lsn.to_u64(), doc })
                 } else if kind == "delDoc" {
                     let id_key = decode_wal_id_key(it, "delDoc")?
                     let lsn = (it.get("lsn") ?? DocValue.Int(0i64)).as_i64() ?? 0i64
@@ -254,38 +246,9 @@ pub fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { DbError } {
     }
 }
 
-pub fn verify_tx_ops_strict_for_write(ops: Vec<TxOp>) fails { DbError } {
-    let i: u64 = 0u64
-    while i < ops.len() {
-        match ops[i] {
-            .PutDoc { id_key, doc, .. } => {
-                try { verify_stored_doc_id_key(id_key, doc, "WAL putDoc")? } catch {
-                    e => fail DbError.ValidationFailed { msg: "Refusing unreadable WAL frame: ${e.message()}" }
-                }
-            }
-            .DelDoc { id_key, .. } => {
-                try { let _ = parse_stored_id_key(id_key)? } catch {
-                    e => fail DbError.ValidationFailed { msg: "Refusing unreadable WAL frame: ${e.message()}" }
-                }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-}
-
-/// Encode a single checksummed Zstd-compressed binary BSON WAL frame (`BW4L`, 68B header),
-/// enforcing strict `id_key == encode_doc(doc._id)` unless `allow_legacy_tx_coerced` is set for PITR archive copy.
-pub fn encode_wal_frame_opts(
-    lsn: u64,
-    tx_id: u64,
-    timestamp_ms: i64,
-    ops: Vec<TxOp>,
-    allow_legacy_tx_coerced: bool,
-) -> std.bytes.Bytes fails { DbError } {
-    if !allow_legacy_tx_coerced {
-        verify_tx_ops_strict_for_write(ops)?
-    }
+/// Encode a single checksummed Zstd-compressed binary BSON WAL frame (`BW4L`, 68B header).
+/// Bytes `[32..64]` hold `SHA-256(hdr[0..32] || payload)`, and `[64..68]` hold `SHA-256(hdr[0..32])[0..4]`.
+pub fn encode_wal_frame(lsn: u64, tx_id: u64, timestamp_ms: i64, ops: Vec<TxOp>) -> std.bytes.Bytes fails { DbError } {
     let wrap = doc_empty_obj()
     set_field(mut wrap, "ops", encode_tx_ops(ops))
     let raw_bson = encode_bson(wrap)?
@@ -316,12 +279,6 @@ pub fn encode_wal_frame_opts(
         _ => fail DbError.ValidationFailed { msg: "Refusing unreadable WAL frame" }
     }
     buf
-}
-
-/// Encode a single checksummed Zstd-compressed binary BSON WAL frame (`BW4L`, 68B header).
-/// Bytes `[32..64]` hold `SHA-256(hdr[0..32] || payload)`, and `[64..68]` hold `SHA-256(hdr[0..32])[0..4]`.
-pub fn encode_wal_frame(lsn: u64, tx_id: u64, timestamp_ms: i64, ops: Vec<TxOp>) -> std.bytes.Bytes fails { DbError } {
-    encode_wal_frame_opts(lsn, tx_id, timestamp_ms, ops, false)?
 }
 
 priv fn verify_wal_frame_digest_and_build(

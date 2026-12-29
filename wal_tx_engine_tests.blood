@@ -435,9 +435,9 @@ test "m1 high8 and perf2 wal continuity pitr gaps and segment pruning" {
         std.sys.Fs.make_dir_all(arch)?
 
         // Create 3 sealed segments: [1], [2], [3]
-        let f1 = encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"1\"", lsn: 1u64, doc: parse_doc(r#"{"_id":"1"}"#)? }])?
-        let f2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"2\"", lsn: 2u64, doc: parse_doc(r#"{"_id":"2"}"#)? }])?
-        let f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"3\"", lsn: 3u64, doc: parse_doc(r#"{"_id":"3"}"#)? }])?
+        let f1 = encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"1\"", lsn: 1u64, doc: doc_empty_obj() }])?
+        let f2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"2\"", lsn: 2u64, doc: doc_empty_obj() }])?
+        let f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"3\"", lsn: 3u64, doc: doc_empty_obj() }])?
         let s1 = std.path.join(arch, "seg_000000000001_000000000001.wal")
         let s2 = std.path.join(arch, "seg_000000000002_000000000002.wal")
         let s3 = std.path.join(arch, "seg_000000000003_000000000003.wal")
@@ -522,7 +522,7 @@ test "m1 medium14 wal bw4l header auth upward plen flip and legacy bw3l bw2l com
     provide { std.sys.MemFs() } {
         let wp = "/m1_m14/wal.log"
         std.sys.Fs.make_dir_all("/m1_m14")?
-        let ops: Vec<TxOp> = [TxOp.PutDoc { col: "c", id_key: "\"1\"", lsn: 1u64, doc: parse_doc(r#"{"_id":"1"}"#)? }]
+        let ops: Vec<TxOp> = [TxOp.PutDoc { col: "c", id_key: "\"1\"", lsn: 1u64, doc: doc_empty_obj() }]
         let v4 = encode_wal_frame(1u64, 10u64, 5000i64, ops)?
         let v4b = v4.view_of()
         assert v4b[0] == WAL_MAGIC_V4[0] && v4b[1] == WAL_MAGIC_V4[1] && v4b[2] == WAL_MAGIC_V4[2] && v4b[3] == WAL_MAGIC_V4[3]
@@ -805,7 +805,7 @@ test "m1 iter2 pitr missing tail future ts non1 wal start and conflicting overla
         // 1. sync_state_locked rejects missing snapshot.bdb with wal.log starting at LSN=2
         let gap_dir = "/m1_i2_no_snap"
         std.sys.Fs.make_dir_all(gap_dir)?
-        let f2_only = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"b\"", lsn: 2u64, doc: parse_doc(r#"{"_id":"b"}"#)? }])?
+        let f2_only = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"b\"", lsn: 2u64, doc: doc_empty_obj() }])?
         std.sys.Fs.write_durable(std.path.join(gap_dir, "wal.log"), f2_only.view_of(), std.os.SyncMode.Stable)?
         let e_ro = Engine.new(gap_dir, .None)
         assert (try { sync_state_locked(mut e_ro, false)? }) is .Err(_)
@@ -842,10 +842,10 @@ test "m1 iter2 pitr missing tail future ts non1 wal start and conflicting overla
         std.sys.Fs.make_dir_all(ov_arch)?
         let d_orig = doc_empty_obj(); set_field(mut d_orig, "_id", DocValue.Str("b")); set_field(mut d_orig, "v", DocValue.Str("orig"))
         let d_evil = doc_empty_obj(); set_field(mut d_evil, "_id", DocValue.Str("b")); set_field(mut d_evil, "v", DocValue.Str("EVIL"))
-        let f1 = encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"a\"", lsn: 1u64, doc: parse_doc(r#"{"_id":"a"}"#)? }])?
+        let f1 = encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"a\"", lsn: 1u64, doc: doc_empty_obj() }])?
         let f2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"b\"", lsn: 2u64, doc: d_orig }])?
         let f2e = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"b\"", lsn: 2u64, doc: d_evil }])?
-        let f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"c\"", lsn: 3u64, doc: parse_doc(r#"{"_id":"c"}"#)? }])?
+        let f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"c\"", lsn: 3u64, doc: doc_empty_obj() }])?
         let s12 = std.bytes.Bytes.new(); s12.push_bytes(f1.view_of()); s12.push_bytes(f2.view_of())
         let s23_bad = std.bytes.Bytes.new(); s23_bad.push_bytes(f2e.view_of()); s23_bad.push_bytes(f3.view_of())
         std.sys.Fs.write_durable(std.path.join(ov_arch, "seg_000000000001_000000000002.wal"), s12.view_of(), std.os.SyncMode.Stable)?
@@ -947,9 +947,9 @@ test "m1 iter3 intra-file duplicate lsns fail closed and replPull does not clamp
         set_field(mut d_evil, "v", DocValue.Str("EVIL"))
         let f1_good = encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"x\"", lsn: 1u64, doc: d_good.clone() }])?
         let f1_evil = encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"x\"", lsn: 1u64, doc: d_evil.clone() }])?
-        let f2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"y\"", lsn: 2u64, doc: parse_doc(r#"{"_id":"y"}"#)? }])?
-        let f2_dup = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"y\"", lsn: 2u64, doc: parse_doc(r#"{"_id":"y","v":"EVIL"}"#)? }])?
-        let f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"z\"", lsn: 3u64, doc: parse_doc(r#"{"_id":"z"}"#)? }])?
+        let f2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"y\"", lsn: 2u64, doc: doc_empty_obj() }])?
+        let f2_dup = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"y\"", lsn: 2u64, doc: d_evil }])?
+        let f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"z\"", lsn: 3u64, doc: doc_empty_obj() }])?
 
         // 1. Conflicting duplicate LSN=1 frames in same wal.log fail closed in scan_wal_bytes, sync_state_locked, archive, and read_all
         let dup1 = std.bytes.Bytes.new()
@@ -1191,7 +1191,7 @@ test "m1 iter4 skipold rejects duplicate and regressing frames at or below base 
         let _ = exec_ok(mut e2, r#"{"action":"checkpoint"}"#, .None)?
         assert e2.state.last_lsn == 2u64
         let r_f2 = r_f12.view_of()[r_f1.len()..r_f12.len()]
-        let r_f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"k3\"", lsn: 3u64, doc: parse_doc(r#"{"_id":"k3"}"#)? }])?
+        let r_f3 = encode_wal_frame(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "c", id_key: "\"k3\"", lsn: 3u64, doc: doc_empty_obj() }])?
 
         let p3d_cases: Vec<std.bytes.Bytes> = []
         let c121 = std.bytes.Bytes.new(); c121.push_bytes(r_f12.view_of()); c121.push_bytes(r_f1.view_of())
@@ -1234,7 +1234,7 @@ test "m1 iter4 skipold rejects duplicate and regressing frames at or below base 
         let _ = exec_ok(mut e1, r#"{"action":"checkpoint"}"#, .None)?
         assert e1.state.last_lsn == 1u64
         let s1_evil = encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"k1\"", lsn: 1u64, doc: parse_doc(r#"{"_id":"k1","val":"EVIL"}"#)? }])?
-        let s2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"k2\"", lsn: 2u64, doc: parse_doc(r#"{"_id":"k2"}"#)? }])?
+        let s2 = encode_wal_frame(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "c", id_key: "\"k2\"", lsn: 2u64, doc: doc_empty_obj() }])?
         let p3b_cases: Vec<std.bytes.Bytes> = []
         let x112 = std.bytes.Bytes.new(); x112.push_bytes(s1.view_of()); x112.push_bytes(s1.view_of()); x112.push_bytes(s2.view_of())
         let x11e2 = std.bytes.Bytes.new(); x11e2.push_bytes(s1.view_of()); x11e2.push_bytes(s1_evil.view_of()); x11e2.push_bytes(s2.view_of())
