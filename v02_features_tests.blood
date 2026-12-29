@@ -70,7 +70,7 @@ test "paged storage lazy cold start and bounded lru eviction" {
         }
         let _ = v02_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
         assert path_exists(col_pages_path_for_gen(dir, "blobs", 1u64))
-        assert !path_exists(col_pdir_path(dir, "blobs"))
+        assert !path_exists(std.path.join(pages_dir(dir), "blobs.pdir"))
 
         // Cold start into a fresh Engine: zero docs loaded into RAM before query!
         let eng2 = Engine.new(dir, .None)
@@ -228,7 +228,7 @@ test "schema rbac cursors changes backup pitr and mongo wire packet" {
         let w = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":0,"collection":"profiles"}"#, .None)?
         let evs = match (w.get("result") ?? doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
         assert !evs.is_empty()
-        let sse_txt = format_change_stream_sse(load_change_events_from_wal(dir, 0u64, .Some("profiles"), 10u64)?, 0u64)
+        let sse_txt = format_change_stream_sse_token(load_change_events_from_wal_at(dir, 0u64, .None, .Some("profiles"), 10u64)?, 0u64, .None)
         assert sse_txt.contains("event: upsert")
 
         // MongoDB Wire Protocol OP_MSG packet roundtrip
@@ -401,14 +401,15 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         assert gc_wal.len() == 3u64
         assert gc_wal[2].lsn == gc_base_lsn + 2u64 && gc_wal[2].op_index == 0u64
 
-        // record_change_event_with_floor trims on whole-LSN boundaries (never splits an LSN)
+        // record_change_event_with_budget trims on whole-LSN boundaries (never splits an LSN)
         let ring: Vec<ChangeEvent> = []
+        let ring_bytes: u64 = 0u64
         let floor: u64 = 0u64
         let ri: u64 = 0u64
         while ri < MAX_CHANGE_EVENTS + 260u64 {
             let lsn = (ri / 10u64) + 1u64
             let opi = ri % 10u64
-            record_change_event_with_floor(mut ring, mut floor, ChangeEvent {
+            record_change_event_with_budget(mut ring, mut ring_bytes, mut floor, ChangeEvent {
                 lsn,
                 op_index: opi,
                 timestamp_ms: 0i64,
@@ -416,7 +417,7 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
                 collection: "r",
                 document_key: "\"k\"",
                 full_document: .None,
-            })
+            }, MAX_CHANGE_EVENTS, MAX_CHANGE_RING_BYTES)
             ri = ri + 1u64
         }
         assert floor > 0u64

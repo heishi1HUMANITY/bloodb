@@ -71,6 +71,135 @@ priv fn verify_nonexistent_dest_ancestor(
     }
 }
 
+priv fn stat_has_nonzero_id(st: std.sys.Stat) -> bool {
+    st.dev != 0u64 || st.inode != 0u64 || st.inode_hi != 0u64
+}
+
+priv fn stat_same_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    stat_has_nonzero_id(a) && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn map_source_fs_err(e: std.sys.IoError, source_dir: str, op_name: str, label: str) -> DbError {
+    if e.kind is .NotFound {
+        return DbError.NotFound { msg: "${op_name} sourceDir '${source_dir}' does not exist" }
+    }
+    if (e.kind is .NotDir) || (e.kind is .Invalid) {
+        return DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is invalid or not a directory" }
+    }
+    io_err("${label} ${op_name} sourceDir", e)
+}
+
+priv fn resolve_verified_source_dir(
+    source_dir: str,
+    op_name: str,
+) -> (std.sys.Stat, std.sys.Stat, str) needs { std.sys.Fs } fails { DbError } {
+    let trimmed_src = trim_trailing_slashes(source_dir)
+    let raw_src_st = match (try { std.sys.Fs.lstat(trimmed_src)? }) {
+        .Ok(s) => s
+        .Err(e) => fail map_source_fs_err(e, source_dir, op_name, "stat")
+    }
+    if !(raw_src_st.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is not a directory" }
+    }
+    let resolved_src = match (try { std.sys.Fs.resolve(trimmed_src)? }) {
+        .Ok(r) => r
+        .Err(e) => fail map_source_fs_err(e, source_dir, op_name, "resolve")
+    }
+    let src_st = match (try { std.sys.Fs.lstat(resolved_src)? }) {
+        .Ok(s) => s
+        .Err(e) => fail map_source_fs_err(e, source_dir, op_name, "stat resolved")
+    }
+    if !(src_st.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is not a directory" }
+    }
+    (raw_src_st, src_st, resolved_src)
+}
+
+priv fn resolve_dest_path_checked(trimmed_dst: str, dest_dir: str, op_name: str) -> str needs { std.sys.Fs } fails { DbError } {
+    match (try { std.sys.Fs.resolve(trimmed_dst)? }) {
+        .Ok(r) => r
+        .Err(re) => {
+            if (re.kind is .NotFound) || (re.kind is .NotDir) || (re.kind is .Invalid) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' is invalid: ${re.kind.message()}" }
+            }
+            fail io_err("resolve ${op_name} destDir", re)
+        }
+    }
+}
+
+priv struct VerifiedSourceCtx {
+    raw_src_st: std.sys.Stat,
+    src_st: std.sys.Stat,
+    resolved_src: str,
+}
+
+priv fn resolve_existing_dest_dir(
+    src_ctx: VerifiedSourceCtx,
+    dst_lst: std.sys.Stat,
+    trimmed_dst: str,
+    dest_dir: str,
+    op_name: str,
+) -> (std.sys.Stat, str, str, bool) needs { std.sys.Fs } fails { DbError } {
+    if !(dst_lst.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
+    }
+    if stat_same_identity(src_ctx.src_st, dst_lst) || stat_same_identity(src_ctx.raw_src_st, dst_lst) {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
+    }
+    let resolved_dst = resolve_dest_path_checked(trimmed_dst, dest_dir, op_name)?
+    let res_lst = match (try { std.sys.Fs.lstat(resolved_dst)? }) {
+        .Ok(s) => s
+        .Err(re) => {
+            if (re.kind is .NotFound) || (re.kind is .NotDir) || (re.kind is .Invalid) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' changed during resolution" }
+            }
+            fail io_err("stat resolved ${op_name} destDir", re)
+        }
+    }
+    if !(res_lst.kind is std.sys.FileKind.Dir) {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
+    }
+    if res_lst.dev != dst_lst.dev || res_lst.inode != dst_lst.inode || res_lst.inode_hi != dst_lst.inode_hi {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' changed during resolution" }
+    }
+    if stat_same_identity(src_ctx.src_st, res_lst) {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
+    }
+    check_dest_against_source(src_ctx.resolved_src, resolved_dst, op_name)?
+    (src_ctx.src_st, src_ctx.resolved_src.clone(), resolved_dst, true)
+}
+
+priv fn resolve_missing_dest_dir(
+    src_ctx: VerifiedSourceCtx,
+    trimmed_dst: str,
+    dest_dir: str,
+    op_name: str,
+) -> (std.sys.Stat, str, str, bool) needs { std.sys.Fs } fails { DbError } {
+    let resolved_dst = resolve_dest_path_checked(trimmed_dst, dest_dir, op_name)?
+    check_dest_against_source(src_ctx.resolved_src, resolved_dst, op_name)?
+    match (try { std.sys.Fs.lstat(resolved_dst)? }) {
+        .Ok(rd_lst) => {
+            if !(rd_lst.kind is std.sys.FileKind.Dir) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
+            }
+            if stat_same_identity(src_ctx.src_st, rd_lst) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
+            }
+            (src_ctx.src_st, src_ctx.resolved_src.clone(), resolved_dst, true)
+        }
+        .Err(re2) => {
+            if (re2.kind is .NotDir) || (re2.kind is .Invalid) {
+                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' is invalid or not a directory" }
+            }
+            if !(re2.kind is .NotFound) {
+                fail io_err("stat resolved ${op_name} destDir", re2)
+            }
+            verify_nonexistent_dest_ancestor(resolved_dst, op_name)?
+            (src_ctx.src_st, src_ctx.resolved_src.clone(), resolved_dst, false)
+        }
+    }
+}
+
 /// Resolve `source_dir` and `dest_dir` through the filesystem (without lexical `std.path.normalize`
 /// prior to traversal so intermediate symlinks + `..` never mismatch validation and write targets).
 /// Returns `(src_st, resolved_src, resolved_dst, dst_existed)`.
@@ -85,95 +214,14 @@ priv fn resolve_source_and_dest_paths(
     if dest_dir.trim().is_empty() {
         fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be empty" }
     }
-    let trimmed_src = trim_trailing_slashes(source_dir)
-    let raw_src_st = match (try { std.sys.Fs.lstat(trimmed_src)? }) {
-        .Ok(s) => s
-        .Err(e) => {
-            if e.kind is .NotFound {
-                fail DbError.NotFound { msg: "${op_name} sourceDir '${source_dir}' does not exist" }
-            }
-            if (e.kind is .NotDir) || (e.kind is .Invalid) {
-                fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is invalid or not a directory" }
-            }
-            fail io_err("stat ${op_name} sourceDir", e)
-        }
-    }
-    if !(raw_src_st.kind is std.sys.FileKind.Dir) {
-        fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is not a directory" }
-    }
-    let resolved_src = match (try { std.sys.Fs.resolve(trimmed_src)? }) {
-        .Ok(r) => r
-        .Err(e) => {
-            if e.kind is .NotFound {
-                fail DbError.NotFound { msg: "${op_name} sourceDir '${source_dir}' does not exist" }
-            }
-            if (e.kind is .NotDir) || (e.kind is .Invalid) {
-                fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is invalid or not a directory" }
-            }
-            fail io_err("resolve ${op_name} sourceDir", e)
-        }
-    }
-    let src_st = match (try { std.sys.Fs.lstat(resolved_src)? }) {
-        .Ok(s) => s
-        .Err(e) => {
-            if e.kind is .NotFound {
-                fail DbError.NotFound { msg: "${op_name} sourceDir '${source_dir}' does not exist" }
-            }
-            if (e.kind is .NotDir) || (e.kind is .Invalid) {
-                fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is invalid or not a directory" }
-            }
-            fail io_err("stat resolved ${op_name} sourceDir", e)
-        }
-    }
-    if !(src_st.kind is std.sys.FileKind.Dir) {
-        fail DbError.ValidationFailed { msg: "${op_name} sourceDir '${source_dir}' is not a directory" }
-    }
+    let (raw_src_st, src_st, resolved_src) = resolve_verified_source_dir(source_dir, op_name)?
     let trimmed_dst = trim_trailing_slashes(dest_dir)
     if trimmed_dst == "/" {
         fail DbError.ValidationFailed { msg: "${op_name} destDir cannot be an ancestor of sourceDir" }
     }
+    let src_ctx = VerifiedSourceCtx { raw_src_st, src_st, resolved_src }
     match (try { std.sys.Fs.lstat(trimmed_dst)? }) {
-        .Ok(dst_lst) => {
-            if !(dst_lst.kind is std.sys.FileKind.Dir) {
-                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
-            }
-            let src_id_nz = src_st.dev != 0u64 || src_st.inode != 0u64 || src_st.inode_hi != 0u64
-            let raw_src_id_nz = raw_src_st.dev != 0u64 || raw_src_st.inode != 0u64 || raw_src_st.inode_hi != 0u64
-            if (src_id_nz && src_st.dev == dst_lst.dev && src_st.inode == dst_lst.inode && src_st.inode_hi == dst_lst.inode_hi)
-                || (raw_src_id_nz && raw_src_st.dev == dst_lst.dev && raw_src_st.inode == dst_lst.inode && raw_src_st.inode_hi == dst_lst.inode_hi)
-            {
-                fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
-            }
-            let resolved_dst = match (try { std.sys.Fs.resolve(trimmed_dst)? }) {
-                .Ok(r) => r
-                .Err(re) => {
-                    if (re.kind is .NotFound) || (re.kind is .NotDir) || (re.kind is .Invalid) {
-                        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' is invalid: ${re.kind.message()}" }
-                    }
-                    fail io_err("resolve ${op_name} destDir", re)
-                }
-            }
-            let res_lst = match (try { std.sys.Fs.lstat(resolved_dst)? }) {
-                .Ok(s) => s
-                .Err(re) => {
-                    if (re.kind is .NotFound) || (re.kind is .NotDir) || (re.kind is .Invalid) {
-                        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' changed during resolution" }
-                    }
-                    fail io_err("stat resolved ${op_name} destDir", re)
-                }
-            }
-            if !(res_lst.kind is std.sys.FileKind.Dir) {
-                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
-            }
-            if res_lst.dev != dst_lst.dev || res_lst.inode != dst_lst.inode || res_lst.inode_hi != dst_lst.inode_hi {
-                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' changed during resolution" }
-            }
-            if src_id_nz && src_st.dev == res_lst.dev && src_st.inode == res_lst.inode && src_st.inode_hi == res_lst.inode_hi {
-                fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
-            }
-            check_dest_against_source(resolved_src, resolved_dst, op_name)?
-            (src_st, resolved_src, resolved_dst, true)
-        }
+        .Ok(dst_lst) => resolve_existing_dest_dir(src_ctx, dst_lst, trimmed_dst, dest_dir, op_name)?
         .Err(e) => {
             if (e.kind is .NotDir) || (e.kind is .Invalid) {
                 fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' is invalid or not a directory" }
@@ -181,38 +229,7 @@ priv fn resolve_source_and_dest_paths(
             if !(e.kind is .NotFound) {
                 fail io_err("stat ${op_name} destDir", e)
             }
-            let resolved_dst = match (try { std.sys.Fs.resolve(trimmed_dst)? }) {
-                .Ok(r) => r
-                .Err(re) => {
-                    if (re.kind is .NotFound) || (re.kind is .NotDir) || (re.kind is .Invalid) {
-                        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' is invalid: ${re.kind.message()}" }
-                    }
-                    fail io_err("resolve ${op_name} destDir", re)
-                }
-            }
-            check_dest_against_source(resolved_src, resolved_dst, op_name)?
-            match (try { std.sys.Fs.lstat(resolved_dst)? }) {
-                .Ok(rd_lst) => {
-                    if !(rd_lst.kind is std.sys.FileKind.Dir) {
-                        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' exists and is not a directory" }
-                    }
-                    let src_id_nz = src_st.dev != 0u64 || src_st.inode != 0u64 || src_st.inode_hi != 0u64
-                    if src_id_nz && src_st.dev == rd_lst.dev && src_st.inode == rd_lst.inode && src_st.inode_hi == rd_lst.inode_hi {
-                        fail DbError.ValidationFailed { msg: "${op_name} destDir resolves to sourceDir" }
-                    }
-                    (src_st, resolved_src, resolved_dst, true)
-                }
-                .Err(re2) => {
-                    if (re2.kind is .NotDir) || (re2.kind is .Invalid) {
-                        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' is invalid or not a directory" }
-                    }
-                    if !(re2.kind is .NotFound) {
-                        fail io_err("stat resolved ${op_name} destDir", re2)
-                    }
-                    verify_nonexistent_dest_ancestor(resolved_dst, op_name)?
-                    (src_st, resolved_src, resolved_dst, false)
-                }
-            }
+            resolve_missing_dest_dir(src_ctx, trimmed_dst, dest_dir, op_name)?
         }
     }
 }
@@ -234,6 +251,50 @@ pub fn validate_fresh_dest_dir(
         if !entries.is_empty() {
             fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
         }
+    }
+}
+
+priv struct LockedDestVerifyCtx {
+    lock_path: str,
+    pre_resolved_dst: str,
+}
+
+priv fn verify_locked_fresh_dest_dir(
+    fd: std.os.Fd,
+    ctx: LockedDestVerifyCtx,
+    source_dir: str,
+    dest_dir: str,
+    op_name: str,
+) needs { std.sys.Fs } fails { DbError } {
+    let fd_st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        e => fail io_err("stat_fd ${op_name} destDir lock", e)
+    }
+    if !(fd_st.kind is std.sys.FileKind.File) || fd_st.len != 0u64 {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
+    }
+    let (_, _, post_resolved_dst, _) = resolve_source_and_dest_paths(source_dir, dest_dir, op_name)?
+    if post_resolved_dst != ctx.pre_resolved_dst {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' changed target during validation" }
+    }
+    let lp_st = try { std.sys.Fs.lstat(ctx.lock_path)? } catch {
+        e => fail io_err("lstat ${op_name} destDir lock", e)
+    }
+    if !(lp_st.kind is std.sys.FileKind.File)
+        || lp_st.dev != fd_st.dev
+        || lp_st.inode != fd_st.inode
+        || lp_st.inode_hi != fd_st.inode_hi
+    {
+        fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' lock file changed during validation" }
+    }
+    let entries = try { std.sys.Fs.list(ctx.pre_resolved_dst)? } catch {
+        e => fail io_err("list ${op_name} destDir", e)
+    }
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        if entries[ei].name != "bloodb.lock" {
+            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
+        }
+        ei = ei + 1u64
     }
 }
 
@@ -276,37 +337,9 @@ pub fn lock_and_validate_fresh_dest_dir(
         }
         fail io_err("lock ${op_name} destDir", e)
     }
+    let ctx = LockedDestVerifyCtx { lock_path, pre_resolved_dst: pre_resolved_dst.clone() }
     let post_res = try {
-        let fd_st = try { std.sys.Fs.stat_fd(fd)? } catch {
-            e => fail io_err("stat_fd ${op_name} destDir lock", e)
-        }
-        if !(fd_st.kind is std.sys.FileKind.File) || fd_st.len != 0u64 {
-            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
-        }
-        let (_, _, post_resolved_dst, _) = resolve_source_and_dest_paths(source_dir, dest_dir, op_name)?
-        if post_resolved_dst != pre_resolved_dst {
-            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' changed target during validation" }
-        }
-        let lp_st = try { std.sys.Fs.lstat(lock_path)? } catch {
-            e => fail io_err("lstat ${op_name} destDir lock", e)
-        }
-        if !(lp_st.kind is std.sys.FileKind.File)
-            || lp_st.dev != fd_st.dev
-            || lp_st.inode != fd_st.inode
-            || lp_st.inode_hi != fd_st.inode_hi
-        {
-            fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' lock file changed during validation" }
-        }
-        let entries = try { std.sys.Fs.list(pre_resolved_dst)? } catch {
-            e => fail io_err("list ${op_name} destDir", e)
-        }
-        let ei: u64 = 0u64
-        while ei < entries.len() {
-            if entries[ei].name != "bloodb.lock" {
-                fail DbError.ValidationFailed { msg: "${op_name} destDir '${dest_dir}' must be a new or empty directory" }
-            }
-            ei = ei + 1u64
-        }
+        verify_locked_fresh_dest_dir(fd, ctx, source_dir, dest_dir, op_name)?
     }
     if post_res is .Err(e) {
         std.sys.Fs.close_quiet(move fd)
@@ -554,6 +587,19 @@ pub fn pitr_base_lsn_or_zero(data_dir: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
+priv fn gc_superseded_pitr_gens(base_root: str, keep_dir_name: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(base_root)) is .Ok(entries) {
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let ename = entries[ei].name
+            if entries[ei].kind is .Dir && ename.starts_with("gen_") && ename != keep_dir_name {
+                std.sys.Fs.remove_tree(std.path.join(base_root, ename)) ?? ()
+            }
+            ei = ei + 1u64
+        }
+    }
+}
+
 /// Atomically persist a self-contained verified PITR base snapshot (`snapshot.bdb`, active `.pages`, optional `auth.bdb`)
 /// under `pitr_base/gen_<pad12(checkpoint_gen)>/` and switch `pitr_base/current.json`, then GC obsolete generations.
 pub fn write_pitr_base_snapshot(
@@ -638,17 +684,7 @@ pub fn write_pitr_base_snapshot(
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(base_root))? } catch {
         e => fail io_err("sync pitr_base dir", e)
     }
-    // Best-effort GC of superseded pitr_base/gen_* directories after current.json is durable.
-    if (try std.sys.Fs.list(base_root)) is .Ok(entries) {
-        let ei: u64 = 0u64
-        while ei < entries.len() {
-            let ename = entries[ei].name
-            if entries[ei].kind is .Dir && ename.starts_with("gen_") && ename != dir_name {
-                let _ = try std.sys.Fs.remove_tree(std.path.join(base_root, ename))
-            }
-            ei = ei + 1u64
-        }
-    }
+    gc_superseded_pitr_gens(base_root, dir_name)
     PitrBaseInfo {
         checkpoint_gen,
         base_lsn,
@@ -657,13 +693,7 @@ pub fn write_pitr_base_snapshot(
     }
 }
 
-/// Verify `pitr_base/current.json`, `manifest.json`, and every referenced file's regular kind, byte length, and SHA-256.
-/// Returns `.None` if no `pitr_base/current.json` exists; fails closed (`DbError.Corrupt` / `DbError.Io`) on tampering or missing files.
-pub fn verify_pitr_base_snapshot(data_dir: str) -> Option<PitrBaseInfo> needs { std.sys.Fs } fails { DbError } {
-    let info = match read_pitr_base_info(data_dir)? {
-        .Some(i) => i
-        .None => return .None
-    }
+priv fn read_pitr_manifest_files(info: PitrBaseInfo) -> Vec<DocValue> needs { std.sys.Fs } fails { DbError } {
     let mpath = std.path.join(info.gen_dir, "manifest.json")
     let mraw = match (try { std.sys.Fs.read(mpath)? }) {
         .Ok(r) => r
@@ -686,52 +716,66 @@ pub fn verify_pitr_base_snapshot(data_dir: str) -> Option<PitrBaseInfo> needs { 
     if mgen != info.checkpoint_gen.to_i64() || mlsn != info.base_lsn.to_i64() {
         fail DbError.Corrupt { msg: "pitr_base manifest gen/lsn mismatch against current.json" }
     }
-    let files = match mdoc.get("files") {
+    match mdoc.get("files") {
         .Some(.Arr(arr)) => arr
         _ => fail DbError.Corrupt { msg: "pitr_base manifest missing 'files' array" }
     }
+}
+
+priv fn verify_pitr_manifest_entry(gen_dir: str, fe: DocValue) -> str needs { std.sys.Fs } fails { DbError } {
+    let rel = match fe.get("path") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing 'path'" }
+    }
+    if !is_safe_pitr_manifest_rel(rel) {
+        fail DbError.Corrupt { msg: "Unsafe path '${rel}' in pitr_base manifest" }
+    }
+    let want_bytes = match fe.get("bytes") {
+        .Some(.Int(n)) => if n < 0i64 { fail DbError.Corrupt { msg: "Negative bytes in pitr_base manifest" } } else { n.to_u64() }
+        _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing integer 'bytes'" }
+    }
+    let want_sha = match fe.get("sha256") {
+        .Some(.Str(s)) => s
+        _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing 'sha256'" }
+    }
+    let fpath = std.path.join(gen_dir, rel)
+    let st = match (try { std.sys.Fs.lstat(fpath)? }) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail DbError.Corrupt { msg: "Missing pitr_base file '${rel}'" }
+            }
+            fail io_err("stat pitr_base file ${rel}", e)
+        }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail DbError.Corrupt { msg: "Non-regular pitr_base file '${rel}'" }
+    }
+    let raw = try { std.sys.Fs.read(fpath)? } catch {
+        e => fail io_err("read pitr_base file ${rel}", e)
+    }
+    if raw.len() != want_bytes {
+        fail DbError.Corrupt { msg: "pitr_base file '${rel}' length mismatch (got ${raw.len()}, want ${want_bytes})" }
+    }
+    let got_sha = hex_encode(std.crypto.sha256(raw.view_of()))
+    if !std.crypto.ct_eq(std.bytes.of_str(got_sha).view_of(), std.bytes.of_str(want_sha).view_of()) {
+        fail DbError.Corrupt { msg: "pitr_base file '${rel}' SHA-256 mismatch" }
+    }
+    rel.clone()
+}
+
+/// Verify `pitr_base/current.json`, `manifest.json`, and every referenced file's regular kind, byte length, and SHA-256.
+/// Returns `.None` if no `pitr_base/current.json` exists; fails closed (`DbError.Corrupt` / `DbError.Io`) on tampering or missing files.
+pub fn verify_pitr_base_snapshot(data_dir: str) -> Option<PitrBaseInfo> needs { std.sys.Fs } fails { DbError } {
+    let info = match read_pitr_base_info(data_dir)? {
+        .Some(i) => i
+        .None => return .None
+    }
+    let files = read_pitr_manifest_files(info)?
     let saw_snap = false
     let i: u64 = 0u64
     while i < files.len() {
-        let fe = files[i]
-        let rel = match fe.get("path") {
-            .Some(.Str(s)) => s
-            _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing 'path'" }
-        }
-        if !is_safe_pitr_manifest_rel(rel) {
-            fail DbError.Corrupt { msg: "Unsafe path '${rel}' in pitr_base manifest" }
-        }
-        let want_bytes = match fe.get("bytes") {
-            .Some(.Int(n)) => if n < 0i64 { fail DbError.Corrupt { msg: "Negative bytes in pitr_base manifest" } } else { n.to_u64() }
-            _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing integer 'bytes'" }
-        }
-        let want_sha = match fe.get("sha256") {
-            .Some(.Str(s)) => s
-            _ => fail DbError.Corrupt { msg: "pitr_base manifest entry missing 'sha256'" }
-        }
-        let fpath = std.path.join(info.gen_dir, rel)
-        let st = match (try { std.sys.Fs.lstat(fpath)? }) {
-            .Ok(s) => s
-            .Err(e) => {
-                if e.kind is .NotFound {
-                    fail DbError.Corrupt { msg: "Missing pitr_base file '${rel}'" }
-                }
-                fail io_err("stat pitr_base file ${rel}", e)
-            }
-        }
-        if !(st.kind is std.sys.FileKind.File) {
-            fail DbError.Corrupt { msg: "Non-regular pitr_base file '${rel}'" }
-        }
-        let raw = try { std.sys.Fs.read(fpath)? } catch {
-            e => fail io_err("read pitr_base file ${rel}", e)
-        }
-        if raw.len() != want_bytes {
-            fail DbError.Corrupt { msg: "pitr_base file '${rel}' length mismatch (got ${raw.len()}, want ${want_bytes})" }
-        }
-        let got_sha = hex_encode(std.crypto.sha256(raw.view_of()))
-        if !std.crypto.ct_eq(std.bytes.of_str(got_sha).view_of(), std.bytes.of_str(want_sha).view_of()) {
-            fail DbError.Corrupt { msg: "pitr_base file '${rel}' SHA-256 mismatch" }
-        }
+        let rel = verify_pitr_manifest_entry(info.gen_dir, files[i])?
         if rel == "snapshot.bdb" {
             saw_snap = true
         }

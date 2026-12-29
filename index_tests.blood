@@ -1,5 +1,50 @@
 namespace bloodb
 
+priv fn col_create_index(mut col: Collection, move def: IndexDef, lsn: u64) fails { DbError } {
+    provide { std.sys.MemFs() } {
+        col_create_index_paged(mut col, "/idx_test_mem", move def, lsn)?
+    }
+}
+
+priv fn col_put_doc(mut col: Collection, id_key: str, lsn: u64, move doc: DocValue) fails { DbError } {
+    provide { std.sys.MemFs() } {
+        let _ = col_put_doc_paged_counted_known(mut col, "/idx_test_mem", id_key, lsn, move doc, .None, true)?
+    }
+}
+
+priv fn query_collection(
+    col: Collection,
+    filter: DocValue,
+    sort_spec: DocValue,
+    projection: DocValue,
+    skip: u64,
+    limit: Option<u64>,
+) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock } fails { DbError } {
+    provide { std.sys.MemFs() } {
+        let c = col.clone()
+        query_collection_paged(mut c, "/idx_test_mem", filter, sort_spec, projection, skip, limit)?
+    }
+}
+
+priv fn normalize_nfkc(input: str) -> str {
+    let cps = normalize_nfkc_cps(input)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    while i < cps.len() {
+        push_cp_utf8(mut out, cps[i])
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn vec_id_hash_cmp(a: str, b: str) -> Ordering {
+    let ha = vec_id_hash(a)
+    let hb = vec_id_hash(b)
+    if ha < hb { .Less }
+    else if ha > hb { .Greater }
+    else { std.bytes.cmp(a, b) }
+}
+
 test "secondary compound multikey unique index equivalence" {
     provide { std.sys.Clock.Fixed } {
         let col = Collection.new("users")

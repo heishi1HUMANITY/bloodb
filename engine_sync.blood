@@ -324,7 +324,7 @@ priv fn verify_gen1_pages_and_sidecars_covered(
     let ii: u64 = 0u64
     while ii < gen1_idx_files.len() {
         let (ename, col_name, kind_ch, kind_u16) = gen1_idx_files[ii]
-        try { verify_bidx_file_max_lsn(data_dir, ename, col_name, kind_ch, kind_u16, 1u64, max_wal_lsn)? } catch {
+        try { verify_bidx_file_max_lsn(BidxFileTarget { data_dir: data_dir.clone(), filename: ename.clone(), col_name: col_name.clone(), kind_ch: kind_ch.clone() }, kind_u16, 1u64, max_wal_lsn)? } catch {
             _ => fail DbError.Corrupt { msg: corrupt_msg.clone() }
         }
         ii = ii + 1u64

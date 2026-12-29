@@ -55,18 +55,6 @@ pub fn estimate_mvcc_entry_bytes(e: MvccEntry) -> u64 {
     }
 }
 
-/// Compute total estimated bytes across an MVCC undo log.
-pub fn mvcc_log_total_bytes(log: Vec<MvccEntry>) -> u64 {
-    let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < log.len() {
-        let eb = if log[i].approx_bytes > 0u64 { log[i].approx_bytes } else { estimate_mvcc_entry_bytes(log[i]) }
-        total = total + eb
-        i = i + 1u64
-    }
-    total
-}
-
 /// Append a pre-image to the MVCC undo log while updating running `total_bytes`.
 pub fn mvcc_push_raw_entry_tracked(mut log: Vec<MvccEntry>, mut total_bytes: u64, move entry: MvccEntry) {
     let e = entry
@@ -74,12 +62,6 @@ pub fn mvcc_push_raw_entry_tracked(mut log: Vec<MvccEntry>, mut total_bytes: u64
     e.approx_bytes = eb
     total_bytes = total_bytes + eb
     log.push(move e)
-}
-
-/// Append a pre-image to the MVCC undo log without pruning (caller calls `mvcc_prune` once per frame).
-pub fn mvcc_push_raw_entry(mut log: Vec<MvccEntry>, move entry: MvccEntry) {
-    let ignored_bytes: u64 = 0u64
-    mvcc_push_raw_entry_tracked(mut log, mut ignored_bytes, move entry)
 }
 
 /// Prune oldest entries past `max_entries` or `max_bytes` without splitting any LSN boundary.
@@ -121,53 +103,6 @@ pub fn mvcc_prune_with_budget(
         total_bytes = rem_bytes
     }
     .Some(split_lsn)
-}
-
-/// Prune oldest entries past `MAX_MVCC_ENTRIES` or `MAX_MVCC_BYTES` without splitting any LSN boundary.
-/// Returns `.Some(split_lsn)` if entries up through `split_lsn` were dropped (clearing the log if all share `split_lsn`).
-pub fn mvcc_prune(mut log: Vec<MvccEntry>) -> Option<u64> {
-    let total = mvcc_log_total_bytes(log)
-    mvcc_prune_with_budget(mut log, mut total, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES)
-}
-
-/// Append a pre-image to the MVCC undo log and prune oldest whole LSNs past count/byte budgets.
-pub fn mvcc_record(
-    mut log: Vec<MvccEntry>,
-    lsn: u64,
-    col: str,
-    id_key: str,
-    prev_doc: Option<DocValue>,
-) {
-    mvcc_push_raw_entry(mut log, MvccEntry {
-        lsn,
-        col: col.clone(),
-        id_key: id_key.clone(),
-        prev_doc: prev_doc.clone(),
-    })
-    let _ = mvcc_prune(mut log)
-}
-
-/// Reconstruct the historical state of `(col, id_key)` as of `target_lsn`.
-pub fn mvcc_doc_at_lsn(
-    log: Vec<MvccEntry>,
-    col: str,
-    id_key: str,
-    cur_doc: Option<DocValue>,
-    target_lsn: u64,
-) -> Option<DocValue> {
-    let result = cur_doc.clone()
-    let i = log.len()
-    while i > 0u64 {
-        i = i - 1u64
-        let e = log[i]
-        if e.lsn <= target_lsn {
-            break
-        }
-        if e.col == col && e.id_key == id_key {
-            result = e.prev_doc.clone()
-        }
-    }
-    result
 }
 
 /// Roll back a materialized map of `col` documents back to `target_lsn` using the MVCC undo chain.

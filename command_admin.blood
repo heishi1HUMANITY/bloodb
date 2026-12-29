@@ -1,6 +1,6 @@
 namespace bloodb
 
-priv fn exec_checkpoint_command(mut eng: Engine) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+priv fn exec_checkpoint_command(mut eng: Engine) -> DocValue needs { std.sys.Fs } fails { DbError } {
     eng.state.has_cp_fail = false
     eng.state.last_cp_fail_wal_frames = 0u64
     eng.state.last_cp_fail_wal_bytes = 0u64
@@ -8,7 +8,7 @@ priv fn exec_checkpoint_command(mut eng: Engine) -> DocValue needs { std.sys.Fs,
     ok_envelope(move res)
 }
 
-priv fn exec_sweep_ttl_command(mut eng: Engine, tnow: i64) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+priv fn exec_sweep_ttl_command(mut eng: Engine, tnow: i64) -> DocValue needs { std.sys.Fs } fails { DbError } {
     let cp_errs_before = eng.state.metrics.checkpoint_errors_total
     let deleted = sweep_ttl_indexes_locked(mut eng, tnow)?
     let r = doc_empty_obj()
@@ -19,7 +19,7 @@ priv fn exec_sweep_ttl_command(mut eng: Engine, tnow: i64) -> DocValue needs { s
     ok_envelope(move r)
 }
 
-priv fn exec_backup_command(mut eng: Engine, req: DocValue, tnow: i64) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+priv fn exec_backup_command(mut eng: Engine, req: DocValue, tnow: i64) -> DocValue needs { std.sys.Fs } fails { DbError } {
     let dest = (req.get("destDir") ?? DocValue.Str("")).as_str() ?? ""
     validate_fresh_dest_dir(eng.data_dir, dest, "Backup")?
     let _ = checkpoint_locked(mut eng)?
@@ -27,7 +27,7 @@ priv fn exec_backup_command(mut eng: Engine, req: DocValue, tnow: i64) -> DocVal
     ok_envelope(move manifest)
 }
 
-priv fn exec_prune_wal_archive_command(mut eng: Engine, req: DocValue, tnow: i64) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+priv fn exec_prune_wal_archive_command(mut eng: Engine, req: DocValue, tnow: i64) -> DocValue needs { std.sys.Fs } fails { DbError } {
     match req {
         .Obj(fields) => {
             let allowed: Vec<str> = ["action", "keepSegments", "apiKey", "token"]
@@ -56,7 +56,7 @@ priv fn exec_prune_wal_archive_command(mut eng: Engine, req: DocValue, tnow: i64
     ok_envelope(move res)
 }
 
-priv fn exec_restore_pitr_command(eng: Engine, req: DocValue) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+priv fn exec_restore_pitr_command(eng: Engine, req: DocValue) -> DocValue needs { std.sys.Fs } fails { DbError } {
     let src = (req.get("sourceDir") ?? DocValue.Str(eng.data_dir.clone())).as_str() ?? eng.data_dir
     let dest = (req.get("destDir") ?? DocValue.Str("")).as_str() ?? ""
     let target_lsn: Option<u64> = match req.get("targetLsn") {
@@ -92,12 +92,7 @@ priv fn merge_watch_cursor(
         since_op = o
         return
     }
-    let op_diff = match (since_op, o) {
-        (.None, .None) => false
-        (.Some(a), .Some(b)) => a != b
-        _ => true
-    }
-    if since_lsn != l || op_diff {
+    if since_lsn != l || since_op != o {
         fail DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${param_name}'" }
     }
 }
@@ -164,7 +159,7 @@ priv fn exec_watch_command(eng: Engine, req: DocValue) -> DocValue needs { std.s
     let limit_i = (req.get("limit") ?? DocValue.Int(100i64)).as_i64() ?? 100i64
     let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
     let events = load_change_events_hot(eng.state, eng.data_dir, since_lsn, since_op, col_filter, limit)?
-    let arr: Vec<DocValue> = []
+    let arr: Vec<DocValue> = Vec.with_capacity<DocValue>(events.len())
     let i: u64 = 0u64
     while i < events.len() {
         arr.push(events[i].to_doc())
@@ -207,7 +202,7 @@ priv fn try_exec_admin_command(
     action: str,
     req: DocValue,
     tnow: i64,
-) -> Option<DocValue> needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+) -> Option<DocValue> needs { std.sys.Fs } fails { DbError } {
     if action == "checkpoint" {
         return .Some(exec_checkpoint_command(mut eng)?)
     }

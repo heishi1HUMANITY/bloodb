@@ -1,0 +1,205 @@
+namespace bloodb
+
+priv fn assert_nsw_graph_invariants(idx: VectorIndex) {
+    idx.graph.for_each({ src, nbs =>
+        assert nbs.len() <= NSW_MAX_NEIGHBORS
+        let seen: std.Set<str> = std.Set.new<str>()
+        let i: u64 = 0u64
+        while i < nbs.len() {
+            let dst = nbs[i]
+            assert dst != src
+            assert seen.insert(dst.clone())
+            assert idx.vectors.get_view(dst) is .Some(_)
+            match idx.rev_graph.get_view(dst) {
+                .Some(srcs) => assert srcs.contains(src)
+                .None => assert false
+            }
+            i = i + 1u64
+        }
+    })
+    idx.rev_graph.for_each({ dst, srcs =>
+        assert !srcs.is_empty()
+        let i: u64 = 0u64
+        while i < srcs.len() {
+            let src = srcs[i]
+            match idx.graph.get_view(src) {
+                .Some(nbs) => assert nbs.contains(dst)
+                .None => assert false
+            }
+            i = i + 1u64
+        }
+    })
+}
+
+test "step3 nfkc tables, kana composition, hybrid tokenizer, and bm25 lifecycle" {
+    // Halfwidth kana + voiced/semi-voiced composition + fullwidth ASCII + circled + Roman + compat words/units
+    let toks_idx = tokenize_text_index("ﾊﾟｿｺﾝ ｳﾞｧｲｵﾘﾝ ＢｌｏｏＤＢ ①⓪⑳ Ⅳ ⅻ ﬁ ㋿ ㈱ ㌔ ㎞ ²³")
+    assert toks_idx.contains("blo") == false
+    assert toks_idx.contains("bloodb")
+    assert toks_idx.contains("1020")
+    assert toks_idx.contains("iv")
+    assert toks_idx.contains("xii")
+    assert toks_idx.contains("fi")
+    assert toks_idx.contains("令和")
+    assert toks_idx.contains("株")
+    assert toks_idx.contains("キロ")
+    assert toks_idx.contains("km")
+    assert toks_idx.contains("23")
+    assert toks_idx.contains("パソ")
+    assert toks_idx.contains("ヴァ")
+
+    // Query tokenizer emits 1-char unigram for single CJK char, bigrams only for >=2 CJK chars
+    let q_single = tokenize_text_query("株")
+    assert q_single.len() == 1u64
+    assert q_single[0] == "株"
+    let q_multi = tokenize_text_query("札幌市")
+    assert q_multi.len() == 2u64
+    assert q_multi[0] == "札幌"
+    assert q_multi[1] == "幌市"
+
+    // Weighted BM25 ranking & clean posting removal
+    let tidx = text_index_from_doc_check()
+    tidx.insert_doc(parse_doc(r#"{"title":"札幌 データベース","body":"高速検索"}"#)?, "d1")
+    tidx.insert_doc(parse_doc(r#"{"title":"東京","body":"札幌 データベース"}"#)?, "d2")
+    let hits = tidx.bm25_search("ﾊﾟｿｺﾝ")
+    assert hits.is_empty()
+    let hits2 = tidx.bm25_search("札幌")
+    assert hits2.len() == 2u64
+    assert hits2[0].0 == "d1"
+    tidx.remove_doc("d1")
+    tidx.remove_doc("d2")
+    assert tidx.doc_lens.is_empty()
+    assert tidx.postings.is_empty()
+}
+
+priv fn text_index_from_doc_check() -> TextIndex {
+    match (try { text_index_from_def_doc(parse_doc(r#"{"key":{"title":"text","body":"text"},"weights":{"title":5,"body":1}}"#)?)? }) {
+        .Ok(t) => move t
+        .Err(_) => TextIndex.empty_slot()
+    }
+}
+
+test "step3 nsw vector arena bulk build, incremental insert remove, and beam search invariants" {
+    let vidx = VectorIndex.new("vec_emb", "emb", 4u64, "cosine")
+    let bulk_docs: Vec<(str, u64, DocValue)> = Vec.with_capacity<(str, u64, DocValue)>(264u64)
+    let order: Vec<u64> = Vec.with_capacity<u64>(264u64)
+    let i: u64 = 0u64
+    while i < 264u64 {
+        let x = ((i % 17u64) + 1u64).to_f64()
+        let y = (((i * 3u64) % 19u64) + 1u64).to_f64()
+        let z = (((i * 7u64) % 23u64) + 1u64).to_f64()
+        let w = ((i / 16u64) + 1u64).to_f64()
+        let d = doc_empty_obj()
+        set_field(mut d, "emb", DocValue.Arr([DocValue.Float(x), DocValue.Float(y), DocValue.Float(z), DocValue.Float(w)]))
+        bulk_docs.push(("v${i}", i, move d))
+        order.push(i)
+        i = i + 1u64
+    }
+    vidx.bulk_build_from_docs(bulk_docs, order)?
+    assert vidx.vectors.len() == 264u64
+    assert_nsw_graph_invariants(vidx)
+
+    // Incremental insert above 264 triggers coprime sampling (>128), reverse-edge eviction (>16), and beam search (>256)
+    let target_doc = parse_doc(r#"{"emb":[100.0,0.5,0.5,0.5]}"#)?
+    vidx.insert_doc(target_doc, "v_target")?
+    assert vidx.vectors.len() == 265u64
+    assert_nsw_graph_invariants(vidx)
+
+    // NSW beam search (no allowed_ids, len >= 256) finds exact target at rank 1
+    let beam_res = vidx.search([100.0, 0.5, 0.5, 0.5], 5u64, .None)?
+    assert beam_res.len() == 5u64
+    assert beam_res[0].0 == "v_target"
+
+    // Filtered exact scan with allowed_ids
+    let allow: std.Set<str> = std.Set.new<str>()
+    let _ = allow.insert("v0")
+    let _ = allow.insert("v_target")
+    let filt_res = vidx.search([100.0, 0.5, 0.5, 0.5], 5u64, .Some(allow))?
+    assert filt_res.len() == 2u64
+    assert filt_res[0].0 == "v_target"
+
+    // Removal preserves bidirectional graph invariants and rebuild_graph_from_vectors restores clean arena graph
+    vidx.remove_doc("v10")
+    vidx.remove_doc("v_target")
+    assert_nsw_graph_invariants(vidx)
+    vidx.rebuild_graph_from_vectors()
+    assert vidx.vectors.len() == 263u64
+    assert_nsw_graph_invariants(vidx)
+}
+
+test "step3 aggregation accumulators, unwind modes, lookup multikey join, and facet sort top k" {
+    let d1 = parse_doc(r#"{"_id":1,"dept":"eng","val":10,"tags":["a","b"],"sku":"S1"}"#)?
+    set_field(mut d1, "cost", DocValue.Decimal(normalize_decimal(125i64, 1i32))) // 12.5
+    let d2 = parse_doc(r#"{"_id":2,"dept":"eng","val":20,"tags":[],"sku":["S1","S2"]}"#)?
+    set_field(mut d2, "cost", DocValue.Int(10i64))
+    let d3 = parse_doc(r#"{"_id":3,"dept":"ops","val":5,"tags":null}"#)?
+    let docs: Vec<DocValue> = [d1, d2, d3]
+
+    let foreign: Vec<DocValue> = [
+        parse_doc(r#"{"code":"S1","label":"One"}"#)?,
+        parse_doc(r#"{"code":["S2","S3"],"label":"Two"}"#)?,
+        parse_doc(r#"{"label":"MissingCode"}"#)?,
+    ]
+    let tables = std.Map.new<str, Vec<DocValue>>()
+    tables.insert("catalog", foreign)
+
+    let pipe_doc = parse_doc(r#"[
+        {"$lookup":{"from":"catalog","localField":"sku","foreignField":"code","as":"joined"}},
+        {"$addFields":{"joinedCount":{"$size":"$joined"}}},
+        {"$facet":{
+            "byDept":[
+                {"$group":{
+                    "_id":"$dept",
+                    "totalVal":{"$sum":"$val"},
+                    "avgCost":{"$avg":"$cost"},
+                    "minVal":{"$min":"$val"},
+                    "maxVal":{"$max":"$val"},
+                    "setDepts":{"$addToSet":"$dept"},
+                    "n":{"$count":{}}
+                }},
+                {"$sort":{"_id":1}}
+            ],
+            "unwound":[
+                {"$unwind":{"path":"$tags","preserveNullAndEmptyArrays":true,"includeArrayIndex":"tagIdx"}},
+                {"$unset":["joined"]},
+                {"$sort":{"_id":1,"tagIdx":1}},
+                {"$skip":1},
+                {"$limit":3}
+            ]
+        }}
+    ]"#)?
+    let stages = match pipe_doc {
+        .Arr(s) => s
+        _ => []
+    }
+    let targets = pipeline_lookup_targets(stages)
+    assert targets.len() == 1u64
+    assert targets[0] == "catalog"
+
+    let out = run_pipeline(docs, stages, tables)?
+    assert out.len() == 1u64
+    let by_dept = match out[0].get("byDept") {
+        .Some(.Arr(a)) => a
+        _ => []
+    }
+    assert by_dept.len() == 2u64
+    assert doc_eq(by_dept[0].get("_id") ?? DocValue.Null, DocValue.Str("eng"))
+    assert doc_eq(by_dept[0].get("totalVal") ?? DocValue.Null, DocValue.Int(30i64))
+    // Decimal128 avg of 12.5 and 10 -> 11.25
+    assert doc_eq(by_dept[0].get("avgCost") ?? DocValue.Null, DocValue.Decimal(normalize_decimal(1125i64, 2i32)))
+    assert doc_eq(by_dept[0].get("n") ?? DocValue.Null, DocValue.Int(2i64))
+    // ops had no numeric cost -> avgCost is Null
+    assert (by_dept[1].get("avgCost") ?? DocValue.Int(1i64)) is .Null
+
+    let unwound = match out[0].get("unwound") {
+        .Some(.Arr(a)) => a
+        _ => []
+    }
+    assert unwound.len() == 3u64
+    assert unwound[0].get("joined") is .None
+    assert doc_eq(unwound[0].get("tagIdx") ?? DocValue.Null, DocValue.Int(1i64))
+    // Empty array with preserveNullAndEmptyArrays sets includeArrayIndex to Null
+    assert (unwound[1].get("tagIdx") ?? DocValue.Int(1i64)) is .Null
+    // Missing sku on d3 matched foreign doc with missing code -> joinedCount == 1
+    assert doc_eq(unwound[2].get("joinedCount") ?? DocValue.Null, DocValue.Int(1i64))
+}

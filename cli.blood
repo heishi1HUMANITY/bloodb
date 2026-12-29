@@ -3,11 +3,21 @@ namespace bloodb
 /// CLI usage banner.
 pub const CLI_HELP: str = "BlooDB 0.2.1 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR] [--api-key KEY]                          (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
 
+/// Write raw bytes to stdout, ignoring broken-pipe / stdout I/O errors.
+priv fn write_stdout_quiet(bytes: [u8]) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) ?? ()
+}
+
+/// Write CLI help banner to stdout.
+priv fn print_cli_help() needs { std.sys.Stdio } {
+    write_stdout_quiet(std.bytes.of_str(CLI_HELP).view_of())
+}
+
 /// Write text line to stdout.
 priv fn println_out(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.of_str(s)
     b.push(10u8)
-    let _ = try std.sys.Stdio.write_out(b.view_of())
+    write_stdout_quiet(b.view_of())
 }
 
 /// Emit startup warnings to stderr if `<data_dir>/auth.bdb` holds any collection-scoped `root` grant.
@@ -42,7 +52,9 @@ priv fn read_repl_line() -> Option<str> needs { std.sys.Stdio } {
     let chunk = std.bytes.Bytes.new()
     loop {
         chunk.clear()
-        let n = try { std.sys.Stdio.read_in_max(mut chunk, 1u64)? } catch { _ => return .None }
+        let n = try { std.sys.Stdio.read_in_max(mut chunk, 1u64)? } catch {
+            std.sys.IoError { .. } => return .None
+        }
         if n == 0u64 {
             if buf.is_empty() { return .None }
             break
@@ -65,6 +77,78 @@ priv fn print_reply(reply: CommandReply, pretty: bool) -> u8 needs { std.sys.Std
     if reply.status >= 200u16 && reply.status < 300u16 { 0u8 } else { 1u8 }
 }
 
+priv fn expand_shell_shorthand(line: str, active_tx: Option<str>) -> Option<str> needs { std.sys.Stdio } {
+    if line == "stats" {
+        return .Some("{\"action\":\"stats\"}")
+    }
+    if line == "metrics" {
+        return .Some("{\"action\":\"metrics\"}")
+    }
+    if line == "collections" {
+        return .Some("{\"action\":\"listCollections\"}")
+    }
+    if line == "checkpoint" {
+        return .Some("{\"action\":\"checkpoint\"}")
+    }
+    if line == "begin" {
+        return .Some("{\"action\":\"beginTransaction\"}")
+    }
+    if line == "commit" {
+        return match active_tx {
+            .Some(tx) => .Some("{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}")
+            .None => {
+                println_out("No active transaction.")
+                .None
+            }
+        }
+    }
+    if line == "abort" {
+        return match active_tx {
+            .Some(tx) => .Some("{\"action\":\"abortTransaction\",\"txId\":\"${tx}\"}")
+            .None => {
+                println_out("No active transaction.")
+                .None
+            }
+        }
+    }
+    .Some(line.clone())
+}
+
+priv fn is_shell_tx_exempt_action(act: str) -> bool {
+    act == "beginTransaction"
+        || act == "commitTransaction"
+        || act == "abortTransaction"
+        || act == "stats"
+        || act == "checkpoint"
+}
+
+priv fn inject_shell_active_tx(mut req: DocValue, active_tx: Option<str>) {
+    if !(req is .Obj(_)) { return }
+    if active_tx is .Some(tx) {
+        if !req.has_field("txId") {
+            let act = (req.get("action") ?? DocValue.Str("")).as_str() ?? ""
+            if !is_shell_tx_exempt_action(act) {
+                set_field(mut req, "txId", DocValue.Str(tx.clone()))
+            }
+        }
+    }
+}
+
+priv fn update_shell_active_tx(mut active_tx: Option<str>, act_name: str, reply: CommandReply) {
+    if reply.status != 200u16 { return }
+    if act_name == "beginTransaction" {
+        if (try parse_doc(reply.body_json)) is .Ok(rdoc) {
+            if rdoc.get("result") is .Some(res) {
+                if res.get("txId") is .Some(.Str(tid)) {
+                    active_tx = .Some(tid)
+                }
+            }
+        }
+    } else if act_name == "commitTransaction" || act_name == "abortTransaction" {
+        active_tx = .None
+    }
+}
+
 /// Interactive REPL shell supporting raw MQL JSON plus convenience shorthands.
 priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let eng = Engine.new(data_dir, .None)
@@ -75,7 +159,7 @@ priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs,
             .Some(tx) => "bloodb [${tx}]> "
             .None => "bloodb> "
         }
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(prompt).view_of())
+        write_stdout_quiet(std.bytes.of_str(prompt).view_of())
         let line = match read_repl_line() {
             .Some(l) => l.trim().clone()
             .None => { println_out(""); break }
@@ -86,124 +170,212 @@ priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs,
             println_out("Commands: stats | metrics | collections | checkpoint | begin | commit | abort | exit | <JSON command>")
             continue
         }
-        let cmd_json = if line == "stats" {
-            "{\"action\":\"stats\"}"
-        } else if line == "metrics" {
-            "{\"action\":\"metrics\"}"
-        } else if line == "collections" {
-            "{\"action\":\"listCollections\"}"
-        } else if line == "checkpoint" {
-            "{\"action\":\"checkpoint\"}"
-        } else if line == "begin" {
-            "{\"action\":\"beginTransaction\"}"
-        } else if line == "commit" {
-            match active_tx {
-                .Some(tx) => "{\"action\":\"commitTransaction\",\"txId\":\"${tx}\"}"
-                .None => { println_out("No active transaction."); continue }
-            }
-        } else if line == "abort" {
-            match active_tx {
-                .Some(tx) => "{\"action\":\"abortTransaction\",\"txId\":\"${tx}\"}"
-                .None => { println_out("No active transaction."); continue }
-            }
-        } else {
-            line.clone()
+        let cmd_json = match expand_shell_shorthand(line, active_tx) {
+            .Some(s) => s
+            .None => continue
         }
         let req = try {
             parse_doc(cmd_json)?
         } catch {
             e => { println_out(e.to_json()); continue }
         }
-        if req is .Obj(_) {
-            if active_tx is .Some(tx) {
-                if !req.has_field("txId") {
-                    let act = (req.get("action") ?? DocValue.Str("")).as_str() ?? ""
-                    if act != "beginTransaction" && act != "commitTransaction" && act != "abortTransaction" && act != "stats" && act != "checkpoint" {
-                        set_field(mut req, "txId", DocValue.Str(tx.clone()))
-                    }
-                }
-            }
-        }
+        inject_shell_active_tx(mut req, active_tx)
         let act_name = (req.get("action") ?? DocValue.Str("")).as_str() ?? ""
-        let reply = execute_command(mut eng, req, api_key.clone())
+        let reply = execute_command(mut eng, req, api_key)
         let _ = print_reply(reply, true)
-        if reply.status == 200u16 {
-            if act_name == "beginTransaction" {
-                if (try parse_doc(reply.body_json)) is .Ok(rdoc) {
-                    if rdoc.get("result") is .Some(res) {
-                        if res.get("txId") is .Some(.Str(tid)) {
-                            active_tx = .Some(tid)
-                        }
-                    }
-                }
-            } else if act_name == "commitTransaction" || act_name == "abortTransaction" {
-                active_tx = .None
-            }
-        }
+        update_shell_active_tx(mut active_tx, act_name, reply)
     }
     0u8
 }
 
-/// Dispatch CLI subcommands (`serve`, `query`, `import`, `export`, `checkpoint`, `backup`, `pitr`, `repair-wal`, `prune-wal`, `stats`, `shell`, `cgi`).
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
-    if args.is_empty() {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(CLI_HELP).view_of())
-        return 0u8
-    }
-    let sub = args[0]
-    if sub == "--help" || sub == "-h" || sub == "help" {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(CLI_HELP).view_of())
-        return 0u8
-    }
-    if sub == "--version" || sub == "-V" || sub == "version" {
-        println_out("bloodb 0.2.1")
-        return 0u8
-    }
-    if sub == "cgi" {
-        let ci: u64 = 1u64
-        while ci < args.len() {
-            let ca = args[ci]
-            if ca == "--help" || ca == "-h" {
-                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(CLI_HELP).view_of())
-                return 0u8
-            }
-            if ca.starts_with("-") {
-                std.sys.Stdio.eprintln("error: unknown option '${ca}'\n${CLI_HELP}")
-                return 2u8
-            }
-            std.sys.Stdio.eprintln("error: unexpected argument '${ca}' for cgi\n${CLI_HELP}")
-            return 2u8
-        }
-        run_cgi()
-        return 0u8
-    }
-    // Common option scan
+priv struct CliParsedOpts {
+    data_dir: str,
+    host: str,
+    port: u16,
+    api_key: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+    mongo_port: Option<u16>,
+    replica_of: Option<str>,
+    dest_dir: str,
+    pitr_lsn: Option<u64>,
+    pitr_ts_ms: Option<i64>,
+    col: str,
+    pretty: bool,
+    dry_run: bool,
+    allow_interior: bool,
+    keep_segments: u64,
+    positionals: Vec<str>,
+}
+
+priv fn default_cli_opts() -> CliParsedOpts needs { std.sys.Env } {
     let data_dir = std.sys.Env.var("BLOODB_DATA_DIR") ?? "./bloodb_data"
-    let host = "127.0.0.1"
-    let port: u16 = 7654u16
     let api_key: Option<str> = match std.sys.Env.var("BLOODB_API_KEY") {
         .Some(k) => if k.is_empty() { .None } else { .Some(k) }
         .None => .None
     }
-    let tls_cert: Option<str> = .None
-    let tls_key: Option<str> = .None
-    let mongo_port: Option<u16> = .None
-    let replica_of: Option<str> = .None
-    let dest_dir = ""
-    let pitr_lsn: Option<u64> = .None
-    let pitr_ts_ms: Option<i64> = .None
-    let col = ""
-    let pretty = false
-    let dry_run = false
-    let allow_interior = false
-    let keep_segments: u64 = 0u64
-    let positionals: Vec<str> = []
+    CliParsedOpts {
+        data_dir,
+        host: "127.0.0.1",
+        port: 7654u16,
+        api_key,
+        tls_cert: .None,
+        tls_key: .None,
+        mongo_port: .None,
+        replica_of: .None,
+        dest_dir: "",
+        pitr_lsn: .None,
+        pitr_ts_ms: .None,
+        col: "",
+        pretty: false,
+        dry_run: false,
+        allow_interior: false,
+        keep_segments: 0u64,
+        positionals: [],
+    }
+}
+
+priv fn run_cli_cgi_subcmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let ci: u64 = 1u64
+    while ci < args.len() {
+        let ca = args[ci]
+        if ca == "--help" || ca == "-h" {
+            print_cli_help()
+            return 0u8
+        }
+        if ca.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option '${ca}'\n${CLI_HELP}")
+            return 2u8
+        }
+        std.sys.Stdio.eprintln("error: unexpected argument '${ca}' for cgi\n${CLI_HELP}")
+        return 2u8
+    }
+    run_cgi()
+    0u8
+}
+
+priv fn parse_cli_port_value(raw: str, flag: str) -> Option<u16> needs { std.sys.Stdio } {
+    let p_opt: Option<u64> = try std.num.parse_u64(raw)
+    let p = match p_opt {
+        .Some(v) => v
+        .None => {
+            std.sys.Stdio.eprintln("error: invalid ${flag}")
+            return .None
+        }
+    }
+    if p == 0u64 || p > 65535u64 {
+        std.sys.Stdio.eprintln("error: ${flag} must be 1..65535")
+        return .None
+    }
+    .Some(p.to_u16())
+}
+
+priv fn apply_cli_str_option(mut opts: CliParsedOpts, flag: str, val: str) -> bool {
+    if flag == "--data" {
+        opts.data_dir = val.clone()
+        return true
+    }
+    if flag == "--dest" {
+        opts.dest_dir = val.clone()
+        return true
+    }
+    if flag == "--host" {
+        opts.host = val.clone()
+        return true
+    }
+    if flag == "--tls-cert" {
+        opts.tls_cert = .Some(val.clone())
+        return true
+    }
+    if flag == "--tls-key" {
+        opts.tls_key = .Some(val.clone())
+        return true
+    }
+    if flag == "--replica-of" {
+        opts.replica_of = .Some(val.clone())
+        return true
+    }
+    if flag == "--api-key" {
+        opts.api_key = .Some(val.clone())
+        return true
+    }
+    if flag == "--collection" || flag == "-c" {
+        opts.col = val.clone()
+        return true
+    }
+    false
+}
+
+priv fn apply_cli_num_option(mut opts: CliParsedOpts, flag: str, val: str) -> Option<bool> needs { std.sys.Stdio } {
+    if flag == "--port" {
+        return match parse_cli_port_value(val, "--port") {
+            .Some(p) => { opts.port = p; .Some(true) }
+            .None => .Some(false)
+        }
+    }
+    if flag == "--mongo-port" {
+        return match parse_cli_port_value(val, "--mongo-port") {
+            .Some(mp) => { opts.mongo_port = .Some(mp); .Some(true) }
+            .None => .Some(false)
+        }
+    }
+    if flag == "--lsn" {
+        let lv_opt: Option<u64> = try std.num.parse_u64(val)
+        return match lv_opt {
+            .Some(lv) => { opts.pitr_lsn = .Some(lv); .Some(true) }
+            .None => { std.sys.Stdio.eprintln("error: invalid --lsn"); .Some(false) }
+        }
+    }
+    if flag == "--timestamp-ms" {
+        let tv_opt: Option<i64> = try std.num.parse_i64(val)
+        return match tv_opt {
+            .Some(tv) => { opts.pitr_ts_ms = .Some(tv); .Some(true) }
+            .None => { std.sys.Stdio.eprintln("error: invalid --timestamp-ms"); .Some(false) }
+        }
+    }
+    if flag == "--keep-segments" {
+        let ks_opt: Option<u64> = try std.num.parse_u64(val)
+        return match ks_opt {
+            .Some(ks) => { opts.keep_segments = ks; .Some(true) }
+            .None => { std.sys.Stdio.eprintln("error: invalid --keep-segments"); .Some(false) }
+        }
+    }
+    .None
+}
+
+priv fn is_valued_cli_flag(flag: str) -> bool {
+    flag == "--data" || flag == "--dest" || flag == "--host"
+        || flag == "--port" || flag == "--mongo-port"
+        || flag == "--tls-cert" || flag == "--tls-key" || flag == "--replica-of"
+        || flag == "--lsn" || flag == "--timestamp-ms"
+        || flag == "--api-key" || flag == "--collection" || flag == "-c"
+        || flag == "--keep-segments"
+}
+
+priv fn apply_cli_bool_flag(mut opts: CliParsedOpts, flag: str) -> bool {
+    if flag == "--pretty" {
+        opts.pretty = true
+        return true
+    }
+    if flag == "--dry-run" {
+        opts.dry_run = true
+        return true
+    }
+    if flag == "--allow-interior" {
+        opts.allow_interior = true
+        return true
+    }
+    false
+}
+
+priv fn parse_cli_options(args: Vec<str>) -> Result<CliParsedOpts, u8> needs { std.sys.Env, std.sys.Stdio } {
+    let opts = default_cli_opts()
     let after_double_dash = false
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
         if after_double_dash {
-            positionals.push(a.clone())
+            opts.positionals.push(a.clone())
             i = i + 1u64
             continue
         }
@@ -213,298 +385,227 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Cl
             continue
         }
         if a == "--help" || a == "-h" {
-            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(CLI_HELP).view_of())
-            return 0u8
-        } else if a == "--data" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            data_dir = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--dest" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            dest_dir = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--host" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            host = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--port" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            let p = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                _ => { std.sys.Stdio.eprintln("error: invalid --port"); return 2u8 }
-            }
-            if p == 0u64 || p > 65535u64 {
-                std.sys.Stdio.eprintln("error: --port must be 1..65535")
-                return 2u8
-            }
-            port = p.to_u16()
-            i = i + 2u64
-        } else if a == "--mongo-port" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            let mp = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                _ => { std.sys.Stdio.eprintln("error: invalid --mongo-port"); return 2u8 }
-            }
-            if mp == 0u64 || mp > 65535u64 {
-                std.sys.Stdio.eprintln("error: --mongo-port must be 1..65535")
-                return 2u8
-            }
-            mongo_port = .Some(mp.to_u16())
-            i = i + 2u64
-        } else if a == "--tls-cert" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            tls_cert = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--tls-key" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            tls_key = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--replica-of" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            replica_of = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--lsn" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            let lv = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                _ => { std.sys.Stdio.eprintln("error: invalid --lsn"); return 2u8 }
-            }
-            pitr_lsn = .Some(lv)
-            i = i + 2u64
-        } else if a == "--timestamp-ms" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            let tv = try { std.num.parse_i64(args[i + 1u64])? } catch {
-                _ => { std.sys.Stdio.eprintln("error: invalid --timestamp-ms"); return 2u8 }
-            }
-            pitr_ts_ms = .Some(tv)
-            i = i + 2u64
-        } else if a == "--api-key" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            api_key = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-        } else if a == "--collection" || a == "-c" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            col = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if a == "--keep-segments" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
-                return 2u8
-            }
-            let ks = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                _ => { std.sys.Stdio.eprintln("error: invalid --keep-segments"); return 2u8 }
-            }
-            keep_segments = ks
-            i = i + 2u64
-        } else if a == "--pretty" {
-            pretty = true
+            print_cli_help()
+            return .Err(0u8)
+        }
+        if apply_cli_bool_flag(mut opts, a) {
             i = i + 1u64
-        } else if a == "--dry-run" {
-            dry_run = true
-            i = i + 1u64
-        } else if a == "--allow-interior" {
-            allow_interior = true
-            i = i + 1u64
-        } else if a.starts_with("-") {
-            std.sys.Stdio.eprintln("error: unknown option '${a}'\n${CLI_HELP}")
-            return 2u8
-        } else {
-            positionals.push(a.clone())
-            i = i + 1u64
+            continue
         }
-    }
-    if sub == "serve" {
-        let opts = ServeOpts {
-            data_dir,
-            host,
-            port,
-            api_key,
-            tls_cert,
-            tls_key,
-            mongo_port,
-            replica_of,
-        }
-        return try {
-            run_http_server_opts(opts)?
-            0u8
-        } catch {
-            e => { std.sys.Stdio.eprintln("bloodb serve error: ${e.message()}"); 1u8 }
-        }
-    }
-    if sub == "shell" {
-        warn_scoped_root_if_present(data_dir)
-        return run_shell(data_dir, api_key)
-    }
-    if sub == "stats" {
-        warn_scoped_root_if_present(data_dir)
-        let eng = Engine.new(data_dir, .None)
-        let req = doc_empty_obj()
-        set_field(mut req, "action", DocValue.Str("stats"))
-        return print_reply(execute_command(mut eng, req, api_key), true)
-    }
-    if sub == "checkpoint" {
-        warn_scoped_root_if_present(data_dir)
-        let eng = Engine.new(data_dir, .None)
-        let req = doc_empty_obj()
-        set_field(mut req, "action", DocValue.Str("checkpoint"))
-        return print_reply(execute_command(mut eng, req, api_key), true)
-    }
-    if sub == "backup" {
-        if dest_dir.is_empty() {
-            std.sys.Stdio.eprintln("error: backup requires --dest DEST_DIR")
-            return 2u8
-        }
-        warn_scoped_root_if_present(data_dir)
-        let eng = Engine.new(data_dir, .None)
-        let req = doc_empty_obj()
-        set_field(mut req, "action", DocValue.Str("backup"))
-        set_field(mut req, "destDir", DocValue.Str(dest_dir))
-        return print_reply(execute_command(mut eng, req, api_key), true)
-    }
-    if sub == "pitr" {
-        if dest_dir.is_empty() {
-            std.sys.Stdio.eprintln("error: pitr requires --dest DEST_DIR")
-            return 2u8
-        }
-        let res = try {
-            restore_pitr(data_dir, dest_dir, pitr_lsn, pitr_ts_ms)?
-        } catch {
-            e => { println_out(e.to_json()); return 1u8 }
-        }
-        return print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(move res)) }, true)
-    }
-    if sub == "repair-wal" {
-        let plan = try {
-            scan_wal_for_repair(data_dir)?
-        } catch {
-            e => { println_out(e.to_json()); return 1u8 }
-        }
-        if plan.needs_repair {
-            let disc_str = match plan.discarded_lsn {
-                .Some(dl) => "${dl}"
-                .None => "none"
+        if is_valued_cli_flag(a) {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: option '${a}' requires a value\n${CLI_HELP}")
+                return .Err(2u8)
             }
-            let mode_label = if dry_run { "[dry-run] " } else { "" }
-            std.sys.Stdio.eprintln("${mode_label}repair-wal: ${plan.wal_path}: corrupt at offset ${plan.corrupt_offset} (${plan.corrupt_reason}); will truncate ${plan.truncated_bytes} bytes (original=${plan.original_bytes}, valid=${plan.valid_bytes}, lastValidLsn=${plan.last_valid_lsn}, discardedLsn=${disc_str}, hasValidFramesAfterCorrupt=${plan.has_valid_frames_after_corrupt})")
-        } else {
-            std.sys.Stdio.eprintln("repair-wal: ${plan.wal_path} is clean (validBytes=${plan.valid_bytes}, lastValidLsn=${plan.last_valid_lsn})")
-        }
-        let outcome = try {
-            repair_wal_locked(data_dir, wall_now_ms(), dry_run, allow_interior)?
-        } catch {
-            e => { println_out(e.to_json()); return 1u8 }
-        }
-        return print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(WalRepairOutcome.to_doc(outcome))) }, true)
-    }
-    if sub == "prune-wal" {
-        warn_scoped_root_if_present(data_dir)
-        let eng = Engine.new(data_dir, .None)
-        let req = doc_empty_obj()
-        set_field(mut req, "action", DocValue.Str("pruneWalArchive"))
-        set_field(mut req, "keepSegments", DocValue.Int(keep_segments.to_i64()))
-        return print_reply(execute_command(mut eng, req, api_key), true)
-    }
-    if sub == "query" {
-        warn_scoped_root_if_present(data_dir)
-        let raw = if !positionals.is_empty() {
-            positionals[0].clone()
-        } else {
-            try { read_all_stdin()? } catch {
-                e => { println_out(e.to_json()); return 1u8 }
-            }
-        }
-        let eng = Engine.new(data_dir, .None)
-        let reply = execute_json_command(mut eng, std.bytes.of_str(raw).view_of(), api_key)
-        return print_reply(reply, pretty)
-    }
-    if sub == "import" {
-        if col.is_empty() {
-            std.sys.Stdio.eprintln("error: import requires --collection COL")
-            return 2u8
-        }
-        warn_scoped_root_if_present(data_dir)
-        let content = if !positionals.is_empty() {
-            try { std.sys.Fs.read_text(positionals[0])? } catch {
-                _ => { std.sys.Stdio.eprintln("error: failed reading import file"); return 1u8 }
-            }
-        } else {
-            try { read_all_stdin()? } catch {
-                e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
-            }
-        }
-        let docs = try { parse_ndjson_or_array(content)? } catch {
-            e => { println_out(e.to_json()); return 1u8 }
-        }
-        let req = doc_empty_obj()
-        set_field(mut req, "action", DocValue.Str("insertMany"))
-        set_field(mut req, "collection", DocValue.Str(col))
-        set_field(mut req, "documents", DocValue.Arr(docs))
-        let eng = Engine.new(data_dir, .None)
-        return print_reply(execute_command(mut eng, req, api_key), pretty)
-    }
-    if sub == "export" {
-        if col.is_empty() {
-            std.sys.Stdio.eprintln("error: export requires --collection COL")
-            return 2u8
-        }
-        warn_scoped_root_if_present(data_dir)
-        let req = doc_empty_obj()
-        set_field(mut req, "action", DocValue.Str("find"))
-        set_field(mut req, "collection", DocValue.Str(col))
-        set_field(mut req, "filter", doc_empty_obj())
-        let eng = Engine.new(data_dir, .None)
-        let reply = execute_command(mut eng, req, api_key)
-        if reply.status != 200u16 {
-            println_out(reply.body_json)
-            return 1u8
-        }
-        let parsed = try { parse_doc(reply.body_json)? } catch {
-            e => { println_out(e.to_json()); return 1u8 }
-        }
-        if parsed.get("result") is .Some(res) {
-            if res.get("documents") is .Some(.Arr(docs)) {
-                let d: u64 = 0u64
-                while d < docs.len() {
-                    println_out(encode_doc(docs[d]))
-                    d = d + 1u64
+            let val = args[i + 1u64]
+            if !apply_cli_str_option(mut opts, a, val) {
+                if apply_cli_num_option(mut opts, a, val) is .Some(false) {
+                    return .Err(2u8)
                 }
             }
+            i = i + 2u64
+            continue
         }
-        return 0u8
+        if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option '${a}'\n${CLI_HELP}")
+            return .Err(2u8)
+        }
+        opts.positionals.push(a.clone())
+        i = i + 1u64
     }
+    .Ok(move opts)
+}
+
+priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let sopts = ServeOpts {
+        data_dir: opts.data_dir.clone(),
+        host: opts.host.clone(),
+        port: opts.port,
+        api_key: opts.api_key.clone(),
+        tls_cert: opts.tls_cert.clone(),
+        tls_key: opts.tls_key.clone(),
+        mongo_port: opts.mongo_port,
+        replica_of: opts.replica_of.clone(),
+    }
+    try {
+        run_http_server_opts(sopts)?
+        0u8
+    } catch {
+        e => { std.sys.Stdio.eprintln("bloodb serve error: ${e.message()}"); 1u8 }
+    }
+}
+
+priv fn exec_cli_simple_rpc(opts: CliParsedOpts, action: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    warn_scoped_root_if_present(opts.data_dir)
+    let eng = Engine.new(opts.data_dir, .None)
+    let req = doc_empty_obj()
+    set_field(mut req, "action", DocValue.Str(action.clone()))
+    print_reply(execute_command(mut eng, req, opts.api_key), true)
+}
+
+priv fn exec_cli_backup_or_pitr(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if opts.dest_dir.is_empty() {
+        std.sys.Stdio.eprintln("error: ${sub} requires --dest DEST_DIR")
+        return 2u8
+    }
+    if sub == "backup" {
+        warn_scoped_root_if_present(opts.data_dir)
+        let eng = Engine.new(opts.data_dir, .None)
+        let req = doc_empty_obj()
+        set_field(mut req, "action", DocValue.Str("backup"))
+        set_field(mut req, "destDir", DocValue.Str(opts.dest_dir.clone()))
+        return print_reply(execute_command(mut eng, req, opts.api_key), true)
+    }
+    let res = try {
+        restore_pitr(opts.data_dir, opts.dest_dir, opts.pitr_lsn, opts.pitr_ts_ms)?
+    } catch {
+        e => { println_out(e.to_json()); return 1u8 }
+    }
+    print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(move res)) }, true)
+}
+
+priv fn exec_cli_repair_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let plan = try {
+        scan_wal_for_repair(opts.data_dir)?
+    } catch {
+        e => { println_out(e.to_json()); return 1u8 }
+    }
+    if plan.needs_repair {
+        let disc_str = match plan.discarded_lsn {
+            .Some(dl) => "${dl}"
+            .None => "none"
+        }
+        let mode_label = if opts.dry_run { "[dry-run] " } else { "" }
+        std.sys.Stdio.eprintln("${mode_label}repair-wal: ${plan.wal_path}: corrupt at offset ${plan.corrupt_offset} (${plan.corrupt_reason}); will truncate ${plan.truncated_bytes} bytes (original=${plan.original_bytes}, valid=${plan.valid_bytes}, lastValidLsn=${plan.last_valid_lsn}, discardedLsn=${disc_str}, hasValidFramesAfterCorrupt=${plan.has_valid_frames_after_corrupt})")
+    } else {
+        std.sys.Stdio.eprintln("repair-wal: ${plan.wal_path} is clean (validBytes=${plan.valid_bytes}, lastValidLsn=${plan.last_valid_lsn})")
+    }
+    let outcome = try {
+        repair_wal_locked(opts.data_dir, wall_now_ms(), opts.dry_run, opts.allow_interior)?
+    } catch {
+        e => { println_out(e.to_json()); return 1u8 }
+    }
+    print_reply(CommandReply { status: 200u16, body_json: encode_doc(ok_envelope(WalRepairOutcome.to_doc(outcome))) }, true)
+}
+
+priv fn exec_cli_query(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    warn_scoped_root_if_present(opts.data_dir)
+    let raw = if !opts.positionals.is_empty() {
+        opts.positionals[0].clone()
+    } else {
+        try { read_all_stdin()? } catch {
+            e => { println_out(e.to_json()); return 1u8 }
+        }
+    }
+    let eng = Engine.new(opts.data_dir, .None)
+    let reply = execute_json_command(mut eng, std.bytes.of_str(raw).view_of(), opts.api_key)
+    print_reply(reply, opts.pretty)
+}
+
+priv fn exec_cli_import(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if opts.col.is_empty() {
+        std.sys.Stdio.eprintln("error: import requires --collection COL")
+        return 2u8
+    }
+    warn_scoped_root_if_present(opts.data_dir)
+    let content = if !opts.positionals.is_empty() {
+        try { std.sys.Fs.read_text(opts.positionals[0])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed reading import file"); return 1u8 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("error: failed reading import file"); return 1u8 }
+        }
+    } else {
+        try { read_all_stdin()? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+    }
+    let docs = try { parse_ndjson_or_array(content)? } catch {
+        e => { println_out(e.to_json()); return 1u8 }
+    }
+    let req = doc_empty_obj()
+    set_field(mut req, "action", DocValue.Str("insertMany"))
+    set_field(mut req, "collection", DocValue.Str(opts.col.clone()))
+    set_field(mut req, "documents", DocValue.Arr(docs))
+    let eng = Engine.new(opts.data_dir, .None)
+    print_reply(execute_command(mut eng, req, opts.api_key), opts.pretty)
+}
+
+priv fn exec_cli_export(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if opts.col.is_empty() {
+        std.sys.Stdio.eprintln("error: export requires --collection COL")
+        return 2u8
+    }
+    warn_scoped_root_if_present(opts.data_dir)
+    let req = doc_empty_obj()
+    set_field(mut req, "action", DocValue.Str("find"))
+    set_field(mut req, "collection", DocValue.Str(opts.col.clone()))
+    set_field(mut req, "filter", doc_empty_obj())
+    let eng = Engine.new(opts.data_dir, .None)
+    let reply = execute_command(mut eng, req, opts.api_key)
+    if reply.status != 200u16 {
+        println_out(reply.body_json)
+        return 1u8
+    }
+    let parsed = try { parse_doc(reply.body_json)? } catch {
+        e => { println_out(e.to_json()); return 1u8 }
+    }
+    if parsed.get("result") is .Some(res) {
+        if res.get("documents") is .Some(.Arr(docs)) {
+            let d: u64 = 0u64
+            while d < docs.len() {
+                println_out(encode_doc(docs[d]))
+                d = d + 1u64
+            }
+        }
+    }
+    0u8
+}
+
+priv fn exec_cli_prune_wal(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    warn_scoped_root_if_present(opts.data_dir)
+    let eng = Engine.new(opts.data_dir, .None)
+    let req = doc_empty_obj()
+    set_field(mut req, "action", DocValue.Str("pruneWalArchive"))
+    set_field(mut req, "keepSegments", DocValue.Int(opts.keep_segments.to_i64()))
+    print_reply(execute_command(mut eng, req, opts.api_key), true)
+}
+
+priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    if sub == "serve" { return exec_cli_serve(opts) }
+    if sub == "shell" {
+        warn_scoped_root_if_present(opts.data_dir)
+        return run_shell(opts.data_dir, opts.api_key)
+    }
+    if sub == "stats" || sub == "checkpoint" { return exec_cli_simple_rpc(opts, sub) }
+    if sub == "backup" || sub == "pitr" { return exec_cli_backup_or_pitr(sub, opts) }
+    if sub == "repair-wal" { return exec_cli_repair_wal(opts) }
+    if sub == "prune-wal" { return exec_cli_prune_wal(opts) }
+    if sub == "query" { return exec_cli_query(opts) }
+    if sub == "import" { return exec_cli_import(opts) }
+    if sub == "export" { return exec_cli_export(opts) }
     std.sys.Stdio.eprintln("error: unknown subcommand '${sub}'\n${CLI_HELP}")
     2u8
+}
+
+/// Dispatch CLI subcommands (`serve`, `query`, `import`, `export`, `checkpoint`, `backup`, `pitr`, `repair-wal`, `prune-wal`, `stats`, `shell`, `cgi`).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    if args.is_empty() {
+        print_cli_help()
+        return 0u8
+    }
+    let sub = args[0]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        print_cli_help()
+        return 0u8
+    }
+    if sub == "--version" || sub == "-V" || sub == "version" {
+        println_out("bloodb 0.2.1")
+        return 0u8
+    }
+    if sub == "cgi" {
+        return run_cli_cgi_subcmd(args)
+    }
+    match parse_cli_options(args) {
+        .Ok(opts) => dispatch_parsed_cli_subcmd(sub, opts)
+        .Err(code) => code
+    }
 }

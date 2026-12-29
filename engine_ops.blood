@@ -15,124 +15,169 @@ priv fn new_col_with_ddl(col: str, ddl_lsns: std.Map<str, u64>) -> Collection {
     c
 }
 
-/// Apply one `TxOp` to a pure in-memory `std.Map<str, Collection>` while maintaining `ddl_lsns` tombstones.
-pub fn apply_op_to_cols_ddl(
+priv fn take_or_init_col_with_ddl(
+    mut cols: std.Map<str, Collection>,
+    ddl_lsns: std.Map<str, u64>,
+    col: str,
+) -> (bool, Collection) {
+    match cols.remove(col) {
+        .Some(existing) => (true, existing)
+        .None => (false, new_col_with_ddl(col, ddl_lsns))
+    }
+}
+
+priv fn apply_put_doc_op_to_cols(
+    mut cols: std.Map<str, Collection>,
+    ddl_lsns: std.Map<str, u64>,
+    data_dir: str,
+    col: str,
+    id_key: str,
+    eff_lsn: u64,
+    doc: DocValue,
+    known_old: Option<Option<DocValue>>,
+    defer_vec: bool,
+    mut dirty_vec: std.Map<str, u64>,
+) -> (bool, u64) needs { std.sys.Fs } fails { DbError } {
+    let (existed, c) = take_or_init_col_with_ddl(mut cols, ddl_lsns, col)
+    let res = try {
+        match known_old {
+            .Some(o) => {
+                let w = col_check_schema(c, o, doc)?
+                let rb = col_put_doc_paged_counted_known_defer(mut c, data_dir, id_key, eff_lsn, doc.clone(), known_old, true, defer_vec, mut dirty_vec)?
+                (w, rb)
+            }
+            .None => {
+                let o = col_get_doc(mut c, data_dir, id_key)?
+                let w = col_check_schema(c, o, doc)?
+                let rb = col_put_doc_paged_counted_known_defer(mut c, data_dir, id_key, eff_lsn, doc.clone(), .Some(o), true, defer_vec, mut dirty_vec)?
+                (w, rb)
+            }
+        }
+    }
+    if existed || res is .Ok(_) {
+        cols.insert(col.clone(), move c)
+    }
+    res?
+}
+
+priv fn apply_del_doc_op_to_cols(
+    mut cols: std.Map<str, Collection>,
+    ddl_lsns: std.Map<str, u64>,
+    data_dir: str,
+    col: str,
+    id_key: str,
+    eff_lsn: u64,
+    known_old: Option<Option<DocValue>>,
+    defer_vec: bool,
+    mut dirty_vec: std.Map<str, u64>,
+) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let (existed, c) = take_or_init_col_with_ddl(mut cols, ddl_lsns, col)
+    let res = try {
+        col_del_doc_paged_counted_known_defer(mut c, data_dir, id_key, eff_lsn, known_old, defer_vec, mut dirty_vec)?
+    }
+    if existed || res is .Ok(_) {
+        cols.insert(col.clone(), move c)
+    }
+    res?
+}
+
+priv fn apply_create_btree_index_op_to_cols(
     mut cols: std.Map<str, Collection>,
     mut ddl_lsns: std.Map<str, u64>,
-    op: TxOp,
-    lsn_override: Option<u64>,
-) fails { DbError } {
-    match op {
-        .PutDoc { col, id_key, lsn, doc } => {
-            let eff_lsn = lsn_override ?? lsn
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try { col_put_doc(mut c, id_key, eff_lsn, doc.clone())? }
-            if existed || res is .Ok(_) { cols.insert(col.clone(), move c) }
-            if res is .Err(e) { fail e }
+    data_dir: str,
+    col: str,
+    def: IndexDef,
+    eff_lsn: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    let (existed, c) = take_or_init_col_with_ddl(mut cols, ddl_lsns, col)
+    let res = try {
+        col_create_index_paged(mut c, data_dir, def.clone(), eff_lsn)?
+    }
+    if existed || res is .Ok(_) {
+        cols.insert(col.clone(), move c)
+    }
+    if res is .Err(e) { fail e }
+    record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+}
+
+priv fn apply_drop_index_op_to_cols(
+    mut cols: std.Map<str, Collection>,
+    mut ddl_lsns: std.Map<str, u64>,
+    mut dirty_vec: std.Map<str, u64>,
+    col: str,
+    name: str,
+    eff_lsn: u64,
+) {
+    if cols.remove(col) is .Some(c) {
+        if dirty_vec.remove(col) is .Some(mask) {
+            flush_col_deferred_vec_graphs(mut c, mask)
         }
-        .DelDoc { col, id_key, lsn } => {
-            let eff_lsn = lsn_override ?? lsn
-            let c = cols.remove(col) ?? new_col_with_ddl(col, ddl_lsns)
-            col_del_doc(mut c, id_key, eff_lsn)
-            cols.insert(col.clone(), move c)
-        }
-        .CreateIndex { col, def } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try { col_create_index(mut c, def.clone(), eff_lsn)? }
-            if existed || res is .Ok(_) { cols.insert(col.clone(), move c) }
-            if res is .Err(e) { fail e }
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
-        }
-        .DropIndex { col, name } => {
-            let eff_lsn = lsn_override ?? 0u64
-            if cols.remove(col) is .Some(c) {
-                let dropped = col_drop_index(mut c, name, eff_lsn)
-                if dropped {
-                    record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
-                }
-                cols.insert(col.clone(), move c)
-            }
-        }
-        .CreateTextIndex { col, def } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try {
-                let tidx = text_index_from_def_doc(def)?
-                let dkeys = c.docs.keys_view()
-                let i: u64 = 0u64
-                while i < dkeys.len() {
-                    if c.docs.get_view(dkeys[i]) is .Some(d) {
-                        tidx.insert_doc(d.to_owned(), dkeys[i])
-                    }
-                    i = i + 1u64
-                }
-                c.text_indexes.push(move tidx)
-                if eff_lsn > c.ddl_lsn { c.ddl_lsn = eff_lsn }
-                if eff_lsn > c.max_lsn { c.max_lsn = eff_lsn }
-            }
-            if existed || res is .Ok(_) { cols.insert(col.clone(), move c) }
-            if res is .Err(e) { fail e }
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
-        }
-        .CreateVectorIndex { col, def } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try {
-                let vidx = vector_index_from_def_doc(def)?
-                let dkeys = sorted_vec_order_keys(c.docs.keys_view())
-                let i: u64 = 0u64
-                while i < dkeys.len() {
-                    if c.docs.get_view(dkeys[i]) is .Some(d) {
-                        vidx.insert_doc(d.to_owned(), dkeys[i])?
-                    }
-                    i = i + 1u64
-                }
-                c.vector_indexes.push(move vidx)
-                if eff_lsn > c.ddl_lsn { c.ddl_lsn = eff_lsn }
-                if eff_lsn > c.max_lsn { c.max_lsn = eff_lsn }
-            }
-            if existed || res is .Ok(_) { cols.insert(col.clone(), move c) }
-            if res is .Err(e) { fail e }
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
-        }
-        .SetSchema { col, schema, level } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let c = cols.remove(col) ?? new_col_with_ddl(col, ddl_lsns)
-            if schema is .Null {
-                c.schema = .None
-            } else {
-                c.schema = .Some(SchemaConfig { schema: schema.clone(), level: level.clone() })
-            }
-            if eff_lsn > c.ddl_lsn { c.ddl_lsn = eff_lsn }
-            if eff_lsn > c.max_lsn { c.max_lsn = eff_lsn }
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
-            cols.insert(col.clone(), move c)
-        }
-        .DropCol { col } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let _ = cols.remove(col)
+        let dropped = col_drop_index(mut c, name, eff_lsn)
+        cols.insert(col.clone(), move c)
+        if dropped {
             record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
         }
     }
 }
 
-/// Apply one `TxOp` to a pure in-memory `std.Map<str, Collection>`.
-pub fn apply_op_to_cols(mut cols: std.Map<str, Collection>, op: TxOp, lsn_override: Option<u64>) fails { DbError } {
-    let local_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
-    apply_op_to_cols_ddl(mut cols, mut local_ddl, op, lsn_override)?
+priv fn apply_create_text_index_op_to_cols(
+    mut cols: std.Map<str, Collection>,
+    mut ddl_lsns: std.Map<str, u64>,
+    data_dir: str,
+    col: str,
+    def: DocValue,
+    eff_lsn: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    let (existed, c) = take_or_init_col_with_ddl(mut cols, ddl_lsns, col)
+    let res = try {
+        let tidx = text_index_from_def_doc(def)?
+        col_create_text_index_paged(mut c, data_dir, move tidx, eff_lsn)?
+    }
+    if existed || res is .Ok(_) {
+        cols.insert(col.clone(), move c)
+    }
+    if res is .Err(e) { fail e }
+    record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+}
+
+priv fn apply_create_vector_index_op_to_cols(
+    mut cols: std.Map<str, Collection>,
+    mut ddl_lsns: std.Map<str, u64>,
+    data_dir: str,
+    col: str,
+    def: DocValue,
+    eff_lsn: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    let (existed, c) = take_or_init_col_with_ddl(mut cols, ddl_lsns, col)
+    let res = try {
+        let vidx = vector_index_from_def_doc(def)?
+        col_create_vector_index_paged(mut c, data_dir, move vidx, eff_lsn)?
+    }
+    if existed || res is .Ok(_) {
+        cols.insert(col.clone(), move c)
+    }
+    if res is .Err(e) { fail e }
+    record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+}
+
+priv fn apply_set_schema_op_to_cols(
+    mut cols: std.Map<str, Collection>,
+    mut ddl_lsns: std.Map<str, u64>,
+    col: str,
+    schema: DocValue,
+    level: str,
+    eff_lsn: u64,
+) {
+    let (_, c) = take_or_init_col_with_ddl(mut cols, ddl_lsns, col)
+    if schema is .Null {
+        c.schema = .None
+    } else {
+        c.schema = .Some(SchemaConfig { schema: schema.clone(), level: level.clone() })
+    }
+    if eff_lsn > c.ddl_lsn { c.ddl_lsn = eff_lsn }
+    if eff_lsn > c.max_lsn { c.max_lsn = eff_lsn }
+    record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+    cols.insert(col.clone(), move c)
 }
 
 /// Apply one `TxOp` to a paged collection map while maintaining `ddl_lsns` tombstones, reusing
@@ -147,143 +192,41 @@ pub fn apply_op_to_cols_paged_ddl_counted_prev_defer(
     defer_vec: bool,
     mut dirty_vec: std.Map<str, u64>,
 ) -> (bool, u64) needs { std.sys.Fs } fails { DbError } {
-    let warned = false
-    let rebuilds: u64 = 0u64
     match op {
         .PutDoc { col, id_key, lsn, doc } => {
-            let eff_lsn = lsn_override ?? lsn
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try {
-                match known_old {
-                    .Some(o) => {
-                        let w = col_check_schema(c, o, doc)?
-                        let rb = col_put_doc_paged_counted_known_defer(mut c, data_dir, id_key, eff_lsn, doc.clone(), known_old, true, defer_vec, mut dirty_vec)?
-                        (w, rb)
-                    }
-                    .None => {
-                        let o = col_get_doc(mut c, data_dir, id_key)?
-                        let w = col_check_schema(c, o, doc)?
-                        let rb = col_put_doc_paged_counted_known_defer(mut c, data_dir, id_key, eff_lsn, doc.clone(), .Some(o), true, defer_vec, mut dirty_vec)?
-                        (w, rb)
-                    }
-                }
-            }
-            if existed || res is .Ok(_) {
-                cols.insert(col.clone(), move c)
-            }
-            match res {
-                .Ok((w, rb)) => {
-                    warned = w
-                    rebuilds = rb
-                }
-                .Err(e) => fail e
-            }
+            apply_put_doc_op_to_cols(mut cols, ddl_lsns, data_dir, col, id_key, lsn_override ?? lsn, doc, known_old, defer_vec, mut dirty_vec)?
         }
         .DelDoc { col, id_key, lsn } => {
-            let eff_lsn = lsn_override ?? lsn
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try {
-                col_del_doc_paged_counted_known_defer(mut c, data_dir, id_key, eff_lsn, known_old, defer_vec, mut dirty_vec)?
-            }
-            if existed || res is .Ok(_) {
-                cols.insert(col.clone(), move c)
-            }
-            match res {
-                .Ok(rb) => rebuilds = rb
-                .Err(e) => fail e
-            }
+            let rb = apply_del_doc_op_to_cols(mut cols, ddl_lsns, data_dir, col, id_key, lsn_override ?? lsn, known_old, defer_vec, mut dirty_vec)?
+            (false, rb)
         }
         .CreateIndex { col, def } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try {
-                col_create_index_paged(mut c, data_dir, def.clone(), eff_lsn)?
-            }
-            if existed || res is .Ok(_) {
-                cols.insert(col.clone(), move c)
-            }
-            if res is .Err(e) { fail e }
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+            apply_create_btree_index_op_to_cols(mut cols, mut ddl_lsns, data_dir, col, def, lsn_override ?? 0u64)?
+            (false, 0u64)
         }
         .DropIndex { col, name } => {
-            let eff_lsn = lsn_override ?? 0u64
-            if cols.remove(col) is .Some(c) {
-                if dirty_vec.remove(col) is .Some(mask) {
-                    flush_col_deferred_vec_graphs(mut c, mask)
-                }
-                let dropped = col_drop_index(mut c, name, eff_lsn)
-                cols.insert(col.clone(), move c)
-                if dropped {
-                    record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
-                }
-            }
+            apply_drop_index_op_to_cols(mut cols, mut ddl_lsns, mut dirty_vec, col, name, lsn_override ?? 0u64)
+            (false, 0u64)
         }
         .CreateTextIndex { col, def } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try {
-                let tidx = text_index_from_def_doc(def)?
-                col_create_text_index_paged(mut c, data_dir, move tidx, eff_lsn)?
-            }
-            if existed || res is .Ok(_) {
-                cols.insert(col.clone(), move c)
-            }
-            if res is .Err(e) { fail e }
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+            apply_create_text_index_op_to_cols(mut cols, mut ddl_lsns, data_dir, col, def, lsn_override ?? 0u64)?
+            (false, 0u64)
         }
         .CreateVectorIndex { col, def } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            let res = try {
-                let vidx = vector_index_from_def_doc(def)?
-                col_create_vector_index_paged(mut c, data_dir, move vidx, eff_lsn)?
-            }
-            if existed || res is .Ok(_) {
-                cols.insert(col.clone(), move c)
-            }
-            if res is .Err(e) { fail e }
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+            apply_create_vector_index_op_to_cols(mut cols, mut ddl_lsns, data_dir, col, def, lsn_override ?? 0u64)?
+            (false, 0u64)
         }
         .SetSchema { col, schema, level } => {
-            let eff_lsn = lsn_override ?? 0u64
-            let (existed, c) = match cols.remove(col) {
-                .Some(existing) => (true, existing)
-                .None => (false, new_col_with_ddl(col, ddl_lsns))
-            }
-            if schema is .Null {
-                c.schema = .None
-            } else {
-                c.schema = .Some(SchemaConfig { schema: schema.clone(), level: level.clone() })
-            }
-            if eff_lsn > c.ddl_lsn { c.ddl_lsn = eff_lsn }
-            if eff_lsn > c.max_lsn { c.max_lsn = eff_lsn }
-            let _ = existed
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
-            cols.insert(col.clone(), move c)
+            apply_set_schema_op_to_cols(mut cols, mut ddl_lsns, col, schema, level, lsn_override ?? 0u64)
+            (false, 0u64)
         }
         .DropCol { col } => {
-            let eff_lsn = lsn_override ?? 0u64
             let _ = dirty_vec.remove(col)
             let _ = cols.remove(col)
-            record_col_ddl_lsn(mut ddl_lsns, col, eff_lsn)
+            record_col_ddl_lsn(mut ddl_lsns, col, lsn_override ?? 0u64)
+            (false, 0u64)
         }
     }
-    (warned, rebuilds)
 }
 
 /// Apply one `TxOp` to a paged collection map while maintaining `ddl_lsns` tombstones and reusing caller-fetched `known_old`.
@@ -335,17 +278,6 @@ pub fn apply_op_to_cols_paged_ddl(
 ) -> bool needs { std.sys.Fs } fails { DbError } {
     let (warned, _) = apply_op_to_cols_paged_ddl_counted(mut cols, mut ddl_lsns, data_dir, op, lsn_override)?
     warned
-}
-
-/// Apply one `TxOp` to a paged collection map, lazily reading `<col>.pages` when required.
-pub fn apply_op_to_cols_paged(
-    mut cols: std.Map<str, Collection>,
-    data_dir: str,
-    op: TxOp,
-    lsn_override: Option<u64>,
-) -> bool needs { std.sys.Fs } fails { DbError } {
-    let local_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
-    apply_op_to_cols_paged_ddl(mut cols, mut local_ddl, data_dir, op, lsn_override)?
 }
 
 /// Extract the target collection name of a `TxOp`.

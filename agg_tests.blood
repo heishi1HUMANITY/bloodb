@@ -51,7 +51,7 @@ test "aggregation lookup join and facet" {
     assert targets[0] == "orders"
     let out = run_pipeline(move users, pipe, tables)?
     assert out.len() == 1u64
-    let ada_arr = out[0].get("ada") ?? doc_empty_arr()
+    let ada_arr = out[0].get("ada") ?? DocValue.Arr([])
     match ada_arr {
         .Arr(items) => {
             assert items.len() == 1u64

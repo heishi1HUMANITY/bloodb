@@ -95,43 +95,39 @@ priv fn matches_regex_cached(mut cache: RegexCache, val: DocValue, pattern: str,
     }
 }
 
+priv fn matches_type_alias(val: DocValue, t: str) -> bool {
+    match t {
+        "number" => val.is_number()
+        "long" | "int" => val is .Int(_)
+        "double" => val is .Float(_)
+        "decimal" | "decimal128" => val is .Decimal(_)
+        "date" => val is .DateTime(_)
+        "binData" | "binary" => val is .Bytes(_)
+        _ => val.type_name() == t
+    }
+}
+
+priv fn matches_type_code(val: DocValue, code: i64) -> bool {
+    match code {
+        1i64 => val is .Float(_)
+        2i64 => val is .Str(_)
+        3i64 => val is .Obj(_)
+        4i64 => val is .Arr(_)
+        5i64 => val is .Bytes(_)
+        8i64 => val is .Bool(_)
+        9i64 => val is .DateTime(_)
+        10i64 => val is .Null
+        16i64 | 18i64 => val is .Int(_)
+        19i64 => val is .Decimal(_)
+        _ => false
+    }
+}
+
 /// Check MongoDB `$type` matching against either string alias or BSON numeric code.
 priv fn matches_type(val: DocValue, spec: DocValue) -> bool {
     match spec {
-        .Str(t) => {
-            let name = val.type_name()
-            if t == "number" {
-                val.is_number()
-            } else if t == "long" || t == "int" {
-                val is .Int(_)
-            } else if t == "double" {
-                val is .Float(_)
-            } else if t == "decimal" || t == "decimal128" {
-                val is .Decimal(_)
-            } else if t == "date" {
-                val is .DateTime(_)
-            } else if t == "binData" || t == "binary" {
-                val is .Bytes(_)
-            } else {
-                name == t
-            }
-        }
-        .Int(code) => {
-            match code {
-                1i64 => val is .Float(_)
-                2i64 => val is .Str(_)
-                3i64 => val is .Obj(_)
-                4i64 => val is .Arr(_)
-                5i64 => val is .Bytes(_)
-                8i64 => val is .Bool(_)
-                9i64 => val is .DateTime(_)
-                10i64 => val is .Null
-                16i64 => val is .Int(_)
-                18i64 => val is .Int(_)
-                19i64 => val is .Decimal(_)
-                _ => false
-            }
-        }
+        .Str(t) => matches_type_alias(val, t)
+        .Int(code) => matches_type_code(val, code)
         .Arr(types) => {
             let i: u64 = 0u64
             while i < types.len() {
@@ -144,8 +140,8 @@ priv fn matches_type(val: DocValue, spec: DocValue) -> bool {
     }
 }
 
-/// Return whether `val` is an array containing an element equal to `target`.
-priv fn arr_contains_eq(items: Vec<DocValue>, target: DocValue) -> bool {
+/// Return whether `items` contains an element equal to `target`.
+pub fn arr_contains_eq(items: Vec<DocValue>, target: DocValue) -> bool {
     let i: u64 = 0u64
     while i < items.len() {
         if eq_val(items[i], target) { return true }
@@ -156,11 +152,9 @@ priv fn arr_contains_eq(items: Vec<DocValue>, target: DocValue) -> bool {
 
 /// Check whether `val` matches a single comparison operand (including multikey arrays).
 priv fn cmp_matches(val: DocValue, rhs: DocValue, op: str) -> bool {
-    // Direct comparison
     if cmp_scalar(val, rhs, op) {
         return true
     }
-    // Multikey expansion: if `val` is array and `rhs` is not an array, test each element
     match val {
         .Arr(items) => {
             if rhs is .Arr(_) { return false }
@@ -175,13 +169,13 @@ priv fn cmp_matches(val: DocValue, rhs: DocValue, op: str) -> bool {
     }
 }
 
-priv fn cmp_scalar(lhs: DocValue, rhs: DocValue, op: str) -> bool {
+/// Compare two scalar/document values under `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, or `$lte`.
+pub fn cmp_scalar(lhs: DocValue, rhs: DocValue, op: str) -> bool {
     if lhs is .Null || rhs is .Null {
         if op == r"$eq" { return lhs is .Null && rhs is .Null }
         if op == r"$ne" { return !(lhs is .Null && rhs is .Null) }
         return false
     }
-    // MongoDB range ops only compare values in the same type category
     if op == r"$gt" || op == r"$gte" || op == r"$lt" || op == r"$lte" {
         if lhs.type_rank() != rhs.type_rank() { return false }
     }
@@ -217,383 +211,114 @@ priv fn implicit_eq_match(val: DocValue, expected: DocValue) -> bool {
     }
 }
 
-priv fn doc_to_decimal_exact(v: DocValue) -> Option<Decimal128> {
-    match v {
-        .Decimal(d) => .Some(d)
-        .Int(n) => .Some(decimal_from_i64(n))
-        .Float(f) => decimal_from_f64(f)
-        _ => .None
+priv fn matches_in_op(present: bool, actual: DocValue, rhs: DocValue) -> bool fails { DbError } {
+    match rhs {
+        .Arr(list) => {
+            let j: u64 = 0u64
+            while j < list.len() {
+                if present {
+                    if implicit_eq_match(actual, list[j]) { return true }
+                } else if list[j] is .Null {
+                    return true
+                }
+                j = j + 1u64
+            }
+            false
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$in expects an array" }
     }
 }
 
-priv fn resolve_dollar_var_or_path(doc: DocValue, s: str) -> DocValue fails { DbError } {
-    if s.starts_with(r"$$") {
-        if s == r"$$ROOT" || s == r"$$CURRENT" {
-            return doc.clone()
-        }
-        if s.starts_with(r"$$ROOT.") {
-            let sub = s[7u64..s.len()]
-            if sub.is_empty() {
-                fail DbError.InvalidQuery { msg: "Invalid system variable path '${s}'" }
+priv fn matches_all_op(present: bool, actual: DocValue, rhs: DocValue) -> bool fails { DbError } {
+    match rhs {
+        .Arr(req) => {
+            if req.is_empty() || !present { return false }
+            match actual {
+                .Arr(items) => {
+                    let j: u64 = 0u64
+                    while j < req.len() {
+                        if !arr_contains_eq(items, req[j]) { return false }
+                        j = j + 1u64
+                    }
+                    true
+                }
+                _ => false
             }
-            return get_expr_path(doc, sub) ?? DocValue.Null
         }
-        if s.starts_with(r"$$CURRENT.") {
-            let sub = s[10u64..s.len()]
-            if sub.is_empty() {
-                fail DbError.InvalidQuery { msg: "Invalid system variable path '${s}'" }
-            }
-            return get_expr_path(doc, sub) ?? DocValue.Null
-        }
-        fail DbError.InvalidQuery { msg: "Unsupported system variable '${s}'" }
+        _ => fail DbError.InvalidQuery { msg: r"$all expects an array" }
     }
-    if s.starts_with(r"$") && s.len() > 1u64 {
-        let path = s[1u64..s.len()]
-        return get_expr_path(doc, path) ?? DocValue.Null
-    }
-    DocValue.Str(s.clone())
 }
 
-/// Evaluate an aggregation/filter expression (`$field`, `$$ROOT`, literal, or operator object) against `doc`.
-pub fn eval_expr(doc: DocValue, expr: DocValue) -> DocValue fails { DbError } {
-    match expr {
-        .Str(s) => resolve_dollar_var_or_path(doc, s)?
+priv fn matches_elem_match_item(
+    item: DocValue,
+    rhs: DocValue,
+    mut regex_cache: RegexCache,
+) -> bool fails { DbError } {
+    match rhs {
+        .Obj(sub_fields) => {
+            if is_operator_obj(sub_fields) {
+                matches_path_ops(true, [item.clone()], sub_fields, mut regex_cache)?
+            } else {
+                matches_filter_cached(item, rhs, mut regex_cache)?
+            }
+        }
+        _ => eq_val(item, rhs)
+    }
+}
+
+priv fn matches_elem_match_op(
+    present: bool,
+    actual: DocValue,
+    rhs: DocValue,
+    mut regex_cache: RegexCache,
+) -> bool fails { DbError } {
+    if !present { return false }
+    match actual {
         .Arr(items) => {
-            let out: Vec<DocValue> = []
-            let i: u64 = 0u64
-            while i < items.len() {
-                out.push(eval_expr(doc, items[i])?)
-                i = i + 1u64
+            let j: u64 = 0u64
+            while j < items.len() {
+                if matches_elem_match_item(items[j], rhs, mut regex_cache)? {
+                    return true
+                }
+                j = j + 1u64
             }
-            DocValue.Arr(out)
+            false
         }
-        .Obj(fields) => {
-            if fields.len() == 1u64 && fields[0].key.starts_with(r"$") {
-                let op = fields[0].key
-                let arg = fields[0].val
-                if op == r"$literal" {
-                    return arg.clone()
-                }
-                if op == r"$eq" || op == r"$ne" || op == r"$gt" || op == r"$gte" || op == r"$lt" || op == r"$lte" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() != 2u64 {
-                                fail DbError.InvalidQuery { msg: "${op} expects a 2-element array" }
-                            }
-                            let a = eval_expr(doc, pair[0])?
-                            let b = eval_expr(doc, pair[1])?
-                            return DocValue.Bool(cmp_scalar(a, b, op))
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${op} expects an array" }
-                    }
-                }
-                if op == r"$and" {
-                    match arg {
-                        .Arr(list) => {
-                            let i: u64 = 0u64
-                            while i < list.len() {
-                                if !eval_expr(doc, list[i])?.is_truthy() {
-                                    return DocValue.Bool(false)
-                                }
-                                i = i + 1u64
-                            }
-                            return DocValue.Bool(true)
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$and expects an array" }
-                    }
-                }
-                if op == r"$or" {
-                    match arg {
-                        .Arr(list) => {
-                            let i: u64 = 0u64
-                            while i < list.len() {
-                                if eval_expr(doc, list[i])?.is_truthy() {
-                                    return DocValue.Bool(true)
-                                }
-                                i = i + 1u64
-                            }
-                            return DocValue.Bool(false)
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$or expects an array" }
-                    }
-                }
-                if op == r"$not" {
-                    return DocValue.Bool(!eval_expr(doc, arg)?.is_truthy())
-                }
-                if op == r"$add" {
-                    match arg {
-                        .Arr(list) => {
-                            let sum_i: i64 = 0i64
-                            let sum_f: f64 = 0.0
-                            let sum_d: Decimal128 = decimal_from_i64(0i64)
-                            let mode: u8 = 0u8
-                            let i: u64 = 0u64
-                            while i < list.len() {
-                                let v = eval_expr(doc, list[i])?
-                                match v {
-                                    .Int(n) => {
-                                        if mode == 2u8 {
-                                            sum_d = decimal_add(sum_d, decimal_from_i64(n))?
-                                        } else if mode == 1u8 {
-                                            sum_f = sum_f + n.to_f64()
-                                        } else {
-                                            match try sum_i.checked_add(n) {
-                                                .Ok(r) => sum_i = r
-                                                .Err(_) => { mode = 1u8; sum_f = sum_i.to_f64() + n.to_f64() }
-                                            }
-                                        }
-                                    }
-                                    .Float(f) => {
-                                        if mode == 2u8 {
-                                            match decimal_from_f64(f) {
-                                                .Some(df) => sum_d = decimal_add(sum_d, df)?
-                                                .None => { mode = 1u8; sum_f = sum_d.to_f64() + f }
-                                            }
-                                        } else {
-                                            if mode == 0u8 { mode = 1u8; sum_f = sum_i.to_f64() }
-                                            sum_f = sum_f + f
-                                        }
-                                    }
-                                    .Decimal(d) => {
-                                        if mode == 2u8 {
-                                            sum_d = decimal_add(sum_d, d)?
-                                        } else if mode == 0u8 {
-                                            mode = 2u8
-                                            sum_d = decimal_add(decimal_from_i64(sum_i), d)?
-                                        } else {
-                                            match decimal_from_f64(sum_f) {
-                                                .Some(sf) => { mode = 2u8; sum_d = decimal_add(sf, d)? }
-                                                .None => sum_f = sum_f + d.to_f64()
-                                            }
-                                        }
-                                    }
-                                    .Null => return DocValue.Null
-                                    _ => fail DbError.InvalidQuery { msg: r"$add expects numbers" }
-                                }
-                                i = i + 1u64
-                            }
-                            return if mode == 2u8 {
-                                DocValue.Decimal(sum_d)
-                            } else if mode == 1u8 {
-                                DocValue.Float(sum_f)
-                            } else {
-                                DocValue.Int(sum_i)
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$add expects an array" }
-                    }
-                }
-                if op == r"$multiply" {
-                    match arg {
-                        .Arr(list) => {
-                            let prod_i: i64 = 1i64
-                            let prod_f: f64 = 1.0
-                            let prod_d: Decimal128 = decimal_from_i64(1i64)
-                            let mode: u8 = 0u8
-                            let i: u64 = 0u64
-                            while i < list.len() {
-                                let v = eval_expr(doc, list[i])?
-                                match v {
-                                    .Int(n) => {
-                                        if mode == 2u8 {
-                                            prod_d = decimal_mul(prod_d, decimal_from_i64(n))?
-                                        } else if mode == 1u8 {
-                                            prod_f = prod_f * n.to_f64()
-                                        } else {
-                                            match try prod_i.checked_mul(n) {
-                                                .Ok(r) => prod_i = r
-                                                .Err(_) => { mode = 1u8; prod_f = prod_i.to_f64() * n.to_f64() }
-                                            }
-                                        }
-                                    }
-                                    .Float(f) => {
-                                        if mode == 2u8 {
-                                            match decimal_from_f64(f) {
-                                                .Some(df) => prod_d = decimal_mul(prod_d, df)?
-                                                .None => { mode = 1u8; prod_f = prod_d.to_f64() * f }
-                                            }
-                                        } else {
-                                            if mode == 0u8 { mode = 1u8; prod_f = prod_i.to_f64() }
-                                            prod_f = prod_f * f
-                                        }
-                                    }
-                                    .Decimal(d) => {
-                                        if mode == 2u8 {
-                                            prod_d = decimal_mul(prod_d, d)?
-                                        } else if mode == 0u8 {
-                                            mode = 2u8
-                                            prod_d = decimal_mul(decimal_from_i64(prod_i), d)?
-                                        } else {
-                                            match decimal_from_f64(prod_f) {
-                                                .Some(pf) => { mode = 2u8; prod_d = decimal_mul(pf, d)? }
-                                                .None => prod_f = prod_f * d.to_f64()
-                                            }
-                                        }
-                                    }
-                                    .Null => return DocValue.Null
-                                    _ => fail DbError.InvalidQuery { msg: r"$multiply expects numeric operands" }
-                                }
-                                i = i + 1u64
-                            }
-                            return if mode == 2u8 {
-                                DocValue.Decimal(prod_d)
-                            } else if mode == 1u8 {
-                                DocValue.Float(prod_f)
-                            } else {
-                                DocValue.Int(prod_i)
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$multiply expects an array" }
-                    }
-                }
-                if op == r"$subtract" || op == r"$divide" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() != 2u64 {
-                                fail DbError.InvalidQuery { msg: "${op} expects 2 operands" }
-                            }
-                            let av = eval_expr(doc, pair[0])?
-                            let bv = eval_expr(doc, pair[1])?
-                            if av is .Null || bv is .Null { return DocValue.Null }
-                            if !av.is_number() || !bv.is_number() {
-                                fail DbError.InvalidQuery { msg: "${op} expects numeric operands" }
-                            }
-                            if av is .Decimal(_) || bv is .Decimal(_) {
-                                if doc_to_decimal_exact(av) is .Some(ad) {
-                                    if doc_to_decimal_exact(bv) is .Some(bd) {
-                                        if op == r"$subtract" {
-                                            return DocValue.Decimal(decimal_sub(ad, bd)?)
-                                        } else {
-                                            return DocValue.Decimal(decimal_div(ad, bd)?)
-                                        }
-                                    }
-                                }
-                            }
-                            let af = av.as_f64() ?? 0.0
-                            let bf = bv.as_f64() ?? 0.0
-                            if op == r"$subtract" {
-                                match (av, bv) {
-                                    (.Int(ai), .Int(bi)) => {
-                                        match try ai.checked_sub(bi) {
-                                            .Ok(r) => return DocValue.Int(r)
-                                            .Err(_) => {}
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                return DocValue.Float(af - bf)
-                            } else {
-                                if bf == 0.0 {
-                                    fail DbError.InvalidQuery { msg: "Division by zero in $$divide" }
-                                }
-                                return DocValue.Float(af / bf)
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${op} expects an array" }
-                    }
-                }
-                if op == r"$concat" {
-                    match arg {
-                        .Arr(list) => {
-                            let s = ""
-                            let i: u64 = 0u64
-                            while i < list.len() {
-                                let v = eval_expr(doc, list[i])?
-                                match v {
-                                    .Str(t) => s.push(t)
-                                    .Null => return DocValue.Null
-                                    _ => fail DbError.InvalidQuery { msg: r"$concat expects strings" }
-                                }
-                                i = i + 1u64
-                            }
-                            return DocValue.Str(s)
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$concat expects an array" }
-                    }
-                }
-                if op == r"$size" {
-                    let v = eval_expr(doc, arg)?
-                    match v {
-                        .Arr(items) => return DocValue.Int(items.len().to_i64())
-                        _ => fail DbError.InvalidQuery { msg: r"$size expression expects an array" }
-                    }
-                }
-                if op == r"$ifNull" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() < 2u64 {
-                                fail DbError.InvalidQuery { msg: r"$ifNull expects at least 2 operands" }
-                            }
-                            let i: u64 = 0u64
-                            while i < pair.len() {
-                                let v = eval_expr(doc, pair[i])?
-                                if !(v is .Null) { return v }
-                                i = i + 1u64
-                            }
-                            return DocValue.Null
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$ifNull expects an array" }
-                    }
-                }
-                if op == r"$cond" {
-                    match arg {
-                        .Arr(triple) => {
-                            if triple.len() != 3u64 {
-                                fail DbError.InvalidQuery { msg: r"$cond array expects [if, then, else]" }
-                            }
-                            if eval_expr(doc, triple[0])?.is_truthy() {
-                                return eval_expr(doc, triple[1])?
-                            } else {
-                                return eval_expr(doc, triple[2])?
-                            }
-                        }
-                        .Obj(_) => {
-                            let c = arg.get("if") ?? DocValue.Null
-                            let t = arg.get("then") ?? DocValue.Null
-                            let e = arg.get("else") ?? DocValue.Null
-                            if eval_expr(doc, c)?.is_truthy() {
-                                return eval_expr(doc, t)?
-                            } else {
-                                return eval_expr(doc, e)?
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$cond expects array or object" }
-                    }
-                }
-                if op == r"$in" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() != 2u64 {
-                                fail DbError.InvalidQuery { msg: r"$in expression expects a 2-element array" }
-                            }
-                            let needle = eval_expr(doc, pair[0])?
-                            let hay = eval_expr(doc, pair[1])?
-                            match hay {
-                                .Arr(items) => return DocValue.Bool(arr_contains_eq(items, needle))
-                                _ => fail DbError.InvalidQuery { msg: r"$in expression second argument must evaluate to an array" }
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$in expression expects a 2-element array" }
-                    }
-                }
-                fail DbError.InvalidQuery { msg: "Unknown expression operator '${op}'" }
-            }
-            let out: Vec<DocField> = []
-            let i: u64 = 0u64
-            while i < fields.len() {
-                if fields[i].key.starts_with(r"$") {
-                    fail DbError.InvalidQuery { msg: "Unknown expression operator '${fields[i].key}'" }
-                }
-                out.push(DocField {
-                    key: fields[i].key.clone(),
-                    val: eval_expr(doc, fields[i].val)?,
-                })
-                i = i + 1u64
-            }
-            DocValue.Obj(out)
-        }
-        _ => expr.clone()
+        _ => false
     }
+}
+
+priv fn matches_text_or_contains_op(
+    present: bool,
+    actual: DocValue,
+    op: str,
+    rhs: DocValue,
+    regex_opts: str,
+    mut regex_cache: RegexCache,
+) -> bool fails { DbError } {
+    if op == r"$regex" {
+        if !present { return false }
+        return match rhs {
+            .Str(pat) => matches_regex_cached(mut regex_cache, actual, pat, regex_opts)?
+            _ => fail DbError.InvalidQuery { msg: r"$regex pattern must be a string" }
+        }
+    }
+    if op == r"$startsWith" {
+        if !present { return false }
+        return match (actual, rhs) {
+            (.Str(s), .Str(pre)) => s.starts_with(pre)
+            _ => false
+        }
+    }
+    if op == r"$contains" {
+        if !present { return false }
+        return match (actual, rhs) {
+            (.Str(s), .Str(sub)) => s.contains(sub)
+            (.Arr(items), _) => arr_contains_eq(items, rhs)
+            _ => false
+        }
+    }
+    fail DbError.InvalidQuery { msg: "Unknown query operator '${op}'" }
 }
 
 /// Evaluate a single positive (existential across multikey values) field operator against one value.
@@ -605,117 +330,33 @@ priv fn matches_single_positive_op(
     regex_opts: str,
     mut regex_cache: RegexCache,
 ) -> bool fails { DbError } {
-    if op == r"$eq" {
-        let v = if present { actual } else { DocValue.Null }
-        if !present && !(rhs is .Null) { return false }
-        cmp_matches(v, rhs, op)
-    } else if op == r"$gt" || op == r"$gte" || op == r"$lt" || op == r"$lte" {
-        if !present { return false }
-        cmp_matches(actual, rhs, op)
-    } else if op == r"$in" {
-        match rhs {
-            .Arr(list) => {
-                let j: u64 = 0u64
-                while j < list.len() {
-                    if present {
-                        if implicit_eq_match(actual, list[j]) { return true }
-                    } else if list[j] is .Null {
-                        return true
-                    }
-                    j = j + 1u64
-                }
-                false
+    match op {
+        r"$eq" => {
+            if !present && !(rhs is .Null) { return false }
+            let v = if present { actual } else { DocValue.Null }
+            cmp_matches(v, rhs, op)
+        }
+        r"$gt" | r"$gte" | r"$lt" | r"$lte" => {
+            if !present { return false }
+            cmp_matches(actual, rhs, op)
+        }
+        r"$in" => matches_in_op(present, actual, rhs)?
+        r"$type" => present && matches_type(actual, rhs)
+        r"$size" => {
+            if !present { return false }
+            let want = rhs.as_i64() ?? -1i64
+            match actual {
+                .Arr(items) => items.len().to_i64() == want
+                _ => false
             }
-            _ => fail DbError.InvalidQuery { msg: r"$in expects an array" }
         }
-    } else if op == r"$type" {
-        if !present { return false }
-        matches_type(actual, rhs)
-    } else if op == r"$size" {
-        if !present { return false }
-        let want = rhs.as_i64() ?? -1i64
-        match actual {
-            .Arr(items) => items.len().to_i64() == want
-            _ => false
-        }
-    } else if op == r"$all" {
-        match rhs {
-            .Arr(req) => {
-                if req.is_empty() || !present { return false }
-                match actual {
-                    .Arr(items) => {
-                        let j: u64 = 0u64
-                        while j < req.len() {
-                            if !arr_contains_eq(items, req[j]) { return false }
-                            j = j + 1u64
-                        }
-                        true
-                    }
-                    _ => false
-                }
-            }
-            _ => fail DbError.InvalidQuery { msg: r"$all expects an array" }
-        }
-    } else if op == r"$elemMatch" {
-        if !present { return false }
-        match actual {
-            .Arr(items) => {
-                let j: u64 = 0u64
-                while j < items.len() {
-                    match rhs {
-                        .Obj(sub_fields) => {
-                            if is_operator_obj(sub_fields) {
-                                if matches_path_ops(true, [items[j].clone()], sub_fields, mut regex_cache)? {
-                                    return true
-                                }
-                            } else {
-                                if matches_filter_cached(items[j], rhs, mut regex_cache)? {
-                                    return true
-                                }
-                            }
-                        }
-                        _ => {
-                            if eq_val(items[j], rhs) { return true }
-                        }
-                    }
-                    j = j + 1u64
-                }
-                false
-            }
-            _ => false
-        }
-    } else if op == r"$regex" {
-        if !present { return false }
-        match rhs {
-            .Str(pat) => matches_regex_cached(mut regex_cache, actual, pat, regex_opts)?
-            _ => fail DbError.InvalidQuery { msg: r"$regex pattern must be a string" }
-        }
-    } else if op == r"$startsWith" {
-        if !present { return false }
-        match (actual, rhs) {
-            (.Str(s), .Str(pre)) => s.starts_with(pre)
-            _ => false
-        }
-    } else if op == r"$contains" {
-        if !present { return false }
-        match (actual, rhs) {
-            (.Str(s), .Str(sub)) => s.contains(sub)
-            (.Arr(items), _) => arr_contains_eq(items, rhs)
-            _ => false
-        }
-    } else {
-        fail DbError.InvalidQuery { msg: "Unknown query operator '${op}'" }
+        r"$all" => matches_all_op(present, actual, rhs)?
+        r"$elemMatch" => matches_elem_match_op(present, actual, rhs, mut regex_cache)?
+        _ => matches_text_or_contains_op(present, actual, op, rhs, regex_opts, mut regex_cache)?
     }
 }
 
-/// Evaluate field operator document across all resolved multikey path values.
-/// Positive operators match if ANY value matches; `$ne`, `$nin`, and `$not` require NO value to match.
-priv fn matches_path_ops(
-    present: bool,
-    vals: Vec<DocValue>,
-    ops: Vec<DocField>,
-    mut regex_cache: RegexCache,
-) -> bool fails { DbError } {
+priv fn extract_validated_regex_opts(ops: Vec<DocField>) -> str fails { DbError } {
     if ops.is_empty() {
         fail DbError.InvalidQuery { msg: "Field operator object cannot be empty" }
     }
@@ -740,73 +381,105 @@ priv fn matches_path_ops(
     if has_options && !has_regex {
         fail DbError.InvalidQuery { msg: r"$options requires $regex" }
     }
+    regex_opts
+}
+
+priv fn matches_ne_path_op(present: bool, vals: Vec<DocValue>, rhs: DocValue) -> bool {
+    if !present {
+        return !(rhs is .Null)
+    }
+    let j: u64 = 0u64
+    while j < vals.len() {
+        if cmp_matches(vals[j], rhs, r"$eq") { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn matches_nin_path_op(present: bool, vals: Vec<DocValue>, rhs: DocValue) -> bool fails { DbError } {
+    match rhs {
+        .Arr(list) => {
+            if !present {
+                let m: u64 = 0u64
+                while m < list.len() {
+                    if list[m] is .Null { return false }
+                    m = m + 1u64
+                }
+                return true
+            }
+            let j: u64 = 0u64
+            while j < vals.len() {
+                let m: u64 = 0u64
+                while m < list.len() {
+                    if implicit_eq_match(vals[j], list[m]) { return false }
+                    m = m + 1u64
+                }
+                j = j + 1u64
+            }
+            true
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$nin expects an array" }
+    }
+}
+
+priv fn matches_positive_path_op(
+    present: bool,
+    vals: Vec<DocValue>,
+    op: str,
+    rhs: DocValue,
+    regex_opts: str,
+    mut regex_cache: RegexCache,
+) -> bool fails { DbError } {
+    if !present {
+        return matches_single_positive_op(false, DocValue.Null, op, rhs, regex_opts, mut regex_cache)?
+    }
+    let j: u64 = 0u64
+    while j < vals.len() {
+        if matches_single_positive_op(true, vals[j], op, rhs, regex_opts, mut regex_cache)? {
+            return true
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+/// Evaluate field operator document across all resolved multikey path values.
+/// Positive operators match if ANY value matches; `$ne`, `$nin`, and `$not` require NO value to match.
+priv fn matches_path_ops(
+    present: bool,
+    vals: Vec<DocValue>,
+    ops: Vec<DocField>,
+    mut regex_cache: RegexCache,
+) -> bool fails { DbError } {
+    let regex_opts = extract_validated_regex_opts(ops)?
     let i: u64 = 0u64
     while i < ops.len() {
         let op = ops[i].key
         let rhs = ops[i].val
-        if op == r"$options" {
-            i = i + 1u64
-            continue
-        }
-        if op == r"$exists" {
-            let want = rhs.as_bool() ?? rhs.is_truthy()
-            if present != want { return false }
-        } else if op == r"$not" {
-            match rhs {
-                .Obj(sub_ops) => {
-                    if matches_path_ops(present, vals, sub_ops, mut regex_cache)? { return false }
-                }
-                _ => fail DbError.InvalidQuery { msg: r"$not expects an operator object" }
+        match op {
+            r"$options" => {}
+            r"$exists" => {
+                let want = rhs.as_bool() ?? rhs.is_truthy()
+                if present != want { return false }
             }
-        } else if op == r"$ne" {
-            if !present {
-                if rhs is .Null { return false }
-            } else {
-                let j: u64 = 0u64
-                while j < vals.len() {
-                    if cmp_matches(vals[j], rhs, r"$eq") { return false }
-                    j = j + 1u64
-                }
-            }
-        } else if op == r"$nin" {
-            match rhs {
-                .Arr(list) => {
-                    if !present {
-                        let m: u64 = 0u64
-                        while m < list.len() {
-                            if list[m] is .Null { return false }
-                            m = m + 1u64
-                        }
-                    } else {
-                        let j: u64 = 0u64
-                        while j < vals.len() {
-                            let m: u64 = 0u64
-                            while m < list.len() {
-                                if implicit_eq_match(vals[j], list[m]) { return false }
-                                m = m + 1u64
-                            }
-                            j = j + 1u64
-                        }
+            r"$not" => {
+                match rhs {
+                    .Obj(sub_ops) => {
+                        if matches_path_ops(present, vals, sub_ops, mut regex_cache)? { return false }
                     }
+                    _ => fail DbError.InvalidQuery { msg: r"$not expects an operator object" }
                 }
-                _ => fail DbError.InvalidQuery { msg: r"$nin expects an array" }
             }
-        } else {
-            if !present {
-                if !matches_single_positive_op(false, DocValue.Null, op, rhs, regex_opts, mut regex_cache)? {
+            r"$ne" => {
+                if !matches_ne_path_op(present, vals, rhs) { return false }
+            }
+            r"$nin" => {
+                if !matches_nin_path_op(present, vals, rhs)? { return false }
+            }
+            _ => {
+                if !matches_positive_path_op(present, vals, op, rhs, regex_opts, mut regex_cache)? {
                     return false
                 }
-            } else {
-                let any_ok = false
-                let j: u64 = 0u64
-                while j < vals.len() {
-                    if matches_single_positive_op(true, vals[j], op, rhs, regex_opts, mut regex_cache)? {
-                        any_ok = true
-                        break
-                    }
-                    j = j + 1u64
-                }
-                if !any_ok { return false }
             }
         }
         i = i + 1u64
@@ -815,7 +488,7 @@ priv fn matches_path_ops(
 }
 
 /// Evaluate field operator document (e.g. `{"$gt": 10, "$lt": 20}`) against `actual` (`present` marks existence).
-priv fn matches_field_ops(present: bool, actual: DocValue, ops: Vec<DocField>) -> bool fails { DbError } {
+pub fn matches_field_ops(present: bool, actual: DocValue, ops: Vec<DocField>) -> bool fails { DbError } {
     let regex_cache = RegexCache.new()
     let vals: Vec<DocValue> = if present { [actual.clone()] } else { [] }
     matches_path_ops(present, vals, ops, mut regex_cache)?
@@ -832,6 +505,76 @@ pub fn is_operator_obj(fields: Vec<DocField>) -> bool {
     true
 }
 
+priv fn matches_logical_clauses(
+    doc: DocValue,
+    key: str,
+    cond: DocValue,
+    mut regex_cache: RegexCache,
+) -> bool fails { DbError } {
+    let clauses = match cond {
+        .Arr(cs) => cs
+        _ => fail DbError.InvalidQuery { msg: "${key} expects an array" }
+    }
+    if clauses.is_empty() {
+        fail DbError.InvalidQuery { msg: "${key} must be a non-empty array" }
+    }
+    let j: u64 = 0u64
+    if key == r"$and" {
+        while j < clauses.len() {
+            if !matches_filter_cached(doc, clauses[j], mut regex_cache)? { return false }
+            j = j + 1u64
+        }
+        return true
+    }
+    if key == r"$or" {
+        while j < clauses.len() {
+            if matches_filter_cached(doc, clauses[j], mut regex_cache)? { return true }
+            j = j + 1u64
+        }
+        return false
+    }
+    while j < clauses.len() {
+        if matches_filter_cached(doc, clauses[j], mut regex_cache)? { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn any_val_implicit_eq(vals: Vec<DocValue>, cond: DocValue) -> bool {
+    let j: u64 = 0u64
+    while j < vals.len() {
+        if implicit_eq_match(vals[j], cond) { return true }
+        j = j + 1u64
+    }
+    false
+}
+
+priv fn matches_field_filter_cond(
+    present: bool,
+    vals: Vec<DocValue>,
+    cond: DocValue,
+    mut regex_cache: RegexCache,
+) -> bool fails { DbError } {
+    match cond {
+        .Obj(sub_fields) => {
+            if is_operator_obj(sub_fields) {
+                return matches_path_ops(present, vals, sub_fields, mut regex_cache)?
+            }
+            present && any_val_implicit_eq(vals, cond)
+        }
+        .Null => {
+            if !present { return true }
+            let j: u64 = 0u64
+            while j < vals.len() {
+                if vals[j] is .Null { return true }
+                j = j + 1u64
+            }
+            false
+        }
+        _ => present && any_val_implicit_eq(vals, cond)
+    }
+}
+
 /// Return whether `doc` satisfies MongoDB filter `filter`, reusing compiled regexes in `regex_cache`.
 pub fn matches_filter_cached(doc: DocValue, filter: DocValue, mut regex_cache: RegexCache) -> bool fails { DbError } {
     match filter {
@@ -841,93 +584,16 @@ pub fn matches_filter_cached(doc: DocValue, filter: DocValue, mut regex_cache: R
             while i < fields.len() {
                 let key = fields[i].key
                 let cond = fields[i].val
-                if key == r"$and" {
-                    match cond {
-                        .Arr(clauses) => {
-                            if clauses.is_empty() {
-                                fail DbError.InvalidQuery { msg: r"$and must be a non-empty array" }
-                            }
-                            let j: u64 = 0u64
-                            while j < clauses.len() {
-                                if !matches_filter_cached(doc, clauses[j], mut regex_cache)? { return false }
-                                j = j + 1u64
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$and expects an array" }
-                    }
-                } else if key == r"$or" {
-                    match cond {
-                        .Arr(clauses) => {
-                            if clauses.is_empty() {
-                                fail DbError.InvalidQuery { msg: r"$or must be a non-empty array" }
-                            }
-                            let hit = false
-                            let j: u64 = 0u64
-                            while j < clauses.len() {
-                                if matches_filter_cached(doc, clauses[j], mut regex_cache)? { hit = true; break }
-                                j = j + 1u64
-                            }
-                            if !hit { return false }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$or expects an array" }
-                    }
-                } else if key == r"$nor" {
-                    match cond {
-                        .Arr(clauses) => {
-                            if clauses.is_empty() {
-                                fail DbError.InvalidQuery { msg: r"$nor must be a non-empty array" }
-                            }
-                            let j: u64 = 0u64
-                            while j < clauses.len() {
-                                if matches_filter_cached(doc, clauses[j], mut regex_cache)? { return false }
-                                j = j + 1u64
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$nor expects an array" }
-                    }
+                if key == r"$and" || key == r"$or" || key == r"$nor" {
+                    if !matches_logical_clauses(doc, key, cond, mut regex_cache)? { return false }
                 } else if key == r"$expr" {
                     if !eval_expr(doc, cond)?.is_truthy() { return false }
                 } else if key.starts_with(r"$") {
                     fail DbError.InvalidQuery { msg: "Unknown top-level filter operator '${key}'" }
                 } else {
                     let vals = get_path_values(doc, key)
-                    let present = !vals.is_empty()
-                    match cond {
-                        .Obj(sub_fields) => {
-                            if is_operator_obj(sub_fields) {
-                                if !matches_path_ops(present, vals, sub_fields, mut regex_cache)? { return false }
-                            } else {
-                                if !present { return false }
-                                let any_ok = false
-                                let j: u64 = 0u64
-                                while j < vals.len() {
-                                    if implicit_eq_match(vals[j], cond) { any_ok = true; break }
-                                    j = j + 1u64
-                                }
-                                if !any_ok { return false }
-                            }
-                        }
-                        .Null => {
-                            if present {
-                                let any_null = false
-                                let j: u64 = 0u64
-                                while j < vals.len() {
-                                    if vals[j] is .Null { any_null = true; break }
-                                    j = j + 1u64
-                                }
-                                if !any_null { return false }
-                            }
-                        }
-                        _ => {
-                            if !present { return false }
-                            let any_ok = false
-                            let j: u64 = 0u64
-                            while j < vals.len() {
-                                if implicit_eq_match(vals[j], cond) { any_ok = true; break }
-                                j = j + 1u64
-                            }
-                            if !any_ok { return false }
-                        }
+                    if !matches_field_filter_cond(!vals.is_empty(), vals, cond, mut regex_cache)? {
+                        return false
                     }
                 }
                 i = i + 1u64
@@ -944,84 +610,25 @@ pub fn matches_filter(doc: DocValue, filter: DocValue) -> bool fails { DbError }
     matches_filter_cached(doc, filter, mut regex_cache)?
 }
 
-/// Apply numeric addition/multiplication for `$inc` / `$mul`.
-priv fn add_numeric(cur: DocValue, delta: DocValue) -> DocValue fails { DbError } {
-    if !delta.is_number() {
-        fail DbError.InvalidQuery { msg: r"$inc operand must be numeric" }
-    }
-    match (cur, delta) {
-        (.Null, _) => delta.clone()
-        (.Decimal(a), .Decimal(b)) => DocValue.Decimal(decimal_add(a, b)?)
-        (.Decimal(a), .Int(b)) => DocValue.Decimal(decimal_add(a, decimal_from_i64(b))?)
-        (.Int(a), .Decimal(b)) => DocValue.Decimal(decimal_add(decimal_from_i64(a), b)?)
-        (.Decimal(a), .Float(b)) => DocValue.Float(a.to_f64() + b)
-        (.Float(a), .Decimal(b)) => DocValue.Float(a + b.to_f64())
-        (.Int(a), .Int(b)) => {
-            match try a.checked_add(b) {
-                .Ok(r) => DocValue.Int(r)
-                .Err(_) => DocValue.Float(a.to_f64() + b.to_f64())
-            }
-        }
-        (.Int(a), .Float(b)) => DocValue.Float(a.to_f64() + b)
-        (.Float(a), .Int(b)) => DocValue.Float(a + b.to_f64())
-        (.Float(a), .Float(b)) => DocValue.Float(a + b)
-        _ => fail DbError.InvalidQuery { msg: r"$inc target field must be numeric" }
+priv fn validate_type_alias(t: str) fails { DbError } {
+    match t {
+        "null" | "bool" | "int" | "long" | "double" | "number" | "decimal" | "decimal128"
+            | "string" | "array" | "object" | "date" | "binData" | "binary" => {}
+        _ => fail DbError.InvalidQuery { msg: "Unknown $$type alias '${t}'" }
     }
 }
 
-priv fn mul_numeric(cur: DocValue, factor: DocValue) -> DocValue fails { DbError } {
-    if !factor.is_number() {
-        fail DbError.InvalidQuery { msg: r"$mul operand must be numeric" }
-    }
-    match (cur, factor) {
-        (.Null, .Int(_)) => DocValue.Int(0i64)
-        (.Null, .Float(_)) => DocValue.Float(0.0)
-        (.Null, .Decimal(_)) => DocValue.Decimal(decimal_from_i64(0i64))
-        (.Decimal(a), .Decimal(b)) => DocValue.Decimal(decimal_mul(a, b)?)
-        (.Decimal(a), .Int(b)) => DocValue.Decimal(decimal_mul(a, decimal_from_i64(b))?)
-        (.Int(a), .Decimal(b)) => DocValue.Decimal(decimal_mul(decimal_from_i64(a), b)?)
-        (.Decimal(a), .Float(b)) => DocValue.Float(a.to_f64() * b)
-        (.Float(a), .Decimal(b)) => DocValue.Float(a * b.to_f64())
-        (.Int(a), .Int(b)) => {
-            match try a.checked_mul(b) {
-                .Ok(r) => DocValue.Int(r)
-                .Err(_) => DocValue.Float(a.to_f64() * b.to_f64())
-            }
-        }
-        (.Int(a), .Float(b)) => DocValue.Float(a.to_f64() * b)
-        (.Float(a), .Int(b)) => DocValue.Float(a * b.to_f64())
-        (.Float(a), .Float(b)) => DocValue.Float(a * b)
-        _ => fail DbError.InvalidQuery { msg: r"$mul target field must be numeric" }
-    }
-}
-
-pub fn path_touches_id(path: str) -> bool {
-    path == "_id" || path.starts_with("_id.")
-}
-
-priv fn reject_id_mutation(path: str, op: str) fails { DbError } {
-    if path_touches_id(path) {
-        fail DbError.InvalidQuery { msg: "Cannot modify immutable _id field via ${op}" }
+priv fn validate_type_code(code: i64) fails { DbError } {
+    match code {
+        1i64 | 2i64 | 3i64 | 4i64 | 5i64 | 8i64 | 9i64 | 10i64 | 16i64 | 18i64 | 19i64 => {}
+        _ => fail DbError.InvalidQuery { msg: "Unsupported $$type code ${code}" }
     }
 }
 
 priv fn validate_type_spec(spec: DocValue) fails { DbError } {
     match spec {
-        .Str(t) => {
-            if t == "null" || t == "bool" || t == "int" || t == "long" || t == "double"
-                || t == "number" || t == "decimal" || t == "decimal128" || t == "string"
-                || t == "array" || t == "object" || t == "date" || t == "binData" || t == "binary"
-            {
-                return
-            }
-            fail DbError.InvalidQuery { msg: "Unknown $$type alias '${t}'" }
-        }
-        .Int(code) => {
-            match code {
-                1i64 | 2i64 | 3i64 | 4i64 | 5i64 | 8i64 | 9i64 | 10i64 | 16i64 | 18i64 | 19i64 => return
-                _ => fail DbError.InvalidQuery { msg: "Unsupported $$type code ${code}" }
-            }
-        }
+        .Str(t) => validate_type_alias(t)?
+        .Int(code) => validate_type_code(code)?
         .Arr(types) => {
             if types.is_empty() {
                 fail DbError.InvalidQuery { msg: r"$type array must be non-empty" }
@@ -1039,285 +646,29 @@ priv fn validate_type_spec(spec: DocValue) fails { DbError } {
     }
 }
 
-priv fn is_zero_expr_literal(expr: DocValue) -> bool {
-    match expr {
-        .Int(n) => n == 0i64
-        .Float(f) => f == 0.0
-        .Decimal(d) => d.unscaled == 0i64
-        .Obj(fields) => {
-            if fields.len() == 1u64 && fields[0].key == r"$literal" {
-                match fields[0].val {
-                    .Int(n) => n == 0i64
-                    .Float(f) => f == 0.0
-                    .Decimal(d) => d.unscaled == 0i64
-                    _ => false
-                }
+priv fn validate_elem_match_syntax(rhs: DocValue) fails { DbError } {
+    match rhs {
+        .Obj(sub_fields) => {
+            if is_operator_obj(sub_fields) {
+                validate_field_ops_syntax(sub_fields)?
             } else {
-                false
+                validate_filter_syntax(rhs)?
             }
         }
-        _ => false
+        _ => fail DbError.InvalidQuery { msg: r"$elemMatch expects an object" }
     }
 }
 
-priv fn validate_dollar_str(s: str, expect_arr: bool) fails { DbError } {
-    if s.starts_with(r"$$") {
-        if s == r"$$ROOT" || s == r"$$CURRENT" {
-            if expect_arr {
-                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-            }
-            return
-        }
-        if s.starts_with(r"$$ROOT.") && s.len() > 7u64 {
-            return
-        }
-        if s.starts_with(r"$$CURRENT.") && s.len() > 10u64 {
-            return
-        }
-        fail DbError.InvalidQuery { msg: "Unsupported system variable '${s}'" }
-    }
-    if expect_arr && !(s.starts_with(r"$") && s.len() > 1u64) {
-        fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-    }
-}
-
-/// Statically validate `$expr` / aggregation expression syntax without short-circuiting or evaluating against an empty doc.
-pub fn validate_expr_syntax(expr: DocValue, expect_arr: bool) fails { DbError } {
-    match expr {
-        .Str(s) => validate_dollar_str(s, expect_arr)?
-        .Arr(items) => {
-            let i: u64 = 0u64
-            while i < items.len() {
-                validate_expr_syntax(items[i], false)?
-                i = i + 1u64
-            }
-        }
-        .Obj(fields) => {
-            if fields.len() == 1u64 && fields[0].key.starts_with(r"$") {
-                let op = fields[0].key
-                let arg = fields[0].val
-                if op == r"$literal" {
-                    if expect_arr && !(arg is .Arr(_)) {
-                        fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                    }
-                    return
-                }
-                if op == r"$eq" || op == r"$ne" || op == r"$gt" || op == r"$gte" || op == r"$lt" || op == r"$lte" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() != 2u64 {
-                                fail DbError.InvalidQuery { msg: "${op} expects a 2-element array" }
-                            }
-                            validate_expr_syntax(pair[0], false)?
-                            validate_expr_syntax(pair[1], false)?
-                            if expect_arr {
-                                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                            }
-                            return
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${op} expects an array" }
-                    }
-                }
-                if op == r"$and" || op == r"$or" {
-                    match arg {
-                        .Arr(list) => {
-                            let i: u64 = 0u64
-                            while i < list.len() {
-                                validate_expr_syntax(list[i], false)?
-                                i = i + 1u64
-                            }
-                            if expect_arr {
-                                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                            }
-                            return
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${op} expects an array" }
-                    }
-                }
-                if op == r"$not" {
-                    validate_expr_syntax(arg, false)?
-                    if expect_arr {
-                        fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                    }
-                    return
-                }
-                if op == r"$add" || op == r"$multiply" || op == r"$concat" {
-                    match arg {
-                        .Arr(list) => {
-                            let i: u64 = 0u64
-                            while i < list.len() {
-                                validate_expr_syntax(list[i], false)?
-                                i = i + 1u64
-                            }
-                            if expect_arr {
-                                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                            }
-                            return
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${op} expects an array" }
-                    }
-                }
-                if op == r"$subtract" || op == r"$divide" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() != 2u64 {
-                                fail DbError.InvalidQuery { msg: "${op} expects 2 operands" }
-                            }
-                            validate_expr_syntax(pair[0], false)?
-                            validate_expr_syntax(pair[1], false)?
-                            if op == r"$divide" && is_zero_expr_literal(pair[1]) {
-                                fail DbError.InvalidQuery { msg: "Division by zero in $$divide" }
-                            }
-                            if expect_arr {
-                                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                            }
-                            return
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${op} expects an array" }
-                    }
-                }
-                if op == r"$size" {
-                    validate_expr_syntax(arg, true)?
-                    if expect_arr {
-                        fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                    }
-                    return
-                }
-                if op == r"$ifNull" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() < 2u64 {
-                                fail DbError.InvalidQuery { msg: r"$ifNull expects at least 2 operands" }
-                            }
-                            let i: u64 = 0u64
-                            while i < pair.len() {
-                                validate_expr_syntax(pair[i], expect_arr)?
-                                i = i + 1u64
-                            }
-                            return
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$ifNull expects an array" }
-                    }
-                }
-                if op == r"$cond" {
-                    match arg {
-                        .Arr(triple) => {
-                            if triple.len() != 3u64 {
-                                fail DbError.InvalidQuery { msg: r"$cond array expects [if, then, else]" }
-                            }
-                            validate_expr_syntax(triple[0], false)?
-                            validate_expr_syntax(triple[1], expect_arr)?
-                            validate_expr_syntax(triple[2], expect_arr)?
-                            return
-                        }
-                        .Obj(cfields) => {
-                            let has_if = false
-                            let has_then = false
-                            let has_else = false
-                            let i: u64 = 0u64
-                            while i < cfields.len() {
-                                let ck = cfields[i].key
-                                if ck == "if" {
-                                    has_if = true
-                                    validate_expr_syntax(cfields[i].val, false)?
-                                } else if ck == "then" {
-                                    has_then = true
-                                    validate_expr_syntax(cfields[i].val, expect_arr)?
-                                } else if ck == "else" {
-                                    has_else = true
-                                    validate_expr_syntax(cfields[i].val, expect_arr)?
-                                } else {
-                                    fail DbError.InvalidQuery { msg: "Unknown $$cond field '${ck}'" }
-                                }
-                                i = i + 1u64
-                            }
-                            if !(has_if && has_then && has_else) {
-                                fail DbError.InvalidQuery { msg: r"$cond object expects 'if', 'then', and 'else'" }
-                            }
-                            return
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$cond expects array or object" }
-                    }
-                }
-                if op == r"$in" {
-                    match arg {
-                        .Arr(pair) => {
-                            if pair.len() != 2u64 {
-                                fail DbError.InvalidQuery { msg: r"$in expression expects a 2-element array" }
-                            }
-                            validate_expr_syntax(pair[0], false)?
-                            validate_expr_syntax(pair[1], true)?
-                            if expect_arr {
-                                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-                            }
-                            return
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$in expression expects a 2-element array" }
-                    }
-                }
-                fail DbError.InvalidQuery { msg: "Unknown expression operator '${op}'" }
-            }
-            let i: u64 = 0u64
-            while i < fields.len() {
-                if fields[i].key.starts_with(r"$") {
-                    fail DbError.InvalidQuery { msg: "Unknown expression operator '${fields[i].key}'" }
-                }
-                validate_expr_syntax(fields[i].val, false)?
-                i = i + 1u64
-            }
-            if expect_arr {
-                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-            }
-        }
-        _ => {
-            if expect_arr {
-                fail DbError.InvalidQuery { msg: r"$size expression expects an array or field reference" }
-            }
-        }
-    }
-}
-
-priv fn validate_field_ops_syntax(ops: Vec<DocField>) fails { DbError } {
-    if ops.is_empty() {
-        fail DbError.InvalidQuery { msg: "Field operator object cannot be empty" }
-    }
-    let regex_opts = ""
-    let has_options = false
-    let has_regex = false
-    let k: u64 = 0u64
-    while k < ops.len() {
-        if ops[k].key == r"$options" {
-            has_options = true
-            if ops[k].val is .Str(s) {
-                validate_regex_options(s)?
-                regex_opts = s.clone()
-            } else {
-                fail DbError.InvalidQuery { msg: r"$options must be a string" }
-            }
-        } else if ops[k].key == r"$regex" {
-            has_regex = true
-        }
-        k = k + 1u64
-    }
-    if has_options && !has_regex {
-        fail DbError.InvalidQuery { msg: r"$options requires $regex" }
-    }
-    let i: u64 = 0u64
-    while i < ops.len() {
-        let op = ops[i].key
-        let rhs = ops[i].val
-        if op == r"$options" || op == r"$eq" || op == r"$ne"
-            || op == r"$gt" || op == r"$gte" || op == r"$lt" || op == r"$lte"
-            || op == r"$contains"
-        {
-            // Valid scalar/general operator
-        } else if op == r"$exists" {
+priv fn validate_single_field_op_syntax(op: str, rhs: DocValue, regex_opts: str) fails { DbError } {
+    match op {
+        r"$options" | r"$eq" | r"$ne" | r"$gt" | r"$gte" | r"$lt" | r"$lte" | r"$contains" => {}
+        r"$exists" => {
             if !(rhs is .Bool(_)) {
                 fail DbError.InvalidQuery { msg: r"$exists expects a boolean" }
             }
-        } else if op == r"$type" {
-            validate_type_spec(rhs)?
-        } else if op == r"$size" {
+        }
+        r"$type" => validate_type_spec(rhs)?
+        r"$size" => {
             match rhs {
                 .Int(n) => {
                     if n < 0i64 {
@@ -1326,46 +677,110 @@ priv fn validate_field_ops_syntax(ops: Vec<DocField>) fails { DbError } {
                 }
                 _ => fail DbError.InvalidQuery { msg: r"$size expects a non-negative integer" }
             }
-        } else if op == r"$all" {
+        }
+        r"$all" => {
             if !(rhs is .Arr(_)) {
                 fail DbError.InvalidQuery { msg: r"$all expects an array" }
             }
-        } else if op == r"$startsWith" {
+        }
+        r"$startsWith" => {
             if !(rhs is .Str(_)) {
                 fail DbError.InvalidQuery { msg: r"$startsWith expects a string" }
             }
-        } else if op == r"$not" {
+        }
+        r"$not" => {
             match rhs {
                 .Obj(sub_ops) => validate_field_ops_syntax(sub_ops)?
                 _ => fail DbError.InvalidQuery { msg: r"$not expects an operator object" }
             }
-        } else if op == r"$in" || op == r"$nin" {
+        }
+        r"$in" | r"$nin" => {
             if !(rhs is .Arr(_)) {
                 fail DbError.InvalidQuery { msg: "${op} expects an array" }
             }
-        } else if op == r"$elemMatch" {
-            match rhs {
-                .Obj(sub_fields) => {
-                    if is_operator_obj(sub_fields) {
-                        validate_field_ops_syntax(sub_fields)?
-                    } else {
-                        validate_filter_syntax(rhs)?
-                    }
-                }
-                _ => fail DbError.InvalidQuery { msg: r"$elemMatch expects an object" }
-            }
-        } else if op == r"$regex" {
+        }
+        r"$elemMatch" => validate_elem_match_syntax(rhs)?
+        r"$regex" => {
             match rhs {
                 .Str(pat) => {
                     let _ = eval_regex("", pat, regex_opts)?
                 }
                 _ => fail DbError.InvalidQuery { msg: r"$regex pattern must be a string" }
             }
-        } else {
-            fail DbError.InvalidQuery { msg: "Unknown query operator '${op}'" }
         }
+        _ => fail DbError.InvalidQuery { msg: "Unknown query operator '${op}'" }
+    }
+}
+
+/// Statically validate a field operator object (e.g. `{"$gte": 10, "$lt": 20}`).
+pub fn validate_field_ops_syntax(ops: Vec<DocField>) fails { DbError } {
+    let regex_opts = extract_validated_regex_opts(ops)?
+    let i: u64 = 0u64
+    while i < ops.len() {
+        validate_single_field_op_syntax(ops[i].key, ops[i].val, regex_opts)?
         i = i + 1u64
     }
+}
+
+priv fn validate_logical_filter_clauses(key: str, cond: DocValue) fails { DbError } {
+    match cond {
+        .Arr(clauses) => {
+            if clauses.is_empty() {
+                fail DbError.InvalidQuery { msg: "${key} must be a non-empty array" }
+            }
+            let j: u64 = 0u64
+            while j < clauses.len() {
+                if !(clauses[j] is .Obj(_)) {
+                    fail DbError.InvalidQuery { msg: "${key} clauses must be objects" }
+                }
+                validate_query_filter_syntax(clauses[j], false)?
+                j = j + 1u64
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: "${key} expects an array" }
+    }
+}
+
+priv fn validate_text_filter_syntax(cond: DocValue) fails { DbError } {
+    match cond {
+        .Obj(tfields) => {
+            let has_search = false
+            let ti: u64 = 0u64
+            while ti < tfields.len() {
+                let tk = tfields[ti].key
+                if tk == r"$search" {
+                    if !(tfields[ti].val is .Str(_)) {
+                        fail DbError.InvalidQuery { msg: r"$text.$search must be a string" }
+                    }
+                    has_search = true
+                } else if tk == r"$language" {
+                    if !(tfields[ti].val is .Str(_)) {
+                        fail DbError.InvalidQuery { msg: r"$text.$language must be a string" }
+                    }
+                } else if tk == r"$caseSensitive" || tk == r"$diacriticSensitive" {
+                    if !(tfields[ti].val is .Bool(_)) {
+                        fail DbError.InvalidQuery { msg: "${tk} in $$text must be a boolean" }
+                    }
+                } else {
+                    fail DbError.InvalidQuery { msg: "Unknown $$text option '${tk}'" }
+                }
+                ti = ti + 1u64
+            }
+            if !has_search {
+                fail DbError.InvalidQuery { msg: r"$text requires string '$search'" }
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$text expects an object" }
+    }
+}
+
+priv fn fields_have_dollar_key(fields: Vec<DocField>) -> bool {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key.starts_with(r"$") { return true }
+        i = i + 1u64
+    }
+    false
 }
 
 /// Recursively validate filter/partialFilterExpression operator syntax without short-circuiting.
@@ -1377,74 +792,16 @@ pub fn validate_query_filter_syntax(filter: DocValue, allow_top_text: bool) fail
                 let key = fields[i].key
                 let cond = fields[i].val
                 if key == r"$and" || key == r"$or" || key == r"$nor" {
-                    match cond {
-                        .Arr(clauses) => {
-                            if clauses.is_empty() {
-                                fail DbError.InvalidQuery { msg: "${key} must be a non-empty array" }
-                            }
-                            let j: u64 = 0u64
-                            while j < clauses.len() {
-                                if !(clauses[j] is .Obj(_)) {
-                                    fail DbError.InvalidQuery { msg: "${key} clauses must be objects" }
-                                }
-                                validate_query_filter_syntax(clauses[j], false)?
-                                j = j + 1u64
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${key} expects an array" }
-                    }
+                    validate_logical_filter_clauses(key, cond)?
                 } else if key == r"$expr" {
                     validate_expr_syntax(cond, false)?
                 } else if allow_top_text && key == r"$text" {
-                    match cond {
-                        .Obj(tfields) => {
-                            let has_search = false
-                            let ti: u64 = 0u64
-                            while ti < tfields.len() {
-                                let tk = tfields[ti].key
-                                if tk == r"$search" {
-                                    if !(tfields[ti].val is .Str(_)) {
-                                        fail DbError.InvalidQuery { msg: r"$text.$search must be a string" }
-                                    }
-                                    has_search = true
-                                } else if tk == r"$language" {
-                                    if !(tfields[ti].val is .Str(_)) {
-                                        fail DbError.InvalidQuery { msg: r"$text.$language must be a string" }
-                                    }
-                                } else if tk == r"$caseSensitive" || tk == r"$diacriticSensitive" {
-                                    if !(tfields[ti].val is .Bool(_)) {
-                                        fail DbError.InvalidQuery { msg: "${tk} in $$text must be a boolean" }
-                                    }
-                                } else {
-                                    fail DbError.InvalidQuery { msg: "Unknown $$text option '${tk}'" }
-                                }
-                                ti = ti + 1u64
-                            }
-                            if !has_search {
-                                fail DbError.InvalidQuery { msg: r"$text requires string '$search'" }
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$text expects an object" }
-                    }
+                    validate_text_filter_syntax(cond)?
                 } else if key.starts_with(r"$") {
                     fail DbError.InvalidQuery { msg: "Unknown top-level filter operator '${key}'" }
-                } else {
-                    match cond {
-                        .Obj(sub_fields) => {
-                            let has_dollar = false
-                            let si: u64 = 0u64
-                            while si < sub_fields.len() {
-                                if sub_fields[si].key.starts_with(r"$") {
-                                    has_dollar = true
-                                    break
-                                }
-                                si = si + 1u64
-                            }
-                            if has_dollar {
-                                validate_field_ops_syntax(sub_fields)?
-                            }
-                        }
-                        _ => {}
+                } else if cond is .Obj(sub_fields) {
+                    if fields_have_dollar_key(sub_fields) {
+                        validate_field_ops_syntax(sub_fields)?
                     }
                 }
                 i = i + 1u64
@@ -1459,796 +816,13 @@ pub fn validate_filter_syntax(filter: DocValue) fails { DbError } {
     validate_query_filter_syntax(filter, false)?
 }
 
-/// Apply a MongoDB update document (update operators or full replacement) to `doc`.
-///
-/// Preserves `_id` immutability and returns `true` if `doc` was modified.
-pub fn apply_update(mut doc: DocValue, update: DocValue, is_insert: bool, now_ms: i64) -> bool fails { DbError } {
-    let orig_id = doc.get("_id")
-    let before = strict_doc_key(doc)
-    match update {
-        .Obj(fields) => {
-            if fields.is_empty() {
-                return false
-            }
-            let has_ops = fields[0].key.starts_with(r"$")
-            if !has_ops {
-                // Full document replacement (keeping `_id`)
-                let id_count: u64 = 0u64
-                let i: u64 = 0u64
-                while i < fields.len() {
-                    if fields[i].key.starts_with(r"$") {
-                        fail DbError.InvalidQuery { msg: "Cannot mix update operators and replacement fields" }
-                    }
-                    if fields[i].key == "_id" {
-                        id_count = id_count + 1u64
-                        if id_count > 1u64 {
-                            fail DbError.InvalidQuery { msg: "Duplicate '_id' field in replacement document" }
-                        }
-                    }
-                    i = i + 1u64
-                }
-                let next = update.clone()
-                if orig_id is .Some(id) {
-                    if next.get("_id") is .Some(new_id) {
-                        if strict_doc_key(id) != strict_doc_key(new_id) {
-                            fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
-                        }
-                    } else {
-                        set_field(mut next, "_id", move id)
-                    }
-                }
-                doc = next
-                return strict_doc_key(doc) != before
-            }
-            // Operator update
-            let i: u64 = 0u64
-            while i < fields.len() {
-                let op = fields[i].key
-                let spec = fields[i].val
-                match spec {
-                    .Obj(entries) => {
-                        if op == r"$set" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                if entries[j].key.starts_with("_id.") {
-                                    fail DbError.InvalidQuery { msg: "Cannot modify immutable _id field via $$set" }
-                                }
-                                if entries[j].key == "_id" {
-                                    if orig_id is .Some(id) {
-                                        if strict_doc_key(id) != strict_doc_key(entries[j].val) {
-                                            fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
-                                        }
-                                    } else {
-                                        orig_id = .Some(entries[j].val.clone())
-                                    }
-                                }
-                                set_path(mut doc, entries[j].key, entries[j].val.clone())?
-                                j = j + 1u64
-                            }
-                        } else if op == r"$setOnInsert" {
-                            if is_insert {
-                                let j: u64 = 0u64
-                                while j < entries.len() {
-                                    if entries[j].key.starts_with("_id.") {
-                                        fail DbError.InvalidQuery { msg: "Cannot modify immutable _id field via $$setOnInsert" }
-                                    }
-                                    if entries[j].key == "_id" {
-                                        if orig_id is .Some(id) {
-                                            if strict_doc_key(id) != strict_doc_key(entries[j].val) {
-                                                fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
-                                            }
-                                        } else {
-                                            orig_id = .Some(entries[j].val.clone())
-                                            set_path(mut doc, "_id", entries[j].val.clone())?
-                                        }
-                                    } else {
-                                        set_path(mut doc, entries[j].key, entries[j].val.clone())?
-                                    }
-                                    j = j + 1u64
-                                }
-                            }
-                        } else if op == r"$unset" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                reject_id_mutation(entries[j].key, op)?
-                                let _ = unset_path(mut doc, entries[j].key)
-                                j = j + 1u64
-                            }
-                        } else if op == r"$inc" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                reject_id_mutation(entries[j].key, op)?
-                                let cur = get_path(doc, entries[j].key) ?? DocValue.Null
-                                let next_v = add_numeric(cur, entries[j].val)?
-                                set_path(mut doc, entries[j].key, move next_v)?
-                                j = j + 1u64
-                            }
-                        } else if op == r"$mul" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                reject_id_mutation(entries[j].key, op)?
-                                let cur = get_path(doc, entries[j].key) ?? DocValue.Null
-                                let next_v = mul_numeric(cur, entries[j].val)?
-                                set_path(mut doc, entries[j].key, move next_v)?
-                                j = j + 1u64
-                            }
-                        } else if op == r"$min" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                reject_id_mutation(entries[j].key, op)?
-                                match get_path(doc, entries[j].key) {
-                                    .Some(cur) => {
-                                        if bson_cmp(entries[j].val, cur) is .Less {
-                                            set_path(mut doc, entries[j].key, entries[j].val.clone())?
-                                        }
-                                    }
-                                    .None => set_path(mut doc, entries[j].key, entries[j].val.clone())?
-                                }
-                                j = j + 1u64
-                            }
-                        } else if op == r"$max" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                reject_id_mutation(entries[j].key, op)?
-                                match get_path(doc, entries[j].key) {
-                                    .Some(cur) => {
-                                        if bson_cmp(entries[j].val, cur) is .Greater {
-                                            set_path(mut doc, entries[j].key, entries[j].val.clone())?
-                                        }
-                                    }
-                                    .None => set_path(mut doc, entries[j].key, entries[j].val.clone())?
-                                }
-                                j = j + 1u64
-                            }
-                        } else if op == r"$rename" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                let old_k = entries[j].key
-                                reject_id_mutation(old_k, op)?
-                                match entries[j].val {
-                                    .Str(new_k) => {
-                                        reject_id_mutation(new_k, op)?
-                                        if get_path(doc, old_k) is .Some(v) {
-                                            let _ = unset_path(mut doc, old_k)
-                                            set_path(mut doc, new_k, move v)?
-                                        }
-                                    }
-                                    _ => fail DbError.InvalidQuery { msg: r"$rename target must be string" }
-                                }
-                                j = j + 1u64
-                            }
-                        } else if op == r"$currentDate" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                reject_id_mutation(entries[j].key, op)?
-                                set_path(mut doc, entries[j].key, DocValue.DateTime(now_ms))?
-                                j = j + 1u64
-                            }
-                        } else if op == r"$push" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                let path = entries[j].key
-                                reject_id_mutation(path, op)?
-                                let pval = entries[j].val
-                                let arr: Vec<DocValue> = match get_path(doc, path) {
-                                    .Some(.Arr(existing)) => existing
-                                    .None => []
-                                    _ => fail DbError.InvalidQuery { msg: "Field '${path}' must be an array for $$push" }
-                                }
-                                match pval {
-                                    .Obj(pfields) => {
-                                        if is_operator_obj(pfields) {
-                                            let each = pval.get(r"$each")
-                                            if each is .Some(.Arr(more)) {
-                                                let m: u64 = 0u64
-                                                while m < more.len() {
-                                                    arr.push(more[m].clone())
-                                                    m = m + 1u64
-                                                }
-                                            }
-                                            if pval.get(r"$sort") is .Some(sort_spec) {
-                                                match sort_spec {
-                                                    .Obj(_) => sort_docs(mut arr, sort_spec)?
-                                                    _ => {
-                                                        let dir = parse_sort_dir(sort_spec)?
-                                                        arr.sort_by({ (a: DocValue, b: DocValue) -> Ordering =>
-                                                            let c = bson_cmp(a, b)
-                                                            if dir < 0i32 { reverse_ord(c) } else { c }
-                                                        })
-                                                    }
-                                                }
-                                            }
-                                            if pval.get(r"$slice") is .Some(sl_val) {
-                                                let sl: i64 = match sl_val {
-                                                    .Int(n) => n
-                                                    .Float(f) => {
-                                                        if f != f || f < (0i64 - MAX_SLICE_ABS).to_f64() || f > MAX_SLICE_ABS.to_f64() {
-                                                            fail DbError.InvalidQuery { msg: r"$slice value out of allowed range [-1000000, 1000000]" }
-                                                        }
-                                                        let fi = f.to_i64()
-                                                        if fi.to_f64() != f {
-                                                            fail DbError.InvalidQuery { msg: r"$slice expects an integer" }
-                                                        }
-                                                        fi
-                                                    }
-                                                    _ => fail DbError.InvalidQuery { msg: r"$slice expects an integer" }
-                                                }
-                                                if sl < (0i64 - MAX_SLICE_ABS) || sl > MAX_SLICE_ABS {
-                                                    fail DbError.InvalidQuery { msg: "$$slice value ${sl} exceeds allowed range [-${MAX_SLICE_ABS}, ${MAX_SLICE_ABS}]" }
-                                                }
-                                                if sl == 0i64 {
-                                                    arr.clear()
-                                                } else if sl > 0i64 {
-                                                    let cap = sl.to_u64()
-                                                    if arr.len() > cap {
-                                                        arr = arr.slice(0u64, cap)
-                                                    }
-                                                } else {
-                                                    let keep = (0i64 - sl).to_u64()
-                                                    if arr.len() > keep {
-                                                        arr = arr.slice(arr.len() - keep, arr.len())
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            arr.push(pval.clone())
-                                        }
-                                    }
-                                    _ => arr.push(pval.clone())
-                                }
-                                set_path(mut doc, path, DocValue.Arr(arr))?
-                                j = j + 1u64
-                            }
-                        } else if op == r"$addToSet" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                let path = entries[j].key
-                                reject_id_mutation(path, op)?
-                                let pval = entries[j].val
-                                let arr: Vec<DocValue> = match get_path(doc, path) {
-                                    .Some(.Arr(existing)) => existing
-                                    .None => []
-                                    _ => fail DbError.InvalidQuery { msg: "Field '${path}' must be an array for $$addToSet" }
-                                }
-                                let is_each = false
-                                match pval {
-                                    .Obj(_) => {
-                                        if pval.get(r"$each") is .Some(.Arr(more)) {
-                                            is_each = true
-                                            let m: u64 = 0u64
-                                            while m < more.len() {
-                                                if !arr_contains_eq(arr, more[m]) {
-                                                    arr.push(more[m].clone())
-                                                }
-                                                m = m + 1u64
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                if !is_each && !arr_contains_eq(arr, pval) {
-                                    arr.push(pval.clone())
-                                }
-                                set_path(mut doc, path, DocValue.Arr(arr))?
-                                j = j + 1u64
-                            }
-                        } else if op == r"$pop" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                let path = entries[j].key
-                                reject_id_mutation(path, op)?
-                                let dir = entries[j].val.as_i64() ?? 1i64
-                                if get_path(doc, path) is .Some(.Arr(existing)) {
-                                    if !existing.is_empty() {
-                                        if dir < 0i64 {
-                                            let _ = try existing.remove(0u64)
-                                        } else {
-                                            let _ = try existing.pop()
-                                        }
-                                    }
-                                    set_path(mut doc, path, DocValue.Arr(existing))?
-                                }
-                                j = j + 1u64
-                            }
-                        } else if op == r"$pull" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                let path = entries[j].key
-                                reject_id_mutation(path, op)?
-                                let cond = entries[j].val
-                                if cond is .Obj(sub_fields) {
-                                    let has_dollar = false
-                                    let si: u64 = 0u64
-                                    while si < sub_fields.len() {
-                                        if sub_fields[si].key.starts_with(r"$") {
-                                            has_dollar = true
-                                            break
-                                        }
-                                        si = si + 1u64
-                                    }
-                                    if has_dollar && is_operator_obj(sub_fields) {
-                                        validate_field_ops_syntax(sub_fields)?
-                                    } else {
-                                        validate_filter_syntax(cond)?
-                                    }
-                                }
-                                if get_path(doc, path) is .Some(.Arr(existing)) {
-                                    let kept: Vec<DocValue> = []
-                                    let m: u64 = 0u64
-                                    while m < existing.len() {
-                                        let drop_it = match cond {
-                                            .Obj(sub_fields) => {
-                                                if is_operator_obj(sub_fields) {
-                                                    matches_field_ops(true, existing[m], sub_fields)?
-                                                } else {
-                                                    matches_filter(existing[m], cond)?
-                                                }
-                                            }
-                                            _ => eq_val(existing[m], cond)
-                                        }
-                                        if !drop_it {
-                                            kept.push(existing[m].clone())
-                                        }
-                                        m = m + 1u64
-                                    }
-                                    set_path(mut doc, path, DocValue.Arr(kept))?
-                                }
-                                j = j + 1u64
-                            }
-                        } else if op == r"$pullAll" {
-                            let j: u64 = 0u64
-                            while j < entries.len() {
-                                let path = entries[j].key
-                                reject_id_mutation(path, op)?
-                                match entries[j].val {
-                                    .Arr(drop_vals) => {
-                                        if get_path(doc, path) is .Some(.Arr(existing)) {
-                                            let kept: Vec<DocValue> = []
-                                            let m: u64 = 0u64
-                                            while m < existing.len() {
-                                                if !arr_contains_eq(drop_vals, existing[m]) {
-                                                    kept.push(existing[m].clone())
-                                                }
-                                                m = m + 1u64
-                                            }
-                                            set_path(mut doc, path, DocValue.Arr(kept))?
-                                        }
-                                    }
-                                    _ => fail DbError.InvalidQuery { msg: r"$pullAll expects an array" }
-                                }
-                                j = j + 1u64
-                            }
-                        } else {
-                            fail DbError.InvalidQuery { msg: "Unknown update operator '${op}'" }
-                        }
-                    }
-                    _ => fail DbError.InvalidQuery { msg: "Update operator '${op}' expects an object" }
-                }
-                i = i + 1u64
-            }
-            strict_doc_key(doc) != before
-        }
-        _ => fail DbError.InvalidQuery { msg: "Update specification must be a JSON object" }
-    }
-}
-
-priv fn reverse_ord(c: Ordering) -> Ordering {
+/// Invert a BSON comparison ordering for descending sorts.
+pub fn reverse_ord(c: Ordering) -> Ordering {
     match c {
         .Less => .Greater
         .Greater => .Less
         .Equal => .Equal
     }
-}
-
-priv struct ProjChild {
-    key: str,
-    node: ProjNode,
-}
-
-priv struct ProjNode {
-    include_whole: bool,
-    children: Vec<ProjChild>,
-}
-
-impl std.Default for ProjNode {
-    fn default() -> ProjNode { ProjNode { include_whole: false, children: [] } }
-}
-
-impl std.Default for ProjChild {
-    fn default() -> ProjChild { ProjChild { key: "", node: ProjNode { include_whole: false, children: [] } } }
-}
-
-@derive(Copy)
-priv struct SliceSpec {
-    has_skip: bool,
-    skip: i64,
-    limit: i64,
-}
-
-priv struct ParsedProj {
-    is_empty: bool,
-    has_inc: bool,
-    has_exc: bool,
-    hide_id: bool,
-    explicit_inc_id: bool,
-    inc_paths: Vec<str>,
-    exc_paths: Vec<str>,
-    expr_fields: Vec<DocField>,
-    slices: Vec<(str, SliceSpec)>,
-}
-
-priv fn parse_proj_flag(v: DocValue) -> Option<bool> {
-    match v {
-        .Bool(b) => .Some(b)
-        .Int(n) => .Some(n != 0i64)
-        .Float(f) => {
-            if std.f64.is_finite(f) { .Some(f != 0.0) } else { .None }
-        }
-        .Decimal(d) => .Some(d.unscaled != 0i64)
-        _ => .None
-    }
-}
-
-priv fn validate_proj_path(path: str) fails { DbError } {
-    if path.is_empty() {
-        fail DbError.InvalidQuery { msg: "Projection field path cannot be empty" }
-    }
-    if path.starts_with(r"$") {
-        fail DbError.InvalidQuery { msg: "Projection field path cannot start with '$': '${path}'" }
-    }
-    if path.contains(".") {
-        let parts = path.split(".")
-        let i: u64 = 0u64
-        while i < parts.len() {
-            if parts[i].is_empty() {
-                fail DbError.InvalidQuery { msg: "Empty segment in projection path '${path}'" }
-            }
-            i = i + 1u64
-        }
-    }
-}
-
-priv fn parse_exact_slice_i64(v: DocValue, min_v: i64, max_v: i64) -> i64 fails { DbError } {
-    let n: i64 = match v {
-        .Int(x) => x
-        .Float(f) => {
-            if !std.f64.is_finite(f) || f < min_v.to_f64() || f > max_v.to_f64() {
-                fail DbError.InvalidQuery { msg: r"$slice value out of allowed range" }
-            }
-            let fi = f.to_i64()
-            if fi.to_f64() != f {
-                fail DbError.InvalidQuery { msg: r"$slice expects an integer" }
-            }
-            fi
-        }
-        _ => fail DbError.InvalidQuery { msg: r"$slice expects an integer" }
-    }
-    if n < min_v || n > max_v {
-        fail DbError.InvalidQuery { msg: r"$slice value out of allowed range" }
-    }
-    n
-}
-
-priv fn parse_slice_spec(v: DocValue) -> SliceSpec fails { DbError } {
-    let lo = 0i64 - MAX_SLICE_ABS
-    match v {
-        .Arr(pair) => {
-            if pair.len() != 2u64 {
-                fail DbError.InvalidQuery { msg: r"$slice array expects [skip, limit]" }
-            }
-            let skip = parse_exact_slice_i64(pair[0], lo, MAX_SLICE_ABS)?
-            let limit = parse_exact_slice_i64(pair[1], 0i64, MAX_SLICE_ABS)?
-            SliceSpec { has_skip: true, skip, limit }
-        }
-        _ => {
-            let n = parse_exact_slice_i64(v, lo, MAX_SLICE_ABS)?
-            SliceSpec { has_skip: false, skip: 0i64, limit: n }
-        }
-    }
-}
-
-priv fn parse_proj_entries(fields: Vec<DocField>, prefix: str, allow_exprs: bool, mut out: ParsedProj) fails { DbError } {
-    let i: u64 = 0u64
-    while i < fields.len() {
-        let raw_k = fields[i].key
-        let v = fields[i].val
-        let full_k = if prefix.is_empty() { raw_k.clone() } else { "${prefix}.${raw_k}" }
-        validate_proj_path(full_k)?
-        if parse_proj_flag(v) is .Some(inc) {
-            if full_k == "_id" {
-                if inc { out.explicit_inc_id = true } else { out.hide_id = true }
-            } else if inc {
-                out.has_inc = true
-                out.inc_paths.push(full_k)
-            } else {
-                out.has_exc = true
-                out.exc_paths.push(full_k)
-            }
-        } else if allow_exprs {
-            validate_expr_syntax(v, false)?
-            if full_k == "_id" {
-                out.hide_id = true
-            }
-            out.has_inc = true
-            out.expr_fields.push(DocField { key: full_k, val: v.clone() })
-        } else {
-            match v {
-                .Obj(sub) => {
-                    if sub.is_empty() {
-                        fail DbError.InvalidQuery { msg: "Empty projection object for field '${full_k}'" }
-                    }
-                    let first_dollar: Option<str> = .None
-                    let si: u64 = 0u64
-                    while si < sub.len() {
-                        if sub[si].key.starts_with(r"$") {
-                            first_dollar = .Some(sub[si].key.clone())
-                            break
-                        }
-                        si = si + 1u64
-                    }
-                    if first_dollar is .Some(bad_op) {
-                        if sub.len() == 1u64 && sub[0].key == r"$slice" {
-                            if full_k == "_id" {
-                                fail DbError.InvalidQuery { msg: r"Cannot apply $slice to '_id'" }
-                            }
-                            let sp = parse_slice_spec(sub[0].val)?
-                            out.slices.push((full_k, sp))
-                        } else {
-                            fail DbError.InvalidQuery { msg: "Unsupported projection operator '${bad_op}'" }
-                        }
-                    } else {
-                        if full_k == "_id" {
-                            fail DbError.InvalidQuery { msg: "Invalid projection value for '_id'" }
-                        }
-                        parse_proj_entries(sub, full_k, false, mut out)?
-                    }
-                }
-                _ => fail DbError.InvalidQuery { msg: "Invalid projection value for field '${full_k}'" }
-            }
-        }
-        i = i + 1u64
-    }
-}
-
-priv fn parse_projection(proj: DocValue, allow_exprs: bool) -> ParsedProj fails { DbError } {
-    let out = ParsedProj {
-        is_empty: true,
-        has_inc: false,
-        has_exc: false,
-        hide_id: false,
-        explicit_inc_id: false,
-        inc_paths: [],
-        exc_paths: [],
-        expr_fields: [],
-        slices: [],
-    }
-    match proj {
-        .Null => return out
-        .Obj(fields) => {
-            if fields.is_empty() { return out }
-            out.is_empty = false
-            parse_proj_entries(fields, "", allow_exprs, mut out)?
-            if out.has_inc && out.has_exc {
-                fail DbError.InvalidQuery { msg: "Cannot mix inclusion and exclusion in projection" }
-            }
-            out
-        }
-        _ => fail DbError.InvalidQuery { msg: "Projection must be an object" }
-    }
-}
-
-priv fn proj_node_insert(mut node: ProjNode, parts: Vec<str>, idx: u64) {
-    if idx >= parts.len() {
-        node.include_whole = true
-        return
-    }
-    let seg = parts[idx]
-    let i: u64 = 0u64
-    while i < node.children.len() {
-        if node.children[i].key == seg {
-            if (try std.Vec.take<ProjChild>(mut node.children, i)) is .Ok(ch) {
-                let cn = ch.node
-                proj_node_insert(mut cn, parts, idx + 1u64)
-                let _ = try std.Vec.replace<ProjChild>(mut node.children, i, ProjChild { key: ch.key, node: cn })
-            }
-            return
-        }
-        i = i + 1u64
-    }
-    let child = ProjNode { include_whole: false, children: [] }
-    proj_node_insert(mut child, parts, idx + 1u64)
-    node.children.push(ProjChild { key: seg.clone(), node: child })
-}
-
-priv fn project_include_val(val: DocValue, node: ProjNode, inside_arr: bool) -> Option<DocValue> {
-    if node.include_whole {
-        return .Some(val.clone())
-    }
-    match val {
-        .Obj(_) => {
-            let out: Vec<DocField> = []
-            let i: u64 = 0u64
-            while i < node.children.len() {
-                let ck = node.children[i].key
-                if val.get(ck) is .Some(cv) {
-                    if project_include_val(cv, node.children[i].node, false) is .Some(pv) {
-                        out.push(DocField { key: ck.clone(), val: pv })
-                    }
-                }
-                i = i + 1u64
-            }
-            if out.is_empty() && !inside_arr {
-                .None
-            } else {
-                .Some(DocValue.Obj(out))
-            }
-        }
-        .Arr(items) => {
-            let out: Vec<DocValue> = []
-            let i: u64 = 0u64
-            while i < items.len() {
-                if items[i] is .Obj(_) || items[i] is .Arr(_) {
-                    if project_include_val(items[i], node, true) is .Some(pv) {
-                        out.push(move pv)
-                    }
-                }
-                i = i + 1u64
-            }
-            .Some(DocValue.Arr(out))
-        }
-        _ => .None
-    }
-}
-
-priv fn apply_slice_to_arr(items: Vec<DocValue>, sp: SliceSpec) -> Vec<DocValue> {
-    let len = items.len()
-    if !sp.has_skip {
-        if sp.limit == 0i64 {
-            return []
-        } else if sp.limit > 0i64 {
-            let take = sp.limit.to_u64()
-            return if take >= len { items.clone() } else { items.slice(0u64, take) }
-        } else {
-            let keep = (0i64 - sp.limit).to_u64()
-            return if keep >= len { items.clone() } else { items.slice(len - keep, len) }
-        }
-    }
-    let start: u64 = if sp.skip >= 0i64 {
-        let su = sp.skip.to_u64()
-        if su >= len { return [] }
-        su
-    } else {
-        let back = (0i64 - sp.skip).to_u64()
-        if back >= len { 0u64 } else { len - back }
-    }
-    let take = sp.limit.to_u64()
-    let end = if take >= len - start { len } else { start + take }
-    items.slice(start, end)
-}
-
-priv fn apply_slice_at_path(mut cur: DocValue, parts: Vec<str>, idx: u64, sp: SliceSpec) {
-    if idx >= parts.len() { return }
-    let seg = parts[idx]
-    match cur {
-        .Obj(fields) => {
-            let fs = fields.clone()
-            let i: u64 = 0u64
-            while i < fs.len() {
-                if fs[i].key == seg {
-                    if (try std.Vec.take<DocField>(mut fs, i)) is .Ok(entry) {
-                        let ev = entry.val
-                        if idx + 1u64 == parts.len() {
-                            let sliced_opt: Option<Vec<DocValue>> = match ev {
-                                .Arr(items) => .Some(apply_slice_to_arr(items, sp))
-                                _ => .None
-                            }
-                            if sliced_opt is .Some(sarr) {
-                                ev = DocValue.Arr(sarr)
-                            }
-                        } else {
-                            apply_slice_at_path(mut ev, parts, idx + 1u64, sp)
-                        }
-                        let _ = try std.Vec.replace<DocField>(mut fs, i, DocField { key: entry.key, val: ev })
-                        cur = DocValue.Obj(fs)
-                    }
-                    return
-                }
-                i = i + 1u64
-            }
-        }
-        .Arr(items) => {
-            let list = items.clone()
-            let i: u64 = 0u64
-            while i < list.len() {
-                if list[i] is .Obj(_) || list[i] is .Arr(_) {
-                    if (try std.Vec.take<DocValue>(mut list, i)) is .Ok(elem) {
-                        let ev = elem
-                        apply_slice_at_path(mut ev, parts, idx, sp)
-                        let _ = try std.Vec.replace<DocValue>(mut list, i, move ev)
-                    }
-                }
-                i = i + 1u64
-            }
-            cur = DocValue.Arr(list)
-        }
-        _ => {}
-    }
-}
-
-/// Statically validate a MongoDB projection specification (`allow_exprs = false` for `find`, `true` for `$project`).
-pub fn validate_projection(proj: DocValue, allow_exprs: bool) fails { DbError } {
-    let _ = parse_projection(proj, allow_exprs)?
-}
-
-/// Apply MongoDB projection (`{field: 1}` inclusion, `{field: 0}` exclusion, `$slice`, or `$project` expressions).
-pub fn apply_projection_mode(doc: DocValue, proj: DocValue, allow_exprs: bool) -> DocValue fails { DbError } {
-    let parsed = parse_projection(proj, allow_exprs)?
-    if parsed.is_empty {
-        return doc.clone()
-    }
-    let is_inclusion_mode = parsed.has_inc || (parsed.explicit_inc_id && !parsed.has_exc && parsed.slices.is_empty())
-    if !is_inclusion_mode {
-        let out = doc.clone()
-        if parsed.hide_id { let _ = remove_field(mut out, "_id") }
-        let ei: u64 = 0u64
-        while ei < parsed.exc_paths.len() {
-            let _ = exclude_path(mut out, parsed.exc_paths[ei])
-            ei = ei + 1u64
-        }
-        let si: u64 = 0u64
-        while si < parsed.slices.len() {
-            let (sp_path, sp) = parsed.slices[si]
-            apply_slice_at_path(mut out, sp_path.split("."), 0u64, sp)
-            si = si + 1u64
-        }
-        return out
-    }
-    let root = ProjNode { include_whole: false, children: [] }
-    let ii: u64 = 0u64
-    while ii < parsed.inc_paths.len() {
-        proj_node_insert(mut root, parsed.inc_paths[ii].split("."), 0u64)
-        ii = ii + 1u64
-    }
-    let si0: u64 = 0u64
-    while si0 < parsed.slices.len() {
-        let (sp_path, _) = parsed.slices[si0]
-        proj_node_insert(mut root, sp_path.split("."), 0u64)
-        si0 = si0 + 1u64
-    }
-    let out = doc_empty_obj()
-    if !parsed.hide_id {
-        if doc.get("_id") is .Some(id) {
-            set_field(mut out, "_id", move id)
-        }
-    }
-    let ci: u64 = 0u64
-    while ci < root.children.len() {
-        let ck = root.children[ci].key
-        if doc.get(ck) is .Some(cv) {
-            if project_include_val(cv, root.children[ci].node, false) is .Some(pv) {
-                set_field(mut out, ck, move pv)
-            }
-        }
-        ci = ci + 1u64
-    }
-    let si: u64 = 0u64
-    while si < parsed.slices.len() {
-        let (sp_path, sp) = parsed.slices[si]
-        apply_slice_at_path(mut out, sp_path.split("."), 0u64, sp)
-        si = si + 1u64
-    }
-    let xi: u64 = 0u64
-    while xi < parsed.expr_fields.len() {
-        let ev = eval_expr(doc, parsed.expr_fields[xi].val)?
-        set_path(mut out, parsed.expr_fields[xi].key, move ev)?
-        xi = xi + 1u64
-    }
-    out
-}
-
-/// Apply MongoDB `find` projection (`{field: 1}` inclusion, `{field: 0}` exclusion, `$slice`; `_id` included unless `0`).
-pub fn apply_projection(doc: DocValue, proj: DocValue) -> DocValue fails { DbError } {
-    apply_projection_mode(doc, proj, false)?
 }
 
 /// Parse a strict sort/index direction value: accepts only `1`, `-1`, `1.0`, `-1.0`, or exact Decimal `1`/`-1`.
@@ -2347,6 +921,41 @@ priv fn sift_down_max_heap(
     }
 }
 
+priv fn merge_sort_run(
+    indices: Vec<u64>,
+    mut buf: Vec<u64>,
+    left: u64,
+    mid: u64,
+    right: u64,
+    extracted: Vec<Vec<DocValue>>,
+    keys: Vec<(str, i32)>,
+    mut cmp_count: u64,
+) fails { DbError } {
+    let i = left
+    let j = mid
+    let k = left
+    while i < mid && j < right {
+        if !(cmp_sort_indices(extracted, keys, indices[i], indices[j], mut cmp_count)? is .Greater) {
+            buf[k] = indices[i]
+            i = i + 1u64
+        } else {
+            buf[k] = indices[j]
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+    while i < mid {
+        buf[k] = indices[i]
+        i = i + 1u64
+        k = k + 1u64
+    }
+    while j < right {
+        buf[k] = indices[j]
+        j = j + 1u64
+        k = k + 1u64
+    }
+}
+
 priv fn merge_sort_indices(
     mut indices: Vec<u64>,
     extracted: Vec<Vec<DocValue>>,
@@ -2367,29 +976,7 @@ priv fn merge_sort_indices(
         while left < n {
             let mid = if left + width < n { left + width } else { n }
             let right = if mid + width < n { mid + width } else { n }
-            let i = left
-            let j = mid
-            let k = left
-            while i < mid && j < right {
-                if !(cmp_sort_indices(extracted, keys, indices[i], indices[j], mut cmp_count)? is .Greater) {
-                    buf[k] = indices[i]
-                    i = i + 1u64
-                } else {
-                    buf[k] = indices[j]
-                    j = j + 1u64
-                }
-                k = k + 1u64
-            }
-            while i < mid {
-                buf[k] = indices[i]
-                i = i + 1u64
-                k = k + 1u64
-            }
-            while j < right {
-                buf[k] = indices[j]
-                j = j + 1u64
-                k = k + 1u64
-            }
+            merge_sort_run(indices, mut buf, left, mid, right, extracted, keys, mut cmp_count)?
             left = right
         }
         let cp: u64 = 0u64
@@ -2402,16 +989,108 @@ priv fn merge_sort_indices(
     }
 }
 
+priv fn select_sorted_doc_indices(
+    extracted: Vec<Vec<DocValue>>,
+    keys: Vec<(str, i32)>,
+    top_k_opt: Option<u64>,
+) -> Vec<u64> fails { DbError } {
+    let n = extracted.len()
+    let cmp_count: u64 = 0u64
+    let use_heap = match top_k_opt {
+        .Some(k) => k < n
+        .None => false
+    }
+    if use_heap {
+        let k = top_k_opt ?? n
+        let heap: Vec<u64> = Vec.with_capacity<u64>(k)
+        let hi: u64 = 0u64
+        while hi < k {
+            heap.push(hi)
+            hi = hi + 1u64
+        }
+        let start = k / 2u64
+        while start > 0u64 {
+            start = start - 1u64
+            sift_down_max_heap(mut heap, start, k, extracted, keys, mut cmp_count)?
+        }
+        let idx = k
+        while idx < n {
+            if (cmp_sort_indices(extracted, keys, idx, heap[0], mut cmp_count)?) is .Less {
+                heap[0] = idx
+                sift_down_max_heap(mut heap, 0u64, k, extracted, keys, mut cmp_count)?
+            }
+            idx = idx + 1u64
+        }
+        let end = k
+        while end > 1u64 {
+            end = end - 1u64
+            let top = heap[0]
+            heap[0] = heap[end]
+            heap[end] = top
+            sift_down_max_heap(mut heap, 0u64, end, extracted, keys, mut cmp_count)?
+        }
+        return heap
+    }
+    let selected: Vec<u64> = Vec.with_capacity<u64>(n)
+    let idx: u64 = 0u64
+    while idx < n {
+        selected.push(idx)
+        idx = idx + 1u64
+    }
+    merge_sort_indices(mut selected, extracted, keys, mut cmp_count)?
+    selected
+}
+
+priv fn take_selected_docs(mut docs: Vec<DocValue>, selected: Vec<u64>) -> Vec<DocValue> fails { DbError } {
+    let n = docs.len()
+    let taken: Vec<bool> = Vec.with_capacity<bool>(n)
+    let ti: u64 = 0u64
+    while ti < n {
+        taken.push(false)
+        ti = ti + 1u64
+    }
+    let out: Vec<DocValue> = Vec.with_capacity<DocValue>(selected.len())
+    let oi: u64 = 0u64
+    while oi < selected.len() {
+        let pos = selected[oi]
+        if pos >= n || taken[pos] {
+            fail DbError.Corrupt { msg: "Invalid or duplicate sort selection index ${pos} (len=${n})" }
+        }
+        taken[pos] = true
+        let moved_doc = match (try { std.Vec.replace<DocValue>(mut docs, pos, DocValue.Null)? }) {
+            .Ok(d) => move d
+            .Err(_) => fail DbError.Corrupt { msg: "Sort selection index ${pos} out of bounds" }
+        }
+        out.push(move moved_doc)
+        oi = oi + 1u64
+    }
+    out
+}
+
 /// Sort `docs` in place according to `sort_spec`, keeping only the first `top_k_opt` documents when specified.
 /// Pre-extracts sort keys once (`O(N * K)`), bounds comparisons by `MAX_QUERY_COMPARISONS`, and uses a
 /// deterministic max-heap when `top_k < docs.len()`.
 pub fn sort_docs_limit(mut docs: Vec<DocValue>, sort_spec: DocValue, top_k_opt: Option<u64>) fails { DbError } {
     let keys = parse_sort_spec(sort_spec)?
-    if keys.is_empty() || docs.len() <= 1u64 { return }
     if top_k_opt is .Some(0u64) {
         docs.clear()
         return
     }
+    if keys.is_empty() {
+        if top_k_opt is .Some(k) {
+            if k < docs.len() {
+                let prefix: Vec<u64> = Vec.with_capacity<u64>(k)
+                let pi: u64 = 0u64
+                while pi < k {
+                    prefix.push(pi)
+                    pi = pi + 1u64
+                }
+                docs = take_selected_docs(mut docs, prefix)?
+            }
+        }
+        return
+    }
+    if docs.len() <= 1u64 { return }
     let n = docs.len()
     let extracted: Vec<Vec<DocValue>> = Vec.with_capacity<Vec<DocValue>>(n)
     let di: u64 = 0u64
@@ -2426,68 +1105,8 @@ pub fn sort_docs_limit(mut docs: Vec<DocValue>, sort_spec: DocValue, top_k_opt: 
         extracted.push(move kv)
         di = di + 1u64
     }
-    let cmp_count: u64 = 0u64
-    let selected: Vec<u64> = []
-    match top_k_opt {
-        .Some(k) => {
-            if k < n {
-                let heap: Vec<u64> = Vec.with_capacity<u64>(k)
-                let hi: u64 = 0u64
-                while hi < k {
-                    heap.push(hi)
-                    hi = hi + 1u64
-                }
-                let start = k / 2u64
-                while start > 0u64 {
-                    start = start - 1u64
-                    sift_down_max_heap(mut heap, start, k, extracted, keys, mut cmp_count)?
-                }
-                let idx = k
-                while idx < n {
-                    if (cmp_sort_indices(extracted, keys, idx, heap[0], mut cmp_count)?) is .Less {
-                        heap[0] = idx
-                        sift_down_max_heap(mut heap, 0u64, k, extracted, keys, mut cmp_count)?
-                    }
-                    idx = idx + 1u64
-                }
-                // Heapsort extraction yields ascending order in place.
-                let end = k
-                while end > 1u64 {
-                    end = end - 1u64
-                    let top = heap[0]
-                    heap[0] = heap[end]
-                    heap[end] = top
-                    sift_down_max_heap(mut heap, 0u64, end, extracted, keys, mut cmp_count)?
-                }
-                selected = heap
-            } else {
-                let idx: u64 = 0u64
-                while idx < n {
-                    selected.push(idx)
-                    idx = idx + 1u64
-                }
-                merge_sort_indices(mut selected, extracted, keys, mut cmp_count)?
-            }
-        }
-        .None => {
-            let idx: u64 = 0u64
-            while idx < n {
-                selected.push(idx)
-                idx = idx + 1u64
-            }
-            merge_sort_indices(mut selected, extracted, keys, mut cmp_count)?
-        }
-    }
-    let out: Vec<DocValue> = Vec.with_capacity<DocValue>(selected.len())
-    let oi: u64 = 0u64
-    while oi < selected.len() {
-        let moved_doc = try { std.Vec.replace<DocValue>(mut docs, selected[oi], DocValue.Null)? } catch {
-            _ => DocValue.Null
-        }
-        out.push(move moved_doc)
-        oi = oi + 1u64
-    }
-    docs = out
+    let selected = select_sorted_doc_indices(extracted, keys, top_k_opt)?
+    docs = take_selected_docs(mut docs, selected)?
 }
 
 /// Sort `docs` in place according to a MongoDB sort object `{a: 1, b: -1}`.

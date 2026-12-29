@@ -1,34 +1,95 @@
 namespace bloodb
 
-test "http app serves studio health api and rest routes" {
-    provide { std.sys.Host } {
+test "http exchange serves studio health api and rest routes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if http.WorkerPool.max_workers() < 2u64 { return }
         let tmp = std.r#test.TempDir.with_prefix("bloodb_http_")?
         defer { std.r#test.TempDir.close(move tmp) ?? () }
-        let eng_shared: std.sync.Shared<std.sync.Mutex<Engine>> = std.sync.Shared.new_mutex<Engine>(Engine.new(tmp.path(), .None))
+        let dir = tmp.path()
+        let eng = Engine.new(dir, .None)
+        ensure_data_dir(eng)?
+        let rt_shared = bloodb_server_state_new(dir, .None, false, 2u64)
+        defer bloodb_server_state_release(move rt_shared)
+        let eng_shared: std.sync.Shared<std.sync.Mutex<Engine>> = std.sync.Shared.new_mutex<Engine>(move eng)
         defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
 
-        provide { BloodbHttpApp(eng_shared) } {
-            let r_home = http.call_req(http.TestReq.get("/"))
-            assert r_home.status == 200u16
-            let home_body = r_home.body_text()?
-            assert home_body.contains("BlooDB Studio")
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: Option.Some(1u64) },
+            workers: 2u64,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        })?
+        defer pool.release()
 
-            let r_health = http.call_req(http.TestReq.get("/health"))
-            assert r_health.status == 200u16
-            assert r_health.body_text()?.contains("\"ok\":true")
+        let (bound_srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            addr: parse_bind_addr("127.0.0.1")?,
+            port: 0u16,
+            config: http.Config { max_body: 16_777_216u64 },
+            max_conns: 16u64,
+            tick_ms: .None,
+            drain_ms: 1_000u64,
+        })?
+        defer handle.release()
+        let port = bound_srv.port()
+        let h_cli = bound_srv.handle()
+        defer h_cli.release()
 
-            let r_ins = http.call_req(http.TestReq.post("/db/users/insert").body_json(r#"{"document":{"_id":"u1","name":"Ada"}}"#))
-            assert r_ins.status == 200u16
+        provide { http.SseHub.None, BloodbWorkerHandler(eng_shared, rt_shared) } {
+            scope {
+                let t_pool = fork {
+                    let p_run = pool.share()
+                    defer p_run.release()
+                    p_run.run()
+                }
+                defer {
+                    bloodb_server_state_close_permits(rt_shared)
+                    pool.close()
+                }
+                let t_cli = fork {
+                    let sh = h_cli.share()
+                    defer sh.release()
+                    defer sh.shutdown()
+                    let ok: bool = try {
+                        let r_home = srv_test_http_call(port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                        let ok_home = r_home.contains("200 OK") && r_home.contains("BlooDB Studio")
 
-            let r_find = http.call_req(http.TestReq.post("/db/users/find").body_json(r#"{"filter":{"_id":"u1"}}"#))
-            assert r_find.status == 200u16
-            let fb = r_find.body_text()?
-            assert fb.contains("Ada")
-            assert fb.contains("ID_LOOKUP")
+                        let r_health = srv_test_http_call(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                        let ok_health = r_health.contains("200 OK") && r_health.contains("\"ok\":true")
 
-            let r_rpc = http.call_req(http.TestReq.post("/api").body_json(r#"{"action":"count","collection":"users"}"#))
-            assert r_rpc.status == 200u16
-            assert r_rpc.body_text()?.contains("\"count\":1")
+                        let ins_body = r#"{"document":{"_id":"u1","name":"Ada"}}"#
+                        let r_ins = srv_test_http_call(port, "POST /db/users/insert HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${ins_body.len()}\r\nConnection: close\r\n\r\n${ins_body}")?
+                        let ok_ins = r_ins.contains("200 OK")
+
+                        let find_body = r#"{"filter":{"_id":"u1"}}"#
+                        let r_find = srv_test_http_call(port, "POST /db/users/find HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${find_body.len()}\r\nConnection: close\r\n\r\n${find_body}")?
+                        let ok_find = r_find.contains("200 OK") && r_find.contains("Ada") && r_find.contains("ID_LOOKUP")
+
+                        let rpc_body = r#"{"action":"count","collection":"users"}"#
+                        let r_rpc = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${rpc_body.len()}\r\nConnection: close\r\n\r\n${rpc_body}")?
+                        let ok_rpc = r_rpc.contains("200 OK") && r_rpc.contains("\"count\":1")
+
+                        ok_home && ok_health && ok_ins && ok_find && ok_rpc
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    ok
+                }
+                let srv_res: Option<()> = provide {
+                    BloodbExchange(eng_shared, rt_shared),
+                    BloodbTicker(eng_shared),
+                    http.WorkerLane.FromPool(pool),
+                    http.PipeLane.None,
+                } {
+                    try { http.BoundServer.run(move bound_srv)? }
+                }
+                h_cli.shutdown()
+                let cli_ok = t_cli.join_ok()
+                bloodb_server_state_close_permits(rt_shared)
+                pool.close()
+                t_pool.join_ok()
+                assert srv_res is .Some(_)
+                assert cli_ok
+            }
         }
     }
 }
@@ -44,7 +105,7 @@ test "p1_9 login rate limiter per-user per-ip global windows and success reset" 
         i = i + 1u64
     }
     assert rl.check("alice", .Some("10.0.0.2"), t0 + 100i64) is .Some(_)
-    assert (try { rl.check_or_fail("alice", .None, t0 + 100i64)? }) is .Err(DbError.RateLimited { .. })
+    assert rl.check("alice", .None, t0 + 100i64) is .Some(secs) && secs >= 1u64
     // Different user on different IP is not blocked yet
     assert rl.check("bob", .Some("10.0.0.2"), t0 + 100i64) is .None
     // Success resets per-user failure streak
@@ -67,13 +128,14 @@ test "p1_9 auth cache reloads on auth.bdb mutation and tracks auth required" {
         let cache = AuthCache.new(dir, .None)
         cache.refresh_if_needed()?
         assert !cache.is_auth_required()
-        let (_, st) = auth_setup_root(dir, "admin", "strongpass", 1000i64)?
+        let _ = auth_setup_root(dir, "admin", "strongpass", 1000i64)?
         cache.invalidate()
         cache.refresh_if_needed()?
         assert cache.is_auth_required()
         assert cache.store.initialized
         assert cache.store.users.contains("admin")
-        cache.update(st)
+        // Second refresh without invalidation preserves loaded state cleanly
+        cache.refresh_if_needed()?
         assert cache.is_auth_required()
     }
 }

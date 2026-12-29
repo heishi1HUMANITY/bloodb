@@ -39,11 +39,6 @@ pub fn TxWorkspace.new_with_owner(tx_id: str, read_lsn: u64, now_ms: i64, ttl_ms
     }
 }
 
-/// Create a new empty transaction workspace anchored at `read_lsn`.
-pub fn TxWorkspace.new(tx_id: str, read_lsn: u64, now_ms: i64, ttl_ms: i64) -> TxWorkspace {
-    TxWorkspace.new_with_owner(tx_id, read_lsn, now_ms, ttl_ms, "")
-}
-
 priv fn vec_contains_pair(list: Vec<(str, str)>, a: str, b: str) -> bool {
     let i: u64 = 0u64
     while i < list.len() {
@@ -104,7 +99,7 @@ pub fn tx_staging_path(data_dir: str, tx_id: str) -> str {
 }
 
 priv fn encode_pairs(list: Vec<(str, str)>) -> DocValue {
-    let arr: Vec<DocValue> = []
+    let arr: Vec<DocValue> = Vec.with_capacity<DocValue>(list.len())
     let i: u64 = 0u64
     while i < list.len() {
         let (a, b) = list[i]
@@ -134,7 +129,7 @@ priv fn decode_pairs(v: Option<DocValue>) -> Vec<(str, str)> {
 }
 
 priv fn encode_strs(list: Vec<str>) -> DocValue {
-    let arr: Vec<DocValue> = []
+    let arr: Vec<DocValue> = Vec.with_capacity<DocValue>(list.len())
     let i: u64 = 0u64
     while i < list.len() {
         arr.push(DocValue.Str(list[i].clone()))
@@ -217,7 +212,7 @@ pub fn load_tx_workspace(data_dir: str, tx_id: str) -> TxWorkspace needs { std.s
 pub fn remove_tx_workspace(data_dir: str, tx_id: str) needs { std.sys.Fs } {
     let p = tx_staging_path(data_dir, tx_id)
     if path_exists(p) {
-        let _ = try std.sys.Fs.remove(p)
+        std.sys.Fs.remove(p) ?? ()
     }
 }
 
@@ -225,7 +220,10 @@ pub fn remove_tx_workspace(data_dir: str, tx_id: str) needs { std.sys.Fs } {
 pub fn gc_expired_txs(data_dir: str, now_ms: i64) needs { std.sys.Fs } {
     let dir = std.path.join(data_dir, "tx_staging")
     if !path_exists(dir) { return }
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es
+        .Err(_) => return
+    }
     let i: u64 = 0u64
     while i < entries.len() {
         let name = entries[i].name

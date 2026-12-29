@@ -98,178 +98,127 @@ priv fn init_accum(spec: DocValue) -> AccumState fails { DbError } {
                 return AccumState.Count { n: 0i64 }
             }
             validate_expr_syntax(arg, false)?
-            if op == r"$sum" {
-                AccumState.Sum { int_acc: 0i64, float_acc: 0.0, dec_acc: decimal_from_i64(0i64), mode: 0u8 }
-            } else if op == r"$avg" {
-                AccumState.Avg { sum_i: 0i64, sum_f: 0.0, sum_d: decimal_from_i64(0i64), mode: 0u8, count: 0u64 }
-            } else if op == r"$min" {
-                AccumState.Min { cur: .None }
-            } else if op == r"$max" {
-                AccumState.Max { cur: .None }
-            } else if op == r"$first" {
-                AccumState.First { cur: .None }
-            } else if op == r"$last" {
-                AccumState.Last { cur: .None }
-            } else if op == r"$push" {
-                AccumState.Push { items: [] }
-            } else if op == r"$addToSet" {
-                AccumState.AddToSet { items: [] }
-            } else {
-                fail DbError.InvalidQuery { msg: "Unknown group accumulator '${op}'" }
+            match op {
+                r"$sum" => AccumState.Sum { int_acc: 0i64, float_acc: 0.0, dec_acc: decimal_from_i64(0i64), mode: 0u8 }
+                r"$avg" => AccumState.Avg { sum_i: 0i64, sum_f: 0.0, sum_d: decimal_from_i64(0i64), mode: 0u8, count: 0u64 }
+                r"$min" => AccumState.Min { cur: .None }
+                r"$max" => AccumState.Max { cur: .None }
+                r"$first" => AccumState.First { cur: .None }
+                r"$last" => AccumState.Last { cur: .None }
+                r"$push" => AccumState.Push { items: [] }
+                r"$addToSet" => AccumState.AddToSet { items: [] }
+                _ => fail DbError.InvalidQuery { msg: "Unknown group accumulator '${op}'" }
             }
         }
         _ => fail DbError.InvalidQuery { msg: "Group accumulator must be an object" }
     }
 }
 
-priv fn update_accum(mut state: AccumState, spec: DocValue, doc: DocValue) fails { DbError } {
-    match spec {
-        .Obj(fields) => {
-            let op = fields[0].key
-            let expr = fields[0].val
-            if op == r"$count" {
-                match state {
-                    .Count { n } => state = AccumState.Count { n: n + 1i64 }
-                    _ => {}
+priv fn accum_numeric_sum(
+    v: DocValue,
+    int_acc: i64,
+    float_acc: f64,
+    dec_acc: Decimal128,
+    mode: u8,
+) -> Option<(i64, f64, Decimal128, u8)> fails { DbError } {
+    match v {
+        .Int(n) => {
+            if mode == 2u8 {
+                .Some((int_acc, float_acc, decimal_add(dec_acc, decimal_from_i64(n))?, 2u8))
+            } else if mode == 1u8 {
+                .Some((int_acc, float_acc + n.to_f64(), dec_acc, 1u8))
+            } else {
+                match try int_acc.checked_add(n) {
+                    .Ok(r) => .Some((r, float_acc, dec_acc, 0u8))
+                    .Err(_) => .Some((int_acc, int_acc.to_f64() + n.to_f64(), dec_acc, 1u8))
                 }
-                return
-            }
-            let v = eval_expr(doc, expr)?
-            match state {
-                .Sum { int_acc, float_acc, dec_acc, mode } => {
-                    match v {
-                        .Int(n) => {
-                            if mode == 2u8 {
-                                state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(dec_acc, decimal_from_i64(n))?, mode: 2u8 }
-                            } else if mode == 1u8 {
-                                state = AccumState.Sum { int_acc, float_acc: float_acc + n.to_f64(), dec_acc, mode: 1u8 }
-                            } else {
-                                match try int_acc.checked_add(n) {
-                                    .Ok(r) => state = AccumState.Sum { int_acc: r, float_acc, dec_acc, mode: 0u8 }
-                                    .Err(_) => state = AccumState.Sum { int_acc, float_acc: int_acc.to_f64() + n.to_f64(), dec_acc, mode: 1u8 }
-                                }
-                            }
-                        }
-                        .Float(f) => {
-                            if mode == 2u8 {
-                                match decimal_from_f64(f) {
-                                    .Some(df) => state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(dec_acc, df)?, mode: 2u8 }
-                                    .None => state = AccumState.Sum { int_acc, float_acc: dec_acc.to_f64() + f, dec_acc, mode: 1u8 }
-                                }
-                            } else {
-                                let base = if mode == 1u8 { float_acc } else { int_acc.to_f64() }
-                                state = AccumState.Sum { int_acc, float_acc: base + f, dec_acc, mode: 1u8 }
-                            }
-                        }
-                        .Decimal(d) => {
-                            if mode == 2u8 {
-                                state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(dec_acc, d)?, mode: 2u8 }
-                            } else if mode == 0u8 {
-                                state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(decimal_from_i64(int_acc), d)?, mode: 2u8 }
-                            } else {
-                                match decimal_from_f64(float_acc) {
-                                    .Some(fa) => state = AccumState.Sum { int_acc, float_acc, dec_acc: decimal_add(fa, d)?, mode: 2u8 }
-                                    .None => state = AccumState.Sum { int_acc, float_acc: float_acc + d.to_f64(), dec_acc, mode: 1u8 }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                .Avg { sum_i, sum_f, sum_d, mode, count } => {
-                    match v {
-                        .Int(n) => {
-                            if mode == 2u8 {
-                                state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(sum_d, decimal_from_i64(n))?, mode: 2u8, count: count + 1u64 }
-                            } else if mode == 1u8 {
-                                state = AccumState.Avg { sum_i, sum_f: sum_f + n.to_f64(), sum_d, mode: 1u8, count: count + 1u64 }
-                            } else {
-                                match try sum_i.checked_add(n) {
-                                    .Ok(r) => state = AccumState.Avg { sum_i: r, sum_f, sum_d, mode: 0u8, count: count + 1u64 }
-                                    .Err(_) => state = AccumState.Avg { sum_i, sum_f: sum_i.to_f64() + n.to_f64(), sum_d, mode: 1u8, count: count + 1u64 }
-                                }
-                            }
-                        }
-                        .Float(f) => {
-                            if mode == 2u8 {
-                                match decimal_from_f64(f) {
-                                    .Some(df) => state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(sum_d, df)?, mode: 2u8, count: count + 1u64 }
-                                    .None => state = AccumState.Avg { sum_i, sum_f: sum_d.to_f64() + f, sum_d, mode: 1u8, count: count + 1u64 }
-                                }
-                            } else {
-                                let base = if mode == 1u8 { sum_f } else { sum_i.to_f64() }
-                                state = AccumState.Avg { sum_i, sum_f: base + f, sum_d, mode: 1u8, count: count + 1u64 }
-                            }
-                        }
-                        .Decimal(d) => {
-                            if mode == 2u8 {
-                                state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(sum_d, d)?, mode: 2u8, count: count + 1u64 }
-                            } else if mode == 0u8 {
-                                state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(decimal_from_i64(sum_i), d)?, mode: 2u8, count: count + 1u64 }
-                            } else {
-                                match decimal_from_f64(sum_f) {
-                                    .Some(fa) => state = AccumState.Avg { sum_i, sum_f, sum_d: decimal_add(fa, d)?, mode: 2u8, count: count + 1u64 }
-                                    .None => state = AccumState.Avg { sum_i, sum_f: sum_f + d.to_f64(), sum_d, mode: 1u8, count: count + 1u64 }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                .Min { cur } => {
-                    if !(v is .Null) {
-                        match cur {
-                            .None => state = AccumState.Min { cur: .Some(v) }
-                            .Some(existing) => {
-                                if bson_cmp(v, existing) is .Less {
-                                    state = AccumState.Min { cur: .Some(v) }
-                                }
-                            }
-                        }
-                    }
-                }
-                .Max { cur } => {
-                    if !(v is .Null) {
-                        match cur {
-                            .None => state = AccumState.Max { cur: .Some(v) }
-                            .Some(existing) => {
-                                if bson_cmp(v, existing) is .Greater {
-                                    state = AccumState.Max { cur: .Some(v) }
-                                }
-                            }
-                        }
-                    }
-                }
-                .First { cur } => {
-                    if cur is .None {
-                        state = AccumState.First { cur: .Some(v) }
-                    }
-                }
-                .Last { .. } => {
-                    state = AccumState.Last { cur: .Some(v) }
-                }
-                .Push { items } => {
-                    let list = items.clone()
-                    list.push(v)
-                    state = AccumState.Push { items: list }
-                }
-                .AddToSet { items } => {
-                    let list = items.clone()
-                    let exists = false
-                    let i: u64 = 0u64
-                    while i < list.len() {
-                        if doc_eq(list[i], v) { exists = true; break }
-                        i = i + 1u64
-                    }
-                    if !exists {
-                        list.push(v)
-                    }
-                    state = AccumState.AddToSet { items: list }
-                }
-                .Count { .. } => {}
             }
         }
-        _ => {}
+        .Float(f) => {
+            if mode == 2u8 {
+                match decimal_from_f64(f) {
+                    .Some(df) => .Some((int_acc, float_acc, decimal_add(dec_acc, df)?, 2u8))
+                    .None => .Some((int_acc, dec_acc.to_f64() + f, dec_acc, 1u8))
+                }
+            } else {
+                let base = if mode == 1u8 { float_acc } else { int_acc.to_f64() }
+                .Some((int_acc, base + f, dec_acc, 1u8))
+            }
+        }
+        .Decimal(d) => {
+            if mode == 2u8 {
+                .Some((int_acc, float_acc, decimal_add(dec_acc, d)?, 2u8))
+            } else if mode == 0u8 {
+                .Some((int_acc, float_acc, decimal_add(decimal_from_i64(int_acc), d)?, 2u8))
+            } else {
+                match decimal_from_f64(float_acc) {
+                    .Some(fa) => .Some((int_acc, float_acc, decimal_add(fa, d)?, 2u8))
+                    .None => .Some((int_acc, float_acc + d.to_f64(), dec_acc, 1u8))
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn accum_min_or_max(cur: Option<DocValue>, move v: DocValue, is_max: bool) -> Option<DocValue> {
+    if v is .Null {
+        return cur.clone()
+    }
+    match cur {
+        .None => .Some(v)
+        .Some(existing) => {
+            let ord = bson_cmp(v, existing)
+            let replace = if is_max { ord is .Greater } else { ord is .Less }
+            if replace { .Some(v) } else { .Some(existing.clone()) }
+        }
+    }
+}
+
+priv fn accum_add_to_set(items: Vec<DocValue>, move v: DocValue) -> Vec<DocValue> {
+    let list = items.clone()
+    if !arr_contains_eq(list, v) {
+        list.push(v)
+    }
+    list
+}
+
+priv fn update_accum(mut state: AccumState, spec: DocValue, doc: DocValue) fails { DbError } {
+    if spec is .Obj(fields) {
+        let op = fields[0].key
+        let expr = fields[0].val
+        if op == r"$count" {
+            if state is .Count { n } {
+                state = AccumState.Count { n: n + 1i64 }
+            }
+            return
+        }
+        let v = eval_expr(doc, expr)?
+        match state {
+            .Sum { int_acc, float_acc, dec_acc, mode } => {
+                if accum_numeric_sum(v, int_acc, float_acc, dec_acc, mode)? is .Some((ni, nf, nd, nm)) {
+                    state = AccumState.Sum { int_acc: ni, float_acc: nf, dec_acc: nd, mode: nm }
+                }
+            }
+            .Avg { sum_i, sum_f, sum_d, mode, count } => {
+                if accum_numeric_sum(v, sum_i, sum_f, sum_d, mode)? is .Some((ni, nf, nd, nm)) {
+                    state = AccumState.Avg { sum_i: ni, sum_f: nf, sum_d: nd, mode: nm, count: count + 1u64 }
+                }
+            }
+            .Min { cur } => state = AccumState.Min { cur: accum_min_or_max(cur, move v, false) }
+            .Max { cur } => state = AccumState.Max { cur: accum_min_or_max(cur, move v, true) }
+            .First { cur } => {
+                if cur is .None { state = AccumState.First { cur: .Some(v) } }
+            }
+            .Last { .. } => state = AccumState.Last { cur: .Some(v) }
+            .Push { items } => {
+                let list = items.clone()
+                list.push(v)
+                state = AccumState.Push { items: list }
+            }
+            .AddToSet { items } => state = AccumState.AddToSet { items: accum_add_to_set(items, move v) }
+            .Count { .. } => {}
+        }
     }
 }
 
@@ -305,6 +254,58 @@ priv fn finalize_accum(state: AccumState) -> DocValue fails { DbError } {
     }
 }
 
+priv fn init_group_acc_states(acc_specs: Vec<DocValue>) -> Vec<AccumState> fails { DbError } {
+    let states: Vec<AccumState> = Vec.with_capacity<AccumState>(acc_specs.len())
+    let a: u64 = 0u64
+    while a < acc_specs.len() {
+        states.push(init_accum(acc_specs[a])?)
+        a = a + 1u64
+    }
+    states
+}
+
+priv fn update_group_bucket(
+    mut buckets: Vec<GroupBucket>,
+    b_idx: u64,
+    acc_specs: Vec<DocValue>,
+    doc: DocValue,
+) fails { DbError } {
+    let a: u64 = 0u64
+    while a < acc_specs.len() {
+        let bkt = try { std.Vec.take<GroupBucket>(mut buckets, b_idx)? } catch {
+            std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal group bucket index error" }
+        }
+        let st = try { std.Vec.take<AccumState>(mut bkt.accs, a)? } catch {
+            std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal group accumulator index error" }
+        }
+        let res = try { update_accum(mut st, acc_specs[a], doc)? }
+        bkt.accs[a] = move st
+        buckets[b_idx] = move bkt
+        match res {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        a = a + 1u64
+    }
+}
+
+priv fn finalize_group_buckets(buckets: Vec<GroupBucket>, acc_names: Vec<str>) -> Vec<DocValue> fails { DbError } {
+    let out: Vec<DocValue> = Vec.with_capacity<DocValue>(buckets.len())
+    let b: u64 = 0u64
+    while b < buckets.len() {
+        let doc = doc_empty_obj()
+        set_field(mut doc, "_id", buckets[b].id_val.clone())
+        let a: u64 = 0u64
+        while a < acc_names.len() {
+            set_field(mut doc, acc_names[a], finalize_accum(buckets[b].accs[a])?)
+            a = a + 1u64
+        }
+        out.push(move doc)
+        b = b + 1u64
+    }
+    out
+}
+
 priv fn run_group(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
     match spec {
         .Obj(fields) => {
@@ -322,13 +323,8 @@ priv fn run_group(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { 
                 i = i + 1u64
             }
             let id_e = id_expr ?? DocValue.Null
-            // Statically validate _id expression and all accumulator specs even when docs is empty.
             validate_expr_syntax(id_e, false)?
-            let vi: u64 = 0u64
-            while vi < acc_specs.len() {
-                let _ = init_accum(acc_specs[vi])?
-                vi = vi + 1u64
-            }
+            let _ = init_group_acc_states(acc_specs)?
             let buckets: Vec<GroupBucket> = []
             let key_to_idx: std.Map<str, u64> = std.Map.new<str, u64>()
             let d: u64 = 0u64
@@ -338,57 +334,23 @@ priv fn run_group(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { 
                 let b_idx = match key_to_idx.lookup(kjson) {
                     .Some(idx) => idx
                     .None => {
-                        let states: Vec<AccumState> = []
-                        let a: u64 = 0u64
-                        while a < acc_specs.len() {
-                            states.push(init_accum(acc_specs[a])?)
-                            a = a + 1u64
-                        }
+                        let states = init_group_acc_states(acc_specs)?
                         let idx = buckets.len()
                         buckets.push(GroupBucket { key_json: kjson.clone(), id_val: id_val.clone(), accs: states })
                         key_to_idx.insert(kjson, idx)
                         idx
                     }
                 }
-                let a: u64 = 0u64
-                while a < acc_specs.len() {
-                    let bkt = try { std.Vec.take<GroupBucket>(mut buckets, b_idx)? } catch {
-                        std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal group bucket index error" }
-                    }
-                    let st = try { std.Vec.take<AccumState>(mut bkt.accs, a)? } catch {
-                        std.NotFound { .. } => fail DbError.Corrupt { msg: "Internal group accumulator index error" }
-                    }
-                    let res = try { update_accum(mut st, acc_specs[a], docs[d])? }
-                    let _ = try std.Vec.replace<AccumState>(mut bkt.accs, a, st)
-                    let _ = try std.Vec.replace<GroupBucket>(mut buckets, b_idx, bkt)
-                    match res {
-                        .Ok(()) => {}
-                        .Err(e) => fail e
-                    }
-                    a = a + 1u64
-                }
+                update_group_bucket(mut buckets, b_idx, acc_specs, docs[d])?
                 d = d + 1u64
             }
-            let out: Vec<DocValue> = []
-            let b: u64 = 0u64
-            while b < buckets.len() {
-                let doc = doc_empty_obj()
-                set_field(mut doc, "_id", buckets[b].id_val.clone())
-                let a: u64 = 0u64
-                while a < acc_names.len() {
-                    set_field(mut doc, acc_names[a], finalize_accum(buckets[b].accs[a])?)
-                    a = a + 1u64
-                }
-                out.push(move doc)
-                b = b + 1u64
-            }
-            out
+            finalize_group_buckets(buckets, acc_names)?
         }
         _ => fail DbError.InvalidQuery { msg: r"$group expects an object" }
     }
 }
 
-priv fn run_unwind(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+priv fn parse_unwind_spec(spec: DocValue) -> (str, bool, Option<str>) fails { DbError } {
     let raw_path = ""
     let preserve = false
     let idx_field: Option<str> = .None
@@ -406,77 +368,86 @@ priv fn run_unwind(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails {
         }
         _ => fail DbError.InvalidQuery { msg: r"$unwind expects string or object" }
     }
-    let path = if raw_path.starts_with(r"$") { raw_path[1u64..raw_path.len()].clone() } else { raw_path.clone() }
+    let path = if raw_path.starts_with(r"$") { raw_path[1u64..raw_path.len()].clone() } else { raw_path }
     if path.is_empty() {
         fail DbError.InvalidQuery { msg: r"$unwind path cannot be empty" }
     }
-    let out: Vec<DocValue> = []
-    let i: u64 = 0u64
-    while i < docs.len() {
-        match get_path(docs[i], path) {
-            .Some(.Arr(items)) => {
-                if items.is_empty() {
-                    if preserve {
-                        let nd = docs[i].clone()
-                        let _ = unset_path(mut nd, path)
-                        if idx_field is .Some(ixf) {
-                            set_path(mut nd, ixf, DocValue.Null)?
-                        }
-                        out.push(move nd)
-                    }
-                } else {
-                    let j: u64 = 0u64
-                    while j < items.len() {
-                        let nd = docs[i].clone()
-                        set_path(mut nd, path, items[j].clone())?
-                        if idx_field is .Some(ixf) {
-                            set_path(mut nd, ixf, DocValue.Int(j.to_i64()))?
-                        }
-                        out.push(move nd)
-                        if out.len() > MAX_PIPELINE_DOCS {
-                            fail DbError.InvalidQuery { msg: "$$unwind exceeded maximum intermediate documents (${MAX_PIPELINE_DOCS})" }
-                        }
-                        j = j + 1u64
-                    }
-                }
-            }
-            .Some(single) => {
-                if !(single is .Null) {
-                    let nd = docs[i].clone()
-                    if idx_field is .Some(ixf) {
-                        set_path(mut nd, ixf, DocValue.Int(0i64))?
-                    }
-                    out.push(move nd)
-                } else if preserve {
-                    out.push(docs[i].clone())
-                }
-            }
-            .None => {
+    (path, preserve, idx_field)
+}
+
+priv fn push_unwound_doc(mut out: Vec<DocValue>, move nd: DocValue) fails { DbError } {
+    out.push(move nd)
+    if out.len() > MAX_PIPELINE_DOCS {
+        fail DbError.InvalidQuery { msg: "$$unwind exceeded maximum intermediate documents (${MAX_PIPELINE_DOCS})" }
+    }
+}
+
+priv fn unwind_doc_into(
+    doc: DocValue,
+    path: str,
+    preserve: bool,
+    idx_field: Option<str>,
+    mut out: Vec<DocValue>,
+) fails { DbError } {
+    match get_path(doc, path) {
+        .Some(.Arr(items)) => {
+            if items.is_empty() {
                 if preserve {
-                    let nd = docs[i].clone()
+                    let nd = doc.clone()
+                    let _ = unset_path(mut nd, path)
                     if idx_field is .Some(ixf) {
                         set_path(mut nd, ixf, DocValue.Null)?
                     }
-                    out.push(move nd)
+                    push_unwound_doc(mut out, move nd)?
+                }
+            } else {
+                let j: u64 = 0u64
+                while j < items.len() {
+                    let nd = doc.clone()
+                    set_path(mut nd, path, items[j].clone())?
+                    if idx_field is .Some(ixf) {
+                        set_path(mut nd, ixf, DocValue.Int(j.to_i64()))?
+                    }
+                    push_unwound_doc(mut out, move nd)?
+                    j = j + 1u64
                 }
             }
         }
-        if out.len() > MAX_PIPELINE_DOCS {
-            fail DbError.InvalidQuery { msg: "$$unwind exceeded maximum intermediate documents (${MAX_PIPELINE_DOCS})" }
+        .Some(single) => {
+            if !(single is .Null) {
+                let nd = doc.clone()
+                if idx_field is .Some(ixf) {
+                    set_path(mut nd, ixf, DocValue.Int(0i64))?
+                }
+                push_unwound_doc(mut out, move nd)?
+            } else if preserve {
+                push_unwound_doc(mut out, doc.clone())?
+            }
         }
+        .None => {
+            if preserve {
+                let nd = doc.clone()
+                if idx_field is .Some(ixf) {
+                    set_path(mut nd, ixf, DocValue.Null)?
+                }
+                push_unwound_doc(mut out, move nd)?
+            }
+        }
+    }
+}
+
+priv fn run_unwind(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    let (path, preserve, idx_field) = parse_unwind_spec(spec)?
+    let out: Vec<DocValue> = []
+    let i: u64 = 0u64
+    while i < docs.len() {
+        unwind_doc_into(docs[i], path, preserve, idx_field, mut out)?
         i = i + 1u64
     }
     out
 }
 
-priv fn run_lookup(
-    docs: Vec<DocValue>,
-    spec: DocValue,
-    lookup_tables: std.Map<str, Vec<DocValue>>,
-) -> Vec<DocValue> fails { DbError } {
-    if docs.len() > MAX_QUERY_SCAN_DOCS {
-        fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum input documents (${MAX_QUERY_SCAN_DOCS})" }
-    }
+priv fn parse_lookup_spec(spec: DocValue) -> (str, str, str, str) fails { DbError } {
     let from = match spec.get("from") {
         .Some(.Str(s)) => s
         _ => fail DbError.InvalidQuery { msg: r"$lookup requires string 'from'" }
@@ -493,7 +464,49 @@ priv fn run_lookup(
         .Some(.Str(s)) => s
         _ => fail DbError.InvalidQuery { msg: r"$lookup requires string 'as'" }
     }
-    // Build hash table over foreign_docs keyed by canonical scalar values (O(M))
+    (from, local_field, foreign_field, as_field)
+}
+
+priv fn index_foreign_lookup_doc(
+    fdoc: DocValue,
+    doc_idx: u64,
+    foreign_field: str,
+    mut hash_idx: std.Map<str, Vec<u64>>,
+    mut missing_foreign: Vec<u64>,
+) {
+    let fvals = get_path_values(fdoc, foreign_field)
+    if fvals.is_empty() {
+        missing_foreign.push(doc_idx)
+        return
+    }
+    let single_scalar = fvals.len() == 1u64 && !(fvals[0] is .Arr(_))
+    let fi: u64 = 0u64
+    while fi < fvals.len() {
+        let fv = fvals[fi]
+        if fv is .Arr(farr) {
+            let fa: u64 = 0u64
+            while fa < farr.len() {
+                let fk = canonical_scalar_key(farr[fa])
+                let bucket = hash_idx.lookup(fk) ?? []
+                if !bucket.contains(doc_idx) { bucket.push(doc_idx) }
+                hash_idx.insert(fk, move bucket)
+                fa = fa + 1u64
+            }
+        } else {
+            let fk = canonical_scalar_key(fv)
+            let bucket = hash_idx.lookup(fk) ?? []
+            if single_scalar || !bucket.contains(doc_idx) { bucket.push(doc_idx) }
+            hash_idx.insert(fk, move bucket)
+        }
+        fi = fi + 1u64
+    }
+}
+
+priv fn build_lookup_hash_index(
+    from: str,
+    foreign_field: str,
+    lookup_tables: std.Map<str, Vec<DocValue>>,
+) -> (std.Map<str, Vec<u64>>, Vec<u64>) fails { DbError } {
     let hash_idx: std.Map<str, Vec<u64>> = std.Map.new<str, Vec<u64>>()
     let missing_foreign: Vec<u64> = []
     if lookup_tables.get_view(from) is .Some(fdocs) {
@@ -502,111 +515,110 @@ priv fn run_lookup(
         }
         let j: u64 = 0u64
         while j < fdocs.len() {
-            let fvals = get_path_values(fdocs[j], foreign_field)
-            if fvals.is_empty() {
-                missing_foreign.push(j)
-            } else {
-                let single_scalar = fvals.len() == 1u64 && !(fvals[0] is .Arr(_))
-                let fi: u64 = 0u64
-                while fi < fvals.len() {
-                    let fv = fvals[fi]
-                    if fv is .Arr(farr) {
-                        let fa: u64 = 0u64
-                        while fa < farr.len() {
-                            let fk = canonical_scalar_key(farr[fa])
-                            let bucket = hash_idx.lookup(fk) ?? []
-                            if !bucket.contains(j) { bucket.push(j) }
-                            hash_idx.insert(fk, move bucket)
-                            fa = fa + 1u64
-                        }
-                    } else {
-                        let fk = canonical_scalar_key(fv)
-                        let bucket = hash_idx.lookup(fk) ?? []
-                        if single_scalar || !bucket.contains(j) { bucket.push(j) }
-                        hash_idx.insert(fk, move bucket)
-                    }
-                    fi = fi + 1u64
-                }
-            }
+            index_foreign_lookup_doc(fdocs[j], j, foreign_field, mut hash_idx, mut missing_foreign)
             j = j + 1u64
         }
     }
-    let out: Vec<DocValue> = []
+    (hash_idx, missing_foreign)
+}
+
+priv fn push_lookup_bucket_dedup(
+    lk: str,
+    hash_idx: std.Map<str, Vec<u64>>,
+    fdocs: Vec<DocValue>,
+    mut seen_idx: std.Set<u64>,
+    mut matches: Vec<DocValue>,
+    mut joined_matches: u64,
+) fails { DbError } {
+    if hash_idx.get_view(lk) is .Some(bucket) {
+        let b: u64 = 0u64
+        while b < bucket.len() {
+            let fi = bucket[b]
+            if seen_idx.insert(fi) {
+                joined_matches = joined_matches + 1u64
+                if joined_matches > MAX_PIPELINE_DOCS {
+                    fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
+                }
+                matches.push(fdocs[fi].clone())
+            }
+            b = b + 1u64
+        }
+    }
+}
+
+priv fn collect_lookup_matches_for_doc(
+    doc: DocValue,
+    local_field: str,
+    fdocs: Vec<DocValue>,
+    hash_idx: std.Map<str, Vec<u64>>,
+    missing_foreign: Vec<u64>,
+    mut joined_matches: u64,
+) -> Vec<DocValue> fails { DbError } {
+    let local_vals = get_path_values(doc, local_field)
+    let matches: Vec<DocValue> = []
+    if local_vals.is_empty() {
+        let m: u64 = 0u64
+        while m < missing_foreign.len() {
+            joined_matches = joined_matches + 1u64
+            if joined_matches > MAX_PIPELINE_DOCS {
+                fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
+            }
+            matches.push(fdocs[missing_foreign[m]].clone())
+            m = m + 1u64
+        }
+        return matches
+    }
+    if local_vals.len() == 1u64 && !(local_vals[0] is .Arr(_)) {
+        let lk = canonical_scalar_key(local_vals[0])
+        if hash_idx.get_view(lk) is .Some(bucket) {
+            let b: u64 = 0u64
+            while b < bucket.len() {
+                joined_matches = joined_matches + 1u64
+                if joined_matches > MAX_PIPELINE_DOCS {
+                    fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
+                }
+                matches.push(fdocs[bucket[b]].clone())
+                b = b + 1u64
+            }
+        }
+        return matches
+    }
+    let seen_idx: std.Set<u64> = std.Set.new<u64>()
+    let li: u64 = 0u64
+    while li < local_vals.len() {
+        let lv = local_vals[li]
+        if lv is .Arr(larr) {
+            let la: u64 = 0u64
+            while la < larr.len() {
+                push_lookup_bucket_dedup(canonical_scalar_key(larr[la]), hash_idx, fdocs, mut seen_idx, mut matches, mut joined_matches)?
+                la = la + 1u64
+            }
+        } else {
+            push_lookup_bucket_dedup(canonical_scalar_key(lv), hash_idx, fdocs, mut seen_idx, mut matches, mut joined_matches)?
+        }
+        li = li + 1u64
+    }
+    matches
+}
+
+priv fn run_lookup(
+    docs: Vec<DocValue>,
+    spec: DocValue,
+    lookup_tables: std.Map<str, Vec<DocValue>>,
+) -> Vec<DocValue> fails { DbError } {
+    if docs.len() > MAX_QUERY_SCAN_DOCS {
+        fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum input documents (${MAX_QUERY_SCAN_DOCS})" }
+    }
+    let (from, local_field, foreign_field, as_field) = parse_lookup_spec(spec)?
+    let (hash_idx, missing_foreign) = build_lookup_hash_index(from, foreign_field, lookup_tables)?
+    let out: Vec<DocValue> = Vec.with_capacity<DocValue>(docs.len())
     let joined_matches: u64 = 0u64
     let foreign_docs = lookup_tables.get_view(from)
     let i: u64 = 0u64
     while i < docs.len() {
-        let local_vals = get_path_values(docs[i], local_field)
-        let matches: Vec<DocValue> = []
-        if foreign_docs is .Some(fdocs) {
-            if local_vals.is_empty() {
-                let m: u64 = 0u64
-                while m < missing_foreign.len() {
-                    joined_matches = joined_matches + 1u64
-                    if joined_matches > MAX_PIPELINE_DOCS {
-                        fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
-                    }
-                    matches.push(fdocs[missing_foreign[m]].clone())
-                    m = m + 1u64
-                }
-            } else if local_vals.len() == 1u64 && !(local_vals[0] is .Arr(_)) {
-                let lk = canonical_scalar_key(local_vals[0])
-                if hash_idx.get_view(lk) is .Some(bucket) {
-                    let b: u64 = 0u64
-                    while b < bucket.len() {
-                        joined_matches = joined_matches + 1u64
-                        if joined_matches > MAX_PIPELINE_DOCS {
-                            fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
-                        }
-                        matches.push(fdocs[bucket[b]].clone())
-                        b = b + 1u64
-                    }
-                }
-            } else {
-                let seen_idx: std.Set<u64> = std.Set.new<u64>()
-                let li: u64 = 0u64
-                while li < local_vals.len() {
-                    let lv = local_vals[li]
-                    if lv is .Arr(larr) {
-                        let la: u64 = 0u64
-                        while la < larr.len() {
-                            let lk = canonical_scalar_key(larr[la])
-                            if hash_idx.get_view(lk) is .Some(bucket) {
-                                let b: u64 = 0u64
-                                while b < bucket.len() {
-                                    let fi = bucket[b]
-                                    if seen_idx.insert(fi) {
-                                        joined_matches = joined_matches + 1u64
-                                        if joined_matches > MAX_PIPELINE_DOCS {
-                                            fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
-                                        }
-                                        matches.push(fdocs[fi].clone())
-                                    }
-                                    b = b + 1u64
-                                }
-                            }
-                            la = la + 1u64
-                        }
-                    } else {
-                        let lk = canonical_scalar_key(lv)
-                        if hash_idx.get_view(lk) is .Some(bucket) {
-                            let b: u64 = 0u64
-                            while b < bucket.len() {
-                                let fi = bucket[b]
-                                if seen_idx.insert(fi) {
-                                    joined_matches = joined_matches + 1u64
-                                    if joined_matches > MAX_PIPELINE_DOCS {
-                                        fail DbError.InvalidQuery { msg: "$$lookup exceeded maximum joined matches (${MAX_PIPELINE_DOCS})" }
-                                    }
-                                    matches.push(fdocs[fi].clone())
-                                }
-                                b = b + 1u64
-                            }
-                        }
-                    }
-                    li = li + 1u64
-                }
-            }
+        let matches = match foreign_docs {
+            .Some(fdocs) => collect_lookup_matches_for_doc(docs[i], local_field, fdocs, hash_idx, missing_foreign, mut joined_matches)?
+            .None => []
         }
         let nd = docs[i].clone()
         set_path(mut nd, as_field, DocValue.Arr(matches))?
@@ -653,6 +665,187 @@ priv fn peek_sort_top_k(pipeline: Vec<DocValue>, sort_idx: u64) -> Option<u64> {
     }
 }
 
+priv fn run_match_stage(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    validate_filter_syntax(spec)?
+    let regex_cache = RegexCache.new()
+    let next: Vec<DocValue> = []
+    let j: u64 = 0u64
+    while j < docs.len() {
+        if matches_filter_cached(docs[j], spec, mut regex_cache)? {
+            next.push(docs[j].clone())
+        }
+        j = j + 1u64
+    }
+    next
+}
+
+priv fn run_project_stage(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    validate_projection(spec, true)?
+    let next: Vec<DocValue> = Vec.with_capacity<DocValue>(docs.len())
+    let j: u64 = 0u64
+    while j < docs.len() {
+        next.push(apply_projection_mode(docs[j], spec, true)?)
+        j = j + 1u64
+    }
+    next
+}
+
+priv fn run_add_fields_stage(mut docs: Vec<DocValue>, op: str, spec: DocValue) fails { DbError } {
+    match spec {
+        .Obj(afields) => {
+            let vk: u64 = 0u64
+            while vk < afields.len() {
+                validate_expr_syntax(afields[vk].val, false)?
+                vk = vk + 1u64
+            }
+            let j: u64 = 0u64
+            while j < docs.len() {
+                let nd = docs[j].clone()
+                let k: u64 = 0u64
+                while k < afields.len() {
+                    let val = eval_expr(docs[j], afields[k].val)?
+                    set_path(mut nd, afields[k].key, move val)?
+                    k = k + 1u64
+                }
+                docs[j] = move nd
+                j = j + 1u64
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: "${op} expects an object" }
+    }
+}
+
+priv fn run_unset_stage(mut docs: Vec<DocValue>, spec: DocValue) fails { DbError } {
+    match spec {
+        .Str(_) => {}
+        .Arr(fs) => {
+            let vk: u64 = 0u64
+            while vk < fs.len() {
+                if !(fs[vk] is .Str(_)) {
+                    fail DbError.InvalidQuery { msg: r"$unset array elements must be field name strings" }
+                }
+                vk = vk + 1u64
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$unset expects string or array" }
+    }
+    let j: u64 = 0u64
+    while j < docs.len() {
+        let nd = docs[j].clone()
+        match spec {
+            .Str(f) => { let _ = exclude_path(mut nd, f) }
+            .Arr(fs) => {
+                let k: u64 = 0u64
+                while k < fs.len() {
+                    if fs[k] is .Str(f) {
+                        let _ = exclude_path(mut nd, f)
+                    }
+                    k = k + 1u64
+                }
+            }
+            _ => {}
+        }
+        docs[j] = move nd
+        j = j + 1u64
+    }
+}
+
+priv fn run_skip_stage(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    let n = spec.as_i64() ?? -1i64
+    if n < 0i64 { fail DbError.InvalidQuery { msg: r"$skip must be non-negative" } }
+    let nu = n.to_u64()
+    if nu >= docs.len() { [] } else { docs.slice(nu, docs.len()) }
+}
+
+priv fn run_limit_stage(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    let n = spec.as_i64() ?? -1i64
+    if n < 0i64 { fail DbError.InvalidQuery { msg: r"$limit must be non-negative" } }
+    let nu = n.to_u64()
+    if nu < docs.len() { docs.slice(0u64, nu) } else { docs.clone() }
+}
+
+priv fn run_count_stage(docs: Vec<DocValue>, spec: DocValue) -> Vec<DocValue> fails { DbError } {
+    let out_field = match spec {
+        .Str(s) => s.clone()
+        _ => fail DbError.InvalidQuery { msg: r"$count expects output field name string" }
+    }
+    if docs.is_empty() {
+        return []
+    }
+    let d = doc_empty_obj()
+    set_field(mut d, out_field, DocValue.Int(docs.len().to_i64()))
+    [d]
+}
+
+priv fn run_facet_stage(
+    docs: Vec<DocValue>,
+    spec: DocValue,
+    lookup_tables: std.Map<str, Vec<DocValue>>,
+) -> Vec<DocValue> fails { DbError } {
+    match spec {
+        .Obj(facets) => {
+            let res = doc_empty_obj()
+            let f: u64 = 0u64
+            while f < facets.len() {
+                match facets[f].val {
+                    .Arr(sub_pipe) => {
+                        let sub_out = run_pipeline(docs.clone(), sub_pipe, lookup_tables)?
+                        set_field(mut res, facets[f].key, DocValue.Arr(sub_out))
+                    }
+                    _ => fail DbError.InvalidQuery { msg: r"$facet branch must be a pipeline array" }
+                }
+                f = f + 1u64
+            }
+            [res]
+        }
+        _ => fail DbError.InvalidQuery { msg: r"$facet expects an object" }
+    }
+}
+
+priv fn run_single_stage(
+    move docs_in: Vec<DocValue>,
+    pipeline: Vec<DocValue>,
+    stage_idx: u64,
+    lookup_tables: std.Map<str, Vec<DocValue>>,
+) -> Vec<DocValue> fails { DbError } {
+    let docs = docs_in
+    match pipeline[stage_idx] {
+        .Obj(fields) => {
+            if fields.len() != 1u64 {
+                fail DbError.InvalidQuery { msg: "Each aggregation stage must contain exactly one operator" }
+            }
+            let op = fields[0].key
+            let spec = fields[0].val
+            match op {
+                r"$match" => run_match_stage(docs, spec)?
+                r"$project" => run_project_stage(docs, spec)?
+                r"$addFields" | r"$set" => {
+                    run_add_fields_stage(mut docs, op, spec)?
+                    docs
+                }
+                r"$unset" => {
+                    run_unset_stage(mut docs, spec)?
+                    docs
+                }
+                r"$sort" => {
+                    let top_k = peek_sort_top_k(pipeline, stage_idx)
+                    sort_docs_limit(mut docs, spec, top_k)?
+                    docs
+                }
+                r"$skip" => run_skip_stage(docs, spec)?
+                r"$limit" => run_limit_stage(docs, spec)?
+                r"$count" => run_count_stage(docs, spec)?
+                r"$unwind" => run_unwind(docs, spec)?
+                r"$group" => run_group(docs, spec)?
+                r"$lookup" => run_lookup(docs, spec, lookup_tables)?
+                r"$facet" => run_facet_stage(docs, spec, lookup_tables)?
+                _ => fail DbError.InvalidQuery { msg: "Unknown aggregation stage '${op}'" }
+            }
+        }
+        _ => fail DbError.InvalidQuery { msg: "Aggregation stage must be a JSON object" }
+    }
+}
+
 /// Execute a MongoDB aggregation pipeline over `input_docs` with preloaded `$lookup` tables.
 pub fn run_pipeline(
     move input_docs: Vec<DocValue>,
@@ -662,153 +855,7 @@ pub fn run_pipeline(
     let docs = input_docs
     let i: u64 = 0u64
     while i < pipeline.len() {
-        let stage = pipeline[i]
-        match stage {
-            .Obj(fields) => {
-                if fields.len() != 1u64 {
-                    fail DbError.InvalidQuery { msg: "Each aggregation stage must contain exactly one operator" }
-                }
-                let op = fields[0].key
-                let spec = fields[0].val
-                if op == r"$match" {
-                    validate_filter_syntax(spec)?
-                    let regex_cache = RegexCache.new()
-                    let next: Vec<DocValue> = []
-                    let j: u64 = 0u64
-                    while j < docs.len() {
-                        if matches_filter_cached(docs[j], spec, mut regex_cache)? {
-                            next.push(docs[j].clone())
-                        }
-                        j = j + 1u64
-                    }
-                    docs = next
-                } else if op == r"$project" {
-                    validate_projection(spec, true)?
-                    let next: Vec<DocValue> = []
-                    let j: u64 = 0u64
-                    while j < docs.len() {
-                        next.push(apply_projection_mode(docs[j], spec, true)?)
-                        j = j + 1u64
-                    }
-                    docs = next
-                } else if op == r"$addFields" || op == r"$set" {
-                    match spec {
-                        .Obj(afields) => {
-                            let vk: u64 = 0u64
-                            while vk < afields.len() {
-                                validate_expr_syntax(afields[vk].val, false)?
-                                vk = vk + 1u64
-                            }
-                            let j: u64 = 0u64
-                            while j < docs.len() {
-                                let nd = docs[j].clone()
-                                let k: u64 = 0u64
-                                while k < afields.len() {
-                                    let val = eval_expr(docs[j], afields[k].val)?
-                                    set_path(mut nd, afields[k].key, move val)?
-                                    k = k + 1u64
-                                }
-                                let _ = try std.Vec.replace<DocValue>(mut docs, j, move nd)
-                                j = j + 1u64
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: "${op} expects an object" }
-                    }
-                } else if op == r"$unset" {
-                    match spec {
-                        .Str(_) => {}
-                        .Arr(fs) => {
-                            let vk: u64 = 0u64
-                            while vk < fs.len() {
-                                if !(fs[vk] is .Str(_)) {
-                                    fail DbError.InvalidQuery { msg: r"$unset array elements must be field name strings" }
-                                }
-                                vk = vk + 1u64
-                            }
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$unset expects string or array" }
-                    }
-                    let j: u64 = 0u64
-                    while j < docs.len() {
-                        let nd = docs[j].clone()
-                        match spec {
-                            .Str(f) => { let _ = exclude_path(mut nd, f) }
-                            .Arr(fs) => {
-                                let k: u64 = 0u64
-                                while k < fs.len() {
-                                    if fs[k] is .Str(f) {
-                                        let _ = exclude_path(mut nd, f)
-                                    }
-                                    k = k + 1u64
-                                }
-                            }
-                            _ => {}
-                        }
-                        let _ = try std.Vec.replace<DocValue>(mut docs, j, move nd)
-                        j = j + 1u64
-                    }
-                } else if op == r"$sort" {
-                    let top_k = peek_sort_top_k(pipeline, i)
-                    sort_docs_limit(mut docs, spec, top_k)?
-                } else if op == r"$skip" {
-                    let n = spec.as_i64() ?? -1i64
-                    if n < 0i64 { fail DbError.InvalidQuery { msg: r"$skip must be non-negative" } }
-                    let nu = n.to_u64()
-                    if nu >= docs.len() {
-                        docs = []
-                    } else {
-                        docs = docs.slice(nu, docs.len())
-                    }
-                } else if op == r"$limit" {
-                    let n = spec.as_i64() ?? -1i64
-                    if n < 0i64 { fail DbError.InvalidQuery { msg: r"$limit must be non-negative" } }
-                    let nu = n.to_u64()
-                    if nu < docs.len() {
-                        docs = docs.slice(0u64, nu)
-                    }
-                } else if op == r"$count" {
-                    let out_field = match spec {
-                        .Str(s) => s.clone()
-                        _ => fail DbError.InvalidQuery { msg: r"$count expects output field name string" }
-                    }
-                    if docs.is_empty() {
-                        docs = []
-                    } else {
-                        let d = doc_empty_obj()
-                        set_field(mut d, out_field, DocValue.Int(docs.len().to_i64()))
-                        docs = [d]
-                    }
-                } else if op == r"$unwind" {
-                    docs = run_unwind(docs, spec)?
-                } else if op == r"$group" {
-                    docs = run_group(docs, spec)?
-                } else if op == r"$lookup" {
-                    docs = run_lookup(docs, spec, lookup_tables)?
-                } else if op == r"$facet" {
-                    match spec {
-                        .Obj(facets) => {
-                            let res = doc_empty_obj()
-                            let f: u64 = 0u64
-                            while f < facets.len() {
-                                match facets[f].val {
-                                    .Arr(sub_pipe) => {
-                                        let sub_out = run_pipeline(docs.clone(), sub_pipe, lookup_tables)?
-                                        set_field(mut res, facets[f].key, DocValue.Arr(sub_out))
-                                    }
-                                    _ => fail DbError.InvalidQuery { msg: r"$facet branch must be a pipeline array" }
-                                }
-                                f = f + 1u64
-                            }
-                            docs = [res]
-                        }
-                        _ => fail DbError.InvalidQuery { msg: r"$facet expects an object" }
-                    }
-                } else {
-                    fail DbError.InvalidQuery { msg: "Unknown aggregation stage '${op}'" }
-                }
-            }
-            _ => fail DbError.InvalidQuery { msg: "Aggregation stage must be a JSON object" }
-        }
+        docs = run_single_stage(move docs, pipeline, i, lookup_tables)?
         i = i + 1u64
     }
     docs

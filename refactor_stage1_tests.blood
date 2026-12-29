@@ -236,7 +236,8 @@ priv fn st1_assert_query_parity(
 ) -> (Vec<DocValue>, QueryStats) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     let (filter, sort_spec, proj, skip, limit) = qspec
     let (expected_plan, expected_ids, expected_docs_examined) = expect
-    let (md, ms) = query_collection(mem_col, filter, sort_spec, proj, skip, limit)?
+    let mc = mem_col.clone()
+    let (md, ms) = query_collection_paged(mut mc, "/nonexistent_resident_only", filter, sort_spec, proj, skip, limit)?
     let (pd, ps) = query_collection_paged(mut paged_col, data_dir, filter, sort_spec, proj, skip, limit)?
     assert ms.plan == expected_plan
     assert ps.plan == expected_plan
@@ -297,7 +298,7 @@ test "stage1 engine query in-memory vs paged parity" {
         mem_col.docs = all_docs
         mem_col.doc_locs.clear()
         let _ = ensure_indexes_loaded_counted(mut mem_col, dir)?
-        ensure_id_tree_loaded(mut mem_col)
+        ensure_id_tree_loaded(mut mem_col)?
 
         let paged_col = match eng.state.cols.remove("q") {
             .Some(c) => c
@@ -388,14 +389,22 @@ test "stage1 engine checkpoint staging and deterministic snapshot bytes" {
         }
         assert saw_bpag && saw_bidx
 
-        let s1 = encode_doc(serialize_state_snapshot(eng.state))
-        let s2 = encode_doc(serialize_state_snapshot(eng.state))
+        let (_, _, snap_doc1) = read_snapshot_full(eng.snap_path())? ?? (0u64, 0u64, doc_empty_obj())
+        let (_, _, snap_doc1_again) = read_snapshot_full(eng.snap_path())? ?? (0u64, 0u64, doc_empty_obj())
+        let s1 = encode_doc(snap_doc1)
+        let s2 = encode_doc(snap_doc1_again)
         assert s1 == s2
+        let (cols_rt, ddl_rt) = deserialize_state_snapshot_full(snap_doc1)?
+        assert cols_rt.len() == eng.state.cols.len() && ddl_rt.len() == eng.state.col_ddl_lsns.len()
 
         let eng2 = Engine.new(dir, .None)
         sync_state_locked(mut eng2, false)?
-        let s3 = encode_doc(serialize_state_snapshot(eng2.state))
+        let _ = checkpoint_locked(mut eng2)?
+        let (_, _, snap_doc2) = read_snapshot_full(eng2.snap_path())? ?? (0u64, 0u64, doc_empty_obj())
+        let s3 = encode_doc(snap_doc2)
         assert s1 == s3
+        let (cols_rt2, ddl_rt2) = deserialize_state_snapshot_full(snap_doc2)?
+        assert cols_rt2.len() == cols_rt.len() && ddl_rt2.len() == ddl_rt.len()
     }
 }
 
@@ -431,11 +440,11 @@ test "stage1 engine sync replay torn tail and corrupt rollback" {
         let d3 = doc_empty_obj()
         set_field(mut d3, "_id", DocValue.Str("3"))
         set_field(mut d3, "v", DocValue.Int(3i64))
-        let f3 = encode_wal_frame(3u64, 3u64, 1003i64, [TxOp.PutDoc { col: "s", id_key: "s:3", lsn: 3u64, doc: d3 }])?
+        let f3 = encode_wal_frame(3u64, 3u64, 1003i64, [TxOp.PutDoc { col: "s", id_key: id_to_key(DocValue.Str("3")), lsn: 3u64, doc: d3 }])?
         let d4 = doc_empty_obj()
         set_field(mut d4, "_id", DocValue.Str("4"))
         set_field(mut d4, "v", DocValue.Int(4i64))
-        let f4 = encode_wal_frame(4u64, 4u64, 1004i64, [TxOp.PutDoc { col: "s", id_key: "s:4", lsn: 4u64, doc: d4 }])?
+        let f4 = encode_wal_frame(4u64, 4u64, 1004i64, [TxOp.PutDoc { col: "s", id_key: id_to_key(DocValue.Str("4")), lsn: 4u64, doc: d4 }])?
         let f4_raw = f4.into_vec()
         f4_raw[f4_raw.len() - 1u64] = f4_raw[f4_raw.len() - 1u64] ^ 255u8
 

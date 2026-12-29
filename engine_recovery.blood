@@ -1,7 +1,7 @@
 namespace bloodb
 
 /// Inspect or repair trailing `wal.log` corruption under exclusive `flock`, preserving the original WAL as a verified `.bak`.
-pub fn repair_wal_locked(
+priv fn repair_wal_locked(
     data_dir: str,
     backup_ts_ms: i64,
     dry_run: bool,
@@ -143,7 +143,7 @@ priv fn select_pitr_base_snapshot(
     pitr_base_opt: Option<PitrBaseInfo>,
     target_lsn: Option<u64>,
     target_ts_ms: Option<i64>,
-) -> (bool, str, u64, i64) needs { std.sys.Fs } fails { DbError } {
+) -> (bool, str, u64, i64) needs { std.sys.Fs } {
     let use_base = false
     let base_gen_dir = ""
     let base_lsn: u64 = 0u64
@@ -376,7 +376,7 @@ pub fn restore_pitr(
         .None => 0u64
     }
     let pitr_base_opt = verify_pitr_base_snapshot(source_dir)?
-    let base_sel = select_pitr_base_snapshot(source_dir, pitr_base_opt, target_lsn, target_ts_ms)?
+    let base_sel = select_pitr_base_snapshot(source_dir, pitr_base_opt, target_lsn, target_ts_ms)
     let (use_base, base_gen_dir, base_lsn, _) = base_sel
     let dest_eng = Engine.new("", .None)
     let (frames, stopped_by_ts) = load_pitr_source_state_and_frames(source_dir, src_snap_lsn, pitr_base_opt, base_sel, target_lsn, target_ts_ms, mut dest_eng)?

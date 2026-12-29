@@ -27,8 +27,10 @@ pub fn parse_bind_addr(host: str) -> u32 fails { DbError } {
     let val: u32 = 0u32
     let i: u64 = 0u64
     while i < 4u64 {
-        let octet = try { std.num.parse_u64(parts[i])? } catch {
-            _ => fail DbError.InvalidQuery { msg: "Invalid IPv4 octet in '${host}'" }
+        let octet_opt: Option<u64> = try std.num.parse_u64(parts[i])
+        let octet = match octet_opt {
+            .Some(n) => n
+            .None => fail DbError.InvalidQuery { msg: "Invalid IPv4 octet in '${host}'" }
         }
         if octet > 255u64 {
             fail DbError.InvalidQuery { msg: "IPv4 octet out of range in '${host}'" }
@@ -82,7 +84,9 @@ priv fn percent_decode(raw: str) -> str {
 /// Extract a percent-decoded query parameter value from raw query bytes (`a=1&b=2`).
 priv fn query_param(q_bytes: [u8], key: str) -> Option<str> {
     if q_bytes.len == 0u64 { return .None }
-    let q_str = try { std.text.from_utf8_slice(q_bytes)? } catch { _ => return .None }
+    let q_str = try { std.text.from_utf8_slice(q_bytes)? } catch {
+        std.Malformed { .. } => return .None
+    }
     let parts = q_str.split("&")
     let i: u64 = 0u64
     while i < parts.len() {
@@ -405,7 +409,7 @@ priv fn handle_http_login(
     }
     let uname = (parsed.get("username") ?? DocValue.Str("")).as_str() ?? ""
     let pw = (parsed.get("password") ?? DocValue.Str("")).as_str() ?? ""
-    if server_state_check_rate_limit(rt, uname, client_ip.clone(), tnow) is .Some(retry_secs) {
+    if server_state_check_rate_limit(rt, uname, client_ip, tnow) is .Some(retry_secs) {
         let err = DbError.RateLimited { msg: "Too many failed login attempts; retry after ${retry_secs}s" }
         return json_response(429u16, err.to_json()).with_header("Retry-After", "${retry_secs}")
     }
@@ -479,6 +483,81 @@ priv fn handle_metrics_req(
     http.Response.text(st, move text).with_content_type(ct)
 }
 
+priv fn collect_changes_cursor_sources(req: http.Request, q: [u8]) -> Vec<(str, str, bool)> {
+    let sources: Vec<(str, str, bool)> = []
+    if req.header("last-event-id") is .Some(h) {
+        if !h.trim().is_empty() {
+            sources.push(("Last-Event-ID", h.trim().clone(), false))
+        }
+    }
+    if query_param(q, "resumeToken") is .Some(s) {
+        sources.push(("resumeToken", s, false))
+    }
+    if query_param(q, "sinceToken") is .Some(s) {
+        sources.push(("sinceToken", s, false))
+    }
+    if query_param(q, "sinceLsn") is .Some(s) {
+        sources.push(("sinceLsn", s, true))
+    }
+    if query_param(q, "since") is .Some(s) {
+        sources.push(("since", s, true))
+    }
+    sources
+}
+
+priv fn parse_changes_source_token(sr: str, is_legacy: bool) -> (u64, Option<u64>) fails { DbError } {
+    let st = sr.trim().clone()
+    if is_legacy && st.starts_with("-") && parse_resume_token(st[1u64..st.len()].clone()) is .Some((_, .None)) {
+        return (0u64, .None)
+    }
+    match parse_resume_token(st) {
+        .Some(pair) => pair
+        .None => fail DbError.ValidationFailed { msg: "Invalid resume token '${sr}'" }
+    }
+}
+
+priv fn parse_changes_cursor_params(req: http.Request, q: [u8]) -> (u64, Option<u64>, u64) fails { DbError } {
+    let sources = collect_changes_cursor_sources(req, q)
+    let has_cursor = false
+    let s_lsn: u64 = 0u64
+    let s_op: Option<u64> = .None
+    let si: u64 = 0u64
+    while si < sources.len() {
+        let (sname, sr, is_legacy) = sources[si]
+        let (p_lsn, p_op) = parse_changes_source_token(sr, is_legacy)?
+        if !has_cursor {
+            has_cursor = true
+            s_lsn = p_lsn
+            s_op = p_op
+        } else if s_lsn != p_lsn || s_op != p_op {
+            fail DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${sname}'" }
+        }
+        si = si + 1u64
+    }
+    if query_param(q, "sinceOpIndex") is .Some(op_raw) {
+        let op_t = op_raw.trim().clone()
+        if !op_t.is_empty() {
+            match parse_resume_token(op_t) {
+                .Some((ov, .None)) => {
+                    if s_op is .Some(tok_op) && tok_op != ov {
+                        fail DbError.ValidationFailed { msg: "Conflicting sinceOpIndex and resumeToken opIndex" }
+                    }
+                    s_op = .Some(ov)
+                }
+                _ => fail DbError.ValidationFailed { msg: "Invalid sinceOpIndex '${op_raw}'" }
+            }
+        }
+    }
+    let lim_raw = query_param(q, "limit") ?? "100"
+    let lim_val: u64 = if lim_raw.trim().starts_with("-") {
+        0u64
+    } else {
+        let lim_opt: Option<u64> = try std.num.parse_u64(lim_raw.trim())
+        lim_opt ?? 100u64
+    }
+    (s_lsn, s_op, lim_val)
+}
+
 priv fn handle_changes_req(
     state: view std.sync.Shared<std.sync.Mutex<Engine>>,
     req: http.Request,
@@ -488,85 +567,7 @@ priv fn handle_changes_req(
         .Some(k) => Option.Some(k)
         .None => query_param(q, "apiKey")
     }
-    let parsed_res = try {
-        let has_cursor = false
-        let s_lsn: u64 = 0u64
-        let s_op: Option<u64> = .None
-        let sources: Vec<(str, str, bool)> = []
-        if req.header("last-event-id") is .Some(h) {
-            if !h.trim().is_empty() {
-                sources.push(("Last-Event-ID", h.trim().clone(), false))
-            }
-        }
-        if query_param(q, "resumeToken") is .Some(s) {
-            sources.push(("resumeToken", s, false))
-        }
-        if query_param(q, "sinceToken") is .Some(s) {
-            sources.push(("sinceToken", s, false))
-        }
-        if query_param(q, "sinceLsn") is .Some(s) {
-            sources.push(("sinceLsn", s, true))
-        }
-        if query_param(q, "since") is .Some(s) {
-            sources.push(("since", s, true))
-        }
-        let si: u64 = 0u64
-        while si < sources.len() {
-            let (sname, sr, is_legacy) = sources[si]
-            let st = sr.trim().clone()
-            let p_lsn: u64 = 0u64
-            let p_op: Option<u64> = .None
-            if is_legacy && st.starts_with("-") && parse_resume_token(st[1u64..st.len()].clone()) is .Some((_, .None)) {
-                p_lsn = 0u64
-            } else {
-                match parse_resume_token(st) {
-                    .Some((l, o)) => {
-                        p_lsn = l
-                        p_op = o
-                    }
-                    .None => fail DbError.ValidationFailed { msg: "Invalid resume token '${sr}'" }
-                }
-            }
-            if !has_cursor {
-                has_cursor = true
-                s_lsn = p_lsn
-                s_op = p_op
-            } else {
-                let op_diff = match (s_op, p_op) {
-                    (.None, .None) => false
-                    (.Some(a), .Some(b)) => a != b
-                    _ => true
-                }
-                if s_lsn != p_lsn || op_diff {
-                    fail DbError.ValidationFailed { msg: "Conflicting change stream cursor parameter '${sname}'" }
-                }
-            }
-            si = si + 1u64
-        }
-        if query_param(q, "sinceOpIndex") is .Some(op_raw) {
-            let op_t = op_raw.trim().clone()
-            if !op_t.is_empty() {
-                match parse_resume_token(op_t) {
-                    .Some((ov, .None)) => {
-                        if s_op is .Some(tok_op) && tok_op != ov {
-                            fail DbError.ValidationFailed { msg: "Conflicting sinceOpIndex and resumeToken opIndex" }
-                        }
-                        s_op = .Some(ov)
-                    }
-                    _ => fail DbError.ValidationFailed { msg: "Invalid sinceOpIndex '${op_raw}'" }
-                }
-            }
-        }
-        let lim_raw = query_param(q, "limit") ?? "100"
-        let lim_val: u64 = if lim_raw.trim().starts_with("-") {
-            0u64
-        } else {
-            let lim_opt: Option<u64> = try std.num.parse_u64(lim_raw.trim())
-            lim_opt ?? 100u64
-        }
-        (s_lsn, s_op, lim_val)
-    }
-    let (since_lsn, since_op, limit) = match parsed_res {
+    let (since_lsn, since_op, limit) = match (try { parse_changes_cursor_params(req, q)? }) {
         .Ok(t) => t
         .Err(e) => return json_response(e.http_status(), e.to_json())
     }
@@ -631,6 +632,178 @@ priv fn handle_repl_wal_req(
     json_response(reply.status, reply.body_json)
 }
 
+priv fn ndjson_or_json_response(status: u16, body_json: str, wants_ndjson: bool) -> http.Response {
+    if wants_ndjson {
+        return http.Response.text(status, "${body_json}\n").with_content_type("application/x-ndjson; charset=utf-8")
+    }
+    json_response(status, body_json.clone())
+}
+
+priv fn precheck_cred_off_lock(
+    rt: view std.sync.Shared<BloodbServerState>,
+    cred: str,
+    now_ms: i64,
+) -> Option<DbError> needs { std.sys.Fs } {
+    if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
+        if auth_req {
+            if (try { authenticate_request(legacy_key, store, cred, now_ms)? }) is .Err(e) {
+                return .Some(e)
+            }
+        }
+    }
+    .None
+}
+
+priv fn precheck_get_route_auth(
+    rt: view std.sync.Shared<BloodbServerState>,
+    req: http.Request,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    let key: Option<str> = match extract_http_key(req) {
+        .Some(k) => Option.Some(k)
+        .None => query_param(req.query(), "apiKey")
+    }
+    if precheck_cred_off_lock(rt, key ?? "", wall_now_ms()) is .Some(e) {
+        return .Some(json_response(e.http_status(), e.to_json()))
+    }
+    .None
+}
+
+priv fn handle_api_rpc_req(
+    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = extract_http_key(req)
+    let body = req.body_bytes()
+    let wants_ndjson = match req.header("accept") {
+        .Some(a) => a.contains("application/x-ndjson")
+        .None => false
+    }
+    let tnow = wall_now_ms()
+    if precheck_http_body_auth(rt, key, body, !wants_ndjson, tnow) is .Some(err_rep) {
+        return ndjson_or_json_response(err_rep.status, err_rep.body_json, wants_ndjson)
+    }
+    // Parse JSON strictly OUTSIDE Engine mutex
+    let parsed = try {
+        parse_doc_bytes(body)?
+    } catch {
+        e => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    let action = match parsed.get("action") {
+        .Some(.Str(s)) => s
+        _ => ""
+    }
+    if !wants_ndjson && action == "login" {
+        return handle_http_login(rt, parsed, extract_http_client_ip(req))
+    }
+    if !wants_ndjson && (action == "ping" || action == "health") {
+        let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
+        return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.1\",\"role\":\"${role}\"}}")
+    }
+    // Fast off-lock auth rejection for non-login/non-setup/non-health commands before touching Engine mutex
+    if action != "ping" && action != "health" && action != "login" && action != "setupAuth" {
+        let cred = extract_http_or_body_cred(parsed, key)
+        if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
+            return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+        }
+    }
+    execute_parsed_api_rpc(state, rt, parsed, action, key, wants_ndjson)
+}
+
+priv fn execute_parsed_api_rpc(
+    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    parsed: DocValue,
+    action: str,
+    key: Option<str>,
+    wants_ndjson: bool,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if wants_ndjson {
+        let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
+            execute_ndjson_stream(mut eng, parsed, key)
+        })
+        return http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
+    }
+    let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
+        execute_command(mut eng, parsed, key)
+    })
+    if is_auth_mutating_action(action) {
+        server_state_invalidate_auth(rt)
+    }
+    if action == "replPromote" && reply.status == 200u16 {
+        server_state_set_replica(rt, false)
+    }
+    json_response(reply.status, reply.body_json)
+}
+
+priv fn handle_rest_db_req(
+    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let col_name = req.param(0u64) ?? ""
+    let op_name = req.param(1u64) ?? ""
+    let key = extract_http_key(req)
+    let body = req.body_bytes()
+    let tnow = wall_now_ms()
+    if precheck_http_body_auth(rt, key, body, false, tnow) is .Some(err_rep) {
+        return json_response(err_rep.status, err_rep.body_json)
+    }
+    let parsed = if body.len == 0u64 {
+        doc_empty_obj()
+    } else {
+        try {
+            parse_doc_bytes(body)?
+        } catch {
+            e => return json_response(e.http_status(), e.to_json())
+        }
+    }
+    if !(parsed is .Obj(_)) {
+        let err = DbError.InvalidJson { msg: "REST request body must be a JSON object" }
+        return json_response(err.http_status(), err.to_json())
+    }
+    let mapped_action = rest_op_to_action(op_name)
+    set_field(mut parsed, "collection", DocValue.Str(col_name))
+    set_field(mut parsed, "action", DocValue.Str(mapped_action.clone()))
+    let cred = extract_http_or_body_cred(parsed, key)
+    if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
+        return json_response(e.http_status(), e.to_json())
+    }
+    let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
+        execute_command(mut eng, parsed, key)
+    })
+    if is_auth_mutating_action(mapped_action) {
+        server_state_invalidate_auth(rt)
+    }
+    json_response(reply.status, reply.body_json)
+}
+
+priv fn handle_api_stream_req(
+    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = extract_http_key(req)
+    let body = req.body_bytes()
+    let tnow = wall_now_ms()
+    if precheck_http_body_auth(rt, key, body, false, tnow) is .Some(err_rep) {
+        return http.Response.text(err_rep.status, "${err_rep.body_json}\n").with_content_type("application/x-ndjson; charset=utf-8")
+    }
+    let parsed = try {
+        parse_doc_bytes(body)?
+    } catch {
+        e => return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
+    }
+    let cred = extract_http_or_body_cred(parsed, key)
+    if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
+        return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
+    }
+    let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
+        execute_ndjson_stream(mut eng, parsed, key)
+    })
+    http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
+}
+
 /// Dispatch worker-lane HTTP routes with off-lock pre-auth, off-lock JSON parsing, and off-lock Argon2id login.
 priv fn dispatch_worker_req(
     state: view std.sync.Shared<std.sync.Mutex<Engine>>,
@@ -648,304 +821,28 @@ priv fn dispatch_worker_req(
         let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
         return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.1\",\"role\":\"${role}\"}}")
     }
-    // 2: POST /api -> Unified JSON RPC (or NDJSON if Accept: application/x-ndjson)
     if rid == 2u32 {
-        let key = extract_http_key(req)
-        let body = req.body_bytes()
-        let wants_ndjson = match req.header("accept") {
-            .Some(a) => a.contains("application/x-ndjson")
-            .None => false
-        }
-        let tnow = wall_now_ms()
-        if precheck_http_body_auth(rt, key.clone(), body, !wants_ndjson, tnow) is .Some(err_rep) {
-            if wants_ndjson {
-                return http.Response.text(err_rep.status, "${err_rep.body_json}\n").with_content_type("application/x-ndjson; charset=utf-8")
-            }
-            return json_response(err_rep.status, err_rep.body_json)
-        }
-        // Parse JSON strictly OUTSIDE Engine mutex
-        let parsed = try {
-            parse_doc_bytes(body)?
-        } catch {
-            e => {
-                if wants_ndjson {
-                    return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
-                }
-                return json_response(e.http_status(), e.to_json())
-            }
-        }
-        let action = match parsed.get("action") {
-            .Some(.Str(s)) => s
-            _ => ""
-        }
-        if !wants_ndjson && action == "login" {
-            return handle_http_login(rt, parsed, extract_http_client_ip(req))
-        }
-        if !wants_ndjson && (action == "ping" || action == "health") {
-            let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
-            return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.1\",\"role\":\"${role}\"}}")
-        }
-        // Fast off-lock auth rejection for non-login/non-setup/non-health commands before touching Engine mutex
-        if action != "ping" && action != "health" && action != "login" && action != "setupAuth" {
-            if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
-                if auth_req {
-                    let cred = extract_http_or_body_cred(parsed, key.clone())
-                    if (try { authenticate_request(legacy_key, store, cred, tnow)? }) is .Err(e) {
-                        if wants_ndjson {
-                            return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
-                        }
-                        return json_response(e.http_status(), e.to_json())
-                    }
-                }
-            }
-        }
-        if wants_ndjson {
-            let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
-                execute_ndjson_stream(mut eng, parsed, key)
-            })
-            return http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
-        }
-        let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
-            execute_command(mut eng, parsed, key)
-        })
-        if is_auth_mutating_action(action) {
-            server_state_invalidate_auth(rt)
-        }
-        if action == "replPromote" && reply.status == 200u16 {
-            server_state_set_replica(rt, false)
-        }
-        return json_response(reply.status, reply.body_json)
-    }
-    // 3: POST /db/{collection}/{op} -> RESTful collection endpoint
-    if rid == 3u32 {
-        let col_name = req.param(0u64) ?? ""
-        let op_name = req.param(1u64) ?? ""
-        let key = extract_http_key(req)
-        let body = req.body_bytes()
-        let tnow = wall_now_ms()
-        if precheck_http_body_auth(rt, key.clone(), body, false, tnow) is .Some(err_rep) {
-            return json_response(err_rep.status, err_rep.body_json)
-        }
-        let parsed = if body.len == 0u64 {
-            doc_empty_obj()
-        } else {
-            try {
-                parse_doc_bytes(body)?
-            } catch {
-                e => return json_response(e.http_status(), e.to_json())
-            }
-        }
-        if !(parsed is .Obj(_)) {
-            let err = DbError.InvalidJson { msg: "REST request body must be a JSON object" }
-            return json_response(err.http_status(), err.to_json())
-        }
-        let mapped_action = rest_op_to_action(op_name)
-        set_field(mut parsed, "collection", DocValue.Str(col_name))
-        set_field(mut parsed, "action", DocValue.Str(mapped_action.clone()))
-        if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
-            if auth_req {
-                let cred = extract_http_or_body_cred(parsed, key.clone())
-                if (try { authenticate_request(legacy_key, store, cred, tnow)? }) is .Err(e) {
-                    return json_response(e.http_status(), e.to_json())
-                }
-            }
-        }
-        let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
-            execute_command(mut eng, parsed, key)
-        })
-        if is_auth_mutating_action(mapped_action) {
-            server_state_invalidate_auth(rt)
-        }
-        return json_response(reply.status, reply.body_json)
-    }
-    // 4: GET /metrics -> Prometheus exposition format
-    if rid == 4u32 {
-        let key: Option<str> = match extract_http_key(req) {
-            .Some(k) => Option.Some(k)
-            .None => query_param(req.query(), "apiKey")
-        }
-        if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
-            if auth_req {
-                if (try { authenticate_request(legacy_key, store, key ?? "", wall_now_ms())? }) is .Err(e) {
-                    return json_response(e.http_status(), e.to_json())
-                }
-            }
-        }
-        return handle_metrics_req(state, req)
-    }
-    // 5: GET /changes -> SSE change stream
-    if rid == 5u32 {
-        let key: Option<str> = match extract_http_key(req) {
-            .Some(k) => Option.Some(k)
-            .None => query_param(req.query(), "apiKey")
-        }
-        if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
-            if auth_req {
-                if (try { authenticate_request(legacy_key, store, key ?? "", wall_now_ms())? }) is .Err(e) {
-                    return json_response(e.http_status(), e.to_json())
-                }
-            }
-        }
-        return handle_changes_req(state, req)
-    }
-    // 6: GET /repl/wal -> WAL replication pull endpoint
-    if rid == 6u32 {
-        let key: Option<str> = match extract_http_key(req) {
-            .Some(k) => Option.Some(k)
-            .None => query_param(req.query(), "apiKey")
-        }
-        if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
-            if auth_req {
-                if (try { authenticate_request(legacy_key, store, key ?? "", wall_now_ms())? }) is .Err(e) {
-                    return json_response(e.http_status(), e.to_json())
-                }
-            }
-        }
-        return handle_repl_wal_req(state, req)
-    }
-    // 7: POST /api/stream -> NDJSON streaming endpoint
-    if rid == 7u32 {
-        let key = extract_http_key(req)
-        let body = req.body_bytes()
-        let tnow = wall_now_ms()
-        if precheck_http_body_auth(rt, key.clone(), body, false, tnow) is .Some(err_rep) {
-            return http.Response.text(err_rep.status, "${err_rep.body_json}\n").with_content_type("application/x-ndjson; charset=utf-8")
-        }
-        let parsed = try {
-            parse_doc_bytes(body)?
-        } catch {
-            e => return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
-        }
-        if (try { server_state_auth_snapshot(rt)? }) is .Ok((legacy_key, store, auth_req)) {
-            if auth_req {
-                let cred = extract_http_or_body_cred(parsed, key.clone())
-                if (try { authenticate_request(legacy_key, store, cred, tnow)? }) is .Err(e) {
-                    return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
-                }
-            }
-        }
-        let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
-            execute_ndjson_stream(mut eng, parsed, key)
-        })
-        return http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
-    }
-    json_response(404u16, DbError.NotFound { msg: "Route not found" }.to_json())
-}
-
-/// Handle one HTTP request against shared `Engine` state (used by `BloodbHttpApp`; parses JSON outside mutex).
-priv fn dispatch_http_req(
-    state: view std.sync.Shared<std.sync.Mutex<Engine>>,
-    req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if http.unmatched_response(req) is .Some(res) {
-        return res
-    }
-    let rid = req.route_id()
-    if rid == 0u32 {
-        return http.Response.text(200u16, STUDIO_HTML.clone()).with_content_type("text/html; charset=utf-8")
-    }
-    if rid == 1u32 {
-        let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
-            let doc = doc_empty_obj()
-            set_field(mut doc, "action", DocValue.Str("ping"))
-            execute_command(mut eng, doc, .None)
-        })
-        return json_response(reply.status, reply.body_json)
-    }
-    if rid == 2u32 {
-        let key = extract_http_key(req)
-        let body = req.body_bytes()
-        let wants_ndjson = match req.header("accept") {
-            .Some(a) => a.contains("application/x-ndjson")
-            .None => false
-        }
-        let parsed = try {
-            parse_doc_bytes(body)?
-        } catch {
-            e => {
-                if wants_ndjson {
-                    return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
-                }
-                return json_response(e.http_status(), e.to_json())
-            }
-        }
-        if wants_ndjson {
-            let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
-                execute_ndjson_stream(mut eng, parsed, key)
-            })
-            return http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
-        }
-        let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
-            execute_command(mut eng, parsed, key)
-        })
-        return json_response(reply.status, reply.body_json)
+        return handle_api_rpc_req(state, rt, req)
     }
     if rid == 3u32 {
-        let col_name = req.param(0u64) ?? ""
-        let op_name = req.param(1u64) ?? ""
-        let key = extract_http_key(req)
-        let body = req.body_bytes()
-        let parsed = if body.len == 0u64 {
-            doc_empty_obj()
-        } else {
-            try {
-                parse_doc_bytes(body)?
-            } catch {
-                e => return json_response(e.http_status(), e.to_json())
-            }
-        }
-        if !(parsed is .Obj(_)) {
-            let err = DbError.InvalidJson { msg: "REST request body must be a JSON object" }
-            return json_response(err.http_status(), err.to_json())
-        }
-        set_field(mut parsed, "collection", DocValue.Str(col_name))
-        set_field(mut parsed, "action", DocValue.Str(rest_op_to_action(op_name)))
-        let reply = std.sync.Shared.with_mutex<Engine, CommandReply>(state, { mut eng =>
-            execute_command(mut eng, parsed, key)
-        })
-        return json_response(reply.status, reply.body_json)
+        return handle_rest_db_req(state, rt, req)
     }
     if rid == 4u32 {
+        if precheck_get_route_auth(rt, req) is .Some(err_res) { return err_res }
         return handle_metrics_req(state, req)
     }
     if rid == 5u32 {
+        if precheck_get_route_auth(rt, req) is .Some(err_res) { return err_res }
         return handle_changes_req(state, req)
     }
     if rid == 6u32 {
+        if precheck_get_route_auth(rt, req) is .Some(err_res) { return err_res }
         return handle_repl_wal_req(state, req)
     }
     if rid == 7u32 {
-        let key = extract_http_key(req)
-        let body = req.body_bytes()
-        let parsed = try {
-            parse_doc_bytes(body)?
-        } catch {
-            e => return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
-        }
-        let (st, ndjson) = std.sync.Shared.with_mutex<Engine, (u16, str)>(state, { mut eng =>
-            execute_ndjson_stream(mut eng, parsed, key)
-        })
-        return http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
+        return handle_api_stream_req(state, rt, req)
     }
     json_response(404u16, DbError.NotFound { msg: "Route not found" }.to_json())
-}
-
-/// BlooDB HTTP server layer backed by a caller-owned thread-safe `Shared<Mutex<Engine>>`.
-pub layer BloodbHttpApp(eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/", 0u32)?
-        b.add(http.Method.Get, "/health", 1u32)?
-        b.add(http.Method.Post, "/api", 2u32)?
-        b.add(http.Method.Post, "/db/{collection}/{op}", 3u32)?
-        b.add(http.Method.Get, "/metrics", 4u32)?
-        b.add(http.Method.Get, "/changes", 5u32)?
-        b.add(http.Method.Get, "/repl/wal", 6u32)?
-        b.add(http.Method.Post, "/api/stream", 7u32)?
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        dispatch_http_req(eng_shared, req)
-    }
 }
 
 /// Worker-lane handler for `BodyPlan.Worker` routes running concurrently on `http.WorkerPool`.
@@ -991,40 +888,145 @@ pub layer BloodbExchange(
     }
 }
 
+priv fn run_primary_ticker_sweep(mut eng: Engine) needs { std.sys.Fs, std.sys.Clock } {
+    if eng.state.is_replica { return }
+    let has_ttl = has_any_ttl_index(eng.state)
+    let disk_changed = if has_ttl {
+        true
+    } else {
+        let snap_changed = match (try read_snapshot_header(eng.snap_path())) {
+            .Ok(.Some((dg, _))) => dg != eng.state.checkpoint_gen
+            .Ok(.None) => eng.state.checkpoint_gen > 0u64
+            .Err(_) => true
+        }
+        let wal_changed = match (try { wal_readable_size(eng.wal_path())? }) {
+            .Ok(sz) => sz != eng.state.wal_valid_bytes
+            .Err(_) => true
+        }
+        snap_changed || wal_changed
+    }
+    if !(has_ttl || disk_changed) { return }
+    let tick_res = try {
+        let lock_fd = acquire_lock(eng, true)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        sync_state_locked(mut eng, true)?
+        if has_any_ttl_index(eng.state) {
+            let _ = sweep_ttl_indexes_locked(mut eng, wall_now_ms())?
+        }
+    }
+    match tick_res {
+        .Ok(_) => eng.state.last_ticker_error = .None
+        .Err(e) => {
+            eng.state.metrics.ticker_errors_total = eng.state.metrics.ticker_errors_total + 1u64
+            eng.state.last_ticker_error = .Some(e.message())
+        }
+    }
+}
+
 /// Periodic reactor tick handling local TTL expiration sweeps on primaries.
 /// Uses non-blocking `try_with_mutex` so periodic sweeps never stall the reactor thread while workers hold `Engine`.
 pub layer BloodbTicker(eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>): http.Ticker needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let _ = std.sync.Shared.try_with_mutex<Engine, ()>(eng_shared, { mut eng =>
-            if !eng.state.is_replica {
-                let has_ttl = has_any_ttl_index(eng.state)
-                let disk_changed = if has_ttl {
-                    true
-                } else {
-                    let snap_changed = match (try read_snapshot_header(eng.snap_path())) {
-                        .Ok(.Some((dg, _))) => dg != eng.state.checkpoint_gen
-                        .Ok(.None) => eng.state.checkpoint_gen > 0u64
-                        .Err(_) => true
-                    }
-                    let wal_changed = match (try { wal_readable_size(eng.wal_path())? }) {
-                        .Ok(sz) => sz != eng.state.wal_valid_bytes
-                        .Err(_) => true
-                    }
-                    snap_changed || wal_changed
+            run_primary_ticker_sweep(mut eng)
+        })
+        http.TickAction.Continue
+    }
+}
+
+priv fn record_repl_sync_err(mut eng: Engine, msg: str) {
+    if eng.state.is_replica {
+        eng.state.metrics.repl_errors_total = eng.state.metrics.repl_errors_total + 1u64
+        eng.state.last_repl_error = .Some(msg.clone())
+        eng.state.replica_lag_lsn = .None
+    }
+}
+
+priv fn prepare_repl_sync_target(
+    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+) -> Option<(str, Option<str>, u64, Option<str>, Option<str>)> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<Engine, Option<(str, Option<str>, u64, Option<str>, Option<str>)>>(eng_shared, { mut eng =>
+        if !eng.state.is_replica {
+            return .None
+        }
+        let info_res = try {
+            let lock_fd = acquire_lock(eng, false)?
+            defer std.sys.Fs.close_quiet(move lock_fd)
+            sync_state_locked(mut eng, false)?
+            let cur_lsn = eng.state.last_lsn
+            let db_id = read_db_id_opt(eng.data_dir)?
+            let last_dig: Option<str> = if cur_lsn > 0u64 {
+                match wal_frame_digest_at_lsn(eng.data_dir, cur_lsn)? {
+                    .Some(d) => .Some(hex_encode(d.view_of()))
+                    .None => .None
                 }
-                if has_ttl || disk_changed {
-                    let _ = try {
-                        let lock_fd = acquire_lock(eng, true)?
-                        defer std.sys.Fs.close_quiet(move lock_fd)
-                        sync_state_locked(mut eng, true)?
-                        if has_any_ttl_index(eng.state) {
-                            let _ = sweep_ttl_indexes_locked(mut eng, wall_now_ms())?
-                        }
+            } else {
+                .None
+            }
+            (cur_lsn, db_id, last_dig)
+        }
+        match info_res {
+            .Ok((cur_lsn, db_id, last_dig)) => match eng.state.primary_url {
+                .Some(purl) => .Some((purl.clone(), eng.api_key.clone(), cur_lsn, db_id, last_dig))
+                .None => .None
+            }
+            .Err(e) => {
+                record_repl_sync_err(mut eng, e.message())
+                .None
+            }
+        }
+    })
+}
+
+priv fn apply_repl_sync_response(
+    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    purl: str,
+    fetch_res: Result<DocValue, DbError>,
+) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<Engine, (bool, bool)>(eng_shared, { mut eng =>
+        match fetch_res {
+            .Err(e) => {
+                if eng.state.primary_url is .Some(cur_purl) && cur_purl == purl {
+                    record_repl_sync_err(mut eng, e.message())
+                }
+                (true, false)
+            }
+            .Ok(pull_doc) => {
+                let apply_res = try {
+                    let lock_fd = acquire_lock(eng, true)?
+                    defer std.sys.Fs.close_quiet(move lock_fd)
+                    sync_state_locked(mut eng, true)?
+                    let hm = false
+                    if eng.state.is_replica && eng.state.primary_url is .Some(cur_purl) && cur_purl == purl {
+                        let (_, batch_more) = repl_apply_pull_doc_at(mut eng, pull_doc, wall_now_ms())?
+                        eng.state.last_repl_error = .None
+                        hm = batch_more
+                    }
+                    hm
+                }
+                match apply_res {
+                    .Ok(hm) => (false, hm)
+                    .Err(e) => {
+                        record_repl_sync_err(mut eng, e.message())
+                        (true, false)
                     }
                 }
             }
-        })
-        http.TickAction.Continue
+        }
+    })
+}
+
+priv fn next_repl_sync_wait_ms(mut fail_streak: u64, did_fail: bool, has_more: bool) -> u64 {
+    if did_fail {
+        fail_streak = if fail_streak < 3u64 { fail_streak + 1u64 } else { 3u64 }
+        let backoff = 1000u64 << fail_streak
+        if backoff > 5000u64 { 5000u64 } else { backoff }
+    } else if has_more {
+        fail_streak = 0u64
+        10u64
+    } else {
+        fail_streak = 0u64
+        1000u64
     }
 }
 
@@ -1033,47 +1035,11 @@ priv fn run_repl_sync_loop(
     eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
     move srv_handle: http.ServerHandle,
     stop_flag: view std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     defer srv_handle.release()
     let fail_streak: u64 = 0u64
     while !srv_handle.is_stopping() && !srv_handle.is_done() && !std.tasks.scope_cancelled() {
-        let sync_target: Option<(str, Option<str>, u64, Option<str>, Option<str>)> =
-            std.sync.Shared.with_mutex<Engine, Option<(str, Option<str>, u64, Option<str>, Option<str>)>>(eng_shared, { mut eng =>
-                if eng.state.is_replica {
-                    let info_res = try {
-                        let lock_fd = acquire_lock(eng, false)?
-                        defer std.sys.Fs.close_quiet(move lock_fd)
-                        sync_state_locked(mut eng, false)?
-                        let cur_lsn = eng.state.last_lsn
-                        let db_id = read_db_id_opt(eng.data_dir)?
-                        let last_dig: Option<str> = if cur_lsn > 0u64 {
-                            match wal_frame_digest_at_lsn(eng.data_dir, cur_lsn)? {
-                                .Some(d) => .Some(hex_encode(d.view_of()))
-                                .None => .None
-                            }
-                        } else {
-                            .None
-                        }
-                        (cur_lsn, db_id, last_dig)
-                    }
-                    match info_res {
-                        .Ok((cur_lsn, db_id, last_dig)) => match eng.state.primary_url {
-                            .Some(purl) => .Some((purl.clone(), eng.api_key.clone(), cur_lsn, db_id, last_dig))
-                            .None => .None
-                        }
-                        .Err(e) => {
-                            if eng.state.is_replica {
-                                eng.state.metrics.repl_errors_total = eng.state.metrics.repl_errors_total + 1u64
-                                eng.state.last_repl_error = .Some(e.message())
-                                eng.state.replica_lag_lsn = .None
-                            }
-                            .None
-                        }
-                    }
-                } else {
-                    .None
-                }
-            })
+        let sync_target = prepare_repl_sync_target(eng_shared)
         let did_fail = false
         let has_more = false
         let keep_running = match sync_target {
@@ -1084,43 +1050,7 @@ priv fn run_repl_sync_loop(
                 if srv_handle.is_stopping() || srv_handle.is_done() || std.tasks.scope_cancelled() {
                     false
                 } else {
-                    let (failed, more_flag) = std.sync.Shared.with_mutex<Engine, (bool, bool)>(eng_shared, { mut eng =>
-                        match fetch_res {
-                            .Err(e) => {
-                                if eng.state.is_replica && eng.state.primary_url is .Some(cur_purl) && cur_purl == purl {
-                                    eng.state.metrics.repl_errors_total = eng.state.metrics.repl_errors_total + 1u64
-                                    eng.state.last_repl_error = .Some(e.message())
-                                    eng.state.replica_lag_lsn = .None
-                                }
-                                (true, false)
-                            }
-                            .Ok(pull_doc) => {
-                                let apply_res = try {
-                                    let lock_fd = acquire_lock(eng, true)?
-                                    defer std.sys.Fs.close_quiet(move lock_fd)
-                                    sync_state_locked(mut eng, true)?
-                                    let hm = false
-                                    if eng.state.is_replica && eng.state.primary_url is .Some(cur_purl) && cur_purl == purl {
-                                        let (_, batch_more) = repl_apply_pull_doc_at(mut eng, pull_doc, wall_now_ms())?
-                                        eng.state.last_repl_error = .None
-                                        hm = batch_more
-                                    }
-                                    hm
-                                }
-                                match apply_res {
-                                    .Ok(hm) => (false, hm)
-                                    .Err(e) => {
-                                        if eng.state.is_replica {
-                                            eng.state.metrics.repl_errors_total = eng.state.metrics.repl_errors_total + 1u64
-                                            eng.state.last_repl_error = .Some(e.message())
-                                            eng.state.replica_lag_lsn = .None
-                                        }
-                                        (true, false)
-                                    }
-                                }
-                            }
-                        }
-                    })
+                    let (failed, more_flag) = apply_repl_sync_response(eng_shared, purl, fetch_res)
                     did_fail = failed
                     has_more = more_flag
                     true
@@ -1139,32 +1069,34 @@ priv fn run_repl_sync_loop(
         if !still_replica {
             break
         }
-        let wait_ms: u64 = if did_fail {
-            fail_streak = if fail_streak < 3u64 { fail_streak + 1u64 } else { 3u64 }
-            let backoff = 1000u64 << fail_streak
-            if backoff > 5000u64 { 5000u64 } else { backoff }
-        } else if has_more {
-            fail_streak = 0u64
-            10u64
-        } else {
-            fail_streak = 0u64
-            1000u64
-        }
+        let wait_ms = next_repl_sync_wait_ms(mut fail_streak, did_fail, has_more)
         let _ = stop_flag.wait_timeout(wait_ms * 1_000_000u64)
     }
 }
 
-/// Start BlooDB HTTP/TLS server with bounded `WorkerPool` offload, optional `--mongo-port` TCP wire gateway,
-/// and `--replica-of` streaming sync.
-pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { DbError } {
-    let addr = parse_bind_addr(opts.host)?
-    let init_eng = Engine.new(opts.data_dir, opts.api_key.clone())
+priv fn bind_mongo_listener(addr: u32, mp: u16) -> std.os.Fd needs { std.sys.Net } fails { DbError } {
+    let mfd = try { http.listen_on(addr, mp)? } catch {
+        e => fail io_err("bind mongo wire port ${mp}", e)
+    }
+    if (try { std.sys.Net.set_nonblocking(mfd, true)? }) is .Err(e) {
+        std.sys.Net.close_quiet(move mfd)
+        fail io_err("set_nonblocking mongo wire port ${mp}", e)
+    }
+    move mfd
+}
+
+priv fn server_write_banner(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) ?? ()
+}
+
+priv fn init_server_engine(opts: ServeOpts) -> (Engine, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { DbError } {
+    let init_eng = Engine.new(opts.data_dir, opts.api_key)
     ensure_data_dir(init_eng)?
     let has_replica = false
     if opts.replica_of is .Some(purl) {
         if !purl.trim().is_empty() {
             let trimmed_url = purl.trim().clone()
-            write_replica_marker(opts.data_dir, trimmed_url.clone())?
+            write_replica_marker(opts.data_dir, trimmed_url)?
             init_eng.state.is_replica = true
             init_eng.state.primary_url = .Some(trimmed_url)
             init_eng.state.replica_lag_lsn = .None
@@ -1193,6 +1125,186 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
             wi = wi + 1u64
         }
     }
+    (move init_eng, has_replica)
+}
+
+priv fn host_has_ascii_alpha(host: str) -> bool {
+    let hi: u64 = 0u64
+    while hi < host.len() {
+        let hb = host.byte(hi)
+        if (hb >= 65u8 && hb <= 90u8) || (hb >= 97u8 && hb <= 122u8) {
+            return true
+        }
+        hi = hi + 1u64
+    }
+    false
+}
+
+priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { DbError } {
+    if !(opts.tls_cert is .Some(_) && opts.tls_key is .Some(_)) {
+        return .None
+    }
+    let cert_path = opts.tls_cert ?? ""
+    let key_path = opts.tls_key ?? ""
+    let cert_pem = try { std.sys.Fs.read(cert_path)? } catch {
+        e => fail io_err("read tls cert", e)
+    }
+    let key_pem = try { std.sys.Fs.read(key_path)? } catch {
+        e => fail io_err("read tls key", e)
+    }
+    let names: Vec<str> = ["localhost", "bloodb.local"]
+    if host_has_ascii_alpha(opts.host) && opts.host != "localhost" && opts.host != "bloodb.local" {
+        names.push(opts.host.clone())
+    }
+    let ident = try { tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), move names)? } catch {
+        e => fail DbError.ValidationFailed { msg: "TLS identity error: ${std.text.show(e)}" }
+    }
+    let tsrv = try {
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [ident],
+            fallback: Option.Some(0u64),
+            alpn: ["http/1.1"],
+        })?
+    } catch {
+        e => fail DbError.ValidationFailed { msg: "TLS server config error: ${std.text.show(e)}" }
+    }
+    .Some(move tsrv)
+}
+
+priv fn emit_server_startup_banners(opts: ServeOpts, use_tls: bool) needs { std.sys.Stdio } {
+    let scheme = if use_tls { "https" } else { "http" }
+    server_write_banner("BlooDB 0.2.1 listening on ${scheme}://${opts.host}:${opts.port}/ (data: ${opts.data_dir})\n")
+    if opts.mongo_port is .Some(mp) {
+        server_write_banner("BlooDB MongoDB wire gateway listening on tcp://${opts.host}:${mp}\n")
+    }
+    if opts.replica_of is .Some(purl) {
+        server_write_banner("BlooDB replica mode syncing from ${purl}\n")
+    }
+}
+
+priv fn run_mongo_wire_task(
+    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    mongo_h: http.ServerHandle,
+    mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
+    ready_flag: view std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let eng_m = std.sync.Shared.share<std.sync.Mutex<Engine>>(eng_shared)
+    let mh = mongo_h.share()
+    let mb = std.sync.Shared.share<std.sync.Mutex<Option<std.os.Fd>>>(mfd_box)
+    let fd_opt = std.sync.Shared.with_mutex<Option<std.os.Fd>, Option<std.os.Fd>>(mb, { mut slot =>
+        std.mem.replace<Option<std.os.Fd>>(mut slot, Option.None)
+    })
+    ready_flag.notify_all()
+    std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mb, { move opt =>
+        if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+    })
+    if move fd_opt is .Some(local_fd) {
+        run_mongo_wire_loop(move local_fd, eng_m, move mh)
+    } else {
+        mh.release()
+    }
+    std.sync.Shared.release_mutex<Engine>(move eng_m)
+}
+
+priv fn run_bound_http_or_tls(
+    move bound_srv: http.BoundServer,
+    move tls_srv_opt: Option<tls.TlsServer>,
+    sigs: std.sys.SignalWatcher,
+    eng_shared: view std.sync.Shared<std.sync.Mutex<Engine>>,
+    rt_shared: view std.sync.Shared<BloodbServerState>,
+    pool: http.WorkerPool,
+) -> Option<DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random } {
+    provide {
+        http.SseHub.None,
+        BloodbExchange(eng_shared, rt_shared),
+        BloodbTicker(eng_shared),
+        http.WorkerLane.FromPool(pool),
+        http.PipeLane.None,
+    } {
+        try {
+            match move tls_srv_opt {
+                .Some(tsrv) => http.BoundServer.run_tls_on_signals(move bound_srv, move tsrv, sigs)?
+                .None => http.BoundServer.run_on_signals(move bound_srv, sigs)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(DbError.Io { msg: "HTTP/TLS server error: ${kind.message()}" })
+            _ => .Some(DbError.Corrupt { msg: "HTTP route registration conflict" })
+        }
+    }
+}
+
+priv fn run_server_task_scope(
+    move bound_srv: http.BoundServer,
+    move tls_srv_opt: Option<tls.TlsServer>,
+    sigs: std.sys.SignalWatcher,
+    eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>,
+    rt_shared: std.sync.Shared<BloodbServerState>,
+    pool: http.WorkerPool,
+    has_mongo: bool,
+    has_replica: bool,
+    mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
+) -> Option<DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let stop_h = bound_srv.handle()
+    defer stop_h.release()
+    let repl_stop = std.sync.WaitFlag.new()
+    defer repl_stop.close()
+    let repl_h = bound_srv.handle()
+    defer repl_h.release()
+    let mongo_h = bound_srv.handle()
+    defer mongo_h.release()
+    let ready_flag = std.sync.WaitFlag.new()
+    defer ready_flag.close()
+
+    provide { http.SseHub.None, BloodbWorkerHandler(eng_shared, rt_shared) } {
+        scope {
+            let t_pool = fork {
+                let p_run = pool.share()
+                defer p_run.release()
+                p_run.run()
+            }
+            defer {
+                bloodb_server_state_close_permits(rt_shared)
+                pool.close()
+            }
+            let mt: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_mongo {
+                let t = fork {
+                    run_mongo_wire_task(eng_shared, mongo_h, mfd_box, ready_flag)
+                }
+                let _ = ready_flag.wait_timeout(5_000_000_000u64)
+                Option.Some<std.tasks.Task<(), std.tasks.NoError>>(move t)
+            } else {
+                Option.None
+            }
+            let rt_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_replica {
+                let t = fork {
+                    let eng_r = std.sync.Shared.share<std.sync.Mutex<Engine>>(eng_shared)
+                    let rh = repl_h.share()
+                    run_repl_sync_loop(eng_r, move rh, repl_stop)
+                    std.sync.Shared.release_mutex<Engine>(move eng_r)
+                }
+                Option.Some<std.tasks.Task<(), std.tasks.NoError>>(move t)
+            } else {
+                Option.None
+            }
+            let inner_err = run_bound_http_or_tls(move bound_srv, move tls_srv_opt, sigs, eng_shared, rt_shared, pool)
+            stop_h.shutdown()
+            repl_stop.notify_all()
+            bloodb_server_state_close_permits(rt_shared)
+            pool.close()
+            if move mt is .Some(t) { t.join_ok() }
+            if move rt_task is .Some(t) { t.join_ok() }
+            t_pool.join_ok()
+            inner_err
+        }
+    }
+}
+
+/// Start BlooDB HTTP/TLS server with bounded `WorkerPool` offload, optional `--mongo-port` TCP wire gateway,
+/// and `--replica-of` streaming sync.
+pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { DbError } {
+    let addr = parse_bind_addr(opts.host)?
+    let (init_eng, has_replica) = init_server_engine(opts)?
     let srv_cfg = http.ServerConfig {
         addr,
         port: opts.port,
@@ -1215,59 +1327,25 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
     }
     defer { std.sys.Signals.close(move sigs) ?? () }
 
-    // Prepare optional TLS 1.3 server identity
     let use_tls = opts.tls_cert is .Some(_) && opts.tls_key is .Some(_)
-    let tls_srv_opt: Option<tls.TlsServer> = if use_tls {
-        let cert_path = opts.tls_cert ?? ""
-        let key_path = opts.tls_key ?? ""
-        let cert_pem = try { std.sys.Fs.read(cert_path)? } catch {
-            e => { bound_srv.close(); fail io_err("read tls cert", e) }
+    let tls_srv_opt = try {
+        build_optional_tls_server(opts)?
+    } catch {
+        e => {
+            bound_srv.close()
+            fail e
         }
-        let key_pem = try { std.sys.Fs.read(key_path)? } catch {
-            e => { bound_srv.close(); fail io_err("read tls key", e) }
-        }
-        let names: Vec<str> = ["localhost", "bloodb.local"]
-        let has_alpha = false
-        let hi: u64 = 0u64
-        while hi < opts.host.len() {
-            let hb = opts.host.byte(hi)
-            if (hb >= 65u8 && hb <= 90u8) || (hb >= 97u8 && hb <= 122u8) {
-                has_alpha = true
-                break
-            }
-            hi = hi + 1u64
-        }
-        if has_alpha && opts.host != "localhost" && opts.host != "bloodb.local" {
-            names.push(opts.host.clone())
-        }
-        let ident = try { tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), move names)? } catch {
-            e => { bound_srv.close(); fail DbError.ValidationFailed { msg: "TLS identity error: ${std.text.show(e)}" } }
-        }
-        let tsrv = try {
-            tls.TlsServer.from_config(tls.ServerConfig {
-                identities: [ident],
-                fallback: Option.Some(0u64),
-                alpn: ["http/1.1"],
-            })?
-        } catch {
-            e => { bound_srv.close(); fail DbError.ValidationFailed { msg: "TLS server config error: ${std.text.show(e)}" } }
-        }
-        .Some(move tsrv)
-    } else {
-        .None
     }
 
-    // Prepare optional MongoDB Wire Protocol TCP listener
     let mongo_fd_opt: Option<std.os.Fd> = match opts.mongo_port {
         .Some(mp) => {
-            let mfd = try { http.listen_on(addr, mp)? } catch {
+            let mfd = try { bind_mongo_listener(addr, mp)? } catch {
                 e => {
                     if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
                     bound_srv.close()
-                    fail io_err("bind mongo wire port ${mp}", e)
+                    fail e
                 }
             }
-            let _ = try std.sys.Net.set_nonblocking(mfd, true)
             .Some(move mfd)
         }
         .None => .None
@@ -1294,129 +1372,32 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
     let is_rep_init = init_eng.state.is_replica
     let width = std.tasks.Tasks.width()
     let max_argon2 = if width / 2u64 < 1u64 { 1u64 } else { width / 2u64 }
-    let rt_shared = bloodb_server_state_new(opts.data_dir, opts.api_key.clone(), is_rep_init, max_argon2)
+    let rt_shared = bloodb_server_state_new(opts.data_dir, opts.api_key, is_rep_init, max_argon2)
     defer bloodb_server_state_release(move rt_shared)
 
     let eng_shared: std.sync.Shared<std.sync.Mutex<Engine>> = std.sync.Shared.new_mutex<Engine>(move init_eng)
     defer std.sync.Shared.release_mutex<Engine>(move eng_shared)
 
-    let scheme = if use_tls { "https" } else { "http" }
-    let banner = "BlooDB 0.2.1 listening on ${scheme}://${opts.host}:${opts.port}/ (data: ${opts.data_dir})\n"
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())
-    if opts.mongo_port is .Some(mp) {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("BlooDB MongoDB wire gateway listening on tcp://${opts.host}:${mp}\n").view_of())
-    }
-    if opts.replica_of is .Some(purl) {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("BlooDB replica mode syncing from ${purl}\n").view_of())
-    }
+    emit_server_startup_banners(opts, use_tls)
 
     let has_mongo = mongo_fd_opt is .Some(_)
-    let stop_h = bound_srv.handle()
-    let repl_stop = std.sync.WaitFlag.new()
-    let repl_h = bound_srv.handle()
-    let mongo_h = bound_srv.handle()
     let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = std.sync.Shared.new_mutex<Option<std.os.Fd>>(move mongo_fd_opt)
-    let ready_flag = std.sync.WaitFlag.new()
-
-    let run_err: Option<DbError> = provide { http.SseHub.None, BloodbWorkerHandler(eng_shared, rt_shared) } {
-        scope {
-            let t_pool = fork {
-                let p_run = pool.share()
-                defer p_run.release()
-                p_run.run()
-            }
-            defer {
-                bloodb_server_state_close_permits(rt_shared)
-                pool.close()
-            }
-            let mt: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_mongo {
-                let t = fork {
-                    let eng_m = std.sync.Shared.share<std.sync.Mutex<Engine>>(eng_shared)
-                    let mh = mongo_h.share()
-                    let mb = std.sync.Shared.share<std.sync.Mutex<Option<std.os.Fd>>>(mfd_box)
-                    let fd_opt = std.sync.Shared.with_mutex<Option<std.os.Fd>, Option<std.os.Fd>>(mb, { mut slot =>
-                        std.mem.replace<Option<std.os.Fd>>(mut slot, Option.None)
-                    })
-                    ready_flag.notify_all()
-                    std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mb, { move opt =>
-                        if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
-                    })
-                    if move fd_opt is .Some(local_fd) {
-                        run_mongo_wire_loop(move local_fd, eng_m, move mh)
-                    } else {
-                        mh.release()
-                    }
-                    std.sync.Shared.release_mutex<Engine>(move eng_m)
-                }
-                let _ = ready_flag.wait_timeout(5_000_000_000u64)
-                Option.Some<std.tasks.Task<(), std.tasks.NoError>>(move t)
-            } else {
-                Option.None
-            }
-            let rt_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_replica {
-                let t = fork {
-                    let eng_r = std.sync.Shared.share<std.sync.Mutex<Engine>>(eng_shared)
-                    let rh = repl_h.share()
-                    run_repl_sync_loop(eng_r, move rh, repl_stop)
-                    std.sync.Shared.release_mutex<Engine>(move eng_r)
-                }
-                Option.Some<std.tasks.Task<(), std.tasks.NoError>>(move t)
-            } else {
-                Option.None
-            }
-            let inner_err: Option<DbError> = provide {
-                BloodbExchange(eng_shared, rt_shared),
-                BloodbTicker(eng_shared),
-                http.WorkerLane.FromPool(pool),
-                http.PipeLane.None,
-            } {
-                try {
-                    match move tls_srv_opt {
-                        .Some(tsrv) => http.BoundServer.run_tls_on_signals(move bound_srv, move tsrv, sigs)?
-                        .None => http.BoundServer.run_on_signals(move bound_srv, sigs)?
-                    }
-                    .None
-                } catch {
-                    std.sys.IoError { kind, .. } => .Some(DbError.Io { msg: "HTTP/TLS server error: ${kind.message()}" })
-                    _ => .Some(DbError.Corrupt { msg: "HTTP route registration conflict" })
-                }
-            }
-            stop_h.shutdown()
-            repl_stop.notify_all()
-            bloodb_server_state_close_permits(rt_shared)
-            pool.close()
-            if move mt is .Some(t) { t.join_ok() }
-            if move rt_task is .Some(t) { t.join_ok() }
-            t_pool.join_ok()
-            inner_err
-        }
+    defer {
+        std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+            if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+        })
     }
-    stop_h.release()
-    repl_h.release()
-    mongo_h.release()
-    std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
-        if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
-    })
-    ready_flag.close()
-    repl_stop.close()
-    if run_err is .Some(e) { fail e }
-}
 
-/// Backward-compatible plain HTTP server entry point.
-pub fn run_http_server(
-    data_dir: str,
-    host: str,
-    port: u16,
-    api_key: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { DbError } {
-    run_http_server_opts(ServeOpts {
-        data_dir: data_dir.clone(),
-        host: host.clone(),
-        port,
-        api_key: api_key.clone(),
-        tls_cert: .None,
-        tls_key: .None,
-        mongo_port: .None,
-        replica_of: .None,
-    })?
+    let run_err = run_server_task_scope(
+        move bound_srv,
+        move tls_srv_opt,
+        sigs,
+        eng_shared,
+        rt_shared,
+        pool,
+        has_mongo,
+        has_replica,
+        mfd_box,
+    )
+    if run_err is .Some(e) { fail e }
 }

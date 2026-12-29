@@ -1,0 +1,214 @@
+namespace bloodb
+
+priv fn build_test_op_msg_kind0_and_kind1(body: DocValue, seq_ident: str, seq_docs: Vec<DocValue>, flags: u32) -> Vec<u8> fails { DbError } {
+    let b0 = encode_wire_bson(body)?
+    let s1 = std.bytes.Bytes.new()
+    s1.push_str(seq_ident)
+    s1.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < seq_docs.len() {
+        encode_wire_bson_into(seq_docs[i], mut s1)?
+        i = i + 1u64
+    }
+    let sec1_len: u32 = (4u64 + s1.len()).to_u32()
+    let has_csum = (flags & 1u32) != 0u32
+    let extra_csum: u64 = if has_csum { 4u64 } else { 0u64 }
+    let total_len: u32 = (16u64 + 4u64 + 1u64 + b0.len() + 1u64 + 4u64 + s1.len() + extra_csum).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(42u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(flags)
+    out.push_byte(0u8)
+    out.push_bytes(b0.view_of())
+    out.push_byte(1u8)
+    out.push_u32_le(sec1_len)
+    out.push_bytes(s1.view_of())
+    if has_csum {
+        out.push_u32_le(0u32)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_test_op_query(ns: str, skip_v: i32, ret_v: i32, qdoc: DocValue) -> Vec<u8> fails { DbError } {
+    let qb = encode_wire_bson(qdoc)?
+    let nsb = std.bytes.of_str(ns)
+    let total_len: u32 = (16u64 + 4u64 + nsb.len() + 1u64 + 8u64 + qb.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(55u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(OP_QUERY.to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(nsb.view_of())
+    out.push_byte(0u8)
+    out.push_u32_le(skip_v.to_u32())
+    out.push_u32_le(ret_v.to_u32())
+    out.push_bytes(qb.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "step4 wire_mongo decomposed command dispatch and OP_MSG / OP_QUERY framing" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodb_step4_wire_")?
+    defer tmp.close_quiet()
+    let dir = tmp.join("db")?
+    let eng = Engine.new(dir, .None)
+
+    // Meta commands on primary vs replica
+    let h_prim = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"hello":1,"$db":"admin"}"#)?)
+    assert h_prim.get("isWritablePrimary") is .Some(.Bool(true))
+    assert h_prim.get("readOnly") is .Some(.Bool(false))
+    eng.state.is_replica = true
+    let h_rep = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"isMaster":1,"$db":"admin"}"#)?)
+    assert h_rep.get("isWritablePrimary") is .Some(.Bool(false))
+    assert h_rep.get("readOnly") is .Some(.Bool(true))
+    eng.state.is_replica = false
+
+    let binfo = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"buildInfo":1,"$db":"admin"}"#)?)
+    assert binfo.get("bloodbVersion") is .Some(.Str("0.2.1"))
+    let wuri = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"whatsmyuri":1,"$db":"admin"}"#)?)
+    assert wuri.get("you") is .Some(.Str("127.0.0.1:0"))
+
+    // OP_MSG with kind 0 + kind 1 document sequence + checksum flag
+    let pkt_ins = build_test_op_msg_kind0_and_kind1(
+        parse_doc(r#"{"insert":"items","$db":"bloodb"}"#)?,
+        "documents",
+        [
+            parse_doc(r#"{"_id":"a","g":"x","n":10}"#)?,
+            parse_doc(r#"{"_id":"b","g":"x","n":20}"#)?,
+            parse_doc(r#"{"_id":"c","g":"y","n":30}"#)?,
+        ],
+        1u32,
+    )?
+    let r_ins_bytes = handle_mongo_wire_packet(mut eng, pkt_ins.view_of(), 1i32)?
+    let (r_ins_doc, _) = decode_wire_bson_prefix(r_ins_bytes.view_of(), 21u64)?
+    assert r_ins_doc.get("n") is .Some(.Int(3i64))
+
+    // Unordered insert fallback with non-object + duplicate + valid doc
+    let fb_ins = dispatch_mongo_cmd(
+        mut eng,
+        parse_doc(r#"{"insert":"items","$db":"bloodb","ordered":false,"documents":[123,{"_id":"a","n":99},{"_id":"d","g":"y","n":40}]}"#)?,
+    )
+    assert fb_ins.get("n") is .Some(.Int(1i64))
+    match fb_ins.get("writeErrors") {
+        .Some(.Arr(errs)) => assert errs.len() == 2u64
+        _ => assert false
+    }
+
+    // Indexes, aggregate, distinct, count, listCollections, OP_QUERY skip/limit
+    let cidx = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"n":1},"name":"idx_n"}]}"#)?)
+    assert cidx.get("numIndexesAfter") is .Some(.Int(2i64))
+    let dist = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"distinct":"items","$db":"bloodb","key":"g"}"#)?)
+    match dist.get("values") {
+        .Some(.Arr(vs)) => assert vs.len() == 2u64
+        _ => assert false
+    }
+    let agg = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"aggregate":"items","$db":"bloodb","pipeline":[{"$match":{"g":"y"}},{"$count":"cnt"}]}"#)?)
+    assert (agg.get("cursor") ?? doc_empty_obj()).get("firstBatch") is .Some(.Arr(_))
+
+    let oq_find = build_test_op_query("bloodb.items", 1i32, 2i32, parse_doc(r#"{}"#)?)?
+    let oq_bytes = handle_mongo_wire_packet(mut eng, oq_find.view_of(), 2i32)?
+    assert read_i32_le(oq_bytes.view_of(), 32u64)? == 2i32
+
+    let oq_mismatch = build_test_op_query(r"bloodb.$cmd", 0i32, 1i32, parse_doc(r#"{"ping":1,"$db":"other"}"#)?)?
+    let oq_err_bytes = handle_mongo_wire_packet(mut eng, oq_mismatch.view_of(), 3i32)?
+    let (oq_err_doc, _) = decode_wire_bson_prefix(oq_err_bytes.view_of(), 36u64)?
+    assert oq_err_doc.get("code") is .Some(.Int(73i64))
+
+    let didx = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"dropIndexes":"items","$db":"bloodb","index":"idx_n"}"#)?)
+    assert (didx.get("ok") ?? DocValue.Float(0.0)).as_f64() is .Some(f) && f == 1.0
+    let lcols = dispatch_mongo_cmd(mut eng, parse_doc(r#"{"listCollections":1,"$db":"bloodb"}"#)?)
+    assert (lcols.get("cursor") ?? doc_empty_obj()).get("ns") is .Some(.Str(r"bloodb.$cmd.listCollections"))
+    }
+}
+
+test "step4 cli option validation, import/export, backup/pitr, and repair-wal" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodb_step4_cli_")?
+    defer tmp.close_quiet()
+    let db_dir = tmp.join("db")?
+    let bak_dir = tmp.join("bak")?
+    let pitr_dir = tmp.join("pitr")?
+    let imp_file = tmp.join("seed.ndjson")?
+
+    assert run_cli(["--version"]) == 0u8
+    assert run_cli(["--help"]) == 0u8
+    assert run_cli(["unknown-cmd"]) == 2u8
+    assert run_cli(["serve", "--port", "0"]) == 2u8
+    assert run_cli(["serve", "--port", "70000"]) == 2u8
+    assert run_cli(["serve", "--mongo-port", "notanumber"]) == 2u8
+    assert run_cli(["pitr", "--data", db_dir.clone(), "--dest", pitr_dir.clone(), "--lsn", "bad"]) == 2u8
+    assert run_cli(["prune-wal", "--data", db_dir.clone(), "--keep-segments", "bad"]) == 2u8
+    assert run_cli(["import", "--data", db_dir.clone()]) == 2u8
+    assert run_cli(["export", "--data", db_dir.clone()]) == 2u8
+    assert run_cli(["backup", "--data", db_dir.clone()]) == 2u8
+
+    std.sys.Fs.write(imp_file, std.bytes.of_str("{\"_id\":\"i1\",\"v\":1}\n{\"_id\":\"i2\",\"v\":2}\n"))?
+    assert run_cli(["import", "--data", db_dir.clone(), "-c", "docs", "--", imp_file]) == 0u8
+    assert run_cli(["export", "--data", db_dir.clone(), "--collection", "docs"]) == 0u8
+    assert run_cli(["checkpoint", "--data", db_dir.clone()]) == 0u8
+    assert run_cli(["query", "--data", db_dir.clone(), r#"{"action":"insertOne","collection":"docs","document":{"_id":"i3","v":3}}"#]) == 0u8
+    assert run_cli(["backup", "--data", db_dir.clone(), "--dest", bak_dir]) == 0u8
+    assert run_cli(["pitr", "--data", db_dir.clone(), "--dest", pitr_dir.clone(), "--lsn", "2"]) == 0u8
+    assert run_cli(["repair-wal", "--data", pitr_dir, "--dry-run"]) == 0u8
+    assert run_cli(["prune-wal", "--data", db_dir, "--keep-segments", "1"]) == 0u8
+    }
+}
+
+test "step4 backup path invariants, pitr manifest tamper guard, replication error reset, and cgi policy" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_step4_ops_")?
+        defer tmp.close_quiet()
+        let prim_dir = tmp.join("primary")?
+        let rep_dir = tmp.join("replica")?
+
+        let prim = Engine.new(prim_dir, .None)
+        assert execute_command(mut prim, parse_doc(r#"{"action":"insertOne","collection":"t","document":{"_id":"k1","v":10}}"#)?, .None).status == 200u16
+        assert execute_command(mut prim, parse_doc(r#"{"action":"checkpoint"}"#)?, .None).status == 200u16
+        assert execute_command(mut prim, parse_doc(r#"{"action":"insertOne","collection":"t","document":{"_id":"k2","v":20}}"#)?, .None).status == 200u16
+
+        // Backup destination path invariants
+        assert (try { validate_fresh_dest_dir(prim_dir, prim_dir, "Backup")? }) is .Err(_)
+        assert (try { validate_fresh_dest_dir(prim_dir, std.path.join(prim_dir, "pages/sub"), "Backup")? }) is .Err(_)
+
+        // Replication pull + apply + caught-up pull + tamper lag reset + promote
+        let pull = repl_pull_doc_opts(prim_dir, 0u64, 100u64, 0u64, .None, .None)?
+        let rep = Engine.new(rep_dir, .None)
+        rep.state.is_replica = true
+        let (applied, has_more) = repl_apply_pull_doc_at(mut rep, pull, 12345i64)?
+        assert applied == 2u64
+        assert !has_more
+        assert rep.state.replica_lag_lsn is .Some(0u64)
+
+        let pull_caught_up = repl_pull_doc_opts(prim_dir, 2u64, 100u64, 0u64, .None, .None)?
+        let (dup_applied, _) = repl_apply_pull_doc_at(mut rep, pull_caught_up, 12346i64)?
+        assert dup_applied == 0u64
+
+        // Bad pull doc resets replica_lag_lsn to .None
+        let bad_pull = parse_doc(r#"{"dbId":"wrong_db_id","lastLsn":5,"frames":[]}"#)?
+        assert (try { repl_apply_pull_doc_at(mut rep, bad_pull, 12347i64)? }) is .Err(_)
+        assert rep.state.replica_lag_lsn is .None
+
+        let prom = repl_promote_locked(mut rep)?
+        assert prom.get("role") is .Some(.Str("primary"))
+        assert !rep.state.is_replica
+
+        // CGI command policy checks
+        assert (try { cgi_check_command_policy(prim_dir, .None, parse_doc(r#"{"action":"setupAuth"}"#)?)? }) is .Err(_)
+        assert (try { cgi_check_command_policy(prim_dir, .None, parse_doc(r#"{"action":"find","collection":"t"}"#)?)? }) is .Ok(_)
+        assert (try { cgi_check_command_policy(prim_dir, .None, parse_doc(r#"{"action":"killCursors","cursorIds":[]}"#)?)? }) is .Ok(_)
+        assert (try { cgi_check_command_policy(prim_dir, .None, parse_doc(r#"{"action":"insertOne","collection":"t","document":{}}"#)?)? }) is .Err(_)
+
+        // PITR base verification before & after pruneWalArchive, plus tamper detection
+        assert verify_pitr_base_snapshot(prim_dir)? is .None
+        assert execute_command(mut prim, parse_doc(r#"{"action":"pruneWalArchive","keepSegments":1}"#)?, .None).status == 200u16
+        let pinfo = match verify_pitr_base_snapshot(prim_dir)? {
+            .Some(i) => i
+            .None => { assert false; PitrBaseInfo { checkpoint_gen: 0u64, base_lsn: 0u64, gen_dir: "", created_at_ms: 0i64 } }
+        }
+        std.sys.Fs.write(std.path.join(pinfo.gen_dir, "snapshot.bdb"), std.bytes.of_str("corrupted"))?
+        assert (try { verify_pitr_base_snapshot(prim_dir)? }) is .Err(_)
+    }
+}

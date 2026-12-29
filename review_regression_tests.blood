@@ -219,7 +219,7 @@ test "regression differential index vs COLLSCAN parity across btree compound spa
             assert raw_docs.len() == idx_docs.len()
             let di: u64 = 0u64
             while di < raw_docs.len() {
-                assert doc_strict_eq(raw_docs[di], idx_docs[di])
+                assert strict_doc_key(raw_docs[di]) == strict_doc_key(idx_docs[di])
                 di = di + 1u64
             }
             qi = qi + 1u64
@@ -1077,9 +1077,9 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
             ci = ci + 1u64
         }
         let _ = reg_exec_ok(mut e3, r#"{"action":"checkpoint"}"#, .None)?
-        let ev1 = load_change_events_from_wal(d3, 0u64, .None, 1u64)?
+        let ev1 = load_change_events_from_wal_at(d3, 0u64, .None, .None, 1u64)?
         assert ev1.len() == 1u64 && ev1[0].lsn == 1u64
-        let ev_future = load_change_events_from_wal(d3, 999u64, .None, 10u64)?
+        let ev_future = load_change_events_from_wal_at(d3, 999u64, .None, .None, 10u64)?
         assert ev_future.is_empty()
 
         // --- P0-4: First checkpoint crash recovery, temp files, multiple gen=1 archives ---

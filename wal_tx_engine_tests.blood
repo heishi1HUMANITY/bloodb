@@ -1,5 +1,63 @@
 namespace bloodb
 
+priv fn col_pages_path(data_dir: str, col_name: str) -> str {
+    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pages")
+}
+
+priv fn col_pdir_path(data_dir: str, col_name: str) -> str {
+    std.path.join(pages_dir(data_dir), "${encode_col_fs_name(col_name)}.pdir")
+}
+
+priv fn repl_pull_doc(data_dir: str, from_lsn: u64, limit: u64) -> DocValue needs { std.sys.Fs } fails { DbError } {
+    repl_pull_doc_opts(data_dir, from_lsn, limit, REPL_DEFAULT_MAX_BYTES, .None, .None)?
+}
+
+priv fn repl_apply_pull_doc(mut eng: Engine, pull_doc: DocValue) -> u64 needs { std.sys.Fs } fails { DbError } {
+    let (applied, _) = repl_apply_pull_doc_at(mut eng, pull_doc, 0i64)?
+    applied
+}
+
+priv fn test_serialize_legacy_snapshot(state: DbState) -> DocValue {
+    let col_arr: Vec<DocValue> = []
+    let cnames = state.cols.keys_view()
+    let i: u64 = 0u64
+    while i < cnames.len() {
+        let cname = cnames[i].clone()
+        if state.cols.get_view(cname) is .Some(c) {
+            let co = doc_empty_obj()
+            set_field(mut co, "name", DocValue.Str(c.name.clone()))
+            set_field(mut co, "ddlLsn", DocValue.Int(c.ddl_lsn.to_i64()))
+            set_field(mut co, "maxLsn", DocValue.Int(c.max_lsn.to_i64()))
+            set_field(mut co, "pagesGen", DocValue.Int(c.pages_gen.to_i64()))
+            let sp_arr: Vec<DocValue> = []
+            let si: u64 = 0u64
+            while si < c.page_spans.len() {
+                let so = doc_empty_obj()
+                set_field(mut so, "off", DocValue.Int(c.page_spans[si].offset.to_i64()))
+                set_field(mut so, "len", DocValue.Int(c.page_spans[si].length.to_i64()))
+                sp_arr.push(move so)
+                si = si + 1u64
+            }
+            set_field(mut co, "pageSpans", DocValue.Arr(sp_arr))
+            let loc_arr: Vec<DocValue> = []
+            c.doc_locs.for_each({ lk, pl =>
+                let lo = doc_empty_obj()
+                set_field(mut lo, "k", DocValue.Str(lk.clone()))
+                set_field(mut lo, "p", DocValue.Int(pl.page_id.to_i64()))
+                set_field(mut lo, "s", DocValue.Int(pl.slot.to_i64()))
+                set_field(mut lo, "l", DocValue.Int(pl.lsn.to_i64()))
+                loc_arr.push(move lo)
+            })
+            set_field(mut co, "docLocs", DocValue.Arr(loc_arr))
+            col_arr.push(move co)
+        }
+        i = i + 1u64
+    }
+    let root = doc_empty_obj()
+    set_field(mut root, "cols", DocValue.Arr(col_arr))
+    root
+}
+
 priv fn exec_ok(mut eng: Engine, json: str, key: Option<str>) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
     let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
     if reply.status != 200u16 {
@@ -278,7 +336,7 @@ test "m1 critical2 interrupted checkpoint before and after snapshot switch and o
         c.max_lsn = 1u64
         c.pages_gen = 0u64
         eng.state.cols.insert("items", move c)
-        let meta = serialize_state_snapshot(eng.state)
+        let meta = test_serialize_legacy_snapshot(eng.state)
         write_snapshot_atomic(eng.snap_path(), 1u64, 1u64, meta)?
         eng.state.last_lsn = 1u64
 
@@ -353,7 +411,7 @@ test "m1 high12 auto checkpoint failure returns 200 with warning and cleans tx s
         let mrep = exec_ok(mut eng, r#"{"action":"metrics"}"#, .None)?
         let mr = mrep.get("result") ?? doc_empty_obj()
         assert ((mr.get("checkpointErrorsTotal") ?? DocValue.Null).as_i64() ?? 0i64) == 4i64
-        let prom = render_prometheus(eng.state.metrics, eng.state.last_lsn, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let prom = render_prometheus_full(eng.state.metrics, build_runtime_metrics_snapshot(eng))
         assert prom.contains("bloodb_checkpoint_errors_total 4\n")
 
         // 6. Fresh reopen recovers all 68 committed documents durably from WAL
@@ -393,7 +451,7 @@ test "m1 high8 and perf2 wal continuity pitr gaps and segment pruning" {
         f12.push_bytes(f1.view_of())
         f12.push_bytes(f2.view_of())
         std.sys.Fs.write_durable(s12, f12.view_of(), std.os.SyncMode.Stable)?
-        let all_ok = read_all_wal_frames_since(dir, 0u64)?
+        let all_ok = read_wal_frames_for_pitr(dir, 0u64, .None, .None)?.frames
         assert all_ok.len() == 3u64
         std.sys.Fs.remove(s12)?
 
@@ -403,7 +461,7 @@ test "m1 high8 and perf2 wal continuity pitr gaps and segment pruning" {
 
         // Missing middle segment fails closed
         std.sys.Fs.remove(s2)?
-        let mid_gap = try { read_all_wal_frames_since(dir, 0u64)? }
+        let mid_gap = try { read_wal_frames_for_pitr(dir, 0u64, .None, .None)?.frames }
         assert mid_gap is .Err(_)
         std.sys.Fs.write_durable(s2, f2.view_of(), std.os.SyncMode.Stable)?
 
@@ -416,7 +474,7 @@ test "m1 high8 and perf2 wal continuity pitr gaps and segment pruning" {
         let bad: Vec<u8> = [99u8, 88u8, 77u8, 66u8, 55u8]
         std.sys.Fs.write_durable(s1, bad.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(s3, bad.view_of(), std.os.SyncMode.Stable)?
-        let pruned = read_all_wal_frames_since_opts(dir, 1u64, .Some(1u64), true)?
+        let pruned = read_wal_frames_for_pitr(dir, 1u64, .Some(2u64), .None)?.frames
         assert pruned.len() == 1u64
         assert pruned[0].lsn == 2u64
 
@@ -426,7 +484,7 @@ test "m1 high8 and perf2 wal continuity pitr gaps and segment pruning" {
         torn_s3.push_bytes(f3.view_of())
         torn_s3.push_bytes([66u8, 87u8])
         std.sys.Fs.write_durable(s3, torn_s3.view_of(), std.os.SyncMode.Stable)?
-        let torn_arch = try { read_all_wal_frames_since(dir, 0u64)? }
+        let torn_arch = try { read_wal_frames_for_pitr(dir, 0u64, .None, .None)?.frames }
         assert torn_arch is .Err(_)
 
         // Snapshot with last_lsn > 0 and empty WAL archive fails closed in restore_pitr
@@ -792,37 +850,42 @@ test "m1 iter2 pitr missing tail future ts non1 wal start and conflicting overla
         let s23_bad = std.bytes.Bytes.new(); s23_bad.push_bytes(f2e.view_of()); s23_bad.push_bytes(f3.view_of())
         std.sys.Fs.write_durable(std.path.join(ov_arch, "seg_000000000001_000000000002.wal"), s12.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(std.path.join(ov_arch, "seg_000000000002_000000000003.wal"), s23_bad.view_of(), std.os.SyncMode.Stable)?
-        assert (try { read_all_wal_frames_since(ov_dir, 0u64)? }) is .Err(_)
+        assert (try { read_wal_frames_for_pitr(ov_dir, 0u64, .None, .None)?.frames }) is .Err(_)
         assert (try { repl_pull_doc(ov_dir, 0u64, 10u64)? }) is .Err(_)
         // Replace with matching f2 -> succeeds
         let s23_ok = std.bytes.Bytes.new(); s23_ok.push_bytes(f2.view_of()); s23_ok.push_bytes(f3.view_of())
         std.sys.Fs.write_durable(std.path.join(ov_arch, "seg_000000000002_000000000003.wal"), s23_ok.view_of(), std.os.SyncMode.Stable)?
-        assert read_all_wal_frames_since(ov_dir, 0u64)?.len() == 3u64
+        assert read_wal_frames_for_pitr(ov_dir, 0u64, .None, .None)?.frames.len() == 3u64
         // Unexpected empty non-seg_ .wal fails closed
         let empty_b: Vec<u8> = []
         std.sys.Fs.write_durable(std.path.join(ov_arch, "stray.wal"), empty_b.view_of(), std.os.SyncMode.Stable)?
-        assert (try { read_all_wal_frames_since(ov_dir, 0u64)? }) is .Err(_)
+        assert (try { read_wal_frames_for_pitr(ov_dir, 0u64, .None, .None)?.frames }) is .Err(_)
 
-        // 4. gc_orphan_page_files deletes valid encoded orphans & u64-overflow digit suffixes while leaving non-BlooDB filenames untouched
+        // 4. gc_orphan_page_and_index_files deletes valid encoded orphans & u64-overflow digit suffixes while leaving non-BlooDB filenames untouched
         let gc_dir = "/m1_i2_gc"
         let gc_pages = pages_dir(gc_dir)
         std.sys.Fs.make_dir_all(gc_pages)?
         let stub: Vec<u8> = [1u8]
         let keep_p = std.path.join(gc_pages, "items.000000000001.pages")
         let keep_idx = std.path.join(gc_pages, "items.000000000001.b0.idx")
+        let drop_idx = std.path.join(gc_pages, "items.000000000099.b0.idx")
         let drop_ovf = std.path.join(gc_pages, "items.99999999999999999999999999999.pages")
         let drop_enc = std.path.join(gc_pages, "~users.000000000001.pages")
         let keep_foreign = std.path.join(gc_pages, "logs.2026.000000000001.pages")
         std.sys.Fs.write_durable(keep_p, stub.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(keep_idx, stub.view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(drop_idx, stub.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(drop_ovf, stub.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(drop_enc, stub.view_of(), std.os.SyncMode.Stable)?
         std.sys.Fs.write_durable(keep_foreign, stub.view_of(), std.os.SyncMode.Stable)?
         let active: std.Map<str, u64> = std.Map.new<str, u64>()
         active.insert("items", 1u64)
-        gc_orphan_page_files(gc_dir, active)
+        let active_sc: std.Set<str> = std.Set.new<str>()
+        let _ = active_sc.insert("items.000000000001.b0.idx")
+        gc_orphan_page_and_index_files(gc_dir, active, active_sc)
         assert path_exists(keep_p)
         assert path_exists(keep_idx)
+        assert !path_exists(drop_idx)
         assert !path_exists(drop_ovf)
         assert !path_exists(drop_enc)
         assert path_exists(keep_foreign)
@@ -906,7 +969,7 @@ test "m1 iter3 intra-file duplicate lsns fail closed and replPull does not clamp
         assert sync_rw is .Err(e) && e is .Corrupt { .. }
         assert (try { archive_wal_file(dir, wp)? }) is .Err(_)
         assert !path_exists(wal_archive_dir(dir))
-        assert (try { read_all_wal_frames_since(dir, 0u64)? }) is .Err(_)
+        assert (try { read_wal_frames_for_pitr(dir, 0u64, .None, .None)?.frames }) is .Err(_)
 
         // 2. Identical duplicate LSN=1 frames also fail closed
         let dup_same = std.bytes.Bytes.new()
@@ -1523,10 +1586,11 @@ test "m2 high5 group commit serializes inc rejects dup id blocks nested ops and 
         let p1 = parse_doc(r#"{"_id":"k","v":20}"#)?
         let p2 = parse_doc(r#"{"_id":"k","v":30}"#)?
         let lp0 = commit_ops_locked_ts(mut eng, [TxOp.PutDoc { col: "seq", id_key: "\"k\"", lsn: 0u64, doc: p0 }], 1000i64)?
-        let glsns = commit_ops_group_locked(mut eng, [
+        let empty_pb1: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
+        let glsns = commit_ops_group_locked_with_vecs(mut eng, [
             [TxOp.PutDoc { col: "seq", id_key: "\"k\"", lsn: 0u64, doc: p1 }],
             [TxOp.PutDoc { col: "seq", id_key: "\"k\"", lsn: 0u64, doc: p2 }]
-        ], 2000i64)?
+        ], 2000i64, mut empty_pb1)?
         assert glsns.len() == 2u64
         let q0 = query_collection_at_lsn(mut eng, "seq", lp0, doc_empty_obj(), DocValue.Null, DocValue.Null, 0u64, .None)?.0
         let q1 = query_collection_at_lsn(mut eng, "seq", glsns[0], doc_empty_obj(), DocValue.Null, DocValue.Null, 0u64, .None)?.0
@@ -1539,11 +1603,12 @@ test "m2 high5 group commit serializes inc rejects dup id blocks nested ops and 
         let ddl_before = eng.state.col_ddl_lsns.lookup("users") ?? 0u64
         let bad_u1 = parse_doc(r#"{"_id":"x1","email":"same@x.com"}"#)?
         let bad_u2 = parse_doc(r#"{"_id":"x2","email":"same@x.com"}"#)?
+        let empty_pb2: std.Map<str, Vec<VectorIndex>> = std.Map.new<str, Vec<VectorIndex>>()
         let bad_gc = try {
-            commit_ops_group_locked(mut eng, [
+            commit_ops_group_locked_with_vecs(mut eng, [
                 [TxOp.PutDoc { col: "users", id_key: "\"x1\"", lsn: 0u64, doc: bad_u1 }],
                 [TxOp.PutDoc { col: "users", id_key: "\"x2\"", lsn: 0u64, doc: bad_u2 }]
-            ], 3000i64)?
+            ], 3000i64, mut empty_pb2)?
         }
         assert bad_gc is .Err(e) && e is .DuplicateKey { .. }
         assert eng.state.mvcc_log.len() == mvcc_len_before
@@ -1609,10 +1674,10 @@ test "m2 high6 snapshot isolation repeatable read phantom prevention dropcol und
         let sdocs = match (scan.get("result") ?? doc_empty_obj()).get("documents") { .Some(.Arr(arr)) => arr, _ => [] }
         assert sdocs.len() == 2u64
 
-        // Pure in-memory overlay_collection also enforces SI + index consistency
+        // overlay_collection_paged_counted enforces SI + index consistency
         let ws_mem = load_tx_workspace(dir, tx_id)?
-        let ov_mem = overlay_collection(eng.state, ws_mem, "acct")?
-        let (ov_docs, _) = query_collection(ov_mem, parse_doc(r#"{"grp":"g1"}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (ov_mem, _) = overlay_collection_paged_counted(eng.state, dir, ws_mem, "acct")?
+        let (ov_docs, _) = query_collection_paged(mut ov_mem, dir, parse_doc(r#"{"grp":"g1"}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
         assert ov_docs.len() == 2u64
 
         // Committing conflicting tx fails 409 TX_CONFLICT
@@ -1633,9 +1698,9 @@ test "m2 high6 snapshot isolation repeatable read phantom prevention dropcol und
         let cold_read = execute_json_command(mut cold, std.bytes.of_str("{\"action\":\"findOne\",\"txId\":\"${tx2}\",\"collection\":\"acct\",\"filter\":{\"_id\":\"a\"}}").view_of(), .None)
         assert cold_read.status == 409u16 && cold_read.body_json.contains("TX_CONFLICT")
         assert path_exists(tx_staging_path(dir, tx2))
-        // Pure overlay_collection also fails TxConflict on empty mvcc_log
+        // overlay_collection_paged_counted also fails TxConflict on empty mvcc_log
         let ws2 = load_tx_workspace(dir, tx2)?
-        assert (try { overlay_collection(cold.state, ws2, "acct")? }) is .Err(e) && e is .TxConflict { .. }
+        assert (try { overlay_collection_paged_counted(cold.state, dir, ws2, "acct")? }) is .Err(e) && e is .TxConflict { .. }
 
         // 3. Checkpoint -> DropCol -> readLsn & tx overlay restore pre-drop paged docs
         let _ = exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
@@ -1705,27 +1770,27 @@ test "m2 high7 dropped collection resurrection prevention and col_ddl_lsns persi
         // 1. All 4 check_osi_conflicts loops fail TX_CONFLICT after DropCol (even without collection in cols)
         let st = DbState.new()
         st.col_ddl_lsns.insert("gone", 5u64)
-        let w_rk = TxWorkspace.new("rk", 4u64, 0i64, 60_000i64); w_rk.record_read_key("gone", "\"a\"")
-        let w_wk = TxWorkspace.new("wk", 4u64, 0i64, 60_000i64); w_wk.record_write_key("gone", "\"a\"")
-        let w_rs = TxWorkspace.new("rs", 4u64, 0i64, 60_000i64); w_rs.record_read_scan("gone")
-        let w_wc = TxWorkspace.new("wc", 4u64, 0i64, 60_000i64); w_wc.record_write_col("gone")
+        let w_rk = TxWorkspace.new_with_owner("rk", 4u64, 0i64, 60_000i64, ""); w_rk.record_read_key("gone", "\"a\"")
+        let w_wk = TxWorkspace.new_with_owner("wk", 4u64, 0i64, 60_000i64, ""); w_wk.record_write_key("gone", "\"a\"")
+        let w_rs = TxWorkspace.new_with_owner("rs", 4u64, 0i64, 60_000i64, ""); w_rs.record_read_scan("gone")
+        let w_wc = TxWorkspace.new_with_owner("wc", 4u64, 0i64, 60_000i64, ""); w_wc.record_write_col("gone")
         assert (try { check_osi_conflicts(st, w_rk)? }) is .Err(e) && e is .TxConflict { .. }
         assert (try { check_osi_conflicts(st, w_wk)? }) is .Err(e) && e is .TxConflict { .. }
         assert (try { check_osi_conflicts(st, w_rs)? }) is .Err(e) && e is .TxConflict { .. }
         assert (try { check_osi_conflicts(st, w_wc)? }) is .Err(e) && e is .TxConflict { .. }
 
-        // 2. apply_op_to_cols bumps max_lsn on CreateTextIndex, CreateVectorIndex, SetSchema; DropIndex only when index exists
+        // 2. apply_op_to_cols_paged_ddl bumps max_lsn on CreateTextIndex, CreateVectorIndex, SetSchema; DropIndex only when index exists
         let mem_cols: std.Map<str, Collection> = std.Map.new<str, Collection>()
         let mem_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
-        apply_op_to_cols_ddl(mut mem_cols, mut mem_ddl, TxOp.CreateTextIndex { col: "m", def: parse_doc(r#"{"name":"t1","key":{"body":"text"}}"#)? }, .Some(3u64))?
+        let _ = apply_op_to_cols_paged_ddl(mut mem_cols, mut mem_ddl, dir, TxOp.CreateTextIndex { col: "m", def: parse_doc(r#"{"name":"t1","key":{"body":"text"}}"#)? }, .Some(3u64))?
         assert (mem_cols.get_view("m") is .Some(mc) && mc.max_lsn == 3u64) && (mem_ddl.lookup("m") ?? 0u64) == 3u64
-        apply_op_to_cols_ddl(mut mem_cols, mut mem_ddl, TxOp.CreateVectorIndex { col: "m", def: parse_doc(r#"{"name":"v1","path":"emb","dimensions":2}"#)? }, .Some(4u64))?
+        let _ = apply_op_to_cols_paged_ddl(mut mem_cols, mut mem_ddl, dir, TxOp.CreateVectorIndex { col: "m", def: parse_doc(r#"{"name":"v1","path":"emb","dimensions":2}"#)? }, .Some(4u64))?
         assert (mem_cols.get_view("m") is .Some(mc) && mc.max_lsn == 4u64) && (mem_ddl.lookup("m") ?? 0u64) == 4u64
-        apply_op_to_cols_ddl(mut mem_cols, mut mem_ddl, TxOp.SetSchema { col: "m", schema: parse_doc(r#"{"type":"object"}"#)?, level: "strict" }, .Some(5u64))?
+        let _ = apply_op_to_cols_paged_ddl(mut mem_cols, mut mem_ddl, dir, TxOp.SetSchema { col: "m", schema: parse_doc(r#"{"type":"object"}"#)?, level: "strict" }, .Some(5u64))?
         assert (mem_cols.get_view("m") is .Some(mc) && mc.max_lsn == 5u64) && (mem_ddl.lookup("m") ?? 0u64) == 5u64
-        apply_op_to_cols_ddl(mut mem_cols, mut mem_ddl, TxOp.DropIndex { col: "m", name: "missing" }, .Some(9u64))?
+        let _ = apply_op_to_cols_paged_ddl(mut mem_cols, mut mem_ddl, dir, TxOp.DropIndex { col: "m", name: "missing" }, .Some(9u64))?
         assert (mem_ddl.lookup("m") ?? 0u64) == 5u64
-        apply_op_to_cols_ddl(mut mem_cols, mut mem_ddl, TxOp.DropIndex { col: "m", name: "t1" }, .Some(10u64))?
+        let _ = apply_op_to_cols_paged_ddl(mut mem_cols, mut mem_ddl, dir, TxOp.DropIndex { col: "m", name: "t1" }, .Some(10u64))?
         assert (mem_ddl.lookup("m") ?? 0u64) == 10u64
 
         // 3. DropCol conflicts with staged tx write, does NOT resurrect collection, and persists across checkpoint + reopen
@@ -1767,14 +1832,17 @@ test "m2 high7 dropped collection resurrection prevention and col_ddl_lsns persi
 test "m2 medium13 mvcc truncation never splits same lsn" {
     // 1. [LSN 1 x 10_000, LSN 2 x 6_900] -> drops ALL 10_000 of LSN 1, keeps ALL 6_900 of LSN 2
     let log1: Vec<MvccEntry> = []
+    let bytes1: u64 = 0u64
     let i: u64 = 0u64
     while i < 10_000u64 {
-        mvcc_record(mut log1, 1u64, "c", "k${i}", .None)
+        mvcc_push_raw_entry_tracked(mut log1, mut bytes1, MvccEntry { lsn: 1u64, col: "c", id_key: "k${i}", prev_doc: .None })
+        let _ = mvcc_prune_with_budget(mut log1, mut bytes1, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES)
         i = i + 1u64
     }
     let j: u64 = 0u64
     while j < 6_900u64 {
-        mvcc_record(mut log1, 2u64, "c", "m${j}", .None)
+        mvcc_push_raw_entry_tracked(mut log1, mut bytes1, MvccEntry { lsn: 2u64, col: "c", id_key: "m${j}", prev_doc: .None })
+        let _ = mvcc_prune_with_budget(mut log1, mut bytes1, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES)
         j = j + 1u64
     }
     assert log1.len() == 6_900u64
@@ -1783,28 +1851,30 @@ test "m2 medium13 mvcc truncation never splits same lsn" {
 
     // 2. All entries sharing LSN 1 -> clears entire log; mvcc_min_lsn returns current_lsn (1)
     let log2: Vec<MvccEntry> = []
+    let bytes2: u64 = 0u64
     let k: u64 = 0u64
     while k < MAX_MVCC_ENTRIES + 513u64 {
-        mvcc_push_raw_entry(mut log2, MvccEntry { lsn: 1u64, col: "c", id_key: "k${k}", prev_doc: .None })
+        mvcc_push_raw_entry_tracked(mut log2, mut bytes2, MvccEntry { lsn: 1u64, col: "c", id_key: "k${k}", prev_doc: .None })
         k = k + 1u64
     }
-    assert mvcc_prune(mut log2) is .Some(1u64)
-    assert log2.is_empty()
+    assert mvcc_prune_with_budget(mut log2, mut bytes2, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES) is .Some(1u64)
+    assert log2.is_empty() && bytes2 == 0u64
     assert mvcc_min_lsn(log2, 1u64) == 1u64
 
     // 3. [LSN 1 x 500, LSN 2 x 16_397] -> split_lsn is 2, clears entire log
     let log3: Vec<MvccEntry> = []
+    let bytes3: u64 = 0u64
     let a: u64 = 0u64
     while a < 500u64 {
-        mvcc_push_raw_entry(mut log3, MvccEntry { lsn: 1u64, col: "c", id_key: "a${a}", prev_doc: .None })
+        mvcc_push_raw_entry_tracked(mut log3, mut bytes3, MvccEntry { lsn: 1u64, col: "c", id_key: "a${a}", prev_doc: .None })
         a = a + 1u64
     }
     let b: u64 = 0u64
     while b < MAX_MVCC_ENTRIES + 13u64 {
-        mvcc_push_raw_entry(mut log3, MvccEntry { lsn: 2u64, col: "c", id_key: "b${b}", prev_doc: .None })
+        mvcc_push_raw_entry_tracked(mut log3, mut bytes3, MvccEntry { lsn: 2u64, col: "c", id_key: "b${b}", prev_doc: .None })
         b = b + 1u64
     }
-    assert mvcc_prune(mut log3) is .Some(2u64)
+    assert mvcc_prune_with_budget(mut log3, mut bytes3, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES) is .Some(2u64)
     assert log3.is_empty()
     assert mvcc_min_lsn(log3, 2u64) == 2u64
 
@@ -2253,9 +2323,9 @@ test "m2 iter3 stateful tx cursor guard readlsn text vector ddl and residual 0 m
         let c5 = execute_json_command(mut eng, std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx5}\"}").view_of(), .Some("rootkey"))
         assert c5.status == 409u16 && c5.body_json.contains("TX_CONFLICT")
 
-        // Verify query_collection (pure in-memory) also marks residual 0-match as did_full_scan
+        // Verify query_collection_paged also marks residual 0-match as did_full_scan
         let mem_col = eng.state.cols.lookup("res") ?? Collection.new("res")
-        let (_, qst_mem) = query_collection(mem_col, parse_doc(r#"{"tag":"dup","b":9999}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
+        let (_, qst_mem) = query_collection_paged(mut mem_col, dir, parse_doc(r#"{"tag":"dup","b":9999}"#)?, DocValue.Null, DocValue.Null, 0u64, .None)?
         assert qst_mem.did_full_scan
     }
 }
@@ -2827,7 +2897,7 @@ test "m4 persistent bidx sidecars cold reopen id lookup fallback and metrics" {
         assert ((fv1.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Null) is .Arr(xv1) && xv1.len() == 1u64
         let m1 = exec_ok(mut cold1, r#"{"action":"metrics"}"#, .None)?
         assert (((m1.get("result") ?? doc_empty_obj()).get("indexRebuildsTotal") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64) == 0i64
-        let prom1 = render_prometheus(cold1.state.metrics, cold1.state.last_lsn, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let prom1 = render_prometheus_full(cold1.state.metrics, build_runtime_metrics_snapshot(cold1))
         assert prom1.contains("bloodb_index_rebuilds_total 0\n")
 
         // 2. setSchema + checkpoint gen 2 carries forward gen-1 .idx files without false rebuilds
@@ -2860,7 +2930,7 @@ test "m4 persistent bidx sidecars cold reopen id lookup fallback and metrics" {
         assert cold_id.state.metrics.index_rebuilds_total == 3u64
         let st_r = exec_ok(mut cold_id, r#"{"action":"stats"}"#, .None)?
         assert (((st_r.get("result") ?? doc_empty_obj()).get("indexRebuildsTotal") ?? DocValue.Int(-1i64)).as_i64() ?? -1i64) == 3i64
-        let prom3 = render_prometheus(cold_id.state.metrics, cold_id.state.last_lsn, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let prom3 = render_prometheus_full(cold_id.state.metrics, build_runtime_metrics_snapshot(cold_id))
         assert prom3.contains("bloodb_index_rebuilds_total 3\n")
 
         // 5. Next checkpoint repairs all 3 sidecars cleanly; subsequent cold reopen has 0 rebuilds
@@ -2958,7 +3028,7 @@ test "m4 defense guards snapshot gen zero and checkpoint u64 max" {
         let pending: Vec<PendingCursor> = [
             PendingCursor { cid: "cur_123", ns: "bloodb.t", read_cols: ["t"], read_lsn: 1u64, docs: [] },
         ]
-        clear_pending_cursor_flags(mut results, pending)
+        clear_pending_cursor_flags_from(mut results, pending, 0u64)
         assert results[0].get("cursorId") is .None
         assert (results[0].get("hasMore") ?? DocValue.Null) == DocValue.Bool(false)
         assert ((results[1].get("cursorId") ?? DocValue.Null).as_str() ?? "") == "cur_keep"
@@ -5112,7 +5182,7 @@ test "p0_2 bloodb03 header payload checksum bitflips and bloodb02 compat" {
         let _ = exec_ok(mut le, r#"{"action":"insertOne","collection":"items","document":{"_id":"i1","v":1}}"#, .None)?
         let _ = exec_ok(mut le, r#"{"action":"insertOne","collection":"items","document":{"_id":"i2","v":2}}"#, .None)?
         let _ = checkpoint_locked(mut le)?
-        let l_payload = serialize_state_snapshot(le.state)
+        let l_payload = test_serialize_legacy_snapshot(le.state)
         let v2_bytes = build_legacy_bloodb02_snapshot(1u64, 2u64, l_payload)?
         let lsp = le.snap_path()
         std.sys.Fs.write_durable(lsp, v2_bytes.view_of(), std.os.SyncMode.Stable)?
@@ -5227,7 +5297,7 @@ test "p0_3 unreadable wal and auth fail closed without truncating wal or rolling
             assert (try { wal_readable_size(wp)? }) is .Err(DbError.Io { .. })
             assert (try { scan_wal_from(wp, 0u64, 0u64, false)? }) is .Err(DbError.Io { .. })
             assert (try { archive_wal_file(dir, wp)? }) is .Err(DbError.Io { .. })
-            assert (try { read_all_wal_frames_since(dir, 0u64)? }) is .Err(DbError.Io { .. })
+            assert (try { read_wal_frames_for_pitr(dir, 0u64, .None, .None)?.frames }) is .Err(DbError.Io { .. })
             assert (try { wal_max_known_lsn(dir)? }) is .Err(DbError.Io { .. })
             assert (try { perform_hot_backup(dir, "/p03_bk_fail", 2u64, 1u64, 1000i64)? }) is .Err(DbError.Io { .. })
 

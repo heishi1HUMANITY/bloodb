@@ -1,12 +1,91 @@
 namespace bloodb
 
+priv struct UpsertIdSeedState {
+    pub has_whole_id: bool,
+    pub has_sub_id: bool,
+    pub seen_id_paths: Vec<str>,
+    pub seen_id_encs: Vec<str>,
+}
+
+priv fn extract_upsert_eq_val(fv: DocValue) -> Option<DocValue> fails { DbError } {
+    match fv {
+        .Obj(sub) => {
+            if !is_operator_obj(sub) {
+                return .Some(fv.clone())
+            }
+            let found: Option<DocValue> = .None
+            let found_enc = ""
+            let si: u64 = 0u64
+            while si < sub.len() {
+                if sub[si].key == r"$eq" {
+                    let cur_eq_enc = strict_doc_key(sub[si].val)
+                    if found is .Some(_) {
+                        if found_enc != cur_eq_enc {
+                            fail DbError.InvalidQuery { msg: r"Conflicting $eq predicates in upsert filter" }
+                        }
+                    } else {
+                        found = .Some(sub[si].val.clone())
+                        found_enc = cur_eq_enc
+                    }
+                }
+                si = si + 1u64
+            }
+            found
+        }
+        _ => .Some(fv.clone())
+    }
+}
+
+priv fn check_upsert_id_conflict(
+    base: DocValue,
+    fk: str,
+    ev: DocValue,
+    mut st: UpsertIdSeedState,
+) -> bool fails { DbError } {
+    if fk == "_id" {
+        if st.has_sub_id {
+            fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+        }
+        let skip_set = false
+        if base.get("_id") is .Some(existing_id) {
+            if strict_doc_key(existing_id) != strict_doc_key(ev) {
+                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+            }
+            skip_set = true
+        }
+        st.has_whole_id = true
+        return skip_set
+    }
+    if st.has_whole_id {
+        fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+    }
+    let cur_enc = strict_doc_key(ev)
+    let skip_set = false
+    let pi: u64 = 0u64
+    while pi < st.seen_id_paths.len() {
+        let prev = st.seen_id_paths[pi]
+        if prev == fk {
+            if st.seen_id_encs[pi] != cur_enc {
+                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+            }
+            skip_set = true
+        } else if prev.starts_with("${fk}.") || fk.starts_with("${prev}.") {
+            fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
+        }
+        pi = pi + 1u64
+    }
+    if !skip_set {
+        st.seen_id_paths.push(fk.clone())
+        st.seen_id_encs.push(cur_enc)
+    }
+    st.has_sub_id = true
+    skip_set
+}
+
 priv fn seed_upsert_base_rec(
     filter: DocValue,
     mut base: DocValue,
-    mut has_whole_id: bool,
-    mut has_sub_id: bool,
-    mut seen_id_paths: Vec<str>,
-    mut seen_id_encs: Vec<str>,
+    mut st: UpsertIdSeedState,
 ) fails { DbError } {
     if filter is .Obj(ff) {
         let i: u64 = 0u64
@@ -17,76 +96,16 @@ priv fn seed_upsert_base_rec(
                 if fv is .Arr(clauses) {
                     let c: u64 = 0u64
                     while c < clauses.len() {
-                        seed_upsert_base_rec(clauses[c], mut base, mut has_whole_id, mut has_sub_id, mut seen_id_paths, mut seen_id_encs)?
+                        seed_upsert_base_rec(clauses[c], mut base, mut st)?
                         c = c + 1u64
                     }
                 }
             } else if !fk.starts_with(r"$") {
-                let eq_opt: Option<DocValue> = match fv {
-                    .Obj(sub) => {
-                        if !is_operator_obj(sub) {
-                            .Some(fv.clone())
-                        } else {
-                            let found: Option<DocValue> = .None
-                            let found_enc = ""
-                            let si: u64 = 0u64
-                            while si < sub.len() {
-                                if sub[si].key == r"$eq" {
-                                    let cur_eq_enc = strict_doc_key(sub[si].val)
-                                    if found is .Some(_) {
-                                        if found_enc != cur_eq_enc {
-                                            fail DbError.InvalidQuery { msg: r"Conflicting $eq predicates in upsert filter" }
-                                        }
-                                    } else {
-                                        found = .Some(sub[si].val.clone())
-                                        found_enc = cur_eq_enc
-                                    }
-                                }
-                                si = si + 1u64
-                            }
-                            found
-                        }
-                    }
-                    _ => .Some(fv.clone())
-                }
-                if eq_opt is .Some(ev) {
-                    let skip_set = false
-                    if path_touches_id(fk) {
-                        if fk == "_id" {
-                            if has_sub_id {
-                                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
-                            }
-                            if base.get("_id") is .Some(existing_id) {
-                                if strict_doc_key(existing_id) != strict_doc_key(ev) {
-                                    fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
-                                }
-                                skip_set = true
-                            }
-                            has_whole_id = true
-                        } else {
-                            if has_whole_id {
-                                fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
-                            }
-                            let cur_enc = strict_doc_key(ev)
-                            let pi: u64 = 0u64
-                            while pi < seen_id_paths.len() {
-                                let prev = seen_id_paths[pi]
-                                if prev == fk {
-                                    if seen_id_encs[pi] != cur_enc {
-                                        fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
-                                    }
-                                    skip_set = true
-                                } else if prev.starts_with("${fk}.") || fk.starts_with("${prev}.") {
-                                    fail DbError.InvalidQuery { msg: "Conflicting _id equality predicates in upsert filter" }
-                                }
-                                pi = pi + 1u64
-                            }
-                            if !skip_set {
-                                seen_id_paths.push(fk.clone())
-                                seen_id_encs.push(cur_enc)
-                            }
-                            has_sub_id = true
-                        }
+                if extract_upsert_eq_val(fv)? is .Some(ev) {
+                    let skip_set = if path_touches_id(fk) {
+                        check_upsert_id_conflict(base, fk, ev, mut st)?
+                    } else {
+                        false
                     }
                     if !skip_set {
                         set_path(mut base, fk, ev)?
@@ -99,11 +118,13 @@ priv fn seed_upsert_base_rec(
 }
 
 priv fn seed_upsert_base(filter: DocValue, mut base: DocValue) fails { DbError } {
-    let has_whole_id = false
-    let has_sub_id = false
-    let seen_id_paths: Vec<str> = []
-    let seen_id_encs: Vec<str> = []
-    seed_upsert_base_rec(filter, mut base, mut has_whole_id, mut has_sub_id, mut seen_id_paths, mut seen_id_encs)?
+    let st = UpsertIdSeedState {
+        has_whole_id: false,
+        has_sub_id: false,
+        seen_id_paths: [],
+        seen_id_encs: [],
+    }
+    seed_upsert_base_rec(filter, mut base, mut st)?
 }
 
 priv fn validate_req_keys_and_filter(req: DocValue, action: str, allowed: Vec<str>) -> DocValue fails { DbError } {
@@ -128,6 +149,46 @@ priv fn validate_req_keys_and_filter(req: DocValue, action: str, allowed: Vec<st
             f
         }
         .None => fail DbError.InvalidQuery { msg: "${action} requires 'filter' object (use {} to match all documents)" }
+    }
+}
+
+priv fn stage_put_ops_into_ws(
+    mut ws_opt: Option<TxWorkspace>,
+    cname: str,
+    ops_out: Vec<TxOp>,
+) {
+    if ws_opt is .Some(w) && !ops_out.is_empty() {
+        let nw = w.clone()
+        let si: u64 = 0u64
+        while si < ops_out.len() {
+            if ops_out[si] is .PutDoc { id_key, .. } {
+                nw.record_write_key(cname, id_key)
+            }
+            nw.staged_ops.push(ops_out[si].clone())
+            si = si + 1u64
+        }
+        ws_opt = .Some(nw)
+    }
+}
+
+priv fn record_tx_mutation_reads(
+    mut ws_opt: Option<TxWorkspace>,
+    cname: str,
+    qstats: QueryStats,
+    matched_empty: bool,
+) {
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        if qstats.did_full_scan && matched_empty {
+            nw.record_read_scan(cname)
+        } else {
+            let k: u64 = 0u64
+            while k < qstats.touched_keys.len() {
+                nw.record_read_key(cname, qstats.touched_keys[k])
+                k = k + 1u64
+            }
+        }
+        ws_opt = .Some(nw)
     }
 }
 
@@ -182,6 +243,22 @@ priv fn exec_insert_one(
     r
 }
 
+priv fn warm_insert_many_col(
+    mut eng: Engine,
+    ws_opt: Option<TxWorkspace>,
+    cname: str,
+    mut col: Collection,
+) needs { std.sys.Fs } fails { DbError } {
+    if ws_opt is .Some(w) {
+        warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
+    }
+    let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
+    eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
+    if ws_opt is .Some(w) {
+        sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+    }
+}
+
 priv fn exec_insert_many(
     mut eng: Engine,
     req: DocValue,
@@ -202,18 +279,11 @@ priv fn exec_insert_many(
     }
     let inserted_ids: Vec<DocValue> = []
     let batch_ids: std.Set<str> = std.Set.new<str>()
-    let batch_unique: Vec<std.Map<str, str>> = []
     let ins_res = try {
         if !docs_val.is_empty() {
-            if ws_opt is .Some(w) {
-                warm_tx_base_col_if_safe(mut eng, w, cname, mut col)?
-            }
-            let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
-            eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
-            if ws_opt is .Some(w) {
-                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
-            }
+            warm_insert_many_col(mut eng, ws_opt, cname, mut col)?
         }
+        let batch_unique: Vec<std.Map<str, str>> = Vec.with_capacity<std.Map<str, str>>(col.indexes.len())
         let ui: u64 = 0u64
         while ui < col.indexes.len() {
             batch_unique.push(std.Map.new<str, str>())
@@ -238,18 +308,7 @@ priv fn exec_insert_many(
         eng.state.cols.insert(cname.clone(), move col)
     }
     if ins_res is .Err(e) { fail e }
-    if ws_opt is .Some(w) && !ops_out.is_empty() {
-        let nw = w.clone()
-        let si: u64 = 0u64
-        while si < ops_out.len() {
-            if ops_out[si] is .PutDoc { id_key, .. } {
-                nw.record_write_key(cname, id_key)
-            }
-            nw.staged_ops.push(ops_out[si].clone())
-            si = si + 1u64
-        }
-        ws_opt = .Some(nw)
-    }
+    stage_put_ops_into_ws(mut ws_opt, cname, ops_out)
     let r = doc_empty_obj()
     set_field(mut r, "insertedCount", DocValue.Int(inserted_ids.len().to_i64()))
     set_field(mut r, "insertedIds", DocValue.Arr(inserted_ids))
@@ -349,16 +408,21 @@ priv fn exec_update_matched_docs(
     (modified_count, found_ret)
 }
 
-priv fn exec_update_action(
-    mut eng: Engine,
-    action: str,
-    req: DocValue,
-    mut ws_opt: Option<TxWorkspace>,
-    tnow: i64,
-    mut ops_out: Vec<TxOp>,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+priv struct ParsedUpdateReq {
+    pub cname: str,
+    pub filter: DocValue,
+    pub update: DocValue,
+    pub upsert: bool,
+    pub return_after: bool,
+    pub is_many: bool,
+    pub sort_spec: DocValue,
+    pub proj: DocValue,
+}
+
+priv fn parse_update_action_req(action: str, req: DocValue) -> ParsedUpdateReq fails { DbError } {
     let cname = req_col(req)?
-    let allowed_keys: Vec<str> = if action == "findOneAndUpdate" {
+    let is_find_and_upd = action == "findOneAndUpdate"
+    let allowed_keys: Vec<str> = if is_find_and_upd {
         ["action", "collection", "filter", "update", "upsert", "returnDocument", "returnNew", "sort", "projection", "txId", "apiKey", "token"]
     } else {
         ["action", "collection", "filter", "update", "upsert", "txId", "apiKey", "token"]
@@ -373,9 +437,9 @@ priv fn exec_update_action(
         .Some(.Str(s)) => s == "after"
         _ => req.get("returnNew") is .Some(.Bool(true))
     }
-    let sort_spec = if action == "findOneAndUpdate" { req.get("sort") ?? DocValue.Null } else { DocValue.Null }
-    let proj = if action == "findOneAndUpdate" { req.get("projection") ?? DocValue.Null } else { DocValue.Null }
-    if action == "findOneAndUpdate" {
+    let sort_spec = if is_find_and_upd { req.get("sort") ?? DocValue.Null } else { DocValue.Null }
+    let proj = if is_find_and_upd { req.get("projection") ?? DocValue.Null } else { DocValue.Null }
+    if is_find_and_upd {
         if !(filter is .Obj(_) && filter.has_field(r"$text")) {
             let _ = parse_sort_spec(sort_spec)?
         }
@@ -392,11 +456,33 @@ priv fn exec_update_action(
             _ => fail DbError.InvalidQuery { msg: "Update specification must be a JSON object" }
         }
     }
+    ParsedUpdateReq {
+        cname: cname,
+        filter: filter,
+        update: update,
+        upsert: upsert,
+        return_after: return_after,
+        is_many: is_many,
+        sort_spec: sort_spec,
+        proj: proj,
+    }
+}
+
+priv fn exec_update_action(
+    mut eng: Engine,
+    action: str,
+    req: DocValue,
+    mut ws_opt: Option<TxWorkspace>,
+    tnow: i64,
+    mut ops_out: Vec<TxOp>,
+) -> DocValue needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let p = parse_update_action_req(action, req)?
+    let is_find_and_upd = action == "findOneAndUpdate"
     let (existed, col) = match ws_opt {
-        .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-        .None => match eng.state.cols.remove(cname) {
+        .Some(w) => (false, overlay_col_for_tx(mut eng, w, p.cname)?)
+        .None => match eng.state.cols.remove(p.cname) {
             .Some(c) => (true, c)
-            .None => (false, Collection.new(cname))
+            .None => (false, Collection.new(p.cname))
         }
     }
     let saved_back = !existed
@@ -406,70 +492,47 @@ priv fn exec_update_action(
     let found_ret: DocValue = DocValue.Null
     let upd_res = try {
         if ws_opt is .Some(w) {
-            check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+            check_text_snapshot_conflict(eng.state, col, p.filter, w.read_lsn)?
         }
-        let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
-        let (matched, qstats) = query_collection_paged(mut col, eng.data_dir, filter, sort_spec, DocValue.Null, 0u64, lim)?
+        let lim: Option<u64> = if p.is_many { .None } else { .Some(1u64) }
+        let (matched, qstats) = query_collection_paged(mut col, eng.data_dir, p.filter, p.sort_spec, DocValue.Null, 0u64, lim)?
         eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
         if ws_opt is .Some(w) {
-            sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            sync_tx_loaded_indexes_if_safe(mut eng, w, p.cname, col)
         }
         matched_count = matched.len().to_i64()
-        if ws_opt is .Some(w) {
-            let nw = w.clone()
-            if qstats.did_full_scan && matched.is_empty() {
-                nw.record_read_scan(cname)
-            } else {
-                let k: u64 = 0u64
-                while k < qstats.touched_keys.len() {
-                    nw.record_read_key(cname, qstats.touched_keys[k])
-                    k = k + 1u64
-                }
-            }
-            ws_opt = .Some(nw)
-        }
-        if matched.is_empty() && upsert {
-            let (id_val, base, op) = exec_update_upsert(mut eng, mut col, mut saved_back, cname, filter, update, ws_opt, tnow)?
+        record_tx_mutation_reads(mut ws_opt, p.cname, qstats, matched.is_empty())
+        if matched.is_empty() && p.upsert {
+            let (id_val, base, op) = exec_update_upsert(mut eng, mut col, mut saved_back, p.cname, p.filter, p.update, ws_opt, tnow)?
             ops_out.push(move op)
             upserted_id = .Some(id_val)
-            if action == "findOneAndUpdate" && return_after {
-                found_ret = apply_projection_mode(base, proj, false)?
+            if is_find_and_upd && p.return_after {
+                found_ret = apply_projection_mode(base, p.proj, false)?
             }
         } else {
-            let proj_ret_opt: Option<(DocValue, bool)> = if action == "findOneAndUpdate" {
-                .Some((proj, return_after))
+            let proj_ret_opt: Option<(DocValue, bool)> = if is_find_and_upd {
+                .Some((p.proj, p.return_after))
             } else {
                 .None
             }
-            let (mc, fr) = exec_update_matched_docs(mut eng, mut col, mut saved_back, cname, matched, update, proj_ret_opt, ws_opt, tnow, mut ops_out)?
+            let (mc, fr) = exec_update_matched_docs(mut eng, mut col, mut saved_back, p.cname, matched, p.update, proj_ret_opt, ws_opt, tnow, mut ops_out)?
             modified_count = mc
             found_ret = fr
         }
     }
     // Zero-clone writeback on no-match, no-op, or pre-mutation errors; clean copy already restored before mutation.
     if !saved_back {
-        eng.state.cols.insert(cname.clone(), move col)
+        eng.state.cols.insert(p.cname.clone(), move col)
     }
     if upd_res is .Err(e) { fail e }
-    if ws_opt is .Some(w) && !ops_out.is_empty() {
-        let nw = w.clone()
-        let si: u64 = 0u64
-        while si < ops_out.len() {
-            if ops_out[si] is .PutDoc { id_key, .. } {
-                nw.record_write_key(cname, id_key)
-            }
-            nw.staged_ops.push(ops_out[si].clone())
-            si = si + 1u64
-        }
-        ws_opt = .Some(nw)
-    }
+    stage_put_ops_into_ws(mut ws_opt, p.cname, ops_out)
     let r = doc_empty_obj()
     set_field(mut r, "matchedCount", DocValue.Int(matched_count))
     set_field(mut r, "modifiedCount", DocValue.Int(modified_count))
     if upserted_id is .Some(uid) {
         set_field(mut r, "upsertedId", move uid)
     }
-    if action == "findOneAndUpdate" {
+    if is_find_and_upd {
         set_field(mut r, "document", move found_ret)
     }
     r
@@ -510,19 +573,7 @@ priv fn exec_delete_action(
     }
     let (matched, qstats) = res_r?
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
-    if ws_opt is .Some(w) {
-        let nw = w.clone()
-        if qstats.did_full_scan && matched.is_empty() {
-            nw.record_read_scan(cname)
-        } else {
-            let k: u64 = 0u64
-            while k < qstats.touched_keys.len() {
-                nw.record_read_key(cname, qstats.touched_keys[k])
-                k = k + 1u64
-            }
-        }
-        ws_opt = .Some(nw)
-    }
+    record_tx_mutation_reads(mut ws_opt, cname, qstats, matched.is_empty())
     let i: u64 = 0u64
     while i < matched.len() {
         let id_v = matched[i].get("_id") ?? DocValue.Null

@@ -1,5 +1,17 @@
 namespace bloodb
 
+priv fn decode_bid_decimal128(lo: u64, hi: u64) -> Decimal128 fails { DbError } {
+    decode_bid_decimal128_mode(lo, hi, BsonMode.Wire)?
+}
+
+priv fn decode_wire_bson(data: [u8]) -> DocValue fails { DbError } {
+    let (doc, used) = decode_wire_bson_prefix(data, 0u64)?
+    if used != data.len {
+        fail DbError.InvalidQuery { msg: "Trailing bytes after BSON document" }
+    }
+    doc
+}
+
 priv fn wbt_make_single_dec128_bson(field_name: str, lo: u64, hi: u64) -> Vec<u8> {
     let body = std.bytes.Bytes.new()
     body.push_byte(0x13u8)

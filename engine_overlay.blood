@@ -116,78 +116,64 @@ pub fn query_collection_at_lsn(
     }
 }
 
-/// Verify Optimistic Snapshot Isolation read/write conflicts for `ws` against current `state`.
-pub fn check_osi_conflicts(state: DbState, ws: TxWorkspace) fails { DbError } {
+priv fn check_osi_col_ddl(state: DbState, col_name: str, read_lsn: u64) fails { DbError } {
+    let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
+    if ddl_tomb > read_lsn {
+        fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${read_lsn}" }
+    }
+}
+
+priv fn check_osi_key_conflicts(
+    state: DbState,
+    keys: Vec<(str, str)>,
+    read_lsn: u64,
+    conflict_label: str,
+) fails { DbError } {
     let i: u64 = 0u64
-    while i < ws.read_keys.len() {
-        let (col_name, id_key) = ws.read_keys[i]
-        let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
-        if ddl_tomb > ws.read_lsn {
-            fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
-        }
+    while i < keys.len() {
+        let (col_name, id_key) = keys[i]
+        check_osi_col_ddl(state, col_name, read_lsn)?
         if state.cols.get_view(col_name) is .Some(col) {
-            if col.ddl_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
+            if col.ddl_lsn > read_lsn {
+                fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${read_lsn}" }
             }
             let k_lsn = col.key_lsns.lookup(id_key) ?? 0u64
-            if k_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Read-write conflict on ${col_name}/${id_key}" }
+            if k_lsn > read_lsn {
+                fail DbError.TxConflict { msg: "${conflict_label} on ${col_name}/${id_key}" }
             }
         }
         i = i + 1u64
     }
-    let j: u64 = 0u64
-    while j < ws.written_keys.len() {
-        let (col_name, id_key) = ws.written_keys[j]
-        let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
-        if ddl_tomb > ws.read_lsn {
-            fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
-        }
+}
+
+priv fn check_osi_col_conflicts(
+    state: DbState,
+    cols: Vec<str>,
+    read_lsn: u64,
+    msg_prefix: str,
+) fails { DbError } {
+    let i: u64 = 0u64
+    while i < cols.len() {
+        let col_name = cols[i]
+        check_osi_col_ddl(state, col_name, read_lsn)?
         if state.cols.get_view(col_name) is .Some(col) {
-            if col.ddl_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
+            if col.ddl_lsn > read_lsn {
+                fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${read_lsn}" }
             }
-            let k_lsn = col.key_lsns.lookup(id_key) ?? 0u64
-            if k_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Write-write conflict on ${col_name}/${id_key}" }
+            if col.max_lsn > read_lsn {
+                fail DbError.TxConflict { msg: "${msg_prefix} '${col_name}'" }
             }
         }
-        j = j + 1u64
+        i = i + 1u64
     }
-    let s: u64 = 0u64
-    while s < ws.read_scans.len() {
-        let col_name = ws.read_scans[s]
-        let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
-        if ddl_tomb > ws.read_lsn {
-            fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
-        }
-        if state.cols.get_view(col_name) is .Some(col) {
-            if col.ddl_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
-            }
-            if col.max_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Phantom/scan conflict on collection '${col_name}'" }
-            }
-        }
-        s = s + 1u64
-    }
-    let d: u64 = 0u64
-    while d < ws.written_cols.len() {
-        let col_name = ws.written_cols[d]
-        let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
-        if ddl_tomb > ws.read_lsn {
-            fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
-        }
-        if state.cols.get_view(col_name) is .Some(col) {
-            if col.ddl_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Collection '${col_name}' DDL changed since snapshot readLsn=${ws.read_lsn}" }
-            }
-            if col.max_lsn > ws.read_lsn {
-                fail DbError.TxConflict { msg: "Concurrent mutation conflicts with DDL on '${col_name}'" }
-            }
-        }
-        d = d + 1u64
-    }
+}
+
+/// Verify Optimistic Snapshot Isolation read/write conflicts for `ws` against current `state`.
+pub fn check_osi_conflicts(state: DbState, ws: TxWorkspace) fails { DbError } {
+    check_osi_key_conflicts(state, ws.read_keys, ws.read_lsn, "Read-write conflict")?
+    check_osi_key_conflicts(state, ws.written_keys, ws.read_lsn, "Write-write conflict")?
+    check_osi_col_conflicts(state, ws.read_scans, ws.read_lsn, "Phantom/scan conflict on collection")?
+    check_osi_col_conflicts(state, ws.written_cols, ws.read_lsn, "Concurrent mutation conflicts with DDL on")?
 }
 
 priv fn copy_snapshot_defs(mut snap_col: Collection, live_col: view Collection, ddl_unchanged: bool) {
@@ -204,7 +190,7 @@ priv fn copy_snapshot_defs(mut snap_col: Collection, live_col: view Collection, 
     }
     let ti: u64 = 0u64
     while ti < live_col.text_indexes.len() {
-        let t = TextIndex.new(live_col.text_indexes[ti].name.clone(), live_col.text_indexes[ti].fields.clone())
+        let t = TextIndex.new(live_col.text_indexes[ti].name, live_col.text_indexes[ti].fields)
         t.loaded = false
         t.sidecar_file = .None
         t.sidecar_dirty = false
@@ -214,7 +200,7 @@ priv fn copy_snapshot_defs(mut snap_col: Collection, live_col: view Collection, 
     let vi: u64 = 0u64
     while vi < live_col.vector_indexes.len() {
         let v = live_col.vector_indexes[vi]
-        let nv = VectorIndex.new(v.name.clone(), v.path.clone(), v.dimensions, v.metric.clone())
+        let nv = VectorIndex.new(v.name, v.path, v.dimensions, v.metric)
         nv.loaded = false
         nv.sidecar_file = .None
         nv.sidecar_dirty = false
@@ -285,96 +271,6 @@ pub fn overlay_collection_paged_counted(
         flush_deferred_vec_graphs(mut cols, mut dirty_vec)
     }
     (cols.remove(col_name) ?? Collection.new(col_name), rebuilds)
-}
-
-/// Build an overlay collection view at snapshot `ws.read_lsn` reflecting uncommitted `ws.staged_ops`.
-pub fn overlay_collection_paged(
-    state: DbState,
-    data_dir: str,
-    ws: TxWorkspace,
-    col_name: str,
-) -> Collection needs { std.sys.Fs } fails { DbError } {
-    let (col, _) = overlay_collection_paged_counted(state, data_dir, ws, col_name)?
-    col
-}
-
-/// Backward-compatible pure in-memory overlay helper enforcing Snapshot Isolation at `ws.read_lsn`.
-pub fn overlay_collection(state: DbState, ws: TxWorkspace, col_name: str) -> Collection fails { DbError } {
-    let base: Collection = if ws.read_lsn < state.last_lsn {
-        let min_l = mvcc_effective_min_lsn(state)
-        if ws.read_lsn < min_l {
-            fail DbError.TxConflict { msg: "Snapshot readLsn=${ws.read_lsn} is no longer available (min=${min_l}); retry transaction" }
-        }
-        let snap_col = Collection.new(col_name)
-        let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
-        let docs_map: std.Map<str, DocValue> = if state.cols.get_view(col_name) is .Some(live_col) {
-            let ddl_unchanged = ddl_tomb <= ws.read_lsn && live_col.ddl_lsn <= ws.read_lsn
-            copy_snapshot_defs(mut snap_col, live_col, ddl_unchanged)
-            live_col.docs.clone()
-        } else {
-            std.Map.new<str, DocValue>()
-        }
-        mvcc_rollback_col_docs(state.mvcc_log, col_name, mut docs_map, ws.read_lsn)
-        snap_col.docs = docs_map
-        populate_doc_lsns(mut snap_col, ws.read_lsn)
-        let dkeys = if snap_col.vector_indexes.is_empty() {
-            let raw = snap_col.docs.keys_view()
-            let ks: Vec<str> = Vec.with_capacity<str>(raw.len())
-            let ri: u64 = 0u64
-            while ri < raw.len() { ks.push(raw[ri].clone()); ri = ri + 1u64 }
-            ks
-        } else {
-            sorted_vec_order_keys(snap_col.docs.keys_view())
-        }
-        let ki: u64 = 0u64
-        while ki < dkeys.len() {
-            let idk = dkeys[ki].clone()
-            if snap_col.docs.get_view(idk) is .Some(d) {
-                let d_own = d.to_owned()
-                let ii: u64 = 0u64
-                while ii < snap_col.indexes.len() {
-                    btree_idx_insert_doc_at(mut snap_col, ii, d_own, idk)?
-                    ii = ii + 1u64
-                }
-                let ti: u64 = 0u64
-                while ti < snap_col.text_indexes.len() {
-                    text_idx_insert_doc_at(mut snap_col, ti, d_own, idk)
-                    ti = ti + 1u64
-                }
-                let vi: u64 = 0u64
-                while vi < snap_col.vector_indexes.len() {
-                    vec_idx_insert_doc_at(mut snap_col, vi, d_own, idk)?
-                    vi = vi + 1u64
-                }
-            }
-            ki = ki + 1u64
-        }
-        let ii2: u64 = 0u64
-        while ii2 < snap_col.indexes.len() { snap_col.indexes[ii2].loaded = true; ii2 = ii2 + 1u64 }
-        let ti2: u64 = 0u64
-        while ti2 < snap_col.text_indexes.len() { snap_col.text_indexes[ti2].loaded = true; ti2 = ti2 + 1u64 }
-        let vi2: u64 = 0u64
-        while vi2 < snap_col.vector_indexes.len() { snap_col.vector_indexes[vi2].loaded = true; vi2 = vi2 + 1u64 }
-        snap_col.indexes_ready = true
-        snap_col
-    } else {
-        match state.cols.lookup(col_name) {
-            .Some(c) => c
-            .None => Collection.new(col_name)
-        }
-    }
-    let cols: std.Map<str, Collection> = std.Map.new<str, Collection>()
-    cols.insert(col_name.clone(), move base)
-    let overlay_ddl: std.Map<str, u64> = std.Map.new<str, u64>()
-    let i: u64 = 0u64
-    while i < ws.staged_ops.len() {
-        let op = ws.staged_ops[i]
-        if tx_op_matches_col(op, col_name) {
-            apply_op_to_cols_ddl(mut cols, mut overlay_ddl, op, Option.Some(ws.read_lsn))?
-        }
-        i = i + 1u64
-    }
-    cols.remove(col_name) ?? Collection.new(col_name)
 }
 
 /// Build `$lookup` foreign collection document arrays from paged storage (with optional tx overlay).

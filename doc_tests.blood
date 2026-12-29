@@ -191,7 +191,7 @@ test "p2-23d strict non-finite json rejection and numberDouble roundtrip" {
     assert encode_doc_checked(DocValue.Float(1.0 / 0.0), 1024u64)? == r#"{"$numberDouble":"Infinity"}"#
 
     let reparsed = parse_doc(encode_doc(d))?
-    assert doc_strict_eq(d, reparsed)
+    assert strict_doc_key(d) == strict_doc_key(reparsed)
 }
 
 test "p1-15 exact decimal128 add sub mul div and from_f64" {

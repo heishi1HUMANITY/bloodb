@@ -1,0 +1,226 @@
+namespace bloodb
+
+test "step2 differential ixscan plans match collscan across index modes" {
+    let docs: Vec<DocValue> = [
+        parse_doc(r#"{"_id":1,"city":"Sapporo","age":34,"tier":"gold","score":90,"tags":["db","blood"],"items":[{"sku":"A","qty":2},{"sku":"B","qty":9}]}"#)?,
+        parse_doc(r#"{"_id":2,"city":"Sapporo","age":27,"tier":"silver","score":75,"tags":["web"],"items":[{"sku":"A","qty":8},{"sku":"C","qty":1}]}"#)?,
+        parse_doc(r#"{"_id":3,"city":"Tokyo","age":41,"tier":"gold","score":88,"items":[{"sku":"B","qty":4}]}"#)?,
+        parse_doc(r#"{"_id":4,"city":"Tokyo","age":27,"score":60,"tags":[]}"#)?,
+        parse_doc(r#"{"_id":5,"city":"Osaka","tier":"gold","score":50}"#)?,
+    ]
+
+    let idx_city_age = MemIndex.new(index_def_from_doc(parse_doc(r#"{"name":"city_1_age_-1","key":{"city":1,"age":-1}}"#)?)?)
+    let idx_partial = MemIndex.new(index_def_from_doc(parse_doc(r#"{"name":"gold_score","key":{"score":-1},"partialFilterExpression":{"tier":"gold","score":{"$gte":60}}}"#)?)?)
+    let idx_sparse = MemIndex.new(index_def_from_doc(parse_doc(r#"{"name":"tier_sparse","key":{"tier":1},"sparse":true}"#)?)?)
+    let idx_items = MemIndex.new(index_def_from_doc(parse_doc(r#"{"name":"items_sku_qty","key":{"items.sku":1,"items.qty":1}}"#)?)?)
+    let id_tree = std.BTreeMap.new<IdIndexKey, str>()
+    let by_id = std.Map.new<str, DocValue>()
+
+    let di: u64 = 0u64
+    while di < docs.len() {
+        let d = docs[di]
+        let idv = d.get("_id") ?? DocValue.Null
+        let idk = id_to_key(idv)
+        idx_city_age.insert_doc(d, idk)?
+        idx_partial.insert_doc(d, idk)?
+        idx_sparse.insert_doc(d, idk)?
+        idx_items.insert_doc(d, idk)?
+        id_tree.insert(IdIndexKey { val: KeyAtom.Val(idv), doc_id_key: idk.clone() }, idk.clone())
+        by_id.insert(idk, d.clone())
+        di = di + 1u64
+    }
+    assert idx_city_age.missing_field_count == 1u64
+    let indexes: Vec<MemIndex> = [idx_city_age, idx_partial, idx_sparse, idx_items]
+
+    // 1. Covered index scan with missing_field_count > 0 when filter guarantees presence
+    let f_cov = parse_doc(r#"{"city":"Sapporo","age":{"$gte":25}}"#)?
+    let s_cov = parse_doc(r#"{"city":1,"age":-1}"#)?
+    let p_cov = parse_doc(r#"{"_id":0,"city":1,"age":1}"#)?
+    let plan_cov = plan_query_with_id_and_opts(f_cov, s_cov, p_cov, indexes, id_tree, true)
+    assert plan_cov.label() == "IXSCAN_COVERED(city_1_age_-1)"
+    match plan_cov {
+        .IxScan { covered, covered_docs, .. } => {
+            assert covered
+            assert covered_docs.len() == 2u64
+            assert doc_eq(covered_docs[0].get("age") ?? DocValue.Null, DocValue.Int(34i64))
+            assert doc_eq(covered_docs[1].get("age") ?? DocValue.Null, DocValue.Int(27i64))
+        }
+        _ => assert false
+    }
+
+    // 2. Covered scan disabled when indexed field may be missing (age not guaranteed non-null/present)
+    let f_nocov = parse_doc(r#"{"city":"Osaka"}"#)?
+    let plan_nocov = plan_query_with_id_and_opts(f_nocov, doc_empty_obj(), p_cov, indexes, id_tree, true)
+    assert plan_nocov.label() == "IXSCAN(city_1_age_-1)"
+
+    // 3. Reverse sort pushdown on compound index
+    let s_rev = parse_doc(r#"{"city":-1,"age":1}"#)?
+    let plan_rev = plan_query_with_id_and_opts(f_cov, s_rev, doc_empty_obj(), indexes, id_tree, true)
+    assert plan_rev.label() == "IXSCAN_SORT_LIMIT(city_1_age_-1)"
+    match plan_rev {
+        .IxScan { candidate_ids, reverse_scan, .. } => {
+            assert reverse_scan
+            assert candidate_ids.len() == 2u64
+            let r0 = by_id.lookup(candidate_ids[0]) ?? DocValue.Null
+            let r1 = by_id.lookup(candidate_ids[1]) ?? DocValue.Null
+            assert doc_eq(r0.get("age") ?? DocValue.Null, DocValue.Int(27i64))
+            assert doc_eq(r1.get("age") ?? DocValue.Null, DocValue.Int(34i64))
+        }
+        _ => assert false
+    }
+
+    // 4. Partial index implication with stronger $gt and $in
+    let f_part = parse_doc(r#"{"tier":{"$in":["gold"]},"score":{"$gt":70}}"#)?
+    let plan_part = plan_query_with_id_and_opts(f_part, parse_doc(r#"{"score":-1}"#)?, doc_empty_obj(), indexes, id_tree, true)
+    assert plan_part.label() == "IXSCAN_SORT_LIMIT(gold_score)"
+
+        // 5. Sparse index only chosen when presence is guaranteed (even when sort matches index key)
+    let s_tier = parse_doc(r#"{"tier":1}"#)?
+    let f_sparse_ok = parse_doc(r#"{"tier":{"$exists":true,"$ne":null}}"#)?
+    let plan_sparse_ok = plan_query_with_id_and_opts(f_sparse_ok, s_tier, doc_empty_obj(), indexes, id_tree, true)
+    assert plan_sparse_ok.label() == "IXSCAN_SORT_LIMIT(tier_sparse)"
+    let f_sparse_skip = parse_doc(r#"{"tier":null}"#)?
+    let plan_sparse_skip = plan_query_with_id_and_opts(f_sparse_skip, s_tier, doc_empty_obj(), indexes, id_tree, true)
+    assert plan_sparse_skip.label() == "COLLSCAN" 
+
+    // 6. Multikey shared-prefix compound index does NOT over-constrain second shared-prefix column
+    let f_mk = parse_doc(r#"{"items.sku":"A","items.qty":{"$gt":5}}"#)?
+    let plan_mk = plan_query_with_id_and_opts(f_mk, doc_empty_obj(), doc_empty_obj(), indexes, id_tree, true)
+    assert plan_mk.label() == "IXSCAN(items_sku_qty)"
+    match plan_mk {
+        .IxScan { candidate_ids, .. } => {
+            let ix_hits: u64 = 0u64
+            let ci: u64 = 0u64
+            while ci < candidate_ids.len() {
+                let cand = by_id.lookup(candidate_ids[ci]) ?? DocValue.Null
+                if matches_filter(cand, f_mk)? {
+                    ix_hits = ix_hits + 1u64
+                }
+                ci = ci + 1u64
+            }
+            let coll_hits: u64 = 0u64
+            let mi: u64 = 0u64
+            while mi < docs.len() {
+                if matches_filter(docs[mi], f_mk)? {
+                    coll_hits = coll_hits + 1u64
+                }
+                mi = mi + 1u64
+            }
+            assert ix_hits == 2u64
+            assert ix_hits == coll_hits
+        }
+        _ => assert false
+    }
+
+    // 7. OR_INDEX_MERGE across _id lookup, _id range, and secondary index
+    let f_or = parse_doc(r#"{"$or":[{"_id":1},{"_id":{"$gt":4}},{"city":"Tokyo"}]}"#)?
+    let plan_or = plan_query_with_id_and_opts(f_or, doc_empty_obj(), doc_empty_obj(), indexes, id_tree, true)
+    assert plan_or.label() == "OR_INDEX_MERGE"
+    match plan_or {
+        .OrIndexMerge { candidate_ids, .. } => {
+            let or_hits: u64 = 0u64
+            let ci: u64 = 0u64
+            while ci < candidate_ids.len() {
+                let cand = by_id.lookup(candidate_ids[ci]) ?? DocValue.Null
+                if matches_filter(cand, f_or)? {
+                    or_hits = or_hits + 1u64
+                }
+                ci = ci + 1u64
+            }
+            assert or_hits == 4u64
+        }
+        _ => assert false
+    }
+}
+
+test "step2 multikey key extraction and descending ttl expiration" {
+    let def_idx_path = index_def_from_doc(parse_doc(r#"{"key":{"tags.0":1,"tags.1":-1}}"#)?)?
+    let keys_explicit = extract_index_keys(def_idx_path, parse_doc(r#"{"_id":1,"tags":["x","y","z"]}"#)?, "1")?
+    assert keys_explicit.len() == 1u64
+    assert keys_explicit[0].parts[0] is .Val(.Str("x"))
+    assert keys_explicit[0].parts[1] is .Val(.Str("y"))
+
+    let def_parallel = index_def_from_doc(parse_doc(r#"{"name":"par_idx","key":{"a":1,"b":1}}"#)?)?
+    let par_err = match (try { extract_index_keys(def_parallel, parse_doc(r#"{"a":[1,2],"b":[3,4]}"#)?, "1")? }) {
+        .Ok(_) => false
+        .Err(DbError.ValidationFailed { .. }) => true
+        .Err(_) => false
+    }
+    assert par_err
+
+    // Descending TTL index with mixed DateTime and ISO-8601 string timestamps
+    let ttl_def = index_def_from_doc(parse_doc(r#"{"name":"ts_-1","key":{"ts":-1},"expireAfterSeconds":60}"#)?)?
+    let ttl_idx = MemIndex.new(move ttl_def)
+    let d1 = doc_empty_obj()
+    set_field(mut d1, "_id", DocValue.Str("d1"))
+    set_field(mut d1, "ts", DocValue.DateTime(1000i64))
+    let d2 = doc_empty_obj()
+    set_field(mut d2, "_id", DocValue.Str("d2"))
+    set_field(mut d2, "ts", DocValue.DateTime(5000i64))
+    let d3 = parse_doc(r#"{"_id":"d3","ts":"1970-01-01T00:00:02Z"}"#)?
+    let d4 = parse_doc(r#"{"_id":"d4","ts":"1970-01-01T00:00:09Z"}"#)?
+    ttl_idx.insert_doc(d1, "\"d1\"")?
+    ttl_idx.insert_doc(d2, "\"d2\"")?
+    ttl_idx.insert_doc(d3, "\"d3\"")?
+    ttl_idx.insert_doc(d4, "\"d4\"")?
+    let expired = ttl_idx.expired_ttl_ids(3000i64)
+    assert expired.len() == 2u64
+    assert expired.contains("\"d1\"")
+    assert expired.contains("\"d3\"")
+}
+
+test "step2 query_eval numeric promotions and static expression validation" {
+    let doc = parse_doc(r#"{"i":9223372036854775800,"b":100,"f":1.5,"s":"hello","arr":[10,20,30],"n":null}"#)?
+    set_field(mut doc, "dec", DocValue.Decimal(normalize_decimal(25i64, 1i32)))
+
+    let ov = eval_expr(doc, parse_doc(r#"{"$add":["$i","$b"]}"#)?)?
+    assert ov is .Float(_)
+    let dec_sum = eval_expr(doc, parse_doc(r#"{"$add":[2,"$dec"]}"#)?)?
+    assert doc_eq(dec_sum, DocValue.Decimal(normalize_decimal(45i64, 1i32)))
+    let dec_prod = eval_expr(doc, parse_doc(r#"{"$multiply":[4,"$dec"]}"#)?)?
+    assert doc_eq(dec_prod, DocValue.Decimal(normalize_decimal(10i64, 0i32)))
+    let null_add = eval_expr(doc, parse_doc(r#"{"$add":[1,"$n",2]}"#)?)?
+    assert null_add is .Null
+
+    assert doc_eq(eval_expr(doc, parse_doc(r#"{"$cond":{"if":{"$gt":["$b",50]},"then":"$$ROOT.s","else":"no"}}"#)?)?, DocValue.Str("hello"))
+    assert doc_eq(eval_expr(doc, parse_doc(r#"{"$ifNull":["$n","$missing","fallback"]}"#)?)?, DocValue.Str("fallback"))
+    assert doc_eq(eval_expr(doc, parse_doc(r#"{"$in":[20,"$arr"]}"#)?)?, DocValue.Bool(true))
+    assert doc_eq(eval_expr(doc, parse_doc(r#"{"$size":"$arr"}"#)?)?, DocValue.Int(3i64))
+
+    assert (try { validate_expr_syntax(parse_doc(r#"{"$divide":["$b",{"$literal":0}]}"#)?, false)? }) is .Err(_)
+    assert (try { validate_expr_syntax(parse_doc(r#"{"$size":"$$ROOT"}"#)?, false)? }) is .Err(_)
+    assert (try { validate_expr_syntax(parse_doc(r#"{"$size":"$$ROOT.arr"}"#)?, false)? }) is .Ok(_)
+    assert (try { validate_expr_syntax(parse_doc(r#"{"$cond":{"if":true,"then":1}}"#)?, false)? }) is .Err(_)
+}
+
+test "step2 query_update operators, pop push pull, and projection slices" {
+    let doc = parse_doc(r#"{"_id":"u1","cnt":5,"tags":["b","a"],"nums":[1],"scores":[10,20,30,40]}"#)?
+    let upd = parse_doc(r#"{"$inc":{"cnt":3},"$mul":{"missingMul":2.5},"$push":{"tags":{"$each":["d","c"],"$sort":1,"$slice":-3}},"$pop":{"nums":-1},"$pull":{"scores":{"$gte":30}}}"#)?
+    let changed = apply_update(mut doc, upd, false, 1700000000000i64)?
+    assert changed
+    assert doc_eq(doc.get("cnt") ?? DocValue.Null, DocValue.Int(8i64))
+    assert doc_eq(doc.get("missingMul") ?? DocValue.Null, DocValue.Float(0.0))
+    assert doc_eq(doc.get("nums") ?? DocValue.Null, parse_doc("[]")?)
+    assert doc_eq(doc.get("tags") ?? DocValue.Null, parse_doc(r#"["b","c","d"]"#)?)
+    assert doc_eq(doc.get("scores") ?? DocValue.Null, parse_doc("[10,20]")?)
+
+    assert (try { apply_update(mut doc, parse_doc(r#"{"_id":"u2","cnt":1}"#)?, false, 0i64)? }) is .Err(_)
+    assert (try { apply_update(mut doc, parse_doc(r#"{"$set":{"_id.sub":1}}"#)?, false, 0i64)? }) is .Err(_)
+
+    let sliced_find = apply_projection(
+        doc,
+        parse_doc(r#"{"_id":0,"cnt":1,"tags":{"$slice":[1,2]}}"#)?,
+    )?
+    assert sliced_find.get("_id") is .None
+    assert doc_eq(sliced_find.get("cnt") ?? DocValue.Null, DocValue.Int(8i64))
+    assert doc_eq(sliced_find.get("tags") ?? DocValue.Null, parse_doc(r#"["c","d"]"#)?)
+
+    let expr_proj = apply_projection_mode(
+        doc,
+        parse_doc(r#"{"_id":0,"tags":1,"doubleCnt":{"$multiply":["$cnt",2]}}"#)?,
+        true,
+    )?
+    assert expr_proj.get("_id") is .None
+    assert doc_eq(expr_proj.get("tags") ?? DocValue.Null, parse_doc(r#"["b","c","d"]"#)?)
+    assert doc_eq(expr_proj.get("doubleCnt") ?? DocValue.Null, DocValue.Int(16i64))
+}
