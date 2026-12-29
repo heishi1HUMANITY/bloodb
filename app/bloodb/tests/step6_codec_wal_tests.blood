@@ -37,7 +37,7 @@ test "step6 doc decimal division f64 iso8601 ext_json and json parser" {
     assert ext.get("lng") is .Some(.Int(9007199254740993i64))
     assert ext.get("emoji") is .Some(.Str("🚀"))
     match ext.get("bin") {
-        .Some(.Bytes(bs)) => assert bs.len() == 3u64 && bs[0] == 1u8 && bs[2] == 3u8
+        .Some(.Binary { subtype: 0u8, data: bs }) => assert bs.len() == 3u64 && bs[0] == 1u8 && bs[2] == 3u8
         _ => assert false
     }
     assert (try bloodb.doc.parse_doc(r#"{"bad":"\uD800"}"#)) is .Err(_)
@@ -109,7 +109,10 @@ test "step6 doc path mutations equality ordering and wire bson regex decoding" {
     assert (try bloodb.doc.decode_bson(vec.view_of())) is .Err(_)
     let (wdoc, wused) = bloodb.doc.decode_wire_bson_prefix(vec.view_of(), 0u64)?
     assert wused == vec.len()
-    assert wdoc.get("oid") is .Some(.Str("0102030405060708090a0b0c"))
+    match wdoc.get("oid") {
+        .Some(.ObjectId(oid)) => assert oid.to_hex() == "0102030405060708090a0b0c"
+        _ => assert false
+    }
     assert wdoc.get("undef") is .Some(.Null)
     let rx_obj = wdoc.get("rx") ?? bloodb.doc.DocValue.Null
     assert rx_obj.get(r"$regex") is .Some(.Str("^ab"))

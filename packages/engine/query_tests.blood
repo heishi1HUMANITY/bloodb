@@ -374,9 +374,9 @@ test "m3 iter5 replacement dup _id rejection and strict_doc_key dirty-check" {
         i = i + 1u64
     }
 
-    // Bytes([0xab]) -> {"$binary":"ab"} also reports modified=true
+    // Binary([0xab]) -> {"$binary":"ab"} also reports modified=true
     let raw: Vec<u8> = [171u8]
-    let db = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("b") }, bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Bytes(raw) }])
+    let db = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("b") }, bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Binary { subtype: 0u8, data: raw } }])
     let bin_obj = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$binary", val: bloodb.doc.DocValue.Str("ab") }])
     let ub = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$set", val: bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bin_obj }]) }])
     assert apply_update(mut db, ub, false, 0i64)?
@@ -592,4 +592,41 @@ test "p1-14 schema $jsonSchema unwrap keyword rejection and unicode length" {
         i = i + 1u64
     }
 }
+
+test "pr2-1 $type and $jsonSchema support objectId and binData" {
+    let oid_doc = bloodb.doc.parse_doc(r#"{"_id":1,"oid":{"$oid":"507f1f77bcf86cd799439011"},"bin":{"$binary":{"base64":"AQID","subType":"04"}}}"#)?
+    let str_doc = bloodb.doc.parse_doc(r#"{"_id":2,"oid":"507f1f77bcf86cd799439011","bin":"AQID"}"#)?
+
+    let f_oid_str = bloodb.doc.parse_doc(r#"{"oid":{"$type":"objectId"}}"#)?
+    let f_oid_num = bloodb.doc.parse_doc(r#"{"oid":{"$type":7}}"#)?
+    let f_bin_str = bloodb.doc.parse_doc(r#"{"bin":{"$type":"binData"}}"#)?
+    let f_bin_num = bloodb.doc.parse_doc(r#"{"bin":{"$type":5}}"#)?
+    validate_filter_syntax(f_oid_str)?
+    validate_filter_syntax(f_oid_num)?
+    validate_filter_syntax(f_bin_str)?
+    validate_filter_syntax(f_bin_num)?
+
+    assert matches_filter(oid_doc, f_oid_str)?
+    assert matches_filter(oid_doc, f_oid_num)?
+    assert matches_filter(oid_doc, f_bin_str)?
+    assert matches_filter(oid_doc, f_bin_num)?
+    assert !matches_filter(str_doc, f_oid_str)?
+    assert !matches_filter(str_doc, f_oid_num)?
+    assert !matches_filter(str_doc, f_bin_str)?
+    assert !matches_filter(str_doc, f_bin_num)?
+
+    let schema = normalize_and_validate_schema(bloodb.doc.parse_doc(r#"{
+        "$jsonSchema": {
+            "bsonType": "object",
+            "required": ["oid", "bin"],
+            "properties": {
+                "oid": { "bsonType": "objectId" },
+                "bin": { "bsonType": "binData" }
+            }
+        }
+    }"#)?)?
+    assert validate_against_schema(oid_doc, schema, "$") is .None
+    assert validate_against_schema(str_doc, schema, "$") is .Some(_)
+}
+
 

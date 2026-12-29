@@ -217,6 +217,21 @@ test "step5 upsert id conflict detection distinct buckets and groupCommit vector
         .Some(.Arr(vs)) => assert vs.len() == 1u64
         _ => assert false
     }
+    let _ = exec_cmd_ok(
+        mut eng,
+        r#"{"action":"insertMany","collection":"dist_oid_bin","documents":[
+            {"_id":"a","x":{"$oid":"507f1f77bcf86cd799439011"}},
+            {"_id":"b","x":"507f1f77bcf86cd799439011"},
+            {"_id":"c","x":{"$binary":{"base64":"AQ==","subType":"00"}}},
+            {"_id":"d","x":{"$binary":{"base64":"AQ==","subType":"04"}}}
+        ]}"#,
+        .None,
+    )?
+    let d_ob = exec_cmd_ok(mut eng, r#"{"action":"distinct","collection":"dist_oid_bin","field":"x"}"#, .None)?
+    match d_ob.get("values") {
+        .Some(.Arr(vs)) => assert vs.len() == 4u64
+        _ => assert false
+    }
 
     // GroupCommit with vector index creation, shadow vectorSearch flush, subsequent PutDoc invalidation, and cursor pagination
     let _ = exec_cmd_ok(

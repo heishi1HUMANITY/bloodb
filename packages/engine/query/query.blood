@@ -102,7 +102,8 @@ priv fn matches_type_alias(val: bloodb.doc.DocValue, t: str) -> bool {
         "double" => val is .Float(_)
         "decimal" | "decimal128" => val is .Decimal(_)
         "date" => val is .DateTime(_)
-        "binData" | "binary" => val is .Bytes(_)
+        "binData" | "binary" => val is .Binary { .. }
+        "objectId" => val is .ObjectId(_)
         _ => val.type_name() == t
     }
 }
@@ -113,7 +114,8 @@ priv fn matches_type_code(val: bloodb.doc.DocValue, code: i64) -> bool {
         2i64 => val is .Str(_)
         3i64 => val is .Obj(_)
         4i64 => val is .Arr(_)
-        5i64 => val is .Bytes(_)
+        5i64 => val is .Binary { .. }
+        7i64 => val is .ObjectId(_)
         8i64 => val is .Bool(_)
         9i64 => val is .DateTime(_)
         10i64 => val is .Null
@@ -613,14 +615,14 @@ pub fn matches_filter(doc: bloodb.doc.DocValue, filter: bloodb.doc.DocValue) -> 
 priv fn validate_type_alias(t: str) fails { bloodb.doc.DbError } {
     match t {
         "null" | "bool" | "int" | "long" | "double" | "number" | "decimal" | "decimal128"
-            | "string" | "array" | "object" | "date" | "binData" | "binary" => {}
+            | "string" | "array" | "object" | "date" | "binData" | "binary" | "objectId" => {}
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Unknown $$type alias '${t}'" }
     }
 }
 
 priv fn validate_type_code(code: i64) fails { bloodb.doc.DbError } {
     match code {
-        1i64 | 2i64 | 3i64 | 4i64 | 5i64 | 8i64 | 9i64 | 10i64 | 16i64 | 18i64 | 19i64 => {}
+        1i64 | 2i64 | 3i64 | 4i64 | 5i64 | 7i64 | 8i64 | 9i64 | 10i64 | 16i64 | 18i64 | 19i64 => {}
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported $$type code ${code}" }
     }
 }

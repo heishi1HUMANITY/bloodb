@@ -38,7 +38,7 @@ test "bson zstd roundtrip decimal128 datetime and bytes ext json" {
     assert bloodb.doc.doc_eq(src, decoded)
     assert (decoded.get("price") ?? bloodb.doc.DocValue.Null) is .Decimal(_)
     assert (decoded.get("at") ?? bloodb.doc.DocValue.Null) is .DateTime(_)
-    assert (decoded.get("raw") ?? bloodb.doc.DocValue.Null) is .Bytes(_)
+    assert (decoded.get("raw") ?? bloodb.doc.DocValue.Null) is .Binary { subtype: 0u8, .. }
 }
 
 test "paged storage lazy cold start and bounded lru eviction" {

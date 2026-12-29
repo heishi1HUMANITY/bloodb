@@ -14,8 +14,9 @@ pub fn estimate_doc_bytes(v: bloodb.doc.DocValue) -> u64 {
         .Float(_) => 24u64
         .DateTime(_) => 24u64
         .Decimal(_) => 32u64
+        .ObjectId(_) => 24u64
         .Str(s) => 24u64 + s.len()
-        .Bytes(bs) => 24u64 + bs.len()
+        .Binary { data: bs, .. } => 24u64 + bs.len()
         .Arr(items) => {
             let total: u64 = 32u64
             let i: u64 = 0u64

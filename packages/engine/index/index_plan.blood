@@ -768,10 +768,12 @@ priv fn id_tree_rank_lo_bound(rank: u8) -> std.Bound<IdIndexKey> {
     } else if rank == 5u8 {
         std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Arr([])), doc_id_key: "" } }
     } else if rank == 6u8 {
-        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Bytes([])), doc_id_key: "" } }
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Binary { subtype: 0u8, data: [] }), doc_id_key: "" } }
     } else if rank == 7u8 {
-        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Bool(false)), doc_id_key: "" } }
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.ObjectId(bloodb.doc.ObjectId.zero())), doc_id_key: "" } }
     } else if rank == 8u8 {
+        std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Bool(false)), doc_id_key: "" } }
+    } else if rank == 9u8 {
         std.Bound.Included { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.DateTime(-9223372036854775808i64)), doc_id_key: "" } }
     } else {
         std.Bound.Included { value: IdIndexKey { val: KeyAtom.Min, doc_id_key: "" } }
@@ -786,10 +788,12 @@ priv fn id_tree_rank_hi_bound(rank: u8) -> std.Bound<IdIndexKey> {
     } else if rank == 4u8 {
         std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Arr([])), doc_id_key: "" } }
     } else if rank == 5u8 {
-        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Bytes([])), doc_id_key: "" } }
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Binary { subtype: 0u8, data: [] }), doc_id_key: "" } }
     } else if rank == 6u8 {
-        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Bool(false)), doc_id_key: "" } }
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.ObjectId(bloodb.doc.ObjectId.zero())), doc_id_key: "" } }
     } else if rank == 7u8 {
+        std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.Bool(false)), doc_id_key: "" } }
+    } else if rank == 8u8 {
         std.Bound.Excluded { value: IdIndexKey { val: KeyAtom.Val(bloodb.doc.DocValue.DateTime(-9223372036854775808i64)), doc_id_key: "" } }
     } else {
         std.Bound.Included { value: IdIndexKey { val: KeyAtom.Max, doc_id_key: "\u{10FFFF}" } }

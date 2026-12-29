@@ -25,6 +25,7 @@ pub struct Collection {
     pub max_doc_lsn: u64,
     pub snap_gen: u64,
     pub snap_last_lsn: u64,
+    pub oid_keys_exact: bool = true,
 }
 
 /// Create an empty collection.
@@ -51,6 +52,7 @@ pub fn Collection.new(name: str) -> Collection {
         max_doc_lsn: 0u64,
         snap_gen: 0u64,
         snap_last_lsn: 0u64,
+        oid_keys_exact: true,
     }
 }
 
@@ -120,6 +122,7 @@ pub struct DbState {
     pub wal_frames: u64,
     pub next_tx_num: u64,
     pub oid_seq: u64,
+    pub oid_seed: Option<u64> = Option<u64>.None,
     pub cursor_seq: u64,
     pub recovered_torn_bytes: u64,
     pub mvcc_log: Vec<MvccEntry>,
@@ -159,6 +162,7 @@ pub fn DbState.new() -> DbState {
         wal_frames: 0u64,
         next_tx_num: 0u64,
         oid_seq: 1u64,
+        oid_seed: .None,
         cursor_seq: 1u64,
         recovered_torn_bytes: 0u64,
         mvcc_log: [],
@@ -404,6 +408,22 @@ pub fn ensure_data_dir(eng: Engine) needs { std.sys.Fs } fails { bloodb.doc.DbEr
     }
 }
 
+/// Generate the next monotonic `ObjectId`, initializing and reusing `eng.state.oid_seed` for this engine instance.
+pub fn Engine.next_object_id(mut eng: Engine) -> bloodb.doc.ObjectId needs { std.sys.Clock, std.sys.Fs } {
+    let seed = match eng.state.oid_seed {
+        .Some(s) => s
+        .None => {
+            let (pid, nonce) = sio_temp_seed("oid")
+            let s = pid.to_u64() ^ nonce
+            eng.state.oid_seed = .Some(s)
+            s
+        }
+    }
+    let seq = eng.state.oid_seq
+    eng.state.oid_seq = seq + 1u64
+    bloodb.doc.new_object_id(seq, seed)
+}
+
 /// Allocate a new `_id` for an inserted document if absent, and validate writable `_id` parity.
 pub fn ensure_doc_id(mut eng: Engine, mut doc: bloodb.doc.DocValue) -> (str, bloodb.doc.DocValue) needs { std.sys.Clock, std.sys.Fs } fails { bloodb.doc.DbError } {
     let existing_id: Option<bloodb.doc.DocValue> = match doc {
@@ -430,11 +450,8 @@ pub fn ensure_doc_id(mut eng: Engine, mut doc: bloodb.doc.DocValue) -> (str, blo
             (idk, id)
         }
         .None => {
-            let (pid, nonce) = sio_temp_seed("oid")
-            let seq = eng.state.oid_seq
-            eng.state.oid_seq = seq + 1u64
-            let oid = bloodb.doc.new_object_id(seq, pid.to_u64() ^ nonce)
-            let id_v = bloodb.doc.DocValue.Str(oid)
+            let oid = eng.next_object_id()
+            let id_v = bloodb.doc.DocValue.ObjectId(oid)
             let idk = bloodb.doc.validate_writable_id_val(id_v)?
             bloodb.doc.set_field(mut doc, "_id", id_v.clone())
             (idk, id_v)

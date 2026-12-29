@@ -19,6 +19,7 @@ pub fn snapshot_collection_at_lsn(
     let snap_col = Collection.new(col_name)
     let ddl_tomb = eng.state.col_ddl_lsns.lookup(col_name) ?? 0u64
     let docs_map: std.Map<str, bloodb.doc.DocValue> = if eng.state.cols.remove(col_name) is .Some(live_col) {
+        snap_col.oid_keys_exact = live_col.oid_keys_exact
         if include_defs {
             let ddl_unchanged = ddl_tomb <= target_lsn && live_col.ddl_lsn <= target_lsn
             copy_snapshot_defs(mut snap_col, live_col, ddl_unchanged)
@@ -266,6 +267,7 @@ pub fn overlay_collection_paged_counted(
         let snap_col = Collection.new(col_name)
         let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
         let docs_map: std.Map<str, bloodb.doc.DocValue> = if state.cols.lookup(col_name) is .Some(live_col) {
+            snap_col.oid_keys_exact = live_col.oid_keys_exact
             let ddl_unchanged = ddl_tomb <= ws.read_lsn && live_col.ddl_lsn <= ws.read_lsn
             copy_snapshot_defs(mut snap_col, live_col, ddl_unchanged)
             col_all_docs_map(mut live_col, data_dir)?

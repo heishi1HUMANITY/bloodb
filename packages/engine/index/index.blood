@@ -602,7 +602,11 @@ pub fn canonical_scalar_key(v: bloodb.doc.DocValue) -> str {
             out.push_byte(125u8)
             out.to_str() ?? "{}"
         }
-        .Bytes(bs) => "bin:${bloodb.doc.hex_encode(bs.view_of())}"
+        .Binary { subtype, data } => {
+            let sub_arr = [subtype]
+            "bin:${bloodb.doc.hex_encode(sub_arr)}:${bloodb.doc.hex_encode(data.view_of())}"
+        }
+        .ObjectId(oid) => "oid:${oid.to_hex()}"
         _ => bloodb.doc.encode_doc(v)
     }
 }

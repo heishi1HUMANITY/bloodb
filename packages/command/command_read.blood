@@ -141,7 +141,11 @@ priv fn distinct_bucket_key(v: bloodb.doc.DocValue) -> str {
         .Decimal(d) => distinct_f64_bucket_key(d.to_f64())
         .Str(s) => "s:${bloodb.doc.encode_doc(bloodb.doc.DocValue.Str(s.clone()))}"
         .DateTime(ms) => "d:${ms}"
-        .Bytes(bs) => "bin:${bloodb.doc.hex_encode(bs.view_of())}"
+        .Binary { subtype, data } => {
+            let sub_arr = [subtype]
+            "bin:${bloodb.doc.hex_encode(sub_arr)}:${bloodb.doc.hex_encode(data.view_of())}"
+        }
+        .ObjectId(oid) => "oid:${oid.to_hex()}"
         .Arr(items) => distinct_arr_bucket_key(items)
         .Obj(fields) => distinct_obj_bucket_key(fields)
     }

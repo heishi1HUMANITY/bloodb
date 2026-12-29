@@ -129,6 +129,7 @@ priv fn serialize_col_meta_with(
         bloodb.doc.set_field(mut kl_obj, kk, bloodb.doc.DocValue.Int(lv.to_i64()))
     })
     bloodb.doc.set_field(mut cobj, "keyLsns", move kl_obj)
+    bloodb.doc.set_field(mut cobj, "oidKeysExact", bloodb.doc.DocValue.Bool(col.oid_keys_exact))
     cobj
 }
 
@@ -310,6 +311,10 @@ priv fn deserialize_snapshot_col(
     }
     if cobj.get("keyLsns") is .Some(.Obj(kfields)) {
         deserialize_col_key_lsns(mut c, kfields)?
+    }
+    c.oid_keys_exact = match cobj.get("oidKeysExact") {
+        .Some(.Bool(b)) => b
+        _ => false
     }
     deserialize_col_indexes_meta(mut c, cobj)?
     sync_col_indexes_ready(mut c)
