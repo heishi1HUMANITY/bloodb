@@ -83,6 +83,34 @@ pub fn validate_col_name(name: str) fails { bloodb.doc.DbError } {
     }
 }
 
+/// Canonical single database name served by Stage 1 BlooDB.
+pub const DEFAULT_DB_NAME: str = "bloodb"
+
+/// Validated `(db, col)` collection namespace entry shape.
+pub struct Namespace {
+    pub db: str,
+    pub col: str,
+}
+
+/// Construct and validate a `Namespace` (Stage 1 supports only `DEFAULT_DB_NAME`).
+pub fn Namespace.new(db: str, col: str) -> Namespace fails { bloodb.doc.DbError } {
+    if db.is_empty() || db != DEFAULT_DB_NAME {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Unsupported database '${db}'; expected '${DEFAULT_DB_NAME}'" }
+    }
+    validate_col_name(col)?
+    Namespace { db: db.clone(), col: col.clone() }
+}
+
+/// Construct a `Namespace` in `DEFAULT_DB_NAME` for collection `col`.
+pub fn Namespace.default_db(col: str) -> Namespace fails { bloodb.doc.DbError } {
+    Namespace.new(DEFAULT_DB_NAME, col)?
+}
+
+/// Storage map key for `ns` (Stage 1 maps `DEFAULT_DB_NAME` directly to `col`).
+pub fn Namespace.storage_key(ns: Namespace) -> str {
+    ns.col.clone()
+}
+
 /// Full in-memory database metadata + MVCC/metrics/auth/replication state.
 pub struct DbState {
     pub cols: std.Map<str, Collection>,
@@ -186,6 +214,8 @@ pub fn Engine.new(data_dir: str, api_key: Option<str>) -> Engine {
 pub fn Engine.lock_path(eng: Engine) -> str { std.path.join(eng.data_dir, "bloodb.lock") }
 pub fn Engine.snap_path(eng: Engine) -> str { std.path.join(eng.data_dir, "snapshot.bdb") }
 pub fn Engine.wal_path(eng: Engine) -> str { std.path.join(eng.data_dir, "wal.log") }
+pub fn Engine.take_col(mut eng: Engine, ns: Namespace) -> Option<Collection> { eng.state.cols.remove(ns.storage_key()) }
+pub fn Engine.put_col(mut eng: Engine, ns: Namespace, move col: Collection) { eng.state.cols.insert(ns.storage_key(), move col) }
 
 /// Path to persistent database identity file `<data_dir>/db_meta.json`.
 pub fn db_meta_path(data_dir: str) -> str { std.path.join(data_dir, "db_meta.json") }

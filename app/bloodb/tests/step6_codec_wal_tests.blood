@@ -124,7 +124,7 @@ test "step6 wal raw streaming digest pitr and archived change stream reconstruct
     let eng = bloodb.engine.Engine.new(dir, .None)
 
     // LSN 1 (3 ops across 2 cols) -> checkpoint (archived) -> LSN 2 (active wal.log)
-    let r1 = execute_json_command(
+    let r1 = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str(r#"{"action":"transaction","ops":[
             {"action":"insertOne","collection":"ev_col","document":{"_id":"a","v":1}},
@@ -134,9 +134,9 @@ test "step6 wal raw streaming digest pitr and archived change stream reconstruct
         .None,
     )
     assert r1.status == 200u16
-    let r_cp = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .None)
+    let r_cp = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .None)
     assert r_cp.status == 200u16
-    let r2 = execute_json_command(
+    let r2 = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str(r#"{"action":"deleteOne","collection":"ev_col","filter":{"_id":"a"}}"#),
         .None,

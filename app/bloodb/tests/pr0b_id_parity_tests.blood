@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn pr0b_exec(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    execute_command_result(mut eng, req, .None)?
+    bloodb.command.execute_command_result(mut eng, req, .None)?
 }
 
 priv fn pr0b_exec_json(mut eng: bloodb.engine.Engine, json: str) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {

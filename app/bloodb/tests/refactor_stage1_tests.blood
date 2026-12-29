@@ -1,7 +1,7 @@
 namespace bloodb
 
-priv fn st1_exec_raw(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+priv fn st1_exec_raw(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.command.CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
 }
 
 priv fn st1_exec_ok(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {

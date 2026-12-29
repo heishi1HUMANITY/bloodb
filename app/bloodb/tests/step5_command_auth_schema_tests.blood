@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn exec_cmd_ok(mut eng: bloodb.engine.Engine, json_str: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let rep = execute_json_command(mut eng, std.bytes.of_str(json_str), key)
+    let rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json_str), key)
     assert rep.status == 200u16
     let doc = bloodb.doc.parse_doc(rep.body_json)?
     assert doc.get("ok") is .Some(.Bool(true))
@@ -72,14 +72,14 @@ test "step5 rbac permissions self key rotation foreign aggregate and tx ownershi
     }
 
     // Alice cannot read secret_audit via $lookup or nested $facet/$unionWith
-    let deny_lookup = execute_json_command(
+    let deny_lookup = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str(r#"{"action":"aggregate","collection":"public_orders","pipeline":[{"$lookup":{"from":"secret_audit","localField":"secretRef","foreignField":"_id","as":"sec"}}]}"#),
         .Some(alice_key.clone()),
     )
     assert deny_lookup.status == 403u16
 
-    let deny_facet_union = execute_json_command(
+    let deny_facet_union = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str(r#"{"action":"aggregate","collection":"public_orders","pipeline":[{"$facet":{"f":[{"$unionWith":"secret_audit"}]}}]}"#),
         .Some(alice_key.clone()),
@@ -87,10 +87,10 @@ test "step5 rbac permissions self key rotation foreign aggregate and tx ownershi
     assert deny_facet_union.status == 403u16
 
     // Alice cannot run checkpoint (dbAdmin), nor rotate Bob's key, but CAN rotate her own API key
-    let deny_cp = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .Some(alice_key.clone()))
+    let deny_cp = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .Some(alice_key.clone()))
     assert deny_cp.status == 403u16
 
-    let deny_rot_other = execute_json_command(
+    let deny_rot_other = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str(r#"{"action":"rotateApiKey","username":"bob"}"#),
         .Some(alice_key.clone()),
@@ -113,13 +113,13 @@ test "step5 rbac permissions self key rotation foreign aggregate and tx ownershi
         "{\"action\":\"insertOne\",\"collection\":\"public_orders\",\"txId\":\"${tx_id}\",\"document\":{\"_id\":\"o2\",\"item\":\"pen\"}}",
         .Some(alice_key2.clone()),
     )?
-    let bob_commit = execute_json_command(
+    let bob_commit = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str("{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}"),
         .Some(bob_key.clone()),
     )
     assert bob_commit.status == 403u16
-    let bob_abort = execute_json_command(
+    let bob_abort = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str("{\"action\":\"abortTransaction\",\"txId\":\"${tx_id}\"}"),
         .Some(bob_key),
@@ -179,7 +179,7 @@ test "step5 upsert id conflict detection distinct buckets and groupCommit vector
     let eng = bloodb.engine.Engine.new(dir, .None)
 
     // Conflicting _id vs sub-path _id.k in upsert filter must fail with 400
-    let conflict_rep = execute_json_command(
+    let conflict_rep = bloodb.command.execute_json_command(
         mut eng,
         std.bytes.of_str(r#"{"action":"updateOne","collection":"ups","filter":{"$and":[{"_id":{"k":1}},{"_id.k":1}]},"update":{"$set":{"v":10}},"upsert":true}"#),
         .None,

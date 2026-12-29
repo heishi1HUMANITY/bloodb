@@ -129,21 +129,21 @@ test "step7 differential checkpoint group commit osi conflicts and partial ttl s
     let eng = bloodb.engine.Engine.new(dir, .None)
 
     // Seed two indexed collections, checkpoint gen=1, mutate only 'active', verify 'cold' carries gen=1 sidecars on gen=2
-    let s1 = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"cold","document":{"_id":"c1","tag":"keep","txt":"alpha beta","vec":[1.0,0.0]}}"#), .None)
+    let s1 = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"cold","document":{"_id":"c1","tag":"keep","txt":"alpha beta","vec":[1.0,0.0]}}"#), .None)
     assert s1.status == 200u16
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createIndex","collection":"cold","key":{"tag":1}}"#), .None).status == 200u16
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createTextIndex","collection":"cold","name":"cold_txt","key":{"txt":"text"},"weights":{"txt":1.0}}"#), .None).status == 200u16
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createVectorIndex","collection":"cold","name":"cold_vec","path":"vec","dimensions":2,"metric":"cosine"}"#), .None).status == 200u16
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"active","document":{"_id":"a1","exp":{"$date":1000},"ephemeral":true}}"#), .None).status == 200u16
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"active","document":{"_id":"a2","exp":{"$date":1000},"ephemeral":false}}"#), .None).status == 200u16
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createIndex","collection":"active","name":"exp_ttl","key":{"exp":1},"expireAfterSeconds":10,"partialFilterExpression":{"ephemeral":true}}"#), .None).status == 200u16
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createIndex","collection":"cold","key":{"tag":1}}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createTextIndex","collection":"cold","name":"cold_txt","key":{"txt":"text"},"weights":{"txt":1.0}}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createVectorIndex","collection":"cold","name":"cold_vec","path":"vec","dimensions":2,"metric":"cosine"}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"active","document":{"_id":"a1","exp":{"$date":1000},"ephemeral":true}}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"active","document":{"_id":"a2","exp":{"$date":1000},"ephemeral":false}}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"createIndex","collection":"active","name":"exp_ttl","key":{"exp":1},"expireAfterSeconds":10,"partialFilterExpression":{"ephemeral":true}}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .None).status == 200u16
     assert eng.state.checkpoint_gen == 1u64
 
     // Partial TTL sweep deletes expired a1 (ephemeral:true) and preserves expired a2 (ephemeral:false)
     let swept = bloodb.engine.sweep_ttl_indexes_locked(mut eng, 50_000i64)?
     assert swept == 1u64
-    assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .None).status == 200u16
+    assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#), .None).status == 200u16
     assert eng.state.checkpoint_gen == 2u64
     assert eng.state.snap_active_gens.lookup("cold") is .Some(1u64)
     assert eng.state.snap_active_gens.lookup("active") is .Some(2u64)

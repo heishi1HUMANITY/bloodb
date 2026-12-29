@@ -1,4 +1,4 @@
-namespace bloodb
+namespace bloodb.command
 
 /// Extract caller credential from transport header (`supplied`) or JSON body (`apiKey` / `token`).
 priv fn extract_credential(req: bloodb.doc.DocValue, supplied: Option<str>) -> str {

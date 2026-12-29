@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn v02_exec_ok(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+    let reply = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
     if reply.status != 200u16 {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Expected 200, got ${reply.status}: ${reply.body_json}" }
     }
@@ -15,7 +15,7 @@ priv fn make_op_msg(req_id: i32, body: bloodb.doc.DocValue) -> Vec<u8> fails { b
     out.push_u32_le(total_len)
     out.push_u32_le(req_id.to_u32())
     out.push_u32_le(0u32)
-    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(bloodb.wire.OP_MSG.to_u32())
     out.push_u32_le(0u32)
     out.push_byte(0u8)
     out.push_bytes(bson_body.view_of())
@@ -64,7 +64,7 @@ test "paged storage lazy cold start and bounded lru eviction" {
             bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("insertOne"))
             bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str("blobs"))
             bloodb.doc.set_field(mut req, "document", move doc)
-            let rep = execute_command(mut eng, req, .None)
+            let rep = bloodb.command.execute_command(mut eng, req, .None)
             assert rep.status == 200u16
             i = i + 1u64
         }
@@ -210,7 +210,7 @@ test "schema rbac cursors changes backup pitr and mongo wire packet" {
 
         // JSON Schema strict/warn
         let _ = v02_exec_ok(mut eng, r#"{"action":"setSchema","collection":"profiles","level":"strict","schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"age":{"type":"integer","minimum":0}}}}"#, .None)?
-        let bad_sc = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p1","age":-1}}"#).view_of(), .None)
+        let bad_sc = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p1","age":-1}}"#).view_of(), .None)
         assert bad_sc.status == 400u16
         let _ = v02_exec_ok(mut eng, r#"{"action":"insertOne","collection":"profiles","document":{"_id":"p1","name":"Ada","age":36}}"#, .None)?
 
@@ -233,7 +233,7 @@ test "schema rbac cursors changes backup pitr and mongo wire packet" {
 
         // MongoDB Wire Protocol OP_MSG packet roundtrip
         let ping_pkt = make_op_msg(7i32, bloodb.doc.parse_doc(r#"{"ping":1}"#)?)?
-        let ping_resp = handle_mongo_wire_packet(mut eng, ping_pkt.view_of(), 1i32)?
+        let ping_resp = test_handle_mongo_wire_packet(mut eng, ping_pkt.view_of(), 1i32)?
         let (pdoc, _) = bloodb.doc.decode_bson_prefix(ping_resp.view_of(), 21u64)?
         assert (pdoc.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
 
@@ -256,11 +256,11 @@ test "schema rbac cursors changes backup pitr and mongo wire packet" {
         let _ = v02_exec_ok(mut eng, r#"{"action":"createUser","username":"reader","password":"readerpass","roles":[{"role":"read","collection":"nums"}]}"#, .Some(root_tok))?
         let login = v02_exec_ok(mut eng, r#"{"action":"login","username":"reader","password":"readerpass"}"#, .None)?
         let r_tok = ((login.get("result") ?? bloodb.doc.doc_empty_obj()).get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
-        let ok_r = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"count","collection":"nums"}"#).view_of(), .Some(r_tok.clone()))
+        let ok_r = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"count","collection":"nums"}"#).view_of(), .Some(r_tok.clone()))
         assert ok_r.status == 200u16
-        let forb_r = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"count","collection":"profiles"}"#).view_of(), .Some(r_tok.clone()))
+        let forb_r = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"count","collection":"profiles"}"#).view_of(), .Some(r_tok.clone()))
         assert forb_r.status == 403u16
-        let forb_w = execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"nums","document":{"_id":"99"}}"#).view_of(), .Some(r_tok))
+        let forb_w = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"insertOne","collection":"nums","document":{"_id":"99"}}"#).view_of(), .Some(r_tok))
         assert forb_w.status == 403u16
     }
 }
@@ -284,7 +284,7 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         bloodb.doc.set_field(mut ins_req, "action", bloodb.doc.DocValue.Str("insertMany"))
         bloodb.doc.set_field(mut ins_req, "collection", bloodb.doc.DocValue.Str("ev"))
         bloodb.doc.set_field(mut ins_req, "documents", bloodb.doc.DocValue.Arr(docs_arr))
-        let _ = execute_command_result(mut eng, ins_req, .None)?
+        let _ = bloodb.command.execute_command_result(mut eng, ins_req, .None)?
         assert eng.state.last_lsn == 1u64
         assert bloodb.engine.change_ring_covers(eng.state, 0u64, .None)
         assert bloodb.engine.change_ring_covers(eng.state, 1u64, .Some(99u64))
@@ -323,10 +323,10 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         // Negative sinceLsn/limit clamp; malformed resumeToken & negative sinceOpIndex fail 400
         let p_neg = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":-5,"limit":3}"#, .None)?
         assert (match (p_neg.get("result") ?? bloodb.doc.doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs.len(), _ => 0u64 }) == 3u64
-        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"bad:token"}"#).view_of(), .None).status == 400u16
-        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"1:"}"#).view_of(), .None).status == 400u16
-        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","sinceLsn":1,"sinceOpIndex":-1}"#).view_of(), .None).status == 400u16
-        assert execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"1:2","sinceOpIndex":3}"#).view_of(), .None).status == 400u16
+        assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"bad:token"}"#).view_of(), .None).status == 400u16
+        assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"1:"}"#).view_of(), .None).status == 400u16
+        assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","sinceLsn":1,"sinceOpIndex":-1}"#).view_of(), .None).status == 400u16
+        assert bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"watch","resumeToken":"1:2","sinceOpIndex":3}"#).view_of(), .None).status == 400u16
 
         // Cold engine has floor_lsn=0 until sync, then matches WAL exactly via load_change_events_hot
         let _ = v02_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
@@ -344,7 +344,7 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
 
         // Mongo wire update returns upserted array and counts upserts in n
         let wire_upd = bloodb.doc.parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w1"},"u":{"$set":{"x":1}},"upsert":true}]}"#)?
-        let wire_res = dispatch_mongo_cmd(mut eng, wire_upd)
+        let wire_res = test_dispatch_mongo_cmd(mut eng, wire_upd)
         assert (wire_res.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (wire_res.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
         let ups = match wire_res.get("upserted") { .Some(.Arr(xs)) => xs, _ => [] }
@@ -353,8 +353,8 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         assert (ups[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("w1")
 
         // Mongo wire update conflicting _id returns ok:1.0 with writeErrors (code 11000)
-        let _ = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"wire_c","documents":[{"_id":"w2","v":2}]}"#)?)
-        let wire_dup = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true}]}"#)?)
+        let _ = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"wire_c","documents":[{"_id":"w2","v":2}]}"#)?)
+        let wire_dup = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true}]}"#)?)
         assert (wire_dup.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (wire_dup.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
         let werrs = match wire_dup.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
@@ -364,7 +364,7 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         assert (werrs[0].get("codeName") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("DUPLICATE_KEY")
 
         // Ordered batch stops at index 1 while reporting committed index 0 in upserted & n
-        let wire_ord = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w_ok1"},"u":{"$set":{"x":1}},"upsert":true},{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true},{"q":{"_id":"w_skip"},"u":{"$set":{"x":3}},"upsert":true}]}"#)?)
+        let wire_ord = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"wire_c","updates":[{"q":{"_id":"w_ok1"},"u":{"$set":{"x":1}},"upsert":true},{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true},{"q":{"_id":"w_skip"},"u":{"$set":{"x":3}},"upsert":true}]}"#)?)
         assert (wire_ord.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (wire_ord.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(1i64)
         let o_ups = match wire_ord.get("upserted") { .Some(.Arr(xs)) => xs, _ => [] }
@@ -373,7 +373,7 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         assert o_errs.len() == 1u64 && (o_errs[0].get("index") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
 
         // Unordered batch continues past index 1 error and reports index 0 & 2 upserts
-        let wire_unord = dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"wire_c","ordered":false,"updates":[{"q":{"_id":"w_ok2"},"u":{"$set":{"x":1}},"upsert":true},{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true},{"q":{"_id":"w_ok3"},"u":{"$set":{"x":3}},"upsert":true}]}"#)?)
+        let wire_unord = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"wire_c","ordered":false,"updates":[{"q":{"_id":"w_ok2"},"u":{"$set":{"x":1}},"upsert":true},{"q":{"_id":"w2","v":1},"u":{"$set":{"x":9}},"upsert":true},{"q":{"_id":"w_ok3"},"u":{"$set":{"x":3}},"upsert":true}]}"#)?)
         assert (wire_unord.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (wire_unord.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(2i64)
         let u_ups = match wire_unord.get("upserted") { .Some(.Arr(xs)) => xs, _ => [] }

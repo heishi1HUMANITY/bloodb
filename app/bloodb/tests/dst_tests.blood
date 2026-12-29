@@ -145,7 +145,7 @@ test "deterministic simulation testing across seeds 1..5 over MemFs" {
 }
 
 priv fn dst_exec_ok(mut eng: bloodb.engine.Engine, json: str, key: Option<str>) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+    let reply = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
     if reply.status != 200u16 {
         fail bloodb.doc.DbError.InvalidQuery { msg: "DST expected 200, got ${reply.status}: ${reply.body_json}" }
     }
@@ -171,7 +171,7 @@ priv fn dst_sweep_ttl_locked(mut eng: bloodb.engine.Engine, now_ms: i64) -> u64 
 }
 
 priv fn dst_exec_status(mut eng: bloodb.engine.Engine, json: str) -> (u16, bloodb.doc.DocValue) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let reply = execute_json_command(mut eng, std.bytes.of_str(json).view_of(), .None)
+    let reply = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), .None)
     (reply.status, bloodb.doc.parse_doc(reply.body_json)?)
 }
 

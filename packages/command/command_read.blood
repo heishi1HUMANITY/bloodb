@@ -1,4 +1,4 @@
-namespace bloodb
+namespace bloodb.command
 
 priv fn parse_read_lsn_opt(req: bloodb.doc.DocValue) -> Option<u64> {
     match req.get("readLsn") {
@@ -210,17 +210,18 @@ priv fn record_tx_query_reads(
 
 priv fn query_filter_for_read_cmd(
     mut eng: bloodb.engine.Engine,
-    cname: str,
+    ns: bloodb.engine.Namespace,
     filter: bloodb.doc.DocValue,
     read_lsn_opt: Option<u64>,
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
 ) -> (Vec<bloodb.doc.DocValue>, bloodb.engine.QueryStats) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let cname = ns.col.clone()
     let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
         bloodb.engine.query_collection_at_lsn(mut eng, cname, rl, filter, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, .None)?
     } else {
         let (existed, col) = match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-            .None => match eng.state.cols.remove(cname) {
+            .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
                 .None => (false, bloodb.engine.Collection.new(cname))
             }
@@ -232,7 +233,7 @@ priv fn query_filter_for_read_cmd(
             bloodb.engine.query_collection_paged(mut col, eng.data_dir, filter, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, .None)?
         }
         if existed {
-            eng.state.cols.insert(cname.clone(), move col)
+            eng.put_col(ns, move col)
         } else if res_r is .Ok(_) {
             if ws_opt is .Some(w) {
                 sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
@@ -258,7 +259,8 @@ priv fn exec_find_like(
     if req.get("collation") is .Some(_) {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
     }
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let filter = req.get("filter") ?? bloodb.doc.doc_empty_obj()
     let sort_spec = req.get("sort") ?? bloodb.doc.DocValue.Null
     let proj = req.get("projection") ?? bloodb.doc.DocValue.Null
@@ -269,7 +271,7 @@ priv fn exec_find_like(
     } else {
         let (existed, col) = match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-            .None => match eng.state.cols.remove(cname) {
+            .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
                 .None => (false, bloodb.engine.Collection.new(cname))
             }
@@ -281,7 +283,7 @@ priv fn exec_find_like(
             bloodb.engine.query_collection_paged(mut col, eng.data_dir, filter, sort_spec, proj, skip, limit)?
         }
         if existed {
-            eng.state.cols.insert(cname.clone(), move col)
+            eng.put_col(ns, move col)
         } else if res_r is .Ok(_) {
             if ws_opt is .Some(w) {
                 sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
@@ -322,7 +324,8 @@ priv fn exec_vector_search(
     capture_tx_vecs: bool,
     mut tx_prebuilt_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let read_lsn_opt = parse_read_lsn_opt(req)
     let use_mvcc_snap = match read_lsn_opt {
         .Some(rl) => ws_opt is .None && rl < eng.state.last_lsn
@@ -337,7 +340,7 @@ priv fn exec_vector_search(
     } else {
         let (existed, col) = match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-            .None => match eng.state.cols.remove(cname) {
+            .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
                 .None => (false, bloodb.engine.Collection.new(cname))
             }
@@ -351,7 +354,7 @@ priv fn exec_vector_search(
             run_vector_search_on_col(mut col, eng.data_dir, req)?
         }
         if existed {
-            eng.state.cols.insert(cname.clone(), move col)
+            eng.put_col(ns, move col)
         } else if res_r is .Ok(_) {
             if ws_opt is .Some(w) {
                 sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
@@ -384,10 +387,10 @@ priv fn exec_count(
     if req.get("collation") is .Some(_) {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
     }
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
     let filter = req.get("filter") ?? bloodb.doc.doc_empty_obj()
     let read_lsn_opt = parse_read_lsn_opt(req)
-    let (docs, qstats) = query_filter_for_read_cmd(mut eng, cname, filter, read_lsn_opt, mut ws_opt)?
+    let (docs, qstats) = query_filter_for_read_cmd(mut eng, ns, filter, read_lsn_opt, mut ws_opt)?
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "count", bloodb.doc.DocValue.Int(docs.len().to_i64()))
     bloodb.doc.set_field(mut r, "plan", bloodb.doc.DocValue.Str(qstats.plan))
@@ -449,14 +452,14 @@ priv fn exec_distinct(
     if req.get("collation") is .Some(_) {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'collation' in distinct request" }
     }
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
     let field = match req.get("field") {
         .Some(.Str(s)) => s
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "distinct requires string 'field'" }
     }
     let filter = req.get("filter") ?? bloodb.doc.doc_empty_obj()
     let read_lsn_opt = parse_read_lsn_opt(req)
-    let (docs, _) = query_filter_for_read_cmd(mut eng, cname, filter, read_lsn_opt, mut ws_opt)?
+    let (docs, _) = query_filter_for_read_cmd(mut eng, ns, filter, read_lsn_opt, mut ws_opt)?
     let vals = collect_distinct_values(docs, field)
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "values", bloodb.doc.DocValue.Arr(vals))
@@ -589,7 +592,7 @@ priv fn load_aggregate_full_docs(
 
 priv fn load_aggregate_input(
     mut eng: bloodb.engine.Engine,
-    cname: str,
+    ns: bloodb.engine.Namespace,
     pipeline: Vec<bloodb.doc.DocValue>,
     ws_opt: Option<bloodb.engine.TxWorkspace>,
     use_hist_read: bool,
@@ -597,13 +600,14 @@ priv fn load_aggregate_input(
     capture_tx_vecs: bool,
     mut tx_prebuilt_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>>,
 ) -> (Vec<bloodb.doc.DocValue>, Vec<bloodb.doc.DocValue>, str) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let cname = ns.col.clone()
     let agg_ran_vec = false
     let (existed, col) = if use_hist_read {
         (false, bloodb.engine.Collection.new(cname))
     } else {
         match ws_opt {
             .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
-            .None => match eng.state.cols.remove(cname) {
+            .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
                 .None => (false, bloodb.engine.Collection.new(cname))
             }
@@ -622,7 +626,7 @@ priv fn load_aggregate_input(
         }
     }
     if existed {
-        eng.state.cols.insert(cname.clone(), move col)
+        eng.put_col(ns, move col)
     } else if !use_hist_read && agg_load_res is .Ok(_) {
         if ws_opt is .Some(w) {
             sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
@@ -647,7 +651,8 @@ priv fn exec_aggregate(
     if req.get("collation") is .Some(_) {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'collation' in aggregate request" }
     }
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let cname = ns.col.clone()
     let pipeline = match req.get("pipeline") {
         .Some(.Arr(p)) => p
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "aggregate requires 'pipeline' array" }
@@ -666,7 +671,7 @@ priv fn exec_aggregate(
     }
     let (input_docs, rem_pipe, plan_label) = load_aggregate_input(
         mut eng,
-        cname,
+        ns,
         pipeline,
         ws_opt,
         use_hist_read,

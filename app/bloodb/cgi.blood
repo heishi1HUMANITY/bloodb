@@ -361,7 +361,7 @@ pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.C
     let eng = bloodb.engine.Engine.new(data_dir, api_key)
     eng.cgi_mode = true
     let supplied_key = extract_cgi_key()
-    let reply = execute_command(mut eng, req, supplied_key)
+    let reply = bloodb.command.execute_command(mut eng, req, supplied_key)
     write_cgi_response(reply.status, status_reason(reply.status), "application/json; charset=utf-8", reply.body_json)
 }
 
