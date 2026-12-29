@@ -316,6 +316,177 @@ class QualityChecks(unittest.TestCase):
                 (repo / "dist" / "sneaky.blood").write_text("pub fn bad() {}\n", encoding="utf-8")
                 self.assertTrue(cc.source_state()[1])
 
+    def test_workspace_toolchain_pin_precedence(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.blood").write_text('Package {\n  name: "bloodb"\n  toolchain: "0.0.24"\n}\n', encoding="utf-8")
+            self.assertEqual(cc.read_toolchain_pin(root), "0.0.24")
+            (root / "workspace.blood").write_text('Workspace {\n  toolchain: "0.0.25"\n  members: ["."]\n}\n', encoding="utf-8")
+            self.assertEqual(cc.read_toolchain_pin(root), "0.0.25")
+
+    def test_package_dag_gate(self):
+        valid_deps = dict(
+            deps=[
+                {"from": ".", "to": "packages/doc", "count": 5},
+                {"from": ".", "to": "packages/engine/core", "count": 3},
+                {"from": "packages/engine/storage", "to": "packages/doc", "count": 4},
+                {"from": "packages/engine/core", "to": "packages/engine/storage", "count": 7},
+                {"from": ".blood/pkgs/http", "to": ".blood/pkgs/tls", "count": 2},
+            ],
+            cycles=[
+                ["packages/engine", "packages/engine/core", "packages/engine/storage"],
+                [".blood/pkgs/http", ".blood/pkgs/http/h1"],
+            ],
+        )
+        self.assertEqual(cc.check_package_dag(valid_deps), [])
+
+        bad_edge = dict(
+            deps=[{"from": "packages/doc", "to": "packages/engine/core", "count": 1}],
+            cycles=[],
+        )
+        errs_edge = cc.check_package_dag(bad_edge)
+        self.assertTrue(any("Disallowed package dependency edge: packages/doc -> packages/engine" in e for e in errs_edge))
+
+        bad_cycle = dict(
+            deps=[
+                {"from": "packages/engine", "to": "packages/command", "count": 1},
+                {"from": "packages/command", "to": "packages/engine", "count": 1},
+            ],
+            cycles=[["packages/engine/core", "packages/command"]],
+        )
+        errs_cyc = cc.check_package_dag(bad_cycle)
+        self.assertTrue(any("Cross-package dependency cycle:" in e for e in errs_cyc))
+
+    def test_storage_io_gateway_gate(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "packages" / "engine" / "storage").mkdir(parents=True)
+            (root / "packages" / "engine" / "core").mkdir(parents=True)
+            (root / "packages" / "engine" / "storage" / "storage_io.blood").write_text(
+                "namespace bloodb.engine\npriv fn sio_read(p: str) { std.sys.Fs.read(p) }\n",
+                encoding="utf-8",
+            )
+            (root / "packages" / "engine" / "index_tests.blood").write_text(
+                "namespace bloodb.engine\ntest \"ok\" { std.sys.Fs.read(\"/x\") }\n",
+                encoding="utf-8",
+            )
+            (root / "packages" / "engine" / "core" / "engine.blood").write_text(
+                "namespace bloodb.engine\n/// comment mentioning std.sys.Fs.exists\npub fn ok() { sio_read(\"/x\") }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(cc.check_storage_io_gateway(root), [])
+
+            (root / "packages" / "engine" / "core" / "engine.blood").write_text(
+                "namespace bloodb.engine\npub fn bad() { std.sys.Fs.exists(\"/x\") }\n",
+                encoding="utf-8",
+            )
+            errs = cc.check_storage_io_gateway(root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("packages/engine/core/engine.blood:2", errs[0])
+
+            clean_report = dict(threshold=20, above_threshold=0, excess_cc=0, rows=[row("ok", 20)])
+            clean_lint = dict(counts=dict(production={}, unknown={}), reachability=dict(dead=[], test_only=[]))
+            clean_raw = dict(dead=dict(dead=[], test_only=[]))
+            gate_errs = cc.check_zero_gate(clean_report, clean_lint, clean_raw, deps_data={"deps": [], "cycles": []}, root=root)
+            self.assertEqual(len(gate_errs), 1)
+            self.assertIn("Direct std.sys.Fs / filesystem access outside", gate_errs[0])
+
+    def test_package_root_of_dot_prefixes_and_external_deps(self):
+        self.assertIsNone(cc.package_root_of(".blood/pkgs/regex"))
+        self.assertIsNone(cc.package_root_of(".blood-generic-db"))
+        self.assertIsNone(cc.package_root_of(".blood-generic-db/x"))
+        self.assertIsNone(cc.package_root_of(".agents/foo"))
+        self.assertEqual(cc.package_root_of("./packages/doc"), "packages/doc")
+        self.assertEqual(cc.package_root_of("."), ".")
+        ext_deps = dict(
+            deps=[
+                {"from": "packages/engine/query", "to": ".blood/pkgs/regex", "count": 4},
+                {"from": "packages/engine/core", "to": "packages/doc", "count": 10},
+            ],
+            cycles=[],
+        )
+        self.assertEqual(cc.check_package_dag(ext_deps, root=None), [])
+
+    def test_package_dag_rejects_isolated_unexpected_member_and_truncation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.blood").write_text('Package {\n  name: "bloodb"\n}\n', encoding="utf-8")
+            (root / "packages" / "doc").mkdir(parents=True)
+            (root / "packages" / "doc" / "package.blood").write_text('Package {\n  name: "bloodb.doc"\n}\n', encoding="utf-8")
+            (root / "packages" / "solo").mkdir(parents=True)
+            (root / "packages" / "solo" / "package.blood").write_text('Package {\n  name: "bloodb.solo"\n}\n', encoding="utf-8")
+            # Excluded directories must not fail
+            (root / ".blood" / "pkgs" / "http").mkdir(parents=True)
+            (root / ".blood" / "pkgs" / "http" / "package.blood").write_text('Package {\n  name: "http"\n}\n', encoding="utf-8")
+
+            errs = cc.check_package_dag({"deps": [], "cycles": []}, root=root)
+            self.assertEqual(errs, ["Unexpected workspace package directory: packages/solo"])
+
+            trunc_errs = cc.check_package_dag({"deps": [], "cycles": [], "skipped": 1}, root=None)
+            self.assertTrue(any("incomplete or truncated" in e for e in trunc_errs))
+
+            cap_errs = cc.check_package_dag(
+                {"deps": [{"from": ".", "to": "packages/doc", "count": 1}] * cc.DEPS_LIMIT, "cycles": []},
+                root=None,
+            )
+            self.assertTrue(any("incomplete or truncated" in e for e in cap_errs))
+
+    def test_storage_io_gateway_bypasses_and_allowed_patterns(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eng_core = root / "packages" / "engine" / "core"
+            eng_core.mkdir(parents=True)
+            (eng_core / "ok.blood").write_text(
+                'namespace bloodb.engine\n'
+                '// std.sys.Fs.read("/x")\n'
+                '/* std.sys.Fs.write_durable("/x", [], .None) */\n'
+                'pub fn f() -> str needs { std.sys.Fs } {\n'
+                '    let msg = "std.sys.Fs.read(x)"\n'
+                '    let raw = r#"std.sys.write_text(x, y)"#\n'
+                '    msg\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(cc.check_storage_io_gateway(root), [])
+
+            (eng_core / "bad_a.blood").write_text(
+                'namespace bloodb.engine\npub fn a() { std.sys.write_text("/x", "y") }\n',
+                encoding="utf-8",
+            )
+            (eng_core / "bad_b.blood").write_text(
+                'namespace bloodb.engine\npub fn b() { let s = "dir://foo"; std.sys.Fs.make_dir_all("/x") }\n',
+                encoding="utf-8",
+            )
+            (eng_core / "bad_c.blood").write_text(
+                'namespace bloodb.engine\npub fn c() {\n    std.sys.Fs\n        .make_dir_all("/x")\n}\n',
+                encoding="utf-8",
+            )
+            (eng_core / "bad_d.blood").write_text(
+                'namespace bloodb.engine\npub fn d() -> str { "${std.sys.Fs.read(\\"/x\\")}" }\n',
+                encoding="utf-8",
+            )
+            (eng_core / "bad_e.blood").write_text(
+                'namespace bloodb.engine\npub fn e(c: char) -> bool {\n    if c == \'"\' { return std.sys.Fs.exists("/etc/passwd") ?? false }\n    false\n}\n',
+                encoding="utf-8",
+            )
+            (eng_core / "bad_f.blood").write_text(
+                'namespace bloodb.engine\npub fn f(c: char) -> str {\n    "${if c == \'}\' { std.sys.Fs.exists("/x") ?? false } else { false }}"\n}\n',
+                encoding="utf-8",
+            )
+            (eng_core / "bad_g.blood").write_text(
+                'namespace bloodb.engine\npub fn g(c: char) -> bool {\n    if c == \'\\\'\' { return std.sys.Fs.exists("/y") ?? false }\n    false\n}\n',
+                encoding="utf-8",
+            )
+            errs = cc.check_storage_io_gateway(root)
+            self.assertEqual(len(errs), 7)
+            self.assertTrue(any("bad_a.blood:2" in e for e in errs))
+            self.assertTrue(any("bad_b.blood:2" in e for e in errs))
+            self.assertTrue(any("bad_c.blood:3" in e for e in errs))
+            self.assertTrue(any("bad_d.blood:2" in e for e in errs))
+            self.assertTrue(any("bad_e.blood:3" in e for e in errs))
+            self.assertTrue(any("bad_f.blood:3" in e for e in errs))
+            self.assertTrue(any("bad_g.blood:3" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,14 +27,16 @@ fn find_repo_root() -> str needs { std.sys.Fs } fails { DoctorError, std.sys.IoE
     let dir = std.sys.Fs.resolve(".")?
     let depth = 0u64
     while depth < 32 {
-        let pkg = std.path.join(dir, "package.blood")
-        let entry = std.path.join(dir, "main.blood")
-        if std.sys.Fs.exists(pkg)? && std.sys.Fs.exists(entry)? {
+        let has_manifest = std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))?
+            || std.sys.Fs.exists(std.path.join(dir, "package.blood"))?
+        let has_entry = std.sys.Fs.exists(std.path.join(dir, "main.blood"))?
+            || std.sys.Fs.exists(std.path.join(dir, "app/bloodb/main.blood"))?
+        if has_manifest && has_entry {
             return dir
         }
-        let parent = try { std.path.parent(dir)? } catch { NotFound { .. } => fail DoctorError { msg: "Could not locate bloodb repo root (package.blood + main.blood)" } }
+        let parent = try { std.path.parent(dir)? } catch { NotFound { .. } => fail DoctorError { msg: "Could not locate bloodb repo root (workspace.blood/package.blood + main.blood)" } }
         if parent == dir || parent.is_empty() {
-            fail DoctorError { msg: "Could not locate bloodb repo root (package.blood + main.blood)" }
+            fail DoctorError { msg: "Could not locate bloodb repo root (workspace.blood/package.blood + main.blood)" }
         }
         dir = parent
         depth = depth + 1
@@ -113,6 +115,34 @@ fn is_executable_file(path: str) -> Option<i64> needs { std.sys.Fs } {
     .Some(st.modified.ns)
 }
 
+fn newest_source_mtime(dir: str, recurse: bool) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let newest = 0i64
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => {
+                if recurse {
+                    let sub = newest_source_mtime(p, true)?
+                    if sub > newest {
+                        newest = sub
+                    }
+                }
+            },
+            .File => {
+                if e.name == "workspace.blood" || e.name == "package.blood" || e.name.ends_with(".blood") {
+                    let st = std.sys.Fs.stat(p)?
+                    if st.modified.ns > newest {
+                        newest = st.modified.ns
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    newest
+}
+
 fn needs_rebuild(repo_root: str, bin_native: str, bin_cgi: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let m_native = match is_executable_file(bin_native) {
         .Some(t) => t,
@@ -124,15 +154,16 @@ fn needs_rebuild(repo_root: str, bin_native: str, bin_cgi: str) -> bool needs { 
     }
     let oldest_bin = if m_native < m_cgi { m_native } else { m_cgi }
 
-    let entries = std.sys.Fs.list(repo_root)?
-    for e in entries {
-        if e.name == "package.blood" || e.name.ends_with(".blood") {
-            let src = std.path.join(repo_root, e.name)
-            let st = std.sys.Fs.stat(src)?
-            if st.modified.ns > oldest_bin {
-                return true
-            }
-        }
+    if newest_source_mtime(repo_root, false)? > oldest_bin {
+        return true
+    }
+    let pkgs_dir = std.path.join(repo_root, "packages")
+    if std.sys.Fs.exists(pkgs_dir)? && newest_source_mtime(pkgs_dir, true)? > oldest_bin {
+        return true
+    }
+    let app_dir = std.path.join(repo_root, "app")
+    if std.sys.Fs.exists(app_dir)? && newest_source_mtime(app_dir, true)? > oldest_bin {
+        return true
     }
     false
 }

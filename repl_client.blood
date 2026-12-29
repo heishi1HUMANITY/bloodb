@@ -1,0 +1,63 @@
+namespace bloodb
+
+/// Perform outbound HTTP GET to `primary_url/repl/wal` with lineage (`dbId`, `lastDigest`) and chunk bounds,
+/// without holding any engine or file lock.
+pub fn repl_fetch_pull_doc_opts(
+    primary_url: str,
+    from_lsn: u64,
+    limit: u64,
+    max_bytes: u64,
+    db_id: Option<str>,
+    last_digest: Option<str>,
+    api_key: Option<str>,
+) -> bloodb.doc.DocValue needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { bloodb.doc.DbError } {
+    let base = primary_url.trim().clone()
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    let cap = if limit == 0u64 { bloodb.engine.REPL_DEFAULT_LIMIT } else { limit }
+    let byte_cap = if max_bytes == 0u64 { bloodb.engine.REPL_DEFAULT_MAX_BYTES } else { max_bytes }
+    let url = "${base}/repl/wal?fromLsn=${from_lsn}&limit=${cap}&maxBytes=${byte_cap}"
+    if db_id is .Some(did) {
+        if !did.is_empty() {
+            url.push("&dbId=${did}")
+        }
+    }
+    if last_digest is .Some(ld) {
+        if !ld.is_empty() {
+            url.push("&lastDigest=${ld}")
+        }
+    }
+    let hdrs: Vec<(str, str)> = []
+    if api_key is .Some(k) {
+        if !k.is_empty() {
+            hdrs.push(("X-API-Key", k.clone()))
+        }
+    }
+    let opts = http.RequestOptions {
+        headers: hdrs,
+        timeout: .Some(http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 10_000u64, total_ms: 30_000u64, idle_ms: 10_000u64 }),
+        max_response_bytes: .Some(33_554_432u64),
+    }
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let resp = provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        try {
+            http.Client.get(url, opts)?
+        } catch {
+            e => fail bloodb.doc.DbError.Io { msg: "Replica sync HTTP error: ${std.text.show(e)}" }
+        }
+    }
+    let body_txt = try {
+        resp.text()?
+    } catch {
+        _ => fail bloodb.doc.DbError.Io { msg: "Replica sync non-UTF8 response" }
+    }
+    if !resp.is_ok() {
+        fail bloodb.doc.DbError.Io { msg: "Replica sync failed HTTP ${resp.status}: ${body_txt}" }
+    }
+    let parsed = bloodb.doc.parse_doc(body_txt)?
+    match parsed.get("result") {
+        .Some(r) => r
+        .None => parsed
+    }
+}

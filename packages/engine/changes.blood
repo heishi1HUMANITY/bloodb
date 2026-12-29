@@ -1,0 +1,348 @@
+namespace bloodb.engine
+
+/// Maximum Change Stream events retained in the hot in-memory ring buffer.
+pub const MAX_CHANGE_EVENTS: u64 = 4096u64
+/// Maximum Change Stream memory footprint retained in the hot ring buffer (16 MiB).
+pub const MAX_CHANGE_RING_BYTES: u64 = 16_777_216u64
+
+/// One committed change event emitted on `PutDoc`, `DelDoc`, or `DropCol`.
+pub struct ChangeEvent {
+    pub lsn: u64,
+    pub op_index: u64,
+    pub timestamp_ms: i64,
+    pub op_type: str,
+    pub collection: str,
+    pub document_key: str,
+    pub full_document: Option<bloodb.doc.DocValue>,
+    pub approx_bytes: u64 = 0u64,
+}
+
+/// Estimate in-memory footprint of one `ChangeEvent` in bytes.
+pub fn estimate_change_event_bytes(ev: ChangeEvent) -> u64 {
+    let base = 96u64 + ev.op_type.len() + ev.collection.len() + ev.document_key.len()
+    match ev.full_document {
+        .Some(d) => base + estimate_doc_bytes(d)
+        .None => base
+    }
+}
+
+/// Format a change stream resume token as `"<lsn>:<opIndex>"` when mid-frame, or `"<lsn>"` at end-of-frame.
+pub fn format_resume_token(lsn: u64, op_index: Option<u64>) -> str {
+    match op_index {
+        .Some(oi) => "${lsn}:${oi}"
+        .None => "${lsn}"
+    }
+}
+
+priv fn parse_strict_ascii_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        i = i + 1u64
+    }
+    try std.num.parse_u64(raw)
+}
+
+/// Parse a change stream resume token (`"<lsn>:<opIndex>"` or legacy `"<lsn>"`).
+pub fn parse_resume_token(raw: str) -> Option<(u64, Option<u64>)> {
+    let s = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let max_i64_u: u64 = 9223372036854775807u64
+    let colon_opt: Option<u64> = try s.find(":")
+    match colon_opt {
+        .Some(pos) => {
+            let left = s[0u64..pos].clone()
+            let right = s[pos + 1u64..s.len()].clone()
+            match (parse_strict_ascii_u64(left), parse_strict_ascii_u64(right)) {
+                (.Some(l), .Some(o)) => {
+                    if l > max_i64_u || o > max_i64_u { .None } else { .Some((l, .Some(o))) }
+                }
+                _ => .None
+            }
+        }
+        .None => match parse_strict_ascii_u64(s) {
+            .Some(l) => {
+                if l > max_i64_u { .None } else { .Some((l, .None)) }
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Return true if `(ev_lsn, ev_op)` is strictly after `(since_lsn, since_op)`.
+pub fn event_is_after(ev_lsn: u64, ev_op: u64, since_lsn: u64, since_op: Option<u64>) -> bool {
+    if ev_lsn > since_lsn { return true }
+    if ev_lsn < since_lsn { return false }
+    match since_op {
+        .Some(so) => ev_op > so
+        .None => false
+    }
+}
+
+/// Convert `ChangeEvent` to canonical JSON `DocValue`.
+pub fn ChangeEvent.to_doc(ev: ChangeEvent) -> bloodb.doc.DocValue {
+    let o = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut o, "lsn", bloodb.doc.DocValue.Int(ev.lsn.to_i64()))
+    bloodb.doc.set_field(mut o, "opIndex", bloodb.doc.DocValue.Int(ev.op_index.to_i64()))
+    bloodb.doc.set_field(mut o, "resumeToken", bloodb.doc.DocValue.Str(format_resume_token(ev.lsn, .Some(ev.op_index))))
+    bloodb.doc.set_field(mut o, "timestampMs", bloodb.doc.DocValue.Int(ev.timestamp_ms))
+    bloodb.doc.set_field(mut o, "operationType", bloodb.doc.DocValue.Str(ev.op_type.clone()))
+    bloodb.doc.set_field(mut o, "collection", bloodb.doc.DocValue.Str(ev.collection.clone()))
+    bloodb.doc.set_field(mut o, "documentKey", bloodb.doc.DocValue.Str(ev.document_key.clone()))
+    if ev.full_document is .Some(d) {
+        bloodb.doc.set_field(mut o, "fullDocument", d.clone())
+    }
+    o
+}
+
+/// Append a `ChangeEvent` to the ring buffer, trimming oldest entries on whole-LSN boundaries
+/// when either `max_events` (+ hysteresis) or `max_bytes` is exceeded.
+pub fn record_change_event_with_budget(
+    mut ring: Vec<ChangeEvent>,
+    mut total_bytes: u64,
+    mut floor_lsn: u64,
+    move ev: ChangeEvent,
+    max_events: u64,
+    max_bytes: u64,
+) {
+    let e = ev
+    let ev_lsn = e.lsn
+    if ev_lsn <= floor_lsn && floor_lsn > 0u64 {
+        return
+    }
+    let eb = if e.approx_bytes > 0u64 { e.approx_bytes } else { estimate_change_event_bytes(e) }
+    e.approx_bytes = eb
+    total_bytes = total_bytes + eb
+    ring.push(move e)
+    if ring.len() > max_events + 256u64 || total_bytes > max_bytes {
+        let drop_n: u64 = 0u64
+        let rem_bytes = total_bytes
+        while drop_n < ring.len() && ((ring.len() - drop_n > max_events) || (rem_bytes > max_bytes)) {
+            let item_b = if ring[drop_n].approx_bytes > 0u64 { ring[drop_n].approx_bytes } else { estimate_change_event_bytes(ring[drop_n]) }
+            rem_bytes = if rem_bytes > item_b { rem_bytes - item_b } else { 0u64 }
+            drop_n = drop_n + 1u64
+        }
+        if drop_n > 0u64 {
+            let drop_lsn = ring[drop_n - 1u64].lsn
+            while drop_n < ring.len() && ring[drop_n].lsn <= drop_lsn {
+                let item_b = if ring[drop_n].approx_bytes > 0u64 { ring[drop_n].approx_bytes } else { estimate_change_event_bytes(ring[drop_n]) }
+                rem_bytes = if rem_bytes > item_b { rem_bytes - item_b } else { 0u64 }
+                drop_n = drop_n + 1u64
+            }
+            if drop_n >= ring.len() {
+                ring.clear()
+                total_bytes = 0u64
+            } else {
+                ring = ring.slice(drop_n, ring.len())
+                total_bytes = rem_bytes
+            }
+            if drop_lsn > floor_lsn {
+                floor_lsn = drop_lsn
+            }
+        }
+    }
+}
+
+priv fn change_event_matches_col_filter(ev_col: str, col_filter: Option<str>) -> bool {
+    match col_filter {
+        .Some(cf) => cf.is_empty() || ev_col == cf
+        .None => true
+    }
+}
+
+/// Read change events from the in-memory ring buffer strictly after `(since_lsn, since_op)`.
+pub fn read_change_events_from_ring(
+    ring: Vec<ChangeEvent>,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+) -> Vec<ChangeEvent> {
+    let out: Vec<ChangeEvent> = []
+    let i: u64 = 0u64
+    while i < ring.len() {
+        let ev = ring[i]
+        if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op)
+            && change_event_matches_col_filter(ev.collection, col_filter)
+        {
+            out.push(ev.clone())
+            if limit > 0u64 && out.len() >= limit {
+                return out
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Compute `(resume_lsn, resume_op)` after returning `events` for `(since_lsn, since_op)`.
+pub fn compute_change_resume(
+    events: Vec<ChangeEvent>,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    last_lsn: u64,
+    limit: u64,
+) -> (u64, Option<u64>) {
+    if !events.is_empty() {
+        let last = events[events.len() - 1u64]
+        return (last.lsn, .Some(last.op_index))
+    }
+    if last_lsn > since_lsn {
+        return (last_lsn, .None)
+    }
+    if limit > 0u64 && last_lsn == since_lsn {
+        return (since_lsn, .None)
+    }
+    (since_lsn, since_op)
+}
+
+priv fn tx_op_to_change_event(op: TxOp, lsn: u64, ev_idx: u64, timestamp_ms: i64) -> Option<ChangeEvent> {
+    match op {
+        .PutDoc { col, id_key, doc, .. } => .Some(ChangeEvent {
+            lsn,
+            op_index: ev_idx,
+            timestamp_ms,
+            op_type: "upsert",
+            collection: col.clone(),
+            document_key: id_key.clone(),
+            full_document: .Some(doc.clone()),
+        })
+        .DelDoc { col, id_key, .. } => .Some(ChangeEvent {
+            lsn,
+            op_index: ev_idx,
+            timestamp_ms,
+            op_type: "delete",
+            collection: col.clone(),
+            document_key: id_key.clone(),
+            full_document: .None,
+        })
+        .DropCol { col } => .Some(ChangeEvent {
+            lsn,
+            op_index: ev_idx,
+            timestamp_ms,
+            op_type: "drop",
+            collection: col.clone(),
+            document_key: "",
+            full_document: .None,
+        })
+        _ => .None
+    }
+}
+
+priv fn append_frame_change_events(
+    frame: WalFrame,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+    mut out: Vec<ChangeEvent>,
+) -> bool {
+    let ev_idx: u64 = 0u64
+    let j: u64 = 0u64
+    while j < frame.ops.len() {
+        if tx_op_to_change_event(frame.ops[j], frame.lsn, ev_idx, frame.timestamp_ms) is .Some(ev) {
+            ev_idx = ev_idx + 1u64
+            if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op)
+                && change_event_matches_col_filter(ev.collection, col_filter)
+            {
+                out.push(move ev)
+                if limit > 0u64 && out.len() >= limit {
+                    return true
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+priv fn verify_change_seg_frame_seq(
+    lsn: u64,
+    conflict_digest: Vec<u8>,
+    seg_name: str,
+    mut file_prev_lsn: u64,
+    mut seen_digests: std.Map<u64, Vec<u8>>,
+) fails { bloodb.doc.DbError } {
+    if file_prev_lsn > 0u64 && lsn != file_prev_lsn + 1u64 {
+        fail bloodb.doc.DbError.Corrupt { msg: "Intra-file WAL LSN gap in '${seg_name}': expected ${file_prev_lsn + 1u64}, got ${lsn}" }
+    }
+    file_prev_lsn = lsn
+    check_digest_conflict(lsn, conflict_digest, seg_name, mut seen_digests)?
+}
+
+priv fn scan_seg_change_events(
+    data: [u8],
+    seg: (str, bool),
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+    mut last_seen: u64,
+    mut seen_digests: std.Map<u64, Vec<u8>>,
+    mut out: Vec<ChangeEvent>,
+) -> bool fails { bloodb.doc.DbError } {
+    let (seg_name, is_arch) = seg
+    let pos: u64 = 0u64
+    let file_prev_lsn: u64 = 0u64
+    let saw_any = false
+    while pos < data.len {
+        match try_parse_wal_frame(data, pos, last_seen, true) {
+            .Frame { frame, next_off, conflict_digest } => {
+                saw_any = true
+                verify_change_seg_frame_seq(frame.lsn, conflict_digest, seg_name, mut file_prev_lsn, mut seen_digests)?
+                validate_global_next_lsn(frame.lsn, last_seen, seg_name)?
+                last_seen = frame.lsn
+                if append_frame_change_events(frame, since_lsn, since_op, col_filter, limit, mut out) {
+                    return true
+                }
+                pos = next_off
+            }
+            .SkipOld { lsn, next_off, conflict_digest } => {
+                saw_any = true
+                verify_change_seg_frame_seq(lsn, conflict_digest, seg_name, mut file_prev_lsn, mut seen_digests)?
+                pos = next_off
+            }
+            .Corrupt { msg } => fail bloodb.doc.DbError.Corrupt { msg }
+            .Truncated => {
+                if is_arch {
+                    fail bloodb.doc.DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' has ${data.len - pos} torn/trailing bytes" }
+                }
+                break
+            }
+        }
+    }
+    if is_arch && !saw_any {
+        fail bloodb.doc.DbError.Corrupt { msg: "Sealed WAL archive segment '${seg_name}' is empty" }
+    }
+    false
+}
+
+/// Reconstruct change events directly from WAL frames (`wal_archive` + active `wal.log`) strictly after `(since_lsn, since_op)`.
+/// `op_index` is the 0-based change-event index (`PutDoc`/`DelDoc`/`DropCol`) within each WAL frame, matching `change_ring`.
+pub fn load_change_events_from_wal_at(
+    data_dir: str,
+    since_lsn: u64,
+    since_op: Option<u64>,
+    col_filter: Option<str>,
+    limit: u64,
+) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let out: Vec<ChangeEvent> = []
+    let fetch_from = if since_op.is_some() && since_lsn > 0u64 { since_lsn - 1u64 } else { since_lsn }
+    let arch_dir = wal_archive_dir(data_dir)
+    let segs = list_wal_segments_since(data_dir, fetch_from)?
+    let last_seen = fetch_from
+    let seen_digests: std.Map<u64, Vec<u8>> = std.Map.new<u64, Vec<u8>>()
+    let s: u64 = 0u64
+    while s < segs.len() {
+        if read_optional_wal_segment(data_dir, arch_dir, segs[s])? is .Some(raw) {
+            if scan_seg_change_events(raw.view_of(), segs[s], since_lsn, since_op, col_filter, limit, mut last_seen, mut seen_digests, mut out)? {
+                return out
+            }
+        }
+        s = s + 1u64
+    }
+    out
+}
+

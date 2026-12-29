@@ -18,8 +18,14 @@ if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-PKG_FILE="${BLOOD_PACKAGE_FILE:-$REPO_ROOT/package.blood}"
-[[ -f "$PKG_FILE" ]] || die "package.blood not found at $PKG_FILE"
+if [[ -n "${BLOOD_PACKAGE_FILE:-}" ]]; then
+  PKG_FILE="$BLOOD_PACKAGE_FILE"
+elif [[ -f "$REPO_ROOT/workspace.blood" ]]; then
+  PKG_FILE="$REPO_ROOT/workspace.blood"
+else
+  PKG_FILE="$REPO_ROOT/package.blood"
+fi
+[[ -f "$PKG_FILE" ]] || die "workspace.blood / package.blood not found at $PKG_FILE"
 
 VER="$(python3 - "$PKG_FILE" <<'PY'
 import pathlib, re, sys

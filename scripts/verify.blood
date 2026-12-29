@@ -73,9 +73,11 @@ fn find_repo_root() -> str needs { std.sys.Fs } fails { VerifyError, std.sys.IoE
     let dir = std.sys.Fs.resolve(".")?
     let depth = 0u64
     while depth < 32 {
-        if std.sys.Fs.exists(std.path.join(dir, "package.blood"))?
-            && std.sys.Fs.exists(std.path.join(dir, "main.blood"))?
-        {
+        let has_manifest = std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))?
+            || std.sys.Fs.exists(std.path.join(dir, "package.blood"))?
+        let has_entry = std.sys.Fs.exists(std.path.join(dir, "main.blood"))?
+            || std.sys.Fs.exists(std.path.join(dir, "app/bloodb/main.blood"))?
+        if has_manifest && has_entry {
             return dir
         }
         let parent = try { std.path.parent(dir)? } catch {

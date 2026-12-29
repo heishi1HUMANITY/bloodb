@@ -1,27 +1,27 @@
 namespace bloodb
 
-priv fn pr0b_exec(mut eng: Engine, req: DocValue) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+priv fn pr0b_exec(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     execute_command_result(mut eng, req, .None)?
 }
 
-priv fn pr0b_exec_json(mut eng: Engine, json: str) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
-    pr0b_exec(mut eng, parse_doc(json)?)?
+priv fn pr0b_exec_json(mut eng: bloodb.engine.Engine, json: str) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    pr0b_exec(mut eng, bloodb.doc.parse_doc(json)?)?
 }
 
-priv fn pr0b_insert_doc_req(col: str, doc: DocValue) -> DocValue {
-    let req = doc_empty_obj()
-    set_field(mut req, "action", DocValue.Str("insertOne"))
-    set_field(mut req, "collection", DocValue.Str(col.clone()))
-    set_field(mut req, "document", doc.clone())
+priv fn pr0b_insert_doc_req(col: str, doc: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("insertOne"))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    bloodb.doc.set_field(mut req, "document", doc.clone())
     req
 }
 
-priv fn pr0b_find_by_id_req(col: str, id_val: DocValue) -> DocValue {
+priv fn pr0b_find_by_id_req(col: str, id_val: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
     let filter_val = match id_val {
         .Obj(fs) => {
             if !fs.is_empty() && fs[0].key.starts_with(r"$") {
-                let eq_obj = doc_empty_obj()
-                set_field(mut eq_obj, r"$eq", id_val.clone())
+                let eq_obj = bloodb.doc.doc_empty_obj()
+                bloodb.doc.set_field(mut eq_obj, r"$eq", id_val.clone())
                 eq_obj
             } else {
                 id_val.clone()
@@ -29,21 +29,21 @@ priv fn pr0b_find_by_id_req(col: str, id_val: DocValue) -> DocValue {
         }
         _ => id_val.clone()
     }
-    let filter = doc_empty_obj()
-    set_field(mut filter, "_id", move filter_val)
-    let req = doc_empty_obj()
-    set_field(mut req, "action", DocValue.Str("find"))
-    set_field(mut req, "collection", DocValue.Str(col.clone()))
-    set_field(mut req, "filter", move filter)
+    let filter = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut filter, "_id", move filter_val)
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("find"))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    bloodb.doc.set_field(mut req, "filter", move filter)
     req
 }
 
-priv fn pr0b_assert_id_lookup_roundtrip(dir: str, col: str, id_val: DocValue) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
-    let eng = Engine.new(dir, .None)
+priv fn pr0b_assert_id_lookup_roundtrip(dir: str, col: str, id_val: bloodb.doc.DocValue) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let eng = bloodb.engine.Engine.new(dir, .None)
     let res_env = pr0b_exec(mut eng, pr0b_find_by_id_req(col, id_val.clone()))?
-    let res = res_env.get("result") ?? doc_empty_obj()
-    assert (res.get("plan") ?? DocValue.Null) == DocValue.Str("ID_LOOKUP")
-    let docs: Vec<DocValue> = match res.get("documents") {
+    let res = res_env.get("result") ?? bloodb.doc.doc_empty_obj()
+    assert (res.get("plan") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("ID_LOOKUP")
+    let docs: Vec<bloodb.doc.DocValue> = match res.get("documents") {
         .Some(.Arr(ds)) => ds
         _ => {
             assert false
@@ -51,104 +51,104 @@ priv fn pr0b_assert_id_lookup_roundtrip(dir: str, col: str, id_val: DocValue) ne
         }
     }
     assert docs.len() == 1u64
-    let got_id = docs[0].get("_id") ?? DocValue.Null
-    assert strict_doc_key(got_id) == strict_doc_key(id_val)
+    let got_id = docs[0].get("_id") ?? bloodb.doc.DocValue.Null
+    assert bloodb.doc.strict_doc_key(got_id) == bloodb.doc.strict_doc_key(id_val)
 }
 
 test "pr0b 1 write-side rejection of array _id, dup-key obj _id, ext-json wrappers, and _id mutation" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/pr0b_reject"
-        let eng = Engine.new(dir, .None)
-        ensure_data_dir(eng)?
+        let eng = bloodb.engine.Engine.new(dir, .None)
+        bloodb.engine.ensure_data_dir(eng)?
 
         // 1a. Duplicate top-level "_id" fields rejected at ensure_doc_id, insertOne, insertMany, and encode_wal_frame
-        let dup_doc = DocValue.Obj([
-            DocField { key: "_id", val: DocValue.Str("a") },
-            DocField { key: "_id", val: DocValue.Str("b") },
+        let dup_doc = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("a") },
+            bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("b") },
         ])
-        assert (try { ensure_doc_id(mut eng, mut dup_doc.clone())? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec(mut eng, pr0b_insert_doc_req("c", dup_doc.clone()))? }) is .Err(DbError.ValidationFailed { .. })
-        let im_req = doc_empty_obj()
-        set_field(mut im_req, "action", DocValue.Str("insertMany"))
-        set_field(mut im_req, "collection", DocValue.Str("c"))
-        set_field(mut im_req, "documents", DocValue.Arr([dup_doc.clone()]))
-        assert (try { pr0b_exec(mut eng, im_req)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { encode_wal_frame(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "c", id_key: "\"a\"", lsn: 1u64, doc: dup_doc }])? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { bloodb.engine.ensure_doc_id(mut eng, mut dup_doc.clone())? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec(mut eng, pr0b_insert_doc_req("c", dup_doc.clone()))? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        let im_req = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut im_req, "action", bloodb.doc.DocValue.Str("insertMany"))
+        bloodb.doc.set_field(mut im_req, "collection", bloodb.doc.DocValue.Str("c"))
+        bloodb.doc.set_field(mut im_req, "documents", bloodb.doc.DocValue.Arr([dup_doc.clone()]))
+        assert (try { pr0b_exec(mut eng, im_req)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { bloodb.engine.encode_wal_frame(1u64, 1u64, 1000i64, [bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"a\"", lsn: 1u64, doc: dup_doc }])? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
 
         // 1b. Top-level array _id, duplicate-key object _id, and ALL parse_doc/parse_stored_id_key-coercible wrappers rejected
-        let dup_obj_id = DocValue.Obj([
-            DocField { key: "a", val: DocValue.Int(1i64) },
-            DocField { key: "a", val: DocValue.Int(2i64) },
+        let dup_obj_id = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "a", val: bloodb.doc.DocValue.Int(1i64) },
+            bloodb.doc.DocField { key: "a", val: bloodb.doc.DocValue.Int(2i64) },
         ])
-        let bad_ids: Vec<DocValue> = [
-            DocValue.Arr([DocValue.Int(1i64), DocValue.Int(2i64)]),
+        let bad_ids: Vec<bloodb.doc.DocValue> = [
+            bloodb.doc.DocValue.Arr([bloodb.doc.DocValue.Int(1i64), bloodb.doc.DocValue.Int(2i64)]),
             dup_obj_id,
-            DocValue.Obj([DocField { key: r"$date", val: DocValue.Int(1700000000000i64) }]),
-            DocValue.Obj([DocField { key: r"$date", val: DocValue.Str("2025-01-01T00:00:00Z") }]),
-            DocValue.Obj([DocField { key: r"$numberLong", val: DocValue.Str("42") }]),
-            DocValue.Obj([DocField { key: r"$binary", val: DocValue.Str("0a0b") }]),
-            DocValue.Obj([DocField { key: r"$binary", val: DocValue.Str("0A0B") }]),
-            DocValue.Obj([DocField { key: r"$numberDecimal", val: DocValue.Str("1.5") }]),
-            DocValue.Obj([DocField { key: r"$numberDouble", val: DocValue.Str("NaN") }]),
-            DocValue.Obj([DocField { key: r"$numberDouble", val: DocValue.Str("1.5") }]),
-            DocValue.Obj([DocField { key: r"$numberDouble", val: DocValue.Str("Infinity") }]),
-            DocValue.Obj([DocField { key: "sub", val: DocValue.Obj([DocField { key: r"$date", val: DocValue.Int(1700000000000i64) }]) }]),
-            DocValue.Obj([DocField { key: "sub", val: DocValue.Obj([DocField { key: r"$numberLong", val: DocValue.Str("42") }]) }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$date", val: bloodb.doc.DocValue.Int(1700000000000i64) }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$date", val: bloodb.doc.DocValue.Str("2025-01-01T00:00:00Z") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$numberLong", val: bloodb.doc.DocValue.Str("42") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$binary", val: bloodb.doc.DocValue.Str("0a0b") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$binary", val: bloodb.doc.DocValue.Str("0A0B") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$numberDecimal", val: bloodb.doc.DocValue.Str("1.5") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$numberDouble", val: bloodb.doc.DocValue.Str("NaN") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$numberDouble", val: bloodb.doc.DocValue.Str("1.5") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$numberDouble", val: bloodb.doc.DocValue.Str("Infinity") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "sub", val: bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$date", val: bloodb.doc.DocValue.Int(1700000000000i64) }]) }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "sub", val: bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$numberLong", val: bloodb.doc.DocValue.Str("42") }]) }]),
         ]
         let bi: u64 = 0u64
         while bi < bad_ids.len() {
-            let bad_doc = doc_empty_obj()
-            set_field(mut bad_doc, "_id", bad_ids[bi].clone())
-            assert (try { validate_writable_id_val(bad_ids[bi].clone())? }) is .Err(DbError.ValidationFailed { .. })
-            assert (try { pr0b_exec(mut eng, pr0b_insert_doc_req("c", bad_doc))? }) is .Err(DbError.ValidationFailed { .. })
+            let bad_doc = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut bad_doc, "_id", bad_ids[bi].clone())
+            assert (try { bloodb.doc.validate_writable_id_val(bad_ids[bi].clone())? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+            assert (try { pr0b_exec(mut eng, pr0b_insert_doc_req("c", bad_doc))? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
             bi = bi + 1u64
         }
 
         // Array _id and Extended JSON wrapper shapes also rejected via insertOne JSON and upsert
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":[1,2],"v":1}}"#)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$date":1700000000000},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$numberLong":"42"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$date":"2025-01-01T00:00:00Z"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$binary":"0a0b"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$numberDecimal":"1.5"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"findOneAndUpdate","collection":"c","filter":{"_id.$numberDouble":"NaN"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(DbError.ValidationFailed { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.sub.$date":1700000000000},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":[1,2],"v":1}}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$date":1700000000000},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$numberLong":"42"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$date":"2025-01-01T00:00:00Z"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$binary":"0a0b"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.$numberDecimal":"1.5"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"findOneAndUpdate","collection":"c","filter":{"_id.$numberDouble":"NaN"},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id.sub.$date":1700000000000},"update":{"$set":{"x":1}},"upsert":true}"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
 
         // 1c. updateOne cannot mutate _id type (Int(1) -> Float(1.0)) or unset _id
         let _ = pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":1,"v":10}}"#)?
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id":1},"update":{"$set":{"_id":1.0}}}"#)? }) is .Err(DbError.InvalidQuery { .. })
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id":1},"update":{"$unset":{"_id":""}}}"#)? }) is .Err(DbError.InvalidQuery { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id":1},"update":{"$set":{"_id":1.0}}}"#)? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"c","filter":{"_id":1},"update":{"$unset":{"_id":""}}}"#)? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
     }
 }
 
 test "pr0b 2 genuine ext-json types, >10k-key object, and non-colliding $-keyed _id survive restart and checkpoint with ID_LOOKUP" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/pr0b_accept"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
 
-        let huge_fields: Vec<DocField> = Vec.with_capacity<DocField>(10_005u64)
+        let huge_fields: Vec<bloodb.doc.DocField> = Vec.with_capacity<bloodb.doc.DocField>(10_005u64)
         let fi: u64 = 0u64
         while fi < 10_005u64 {
-            huge_fields.push(DocField { key: "k${fi}", val: DocValue.Int(fi.to_i64()) })
+            huge_fields.push(bloodb.doc.DocField { key: "k${fi}", val: bloodb.doc.DocValue.Int(fi.to_i64()) })
             fi = fi + 1u64
         }
-        let ids: Vec<DocValue> = [
-            DocValue.DateTime(1700000000000i64),
-            DocValue.Bytes([0x0Au8, 0x0Bu8, 0xFFu8]),
-            DocValue.Decimal(parse_decimal("1.500")?),
-            DocValue.Float(0.0 / 0.0),
-            DocValue.Float(1.0 / 0.0),
-            DocValue.Float(-1.0 / 0.0),
-            DocValue.Obj(huge_fields),
-            DocValue.Obj([DocField { key: r"$custom", val: DocValue.Str("42") }]),
-            DocValue.Obj([DocField { key: r"$tag", val: DocValue.Int(7i64) }]),
+        let ids: Vec<bloodb.doc.DocValue> = [
+            bloodb.doc.DocValue.DateTime(1700000000000i64),
+            bloodb.doc.DocValue.Bytes([0x0Au8, 0x0Bu8, 0xFFu8]),
+            bloodb.doc.DocValue.Decimal(bloodb.doc.parse_decimal("1.500")?),
+            bloodb.doc.DocValue.Float(0.0 / 0.0),
+            bloodb.doc.DocValue.Float(1.0 / 0.0),
+            bloodb.doc.DocValue.Float(-1.0 / 0.0),
+            bloodb.doc.DocValue.Obj(huge_fields),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$custom", val: bloodb.doc.DocValue.Str("42") }]),
+            bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$tag", val: bloodb.doc.DocValue.Int(7i64) }]),
         ]
 
         let i: u64 = 0u64
         while i < ids.len() {
-            let doc = doc_empty_obj()
-            set_field(mut doc, "_id", ids[i].clone())
-            set_field(mut doc, "idx", DocValue.Int(i.to_i64()))
+            let doc = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut doc, "_id", ids[i].clone())
+            bloodb.doc.set_field(mut doc, "idx", bloodb.doc.DocValue.Int(i.to_i64()))
             let _ = pr0b_exec(mut eng, pr0b_insert_doc_req("items", doc))?
             i = i + 1u64
         }
@@ -161,7 +161,7 @@ test "pr0b 2 genuine ext-json types, >10k-key object, and non-colliding $-keyed 
         }
 
         // Checkpoint to BPAG + BLOODB03 snapshot, then cold reopen
-        let cp_eng = Engine.new(dir, .None)
+        let cp_eng = bloodb.engine.Engine.new(dir, .None)
         let _ = pr0b_exec_json(mut cp_eng, r#"{"action":"checkpoint"}"#)?
         let k: u64 = 0u64
         while k < ids.len() {
@@ -174,83 +174,83 @@ test "pr0b 2 genuine ext-json types, >10k-key object, and non-colliding $-keyed 
 test "pr0b 3 multi-request staged tx v2 BSON preserves $-keyed _id and v1 staged tx compat handles coerced & >10k-key ids" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/pr0b_tx_v2"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
 
         // Multi-request transaction: beginTransaction -> updateOne upsert with _id.$custom -> commit -> checkpoint -> reopen
-        let begin_res = (pr0b_exec_json(mut eng, r#"{"action":"beginTransaction"}"#)?).get("result") ?? doc_empty_obj()
-        let tx_id = (begin_res.get("txId") ?? DocValue.Null).as_str() ?? ""
+        let begin_res = (pr0b_exec_json(mut eng, r#"{"action":"beginTransaction"}"#)?).get("result") ?? bloodb.doc.doc_empty_obj()
+        let tx_id = (begin_res.get("txId") ?? bloodb.doc.DocValue.Null).as_str() ?? ""
         assert !tx_id.is_empty()
 
-        let upd_req = parse_doc(r#"{"action":"updateOne","collection":"tcol","filter":{"_id.$custom":"42"},"update":{"$set":{"tag":"v2tx"}},"upsert":true}"#)?
-        set_field(mut upd_req, "txId", DocValue.Str(tx_id.clone()))
+        let upd_req = bloodb.doc.parse_doc(r#"{"action":"updateOne","collection":"tcol","filter":{"_id.$custom":"42"},"update":{"$set":{"tag":"v2tx"}},"upsert":true}"#)?
+        bloodb.doc.set_field(mut upd_req, "txId", bloodb.doc.DocValue.Str(tx_id.clone()))
         let _ = pr0b_exec(mut eng, upd_req)?
 
         // Verify on-disk staged file is formatVersion 2 with sentinel stagedOps and binary stagedOpsBson
-        let staged_doc = parse_doc(std.sys.Fs.read_text(tx_staging_path(dir, tx_id))?)?
-        assert (staged_doc.get("formatVersion") ?? DocValue.Null) == DocValue.Int(2i64)
-        assert (staged_doc.get("stagedOps") ?? DocValue.Null) == DocValue.Str("v2-bson-only")
+        let staged_doc = bloodb.doc.parse_doc(std.sys.Fs.read_text(bloodb.engine.tx_staging_path(dir, tx_id))?)?
+        assert (staged_doc.get("formatVersion") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(2i64)
+        assert (staged_doc.get("stagedOps") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("v2-bson-only")
         assert staged_doc.get("stagedOpsBson") is .Some(.Bytes(_))
 
-        let commit_req = doc_empty_obj()
-        set_field(mut commit_req, "action", DocValue.Str("commitTransaction"))
-        set_field(mut commit_req, "txId", DocValue.Str(tx_id))
+        let commit_req = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut commit_req, "action", bloodb.doc.DocValue.Str("commitTransaction"))
+        bloodb.doc.set_field(mut commit_req, "txId", bloodb.doc.DocValue.Str(tx_id))
         let _ = pr0b_exec(mut eng, commit_req)?
         let _ = pr0b_exec_json(mut eng, r#"{"action":"checkpoint"}"#)?
 
-        let expected_id = DocValue.Obj([DocField { key: r"$custom", val: DocValue.Str("42") }])
+        let expected_id = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$custom", val: bloodb.doc.DocValue.Str("42") }])
         pr0b_assert_id_lookup_roundtrip(dir, "tcol", expected_id)?
-        let eng_ro = Engine.new(dir, .None)
+        let eng_ro = bloodb.engine.Engine.new(dir, .None)
         let f_sub = pr0b_exec_json(mut eng_ro, r#"{"action":"find","collection":"tcol","filter":{"_id.$custom":"42"}}"#)?
-        let docs: Vec<DocValue> = match (f_sub.get("result") ?? doc_empty_obj()).get("documents") {
+        let docs: Vec<bloodb.doc.DocValue> = match (f_sub.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") {
             .Some(.Arr(ds)) => ds
             _ => []
         }
         assert docs.len() == 1u64
-        assert (docs[0].get("_id") ?? DocValue.Null) is .Obj(_)
+        assert (docs[0].get("_id") ?? bloodb.doc.DocValue.Null) is .Obj(_)
 
         // Legacy v1 staged tx workspace (including coerced $numberLong and >10k-key object _id) loads and commits cleanly
         std.sys.Fs.make_dir_all(std.path.join(dir, "tx_staging"))?
         let v1_id = "legacy_v1_tx"
         let v1_json = r#"{"txId":"legacy_v1_tx","owner":"","readLsn":1,"expiresAtMs":9999999999999,"readKeys":[],"readScans":[],"writtenKeys":[["tcol","{\"$numberLong\":\"42\"}"]],"writtenCols":[],"stagedOps":[{"op":"putDoc","col":"tcol","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":{"$numberLong":"42"},"from":"v1"}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(dir, v1_id), std.bytes.of_str(v1_json).view_of(), std.os.SyncMode.Stable)?
-        let ws_v1 = load_tx_workspace(dir, v1_id)?
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(dir, v1_id), std.bytes.of_str(v1_json).view_of(), std.os.SyncMode.Stable)?
+        let ws_v1 = bloodb.engine.load_tx_workspace(dir, v1_id)?
         assert ws_v1.staged_ops.len() == 1u64
-        let cm_v1 = doc_empty_obj()
-        set_field(mut cm_v1, "action", DocValue.Str("commitTransaction"))
-        set_field(mut cm_v1, "txId", DocValue.Str(v1_id))
+        let cm_v1 = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut cm_v1, "action", bloodb.doc.DocValue.Str("commitTransaction"))
+        bloodb.doc.set_field(mut cm_v1, "txId", bloodb.doc.DocValue.Str(v1_id))
         let _ = pr0b_exec(mut eng_ro, cm_v1)?
-        pr0b_assert_id_lookup_roundtrip(dir, "tcol", DocValue.Int(42i64))?
+        pr0b_assert_id_lookup_roundtrip(dir, "tcol", bloodb.doc.DocValue.Int(42i64))?
 
         // Legacy v1 staged tx with >10,005-key object _id loads and commits cleanly via parse_unbounded_json_doc
-        let huge_fields: Vec<DocField> = Vec.with_capacity<DocField>(10_005u64)
+        let huge_fields: Vec<bloodb.doc.DocField> = Vec.with_capacity<bloodb.doc.DocField>(10_005u64)
         let hi: u64 = 0u64
         while hi < 10_005u64 {
-            huge_fields.push(DocField { key: "k${hi}", val: DocValue.Int(hi.to_i64()) })
+            huge_fields.push(bloodb.doc.DocField { key: "k${hi}", val: bloodb.doc.DocValue.Int(hi.to_i64()) })
             hi = hi + 1u64
         }
-        let huge_id = DocValue.Obj(huge_fields)
-        let huge_id_str = encode_doc(huge_id.clone())
-        let huge_doc = doc_empty_obj()
-        set_field(mut huge_doc, "_id", huge_id.clone())
-        set_field(mut huge_doc, "from", DocValue.Str("v1_huge"))
+        let huge_id = bloodb.doc.DocValue.Obj(huge_fields)
+        let huge_id_str = bloodb.doc.encode_doc(huge_id.clone())
+        let huge_doc = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut huge_doc, "_id", huge_id.clone())
+        bloodb.doc.set_field(mut huge_doc, "from", bloodb.doc.DocValue.Str("v1_huge"))
         let v1_huge_id = "legacy_v1_huge"
-        let v1_huge_ws = TxWorkspace.new_with_owner(v1_huge_id, 1u64, 1000i64, 9999999999999i64, "")
+        let v1_huge_ws = bloodb.engine.TxWorkspace.new_with_owner(v1_huge_id, 1u64, 1000i64, 9999999999999i64, "")
         v1_huge_ws.record_write_key("tcol", huge_id_str.clone())
-        v1_huge_ws.staged_ops.push(TxOp.PutDoc { col: "tcol", id_key: huge_id_str, lsn: 0u64, doc: huge_doc })
-        let v1_huge_obj = doc_empty_obj()
-        set_field(mut v1_huge_obj, "txId", DocValue.Str(v1_huge_id.clone()))
-        set_field(mut v1_huge_obj, "owner", DocValue.Str(""))
-        set_field(mut v1_huge_obj, "readLsn", DocValue.Int(1i64))
-        set_field(mut v1_huge_obj, "expiresAtMs", DocValue.Int(9999999999999i64))
-        set_field(mut v1_huge_obj, "readKeys", DocValue.Arr([]))
-        set_field(mut v1_huge_obj, "readScans", DocValue.Arr([]))
-        set_field(mut v1_huge_obj, "writtenKeys", DocValue.Arr([]))
-        set_field(mut v1_huge_obj, "writtenCols", DocValue.Arr([]))
-        set_field(mut v1_huge_obj, "stagedOps", encode_tx_ops(v1_huge_ws.staged_ops))
-        std.sys.Fs.write_durable(tx_staging_path(dir, v1_huge_id), std.bytes.of_str(encode_doc(v1_huge_obj)).view_of(), std.os.SyncMode.Stable)?
-        let cm_huge = doc_empty_obj()
-        set_field(mut cm_huge, "action", DocValue.Str("commitTransaction"))
-        set_field(mut cm_huge, "txId", DocValue.Str(v1_huge_id))
+        v1_huge_ws.staged_ops.push(bloodb.engine.TxOp.PutDoc { col: "tcol", id_key: huge_id_str, lsn: 0u64, doc: huge_doc })
+        let v1_huge_obj = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut v1_huge_obj, "txId", bloodb.doc.DocValue.Str(v1_huge_id.clone()))
+        bloodb.doc.set_field(mut v1_huge_obj, "owner", bloodb.doc.DocValue.Str(""))
+        bloodb.doc.set_field(mut v1_huge_obj, "readLsn", bloodb.doc.DocValue.Int(1i64))
+        bloodb.doc.set_field(mut v1_huge_obj, "expiresAtMs", bloodb.doc.DocValue.Int(9999999999999i64))
+        bloodb.doc.set_field(mut v1_huge_obj, "readKeys", bloodb.doc.DocValue.Arr([]))
+        bloodb.doc.set_field(mut v1_huge_obj, "readScans", bloodb.doc.DocValue.Arr([]))
+        bloodb.doc.set_field(mut v1_huge_obj, "writtenKeys", bloodb.doc.DocValue.Arr([]))
+        bloodb.doc.set_field(mut v1_huge_obj, "writtenCols", bloodb.doc.DocValue.Arr([]))
+        bloodb.doc.set_field(mut v1_huge_obj, "stagedOps", bloodb.engine.encode_tx_ops(v1_huge_ws.staged_ops))
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(dir, v1_huge_id), std.bytes.of_str(bloodb.doc.encode_doc(v1_huge_obj)).view_of(), std.os.SyncMode.Stable)?
+        let cm_huge = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut cm_huge, "action", bloodb.doc.DocValue.Str("commitTransaction"))
+        bloodb.doc.set_field(mut cm_huge, "txId", bloodb.doc.DocValue.Str(v1_huge_id))
         let _ = pr0b_exec(mut eng_ro, cm_huge)?
         pr0b_assert_id_lookup_roundtrip(dir, "tcol", huge_id)?
 
@@ -262,8 +262,8 @@ test "pr0b 3 multi-request staged tx v2 BSON preserves $-keyed _id and v1 staged
         ]
         let ci: u64 = 0u64
         while ci < bad_cases.len() {
-            std.sys.Fs.write_durable(tx_staging_path(dir, "bad_v"), std.bytes.of_str(bad_cases[ci]).view_of(), std.os.SyncMode.Stable)?
-            assert (try { load_tx_workspace(dir, "bad_v")? }) is .Err(DbError.Corrupt { .. })
+            std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(dir, "bad_v"), std.bytes.of_str(bad_cases[ci]).view_of(), std.os.SyncMode.Stable)?
+            assert (try { bloodb.engine.load_tx_workspace(dir, "bad_v")? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
             ci = ci + 1u64
         }
     }
@@ -272,22 +272,22 @@ test "pr0b 3 multi-request staged tx v2 BSON preserves $-keyed _id and v1 staged
 test "pr0b 4 v0.2.1 on-disk WAL/BPAG compat, in-place update/id_tree/delete, repair-wal/PITR salvage, and tamper fail-closed" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/pr0b_v021"
-        let eng_init = Engine.new(dir, .None)
-        ensure_data_dir(eng_init)?
+        let eng_init = bloodb.engine.Engine.new(dir, .None)
+        bloodb.engine.ensure_data_dir(eng_init)?
 
         // (a) normal v0.2.1 doc, (b) literal 1-field {"$date": 123} _id, (c) legacy tx-coerced (id_key: "{\"$numberLong\":\"42\"}", doc._id: Int(42))
-        let doc_a = parse_doc(r#"{"_id":"norm1","kind":"a","v":1}"#)?
-        let lit_date_id = DocValue.Obj([DocField { key: r"$date", val: DocValue.Int(123i64) }])
-        let doc_b = doc_empty_obj()
-        set_field(mut doc_b, "_id", lit_date_id.clone())
-        set_field(mut doc_b, "kind", DocValue.Str("b"))
-        set_field(mut doc_b, "v", DocValue.Int(1i64))
-        let doc_c = parse_doc(r#"{"_id":42,"kind":"c","sku":"SKU-42","v":1}"#)?
+        let doc_a = bloodb.doc.parse_doc(r#"{"_id":"norm1","kind":"a","v":1}"#)?
+        let lit_date_id = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$date", val: bloodb.doc.DocValue.Int(123i64) }])
+        let doc_b = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut doc_b, "_id", lit_date_id.clone())
+        bloodb.doc.set_field(mut doc_b, "kind", bloodb.doc.DocValue.Str("b"))
+        bloodb.doc.set_field(mut doc_b, "v", bloodb.doc.DocValue.Int(1i64))
+        let doc_c = bloodb.doc.parse_doc(r#"{"_id":42,"kind":"c","sku":"SKU-42","v":1}"#)?
         let legacy_c_key = r#"{"$numberLong":"42"}"#
 
-        let f1 = encode_wal_frame_opts(1u64, 1u64, 1000i64, [TxOp.PutDoc { col: "legacy", id_key: "\"norm1\"", lsn: 1u64, doc: doc_a }], true)?
-        let f2 = encode_wal_frame_opts(2u64, 2u64, 2000i64, [TxOp.PutDoc { col: "legacy", id_key: encode_doc(lit_date_id.clone()), lsn: 2u64, doc: doc_b }], true)?
-        let f3 = encode_wal_frame_opts(3u64, 3u64, 3000i64, [TxOp.PutDoc { col: "legacy", id_key: legacy_c_key, lsn: 3u64, doc: doc_c }], true)?
+        let f1 = bloodb.engine.encode_wal_frame_opts(1u64, 1u64, 1000i64, [bloodb.engine.TxOp.PutDoc { col: "legacy", id_key: "\"norm1\"", lsn: 1u64, doc: doc_a }], true)?
+        let f2 = bloodb.engine.encode_wal_frame_opts(2u64, 2u64, 2000i64, [bloodb.engine.TxOp.PutDoc { col: "legacy", id_key: bloodb.doc.encode_doc(lit_date_id.clone()), lsn: 2u64, doc: doc_b }], true)?
+        let f3 = bloodb.engine.encode_wal_frame_opts(3u64, 3u64, 3000i64, [bloodb.engine.TxOp.PutDoc { col: "legacy", id_key: legacy_c_key, lsn: 3u64, doc: doc_c }], true)?
 
         let wal_buf = std.bytes.Bytes.new()
         wal_buf.push_bytes(f1.view_of())
@@ -297,20 +297,20 @@ test "pr0b 4 v0.2.1 on-disk WAL/BPAG compat, in-place update/id_tree/delete, rep
         wal_buf.push_bytes([66u8, 87u8])
         std.sys.Fs.write_durable(std.path.join(dir, "wal.log"), wal_buf.view_of(), std.os.SyncMode.Stable)?
 
-        let rep_out = repair_wal_locked(dir, 9000i64, false, false)?
+        let rep_out = bloodb.engine.repair_wal_locked(dir, 9000i64, bloodb.engine.WalRepairOpts { dry_run: false, allow_interior: false })?
         assert rep_out.repaired && rep_out.plan.valid_frames == 3u64
 
         // Open cleanly from WAL, add unique index on sku, update lit_date and legacy_coerced in place, verify duplicate _id=42 blocked
-        let e_wal = Engine.new(dir, .None)
+        let e_wal = bloodb.engine.Engine.new(dir, .None)
         let _ = pr0b_exec_json(mut e_wal, r#"{"action":"createIndex","collection":"legacy","key":{"sku":1},"unique":true,"sparse":true}"#)?
         let u_b = pr0b_exec_json(mut e_wal, r#"{"action":"updateOne","collection":"legacy","filter":{"kind":"b"},"update":{"$set":{"v":2}}}"#)?
-        assert ((u_b.get("result") ?? doc_empty_obj()).get("modifiedCount") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert ((u_b.get("result") ?? bloodb.doc.doc_empty_obj()).get("modifiedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
         let u_c = pr0b_exec_json(mut e_wal, r#"{"action":"updateOne","collection":"legacy","filter":{"kind":"c"},"update":{"$set":{"v":2}}}"#)?
-        assert ((u_c.get("result") ?? doc_empty_obj()).get("modifiedCount") ?? DocValue.Null) == DocValue.Int(1i64)
-        assert (try { pr0b_exec_json(mut e_wal, r#"{"action":"insertOne","collection":"legacy","document":{"_id":42,"kind":"dup","sku":"SKU-NEW"}}"#)? }) is .Err(DbError.DuplicateKey { .. })
+        assert ((u_c.get("result") ?? bloodb.doc.doc_empty_obj()).get("modifiedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
+        assert (try { pr0b_exec_json(mut e_wal, r#"{"action":"insertOne","collection":"legacy","document":{"_id":42,"kind":"dup","sku":"SKU-NEW"}}"#)? }) is .Err(bloodb.doc.DbError.DuplicateKey { .. })
 
         let q_wal = pr0b_exec_json(mut e_wal, r#"{"action":"find","collection":"legacy","filter":{}}"#)?
-        let docs_wal: Vec<DocValue> = match (q_wal.get("result") ?? doc_empty_obj()).get("documents") {
+        let docs_wal: Vec<bloodb.doc.DocValue> = match (q_wal.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") {
             .Some(.Arr(ds)) => ds
             _ => []
         }
@@ -321,62 +321,62 @@ test "pr0b 4 v0.2.1 on-disk WAL/BPAG compat, in-place update/id_tree/delete, rep
 
         // PITR restore succeeds via encode_wal_frame_opts(..., true)
         let pitr_dir = "/pr0b_v021_pitr"
-        let _ = restore_pitr(dir, pitr_dir, .None, .None)?
-        let e_pitr = Engine.new(pitr_dir, .None)
+        let _ = bloodb.engine.restore_pitr(dir, pitr_dir, .None, .None)?
+        let e_pitr = bloodb.engine.Engine.new(pitr_dir, .None)
         let q_pitr = pr0b_exec_json(mut e_pitr, r#"{"action":"find","collection":"legacy","filter":{}}"#)?
-        let docs_pitr: Vec<DocValue> = match (q_pitr.get("result") ?? doc_empty_obj()).get("documents") {
+        let docs_pitr: Vec<bloodb.doc.DocValue> = match (q_pitr.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") {
             .Some(.Arr(ds)) => ds
             _ => []
         }
         assert docs_pitr.len() == 3u64
 
         // Reopen BPAG + BLOODB03 snapshot, verify ID_LOOKUP & IXSCAN(_id_) equivalence, and delete all 3
-        pr0b_assert_id_lookup_roundtrip(dir, "legacy", DocValue.Int(42i64))?
-        let e_bpag = Engine.new(dir, .None)
+        pr0b_assert_id_lookup_roundtrip(dir, "legacy", bloodb.doc.DocValue.Int(42i64))?
+        let e_bpag = bloodb.engine.Engine.new(dir, .None)
         let q_range = pr0b_exec_json(mut e_bpag, r#"{"action":"find","collection":"legacy","filter":{"_id":{"$gte":0,"$lte":100}}}"#)?
-        assert ((q_range.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 1u64
+        assert ((q_range.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 1u64
         let q_obj_ix = pr0b_exec_json(mut e_bpag, r#"{"action":"find","collection":"legacy","filter":{"_id":{"$gte":{"$a":0}}}}"#)?
-        assert ((q_obj_ix.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 1u64
+        assert ((q_obj_ix.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 1u64
 
         let d_a = pr0b_exec_json(mut e_bpag, r#"{"action":"deleteOne","collection":"legacy","filter":{"kind":"a"}}"#)?
         let d_b = pr0b_exec_json(mut e_bpag, r#"{"action":"deleteOne","collection":"legacy","filter":{"kind":"b"}}"#)?
         let d_c = pr0b_exec_json(mut e_bpag, r#"{"action":"deleteOne","collection":"legacy","filter":{"kind":"c"}}"#)?
-        assert ((d_a.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Null) == DocValue.Int(1i64)
-        assert ((d_b.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Null) == DocValue.Int(1i64)
-        assert ((d_c.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert ((d_a.get("result") ?? bloodb.doc.doc_empty_obj()).get("deletedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
+        assert ((d_b.get("result") ?? bloodb.doc.doc_empty_obj()).get("deletedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
+        assert ((d_c.get("result") ?? bloodb.doc.doc_empty_obj()).get("deletedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
 
-        let e_after_del = Engine.new(dir, .None)
+        let e_after_del = bloodb.engine.Engine.new(dir, .None)
         let q_empty = pr0b_exec_json(mut e_after_del, r#"{"action":"find","collection":"legacy","filter":{}}"#)?
-        assert ((q_empty.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 0u64
+        assert ((q_empty.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 0u64
 
         // Tamper fail-closed tests on WAL and BPAG (including duplicate-key object idKey)
-        let dup_doc = DocValue.Obj([
-            DocField { key: "_id", val: DocValue.Str("alice") },
-            DocField { key: "_id", val: DocValue.Str("alice") },
+        let dup_doc = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("alice") },
+            bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("alice") },
         ])
-        let bad_wal_ops: Vec<TxOp> = [
-            TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: parse_doc(r#"{"_id":"bob"}"#)? },
-            TxOp.PutDoc { col: "c", id_key: r#"{"k":"victim","k":"attacker"}"#, lsn: 1u64, doc: parse_doc(r#"{"_id":{"k":"attacker"}}"#)? },
-            TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: dup_doc.clone() },
-            TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: parse_doc(r#"{"v":1}"#)? },
-            TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: DocValue.Str("not-obj") },
+        let bad_wal_ops: Vec<bloodb.engine.TxOp> = [
+            bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: bloodb.doc.parse_doc(r#"{"_id":"bob"}"#)? },
+            bloodb.engine.TxOp.PutDoc { col: "c", id_key: r#"{"k":"victim","k":"attacker"}"#, lsn: 1u64, doc: bloodb.doc.parse_doc(r#"{"_id":{"k":"attacker"}}"#)? },
+            bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: dup_doc.clone() },
+            bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: bloodb.doc.parse_doc(r#"{"v":1}"#)? },
+            bloodb.engine.TxOp.PutDoc { col: "c", id_key: "\"alice\"", lsn: 1u64, doc: bloodb.doc.DocValue.Str("not-obj") },
         ]
         let wi: u64 = 0u64
         while wi < bad_wal_ops.len() {
-            let tampered = try { encode_wal_frame_opts(1u64, 1u64, 1000i64, [bad_wal_ops[wi].clone()], true)? }
-            assert tampered is .Err(DbError.ValidationFailed { .. })
+            let tampered = try { bloodb.engine.encode_wal_frame_opts(1u64, 1u64, 1000i64, [bad_wal_ops[wi].clone()], true)? }
+            assert tampered is .Err(bloodb.doc.DbError.ValidationFailed { .. })
             let bad_dir = "/pr0b_bad_wal_${wi}"
             std.sys.Fs.make_dir_all(bad_dir)?
-            let wrap = doc_empty_obj()
-            set_field(mut wrap, "ops", encode_tx_ops([bad_wal_ops[wi].clone()]))
-            let packed = compress_block_checked(encode_bson(wrap)?.view_of())?
+            let wrap = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut wrap, "ops", bloodb.engine.encode_tx_ops([bad_wal_ops[wi].clone()]))
+            let packed = bloodb.doc.compress_block_checked(bloodb.doc.encode_bson(wrap)?.view_of())?
             let hdr32 = std.bytes.Bytes.with_capacity(32u64)
-            hdr32.push_bytes(WAL_MAGIC_V4)
+            hdr32.push_bytes(bloodb.engine.WAL_MAGIC_V4)
             hdr32.push_u64_le(1u64)
             hdr32.push_u64_le(1u64)
             hdr32.push_u64_le(1000u64)
             hdr32.push_u32_le(packed.len().to_u32())
-            let dig = compute_wal_digest_v3(hdr32.view_of(), packed.view_of())
+            let dig = bloodb.engine.compute_wal_digest_v3(hdr32.view_of(), packed.view_of())
             let hh = std.crypto.sha256(hdr32.view_of())
             let raw_wal = std.bytes.Bytes.new()
             raw_wal.push_bytes(hdr32.view_of())
@@ -384,27 +384,27 @@ test "pr0b 4 v0.2.1 on-disk WAL/BPAG compat, in-place update/id_tree/delete, rep
             raw_wal.push_bytes(hh[0u64..4u64])
             raw_wal.push_bytes(packed.view_of())
             std.sys.Fs.write_durable(std.path.join(bad_dir, "wal.log"), raw_wal.view_of(), std.os.SyncMode.Stable)?
-            let e_bad = Engine.new(bad_dir, .None)
-            assert (try { sync_state_locked(mut e_bad, false)? }) is .Err(DbError.Corrupt { .. })
+            let e_bad = bloodb.engine.Engine.new(bad_dir, .None)
+            assert (try { bloodb.engine.sync_state_locked(mut e_bad, false)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
             wi = wi + 1u64
         }
 
         // Tampered BPAG pages fail closed with DbError.Corrupt
-        let bad_pg_entries: Vec<(str, DocValue)> = [
-            ("\"alice\"", parse_doc(r#"{"_id":"bob"}"#)?),
-            (r#"{"k":"victim","k":"attacker"}"#, parse_doc(r#"{"_id":{"k":"attacker"}}"#)?),
+        let bad_pg_entries: Vec<(str, bloodb.doc.DocValue)> = [
+            ("\"alice\"", bloodb.doc.parse_doc(r#"{"_id":"bob"}"#)?),
+            (r#"{"k":"victim","k":"attacker"}"#, bloodb.doc.parse_doc(r#"{"_id":{"k":"attacker"}}"#)?),
             ("\"alice\"", dup_doc),
-            ("\"alice\"", parse_doc(r#"{"v":1}"#)?),
+            ("\"alice\"", bloodb.doc.parse_doc(r#"{"v":1}"#)?),
         ]
         let pi: u64 = 0u64
         while pi < bad_pg_entries.len() {
             let (bk, bd) = bad_pg_entries[pi]
             let pdir = "/pr0b_bad_page_${pi}"
-            std.sys.Fs.make_dir_all(pages_dir(pdir))?
-            let (spans, _) = pager_write_collection_pages_gen(pdir, "c", 1u64, [(bk.clone(), 1u64, bd.clone())])?
-            let cache = PageCache.new(8u64)
+            std.sys.Fs.make_dir_all(bloodb.engine.pages_dir(pdir))?
+            let (spans, _) = bloodb.engine.pager_write_collection_pages_gen(pdir, "c", 1u64, [(bk.clone(), 1u64, bd.clone())])?
+            let cache = bloodb.engine.PageCache.new(8u64)
             cache.gen = 1u64
-            assert (try { pager_read_page(pdir, "c", 1u64, spans[0], 0u32, mut cache)? }) is .Err(DbError.Corrupt { .. })
+            assert (try { bloodb.engine.pager_read_page(pdir, "c", 1u64, spans[0], 0u32, mut cache)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
             pi = pi + 1u64
         }
     }
@@ -413,65 +413,65 @@ test "pr0b 4 v0.2.1 on-disk WAL/BPAG compat, in-place update/id_tree/delete, rep
 test "pr0b 5 OR_INDEX_MERGE with point _id equality on legacy coerced and Decimal(42)" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir_leg = "/pr0b_r2_or_leg"
-        let e0 = Engine.new(dir_leg, .None)
-        ensure_data_dir(e0)?
-        let f1 = encode_wal_frame_opts(1u64, 1u64, 1000i64, [
-            TxOp.PutDoc { col: "c", id_key: r#"{"$numberLong":"42"}"#, lsn: 1u64, doc: parse_doc(r#"{"_id":42,"tag":"legacy"}"#)? },
+        let e0 = bloodb.engine.Engine.new(dir_leg, .None)
+        bloodb.engine.ensure_data_dir(e0)?
+        let f1 = bloodb.engine.encode_wal_frame_opts(1u64, 1u64, 1000i64, [
+            bloodb.engine.TxOp.PutDoc { col: "c", id_key: r#"{"$numberLong":"42"}"#, lsn: 1u64, doc: bloodb.doc.parse_doc(r#"{"_id":42,"tag":"legacy"}"#)? },
         ], true)?
-        let f2 = encode_wal_frame_opts(2u64, 2u64, 2000i64, [
-            TxOp.PutDoc { col: "c", id_key: "99", lsn: 2u64, doc: parse_doc(r#"{"_id":99,"tag":"normal"}"#)? },
+        let f2 = bloodb.engine.encode_wal_frame_opts(2u64, 2u64, 2000i64, [
+            bloodb.engine.TxOp.PutDoc { col: "c", id_key: "99", lsn: 2u64, doc: bloodb.doc.parse_doc(r#"{"_id":99,"tag":"normal"}"#)? },
         ], true)?
         let wb = std.bytes.Bytes.new()
         wb.push_bytes(f1.view_of())
         wb.push_bytes(f2.view_of())
         std.sys.Fs.write_durable(std.path.join(dir_leg, "wal.log"), wb.view_of(), std.os.SyncMode.Stable)?
 
-        let e_w = Engine.new(dir_leg, .None)
+        let e_w = bloodb.engine.Engine.new(dir_leg, .None)
         let _ = pr0b_exec_json(mut e_w, r#"{"action":"createIndex","collection":"c","key":{"tag":1}}"#)?
         let _ = pr0b_exec_json(mut e_w, r#"{"action":"checkpoint"}"#)?
 
-        let e_c = Engine.new(dir_leg, .None)
+        let e_c = bloodb.engine.Engine.new(dir_leg, .None)
         let r_or1 = pr0b_exec_json(mut e_c, r#"{"action":"find","collection":"c","filter":{"$or":[{"_id":42},{"_id":100}]}}"#)?
-        let res1 = r_or1.get("result") ?? doc_empty_obj()
-        assert (res1.get("plan") ?? DocValue.Null) == DocValue.Str("OR_INDEX_MERGE")
-        assert (res1.get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 1u64
+        let res1 = r_or1.get("result") ?? bloodb.doc.doc_empty_obj()
+        assert (res1.get("plan") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("OR_INDEX_MERGE")
+        assert (res1.get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 1u64
 
         let r_or2 = pr0b_exec_json(mut e_c, r#"{"action":"find","collection":"c","filter":{"$or":[{"_id":42},{"tag":"normal"}]}}"#)?
-        let res2 = r_or2.get("result") ?? doc_empty_obj()
-        assert (res2.get("plan") ?? DocValue.Null) == DocValue.Str("OR_INDEX_MERGE")
-        assert (res2.get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 2u64
+        let res2 = r_or2.get("result") ?? bloodb.doc.doc_empty_obj()
+        assert (res2.get("plan") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("OR_INDEX_MERGE")
+        assert (res2.get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 2u64
 
         let r_upd = pr0b_exec_json(mut e_c, r#"{"action":"updateOne","collection":"c","filter":{"$or":[{"_id":42},{"_id":100}]},"update":{"$set":{"u":1}}}"#)?
-        assert ((r_upd.get("result") ?? doc_empty_obj()).get("modifiedCount") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert ((r_upd.get("result") ?? bloodb.doc.doc_empty_obj()).get("modifiedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
         let r_del = pr0b_exec_json(mut e_c, r#"{"action":"deleteOne","collection":"c","filter":{"$or":[{"_id":42},{"_id":100}]}}"#)?
-        assert ((r_del.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Null) == DocValue.Int(1i64)
+        assert ((r_del.get("result") ?? bloodb.doc.doc_empty_obj()).get("deletedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
 
         let dir_dec = "/pr0b_r2_or_dec"
-        let e_d = Engine.new(dir_dec, .None)
+        let e_d = bloodb.engine.Engine.new(dir_dec, .None)
         let _ = pr0b_exec_json(mut e_d, r#"{"action":"insertOne","collection":"c","document":{"_id":{"$numberDecimal":"42"},"tag":"dec"}}"#)?
         let r_dec = pr0b_exec_json(mut e_d, r#"{"action":"find","collection":"c","filter":{"$or":[{"_id":42},{"_id":100}]}}"#)?
-        let res_dec = r_dec.get("result") ?? doc_empty_obj()
-        assert (res_dec.get("plan") ?? DocValue.Null) == DocValue.Str("OR_INDEX_MERGE")
-        assert (res_dec.get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 1u64
+        let res_dec = r_dec.get("result") ?? bloodb.doc.doc_empty_obj()
+        assert (res_dec.get("plan") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("OR_INDEX_MERGE")
+        assert (res_dec.get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 1u64
     }
 }
 
 test "pr0b 6 ID_LOOKUP and deleteMany with Int(42) and Float(42.0) without dollar keys" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/pr0b_r2_id_short"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
         let _ = pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":42,"t":"int"}}"#)?
         let _ = pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":42.0,"t":"float"}}"#)?
 
         let r_id = pr0b_exec_json(mut eng, r#"{"action":"find","collection":"c","filter":{"_id":42}}"#)?
-        let res_id = r_id.get("result") ?? doc_empty_obj()
-        assert (res_id.get("plan") ?? DocValue.Null) == DocValue.Str("ID_LOOKUP")
-        assert (res_id.get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 2u64
+        let res_id = r_id.get("result") ?? bloodb.doc.doc_empty_obj()
+        assert (res_id.get("plan") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("ID_LOOKUP")
+        assert (res_id.get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 2u64
 
         let r_del = pr0b_exec_json(mut eng, r#"{"action":"deleteMany","collection":"c","filter":{"_id":42}}"#)?
-        assert ((r_del.get("result") ?? doc_empty_obj()).get("deletedCount") ?? DocValue.Null) == DocValue.Int(2i64)
+        assert ((r_del.get("result") ?? bloodb.doc.doc_empty_obj()).get("deletedCount") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(2i64)
         let r_after = pr0b_exec_json(mut eng, r#"{"action":"find","collection":"c","filter":{"_id":42}}"#)?
-        assert ((r_after.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 0u64
+        assert ((r_after.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 0u64
     }
 }
 
@@ -479,32 +479,32 @@ test "pr0b 7 staged v1 tx_staging commit with legacy coerced _id rejects canonic
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Case A: concurrent insertOne(_id: 42) after readLsn=0 -> TxConflict
         let dir_a = "/pr0b_r2_tx_a"
-        let e_a = Engine.new(dir_a, .None)
-        ensure_data_dir(e_a)?
+        let e_a = bloodb.engine.Engine.new(dir_a, .None)
+        bloodb.engine.ensure_data_dir(e_a)?
         std.sys.Fs.make_dir_all(std.path.join(dir_a, "tx_staging"))?
         let v1_a = r#"{"txId":"tx_v1_a","owner":"","readLsn":0,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["c","{\"$numberLong\":\"42\"}"]],"writtenCols":[],"stagedOps":[{"op":"putDoc","col":"c","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":{"$numberLong":"42"},"src":"v1_tx"}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(dir_a, "tx_v1_a"), std.bytes.of_str(v1_a).view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(dir_a, "tx_v1_a"), std.bytes.of_str(v1_a).view_of(), std.os.SyncMode.Stable)?
         let _ = pr0b_exec_json(mut e_a, r#"{"action":"insertOne","collection":"c","document":{"_id":42,"src":"auto"}}"#)?
-        assert (try { pr0b_exec_json(mut e_a, r#"{"action":"commitTransaction","txId":"tx_v1_a"}"#)? }) is .Err(DbError.TxConflict { .. })
+        assert (try { pr0b_exec_json(mut e_a, r#"{"action":"commitTransaction","txId":"tx_v1_a"}"#)? }) is .Err(bloodb.doc.DbError.TxConflict { .. })
         let q_a = pr0b_exec_json(mut e_a, r#"{"action":"find","collection":"c","filter":{}}"#)?
-        assert ((q_a.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 1u64
+        assert ((q_a.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 1u64
 
         // Case B: _id=42 existed before readLsn=1 -> DuplicateKey
         let dir_b = "/pr0b_r2_tx_b"
-        let e_b = Engine.new(dir_b, .None)
+        let e_b = bloodb.engine.Engine.new(dir_b, .None)
         let _ = pr0b_exec_json(mut e_b, r#"{"action":"insertOne","collection":"c","document":{"_id":42,"src":"auto"}}"#)?
         std.sys.Fs.make_dir_all(std.path.join(dir_b, "tx_staging"))?
         let v1_b = r#"{"txId":"tx_v1_b","owner":"","readLsn":1,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["c","{\"$numberLong\":\"42\"}"]],"writtenCols":[],"stagedOps":[{"op":"putDoc","col":"c","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":{"$numberLong":"42"},"src":"v1_tx"}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(dir_b, "tx_v1_b"), std.bytes.of_str(v1_b).view_of(), std.os.SyncMode.Stable)?
-        assert (try { pr0b_exec_json(mut e_b, r#"{"action":"commitTransaction","txId":"tx_v1_b"}"#)? }) is .Err(DbError.DuplicateKey { .. })
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(dir_b, "tx_v1_b"), std.bytes.of_str(v1_b).view_of(), std.os.SyncMode.Stable)?
+        assert (try { pr0b_exec_json(mut e_b, r#"{"action":"commitTransaction","txId":"tx_v1_b"}"#)? }) is .Err(bloodb.doc.DbError.DuplicateKey { .. })
 
         // Case C: DelDoc("c", "42") before PutDoc legacy key in same tx succeeds
         let v1_c = r#"{"txId":"tx_v1_c","owner":"","readLsn":1,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["c","42"],["c","{\"$numberLong\":\"42\"}"]],"writtenCols":[],"stagedOps":[{"op":"delDoc","col":"c","idKey":"42"},{"op":"putDoc","col":"c","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":{"$numberLong":"42"},"src":"replaced"}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(dir_b, "tx_v1_c"), std.bytes.of_str(v1_c).view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(dir_b, "tx_v1_c"), std.bytes.of_str(v1_c).view_of(), std.os.SyncMode.Stable)?
         let r_c = pr0b_exec_json(mut e_b, r#"{"action":"commitTransaction","txId":"tx_v1_c"}"#)?
-        assert ((r_c.get("result") ?? doc_empty_obj()).get("committed") ?? DocValue.Null) == DocValue.Bool(true)
+        assert ((r_c.get("result") ?? bloodb.doc.doc_empty_obj()).get("committed") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(true)
         let q_c = pr0b_exec_json(mut e_b, r#"{"action":"find","collection":"c","filter":{"_id":42}}"#)?
-        assert ((q_c.get("result") ?? doc_empty_obj()).get("documents") ?? DocValue.Arr([])).as_arr_len_or_zero() == 1u64
+        assert ((q_c.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 1u64
     }
 }
 
@@ -512,90 +512,90 @@ test "pr0b 8 DropCol + PutDoc succeeds in interactive and legacy staged transact
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Case A: interactive tx dropping legacy collection then inserting canonical _id=42
         let d1 = "/pr0b_r3_drop_a"
-        let e1 = Engine.new(d1, .None)
-        ensure_data_dir(e1)?
+        let e1 = bloodb.engine.Engine.new(d1, .None)
+        bloodb.engine.ensure_data_dir(e1)?
         std.sys.Fs.make_dir_all(std.path.join(d1, "tx_staging"))?
         let seed_ws = r#"{"txId":"tx_seed","owner":"","readLsn":0,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["c","{\"$numberLong\":\"42\"}"]],"writtenCols":[],"stagedOps":[{"op":"putDoc","col":"c","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":42,"v":"old"}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(d1, "tx_seed"), std.bytes.of_str(seed_ws).view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(d1, "tx_seed"), std.bytes.of_str(seed_ws).view_of(), std.os.SyncMode.Stable)?
         let _ = pr0b_exec_json(mut e1, r#"{"action":"commitTransaction","txId":"tx_seed"}"#)?
         let b1 = pr0b_exec_json(mut e1, r#"{"action":"beginTransaction"}"#)?
-        let tx1 = match (b1.get("result") ?? doc_empty_obj()).get("txId") { .Some(.Str(s)) => s, _ => "" }
+        let tx1 = match (b1.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") { .Some(.Str(s)) => s, _ => "" }
         let _ = pr0b_exec_json(mut e1, "{\"action\":\"dropCollection\",\"collection\":\"c\",\"txId\":\"${tx1}\"}")?
         let _ = pr0b_exec_json(mut e1, "{\"action\":\"insertOne\",\"collection\":\"c\",\"document\":{\"_id\":42,\"v\":\"new\"},\"txId\":\"${tx1}\"}")?
         let c1 = pr0b_exec_json(mut e1, "{\"action\":\"commitTransaction\",\"txId\":\"${tx1}\"}")?
-        assert ((c1.get("result") ?? doc_empty_obj()).get("committed") ?? DocValue.Null) == DocValue.Bool(true)
+        assert ((c1.get("result") ?? bloodb.doc.doc_empty_obj()).get("committed") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(true)
 
         // Case B: legacy staged DropCol + legacy PutDoc over existing canonical _id=42
         let d2 = "/pr0b_r3_drop_b"
-        let e2 = Engine.new(d2, .None)
+        let e2 = bloodb.engine.Engine.new(d2, .None)
         let _ = pr0b_exec_json(mut e2, r#"{"action":"insertOne","collection":"c","document":{"_id":42,"v":"old"}}"#)?
         std.sys.Fs.make_dir_all(std.path.join(d2, "tx_staging"))?
         let drop_ws = r#"{"txId":"tx_drop_leg","owner":"","readLsn":1,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["c","{\"$numberLong\":\"42\"}"]],"writtenCols":["c"],"stagedOps":[{"op":"dropCol","col":"c"},{"op":"putDoc","col":"c","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":42,"v":"new"}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(d2, "tx_drop_leg"), std.bytes.of_str(drop_ws).view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(d2, "tx_drop_leg"), std.bytes.of_str(drop_ws).view_of(), std.os.SyncMode.Stable)?
         let c2 = pr0b_exec_json(mut e2, r#"{"action":"commitTransaction","txId":"tx_drop_leg"}"#)?
-        assert ((c2.get("result") ?? doc_empty_obj()).get("committed") ?? DocValue.Null) == DocValue.Bool(true)
+        assert ((c2.get("result") ?? bloodb.doc.doc_empty_obj()).get("committed") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(true)
     }
 }
 
 test "pr0b 9 OR_INDEX_MERGE retains missed exact _id keys in readKeys for OSI conflicts" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/pr0b_r3_or_osi"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
         let _ = pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":"x","v":1}}"#)?
 
         let b1 = pr0b_exec_json(mut eng, r#"{"action":"beginTransaction"}"#)?
-        let tx1 = match (b1.get("result") ?? doc_empty_obj()).get("txId") { .Some(.Str(s)) => s, _ => "" }
+        let tx1 = match (b1.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") { .Some(.Str(s)) => s, _ => "" }
         let _ = pr0b_exec_json(mut eng, "{\"action\":\"find\",\"collection\":\"c\",\"filter\":{\"$$or\":[{\"_id\":42},{\"_id\":\"missing_str\"},{\"_id\":\"x\"}]},\"txId\":\"${tx1}\"}")?
         let _ = pr0b_exec_json(mut eng, "{\"action\":\"insertOne\",\"collection\":\"other\",\"document\":{\"_id\":\"r1\"},\"txId\":\"${tx1}\"}")?
         let _ = pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":42,"v":2}}"#)?
-        assert (try { pr0b_exec_json(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx1}\"}")? }) is .Err(DbError.TxConflict { .. })
+        assert (try { pr0b_exec_json(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx1}\"}")? }) is .Err(bloodb.doc.DbError.TxConflict { .. })
 
         let b2 = pr0b_exec_json(mut eng, r#"{"action":"beginTransaction"}"#)?
-        let tx2 = match (b2.get("result") ?? doc_empty_obj()).get("txId") { .Some(.Str(s)) => s, _ => "" }
+        let tx2 = match (b2.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") { .Some(.Str(s)) => s, _ => "" }
         let _ = pr0b_exec_json(mut eng, "{\"action\":\"find\",\"collection\":\"c\",\"filter\":{\"$$or\":[{\"_id\":99},{\"_id\":\"missing_str\"},{\"_id\":\"x\"}]},\"txId\":\"${tx2}\"}")?
         let _ = pr0b_exec_json(mut eng, "{\"action\":\"insertOne\",\"collection\":\"other\",\"document\":{\"_id\":\"r2\"},\"txId\":\"${tx2}\"}")?
         let _ = pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":"missing_str","v":2}}"#)?
-        assert (try { pr0b_exec_json(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx2}\"}")? }) is .Err(DbError.TxConflict { .. })
+        assert (try { pr0b_exec_json(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx2}\"}")? }) is .Err(bloodb.doc.DbError.TxConflict { .. })
     }
 }
 
 test "pr0b 10 intra-tx legacy duplicate and DelDoc+PutDoc+PutDoc both fail with DuplicateKey" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let d1 = "/pr0b_r3_intra_a"
-        let e1 = Engine.new(d1, .None)
-        ensure_data_dir(e1)?
+        let e1 = bloodb.engine.Engine.new(d1, .None)
+        bloodb.engine.ensure_data_dir(e1)?
         std.sys.Fs.make_dir_all(std.path.join(d1, "tx_staging"))?
         let ws1 = r#"{"txId":"tx_intra","owner":"","readLsn":0,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["c","{\"$numberLong\":\"42\"}"],["c","42"]],"writtenCols":[],"stagedOps":[{"op":"putDoc","col":"c","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":42,"v":1}},{"op":"putDoc","col":"c","idKey":"42","lsn":0,"doc":{"_id":42,"v":2}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(d1, "tx_intra"), std.bytes.of_str(ws1).view_of(), std.os.SyncMode.Stable)?
-        assert (try { pr0b_exec_json(mut e1, r#"{"action":"commitTransaction","txId":"tx_intra"}"#)? }) is .Err(DbError.DuplicateKey { .. })
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(d1, "tx_intra"), std.bytes.of_str(ws1).view_of(), std.os.SyncMode.Stable)?
+        assert (try { pr0b_exec_json(mut e1, r#"{"action":"commitTransaction","txId":"tx_intra"}"#)? }) is .Err(bloodb.doc.DbError.DuplicateKey { .. })
 
         let d2 = "/pr0b_r3_intra_b"
-        let e2 = Engine.new(d2, .None)
+        let e2 = bloodb.engine.Engine.new(d2, .None)
         let _ = pr0b_exec_json(mut e2, r#"{"action":"insertOne","collection":"c","document":{"_id":42,"v":0}}"#)?
         std.sys.Fs.make_dir_all(std.path.join(d2, "tx_staging"))?
         let ws2 = r#"{"txId":"tx_dpp","owner":"","readLsn":1,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["c","42"],["c","{\"$numberLong\":\"42\"}"]],"writtenCols":[],"stagedOps":[{"op":"delDoc","col":"c","idKey":"42"},{"op":"putDoc","col":"c","idKey":"42","lsn":0,"doc":{"_id":42,"v":1}},{"op":"putDoc","col":"c","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":42,"v":2}}]}"#
-        std.sys.Fs.write_durable(tx_staging_path(d2, "tx_dpp"), std.bytes.of_str(ws2).view_of(), std.os.SyncMode.Stable)?
-        assert (try { pr0b_exec_json(mut e2, r#"{"action":"commitTransaction","txId":"tx_dpp"}"#)? }) is .Err(DbError.DuplicateKey { .. })
+        std.sys.Fs.write_durable(bloodb.engine.tx_staging_path(d2, "tx_dpp"), std.bytes.of_str(ws2).view_of(), std.os.SyncMode.Stable)?
+        assert (try { pr0b_exec_json(mut e2, r#"{"action":"commitTransaction","txId":"tx_dpp"}"#)? }) is .Err(bloodb.doc.DbError.DuplicateKey { .. })
     }
 }
 
 test "pr0b 11 staged legacy DuplicateKey preserves tx_staging and does not bump tx_conflicts_total" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/pr0b_r3_dup_metric"
-        let eng = Engine.new(dir, .None)
+        let eng = bloodb.engine.Engine.new(dir, .None)
         let _ = pr0b_exec_json(mut eng, r#"{"action":"insertOne","collection":"can","document":{"_id":42,"v":"can"}}"#)?
         std.sys.Fs.make_dir_all(std.path.join(dir, "tx_staging"))?
-        let txp = tx_staging_path(dir, "tx_osi_dup")
+        let txp = bloodb.engine.tx_staging_path(dir, "tx_osi_dup")
         let ws = r#"{"txId":"tx_osi_dup","owner":"","readLsn":1,"expiresAtMs":999999999,"readKeys":[],"readScans":[],"writtenKeys":[["can","{\"$numberLong\":\"42\"}"]],"writtenCols":[],"stagedOps":[{"op":"putDoc","col":"can","idKey":"{\"$numberLong\":\"42\"}","lsn":0,"doc":{"_id":42,"v":"dup"}}]}"#
         std.sys.Fs.write_durable(txp, std.bytes.of_str(ws).view_of(), std.os.SyncMode.Stable)?
         let before = eng.state.metrics.tx_conflicts_total
-        assert (try { pr0b_exec_json(mut eng, r#"{"action":"commitTransaction","txId":"tx_osi_dup"}"#)? }) is .Err(DbError.DuplicateKey { .. })
+        assert (try { pr0b_exec_json(mut eng, r#"{"action":"commitTransaction","txId":"tx_osi_dup"}"#)? }) is .Err(bloodb.doc.DbError.DuplicateKey { .. })
         assert eng.state.metrics.tx_conflicts_total == before
         assert std.sys.Fs.exists(txp)?
     }
 }
 
-priv fn DocValue.as_arr_len_or_zero(v: DocValue) -> u64 {
+priv fn bloodb.doc.DocValue.as_arr_len_or_zero(v: bloodb.doc.DocValue) -> u64 {
     match v {
         .Arr(xs) => xs.len()
         _ => 0u64

@@ -49,7 +49,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/blood-ci-archives
-          key: blood-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.blood') }}
+          key: blood-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'package.blood') }}
 
       - name: Install pinned Blood toolchain
         run: |
@@ -102,8 +102,8 @@ jobs:
           trap cleanup_wt EXIT
           git worktree add --detach "$BASE_WT" "$TARGET_REV"
 
-          CUR_PIN="$(python3 -c 'import pathlib,re,sys; pins=re.findall(r"(?m)^\s*toolchain:\s*\"([^\"]+)\"", pathlib.Path(sys.argv[1]).read_text()); print(pins[0] if len(pins)==1 else "")' "package.blood")"
-          BASE_PIN="$(python3 -c 'import pathlib,re,sys; pins=re.findall(r"(?m)^\s*toolchain:\s*\"([^\"]+)\"", pathlib.Path(sys.argv[1]).read_text()); print(pins[0] if len(pins)==1 else "")' "$BASE_WT/package.blood")"
+          CUR_PIN="$(python3 -c 'import pathlib,re,sys; d=pathlib.Path(sys.argv[1]); f=d/"workspace.blood" if (d/"workspace.blood").is_file() else d/"package.blood"; pins=re.findall(r"(?m)^\s*toolchain:\s*\"([^\"]+)\"", f.read_text()); print(pins[0] if len(pins)==1 else "")' ".")"
+          BASE_PIN="$(python3 -c 'import pathlib,re,sys; d=pathlib.Path(sys.argv[1]); f=d/"workspace.blood" if (d/"workspace.blood").is_file() else d/"package.blood"; pins=re.findall(r"(?m)^\s*toolchain:\s*\"([^\"]+)\"", f.read_text()); print(pins[0] if len(pins)==1 else "")' "$BASE_WT")"
 
           if [[ -z "$CUR_PIN" || "$BASE_PIN" != "$CUR_PIN" ]]; then
             echo "Base revision pins Blood '$BASE_PIN' != current '$CUR_PIN'; skipping cross-toolchain --base diff (standalone --zero-gate already enforced)."

@@ -21,14 +21,16 @@ fn find_repo_root() -> str needs { std.sys.Fs } fails { BuildError, std.sys.IoEr
     let dir = std.sys.Fs.resolve(".")?
     let depth = 0u64
     while depth < 32 {
-        let pkg = std.path.join(dir, "package.blood")
-        let entry = std.path.join(dir, "main.blood")
-        if std.sys.Fs.exists(pkg)? && std.sys.Fs.exists(entry)? {
+        let has_manifest = std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))?
+            || std.sys.Fs.exists(std.path.join(dir, "package.blood"))?
+        let has_entry = std.sys.Fs.exists(std.path.join(dir, "main.blood"))?
+            || std.sys.Fs.exists(std.path.join(dir, "app/bloodb/main.blood"))?
+        if has_manifest && has_entry {
             return dir
         }
-        let parent = try { std.path.parent(dir)? } catch { NotFound { .. } => fail BuildError { msg: "Could not locate bloodb repo root (package.blood + main.blood)" } }
+        let parent = try { std.path.parent(dir)? } catch { NotFound { .. } => fail BuildError { msg: "Could not locate bloodb repo root (workspace.blood/package.blood + main.blood)" } }
         if parent == dir || parent.is_empty() {
-            fail BuildError { msg: "Could not locate bloodb repo root (package.blood + main.blood)" }
+            fail BuildError { msg: "Could not locate bloodb repo root (workspace.blood/package.blood + main.blood)" }
         }
         dir = parent
         depth = depth + 1

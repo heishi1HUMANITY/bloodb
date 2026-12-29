@@ -6,56 +6,33 @@ pub struct CommandReply {
     pub body_json: str,
 }
 
-/// Acquire an advisory lock descriptor and return it (closing it releases the lock).
-priv fn acquire_lock(eng: Engine, exclusive: bool) -> std.os.Fd needs { std.sys.Fs } fails { DbError } {
-    try { std.sys.Fs.make_dir_all(eng.data_dir)? } catch {
-        e => fail io_err("create data_dir", e)
-    }
-    let lp = eng.lock_path()
-    let fd = try { std.sys.Fs.open(lp, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch {
-        e => fail io_err("open lock file", e)
-    }
-    let mode = if exclusive { std.os.FlockMode.Exclusive } else { std.os.FlockMode.Shared }
-    let res = try { std.sys.Fs.lock(fd, mode)? }
-    if res is .Err(e) {
-        std.sys.Fs.close_quiet(move fd)
-        fail io_err("acquire flock", e)
-    }
-    let dir_res = try { ensure_data_dir(eng)? }
-    if dir_res is .Err(e) {
-        std.sys.Fs.close_quiet(move fd)
-        fail e
-    }
-    fd
-}
-
 /// Extract required collection name from request.
-priv fn req_col(req: DocValue) -> str fails { DbError } {
+priv fn req_col(req: bloodb.doc.DocValue) -> str fails { bloodb.doc.DbError } {
     match req.get("collection") {
         .Some(.Str(s)) => {
-            validate_col_name(s)?
+            bloodb.engine.validate_col_name(s)?
             s
         }
-        _ => fail DbError.InvalidQuery { msg: "Missing or invalid 'collection' string" }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Missing or invalid 'collection' string" }
     }
 }
 
 /// Build an OK response envelope `{"ok":true,"result":...}`.
-priv fn ok_envelope(move result: DocValue) -> DocValue {
-    let out = doc_empty_obj()
-    set_field(mut out, "ok", DocValue.Bool(true))
-    set_field(mut out, "result", result)
+priv fn ok_envelope(move result: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
+    let out = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut out, "ok", bloodb.doc.DocValue.Bool(true))
+    bloodb.doc.set_field(mut out, "result", result)
     out
 }
 
 priv fn try_run_ddl_or_index_on_view(
-    mut eng: Engine,
-    principal: Principal,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
     action: str,
-    req: DocValue,
-    mut ws_opt: Option<TxWorkspace>,
-    mut ops_out: Vec<TxOp>,
-) -> Option<DocValue> needs { std.sys.Fs } fails { DbError } {
+    req: bloodb.doc.DocValue,
+    mut ws_opt: Option<bloodb.engine.TxWorkspace>,
+    mut ops_out: Vec<bloodb.engine.TxOp>,
+) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if action == "listCollections" {
         return .Some(exec_list_collections(eng, principal))
     }
@@ -71,7 +48,7 @@ priv fn try_run_ddl_or_index_on_view(
     if action == "dropCollection" {
         return .Some(exec_drop_collection(eng, req, mut ws_opt, mut ops_out)?)
     }
-    if action == "createTextIndex" || (action == "createIndex" && key_doc_is_text(req.get("key") ?? DocValue.Null)) {
+    if action == "createTextIndex" || (action == "createIndex" && key_doc_is_text(req.get("key") ?? bloodb.doc.DocValue.Null)) {
         return .Some(exec_create_text_index(mut eng, req, mut ws_opt, mut ops_out)?)
     }
     if action == "createVectorIndex" {
@@ -90,13 +67,13 @@ priv fn try_run_ddl_or_index_on_view(
 }
 
 priv fn try_run_write_on_view(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     action: str,
-    req: DocValue,
-    mut ws_opt: Option<TxWorkspace>,
+    req: bloodb.doc.DocValue,
+    mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     tnow: i64,
-    mut ops_out: Vec<TxOp>,
-) -> Option<DocValue> needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    mut ops_out: Vec<bloodb.engine.TxOp>,
+) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
     if action == "insertOne" {
         return .Some(exec_insert_one(mut eng, req, mut ws_opt, mut ops_out)?)
     }
@@ -114,18 +91,18 @@ priv fn try_run_write_on_view(
 
 /// Execute a single logical command against `eng` + optional `TxWorkspace`.
 priv fn run_action_on_view(
-    mut eng: Engine,
-    principal: Principal,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
     action: str,
-    req: DocValue,
-    mut ws_opt: Option<TxWorkspace>,
+    req: bloodb.doc.DocValue,
+    mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut pending_cursors: Vec<PendingCursor>,
     defer_cursors: bool,
     tnow: i64,
     capture_tx_vecs: bool,
-    mut tx_prebuilt_vecs: std.Map<str, Vec<VectorIndex>>,
-) -> (DocValue, Vec<TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
-    let ops_out: Vec<TxOp> = []
+    mut tx_prebuilt_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>>,
+) -> (bloodb.doc.DocValue, Vec<bloodb.engine.TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
+    let ops_out: Vec<bloodb.engine.TxOp> = []
     if try_run_ddl_or_index_on_view(mut eng, principal, action, req, mut ws_opt, mut ops_out)? is .Some(res) {
         return (res, ops_out)
     }
@@ -147,10 +124,10 @@ priv fn run_action_on_view(
     if action == "aggregate" {
         return (exec_aggregate(mut eng, req, mut ws_opt, mut pending_cursors, defer_cursors, tnow, capture_tx_vecs, mut tx_prebuilt_vecs)?, ops_out)
     }
-    fail DbError.InvalidQuery { msg: "Unknown action '${action}'" }
+    fail bloodb.doc.DbError.InvalidQuery { msg: "Unknown action '${action}'" }
 }
 
-priv fn req_has_nonempty_tx_id(req: DocValue) -> bool {
+priv fn req_has_nonempty_tx_id(req: bloodb.doc.DocValue) -> bool {
     match req.get("txId") {
         .Some(.Str(tx_s)) => !tx_s.is_empty()
         _ => false
@@ -158,17 +135,17 @@ priv fn req_has_nonempty_tx_id(req: DocValue) -> bool {
 }
 
 priv fn reverify_synced_auth(
-    mut eng: Engine,
+    mut eng: bloodb.engine.Engine,
     action: str,
-    req: DocValue,
+    req: bloodb.doc.DocValue,
     cred: str,
     tnow: i64,
-) -> Principal fails { DbError } {
+) -> bloodb.engine.Principal fails { bloodb.doc.DbError } {
     if eng.cgi_mode && !engine_has_legacy_key(eng) && !eng.state.auth.initialized && !is_cgi_unauth_allowed_action(action) {
-        fail DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
+        fail bloodb.doc.DbError.Forbidden { msg: "CGI writes and admin actions require authentication to be configured first" }
     }
     let principal = try {
-        authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
+        bloodb.engine.authenticate_request(eng.api_key, eng.state.auth, cred, tnow)?
     } catch {
         e => {
             eng.state.metrics.auth_failures_total = eng.state.metrics.auth_failures_total + 1u64
@@ -183,15 +160,15 @@ priv fn reverify_synced_auth(
 }
 
 priv fn dispatch_locked_command(
-    mut eng: Engine,
-    principal: Principal,
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
     action: str,
-    req: DocValue,
+    req: bloodb.doc.DocValue,
     read_only: bool,
     needs_excl: bool,
     needs_writer: bool,
     tnow: i64,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     if try_exec_user_admin_command(mut eng, principal, action, req)? is .Some(res) {
         return res
     }
@@ -227,32 +204,32 @@ priv fn dispatch_locked_command(
     exec_autocommit_action(mut eng, principal, action, req, read_only, tnow)?
 }
 
-priv fn build_ping_health_envelope(is_replica: bool) -> DocValue {
-    let r = doc_empty_obj()
-    set_field(mut r, "status", DocValue.Str("ok"))
-    set_field(mut r, "engine", DocValue.Str("BlooDB 0.2.1"))
-    set_field(mut r, "role", DocValue.Str(if is_replica { "replica" } else { "primary" }))
+priv fn build_ping_health_envelope(is_replica: bool) -> bloodb.doc.DocValue {
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "status", bloodb.doc.DocValue.Str("ok"))
+    bloodb.doc.set_field(mut r, "engine", bloodb.doc.DocValue.Str("BlooDB 0.2.1"))
+    bloodb.doc.set_field(mut r, "role", bloodb.doc.DocValue.Str(if is_replica { "replica" } else { "primary" }))
     ok_envelope(move r)
 }
 
 /// Core command execution returning `DocValue` or `DbError`.
 pub fn execute_command_result(
-    mut eng: Engine,
-    req: DocValue,
+    mut eng: bloodb.engine.Engine,
+    req: bloodb.doc.DocValue,
     supplied_key: Option<str>,
-) -> DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     if !(req is .Obj(_)) {
-        fail DbError.InvalidQuery { msg: "Request body must be a JSON object" }
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Request body must be a JSON object" }
     }
     let action = match req.get("action") {
         .Some(.Str(s)) => s
-        _ => fail DbError.InvalidQuery { msg: "Request missing string 'action'" }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Request missing string 'action'" }
     }
     eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
     if action == "ping" || action == "health" {
         return build_ping_health_envelope(eng.state.is_replica)
     }
-    let tnow = wall_now_ms()
+    let tnow = bloodb.engine.wall_now_ms()
     let cred = extract_credential(req, supplied_key)
 
     // Enforce CGI mode policy before any lock acquisition (blocks setupAuth and unauth writes/admin).
@@ -269,9 +246,9 @@ pub fn execute_command_result(
     }
 
     // Check replica read-only guard early (both in-memory flag and persistent replica.json marker)
-    if (eng.state.is_replica || is_replica_marker_present(eng.data_dir)?) && is_write_or_ddl_action(action) {
+    if (eng.state.is_replica || bloodb.engine.is_replica_marker_present(eng.data_dir)?) && is_write_or_ddl_action(action) {
         eng.state.is_replica = true
-        fail DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
+        fail bloodb.doc.DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
     }
 
     // Verify auth and basic permissions read-only BEFORE acquiring any exclusive write lock or mutating wal.log.
@@ -281,19 +258,19 @@ pub fn execute_command_result(
     let has_tx_id = req_has_nonempty_tx_id(req)
     let read_only = is_read_only_action(action)
     let (needs_excl, needs_writer) = command_lock_mode(action, req, pre_principal, eng, has_tx_id)
-    let lock_fd = acquire_lock(eng, needs_excl)?
+    let lock_fd = bloodb.engine.acquire_lock(eng, needs_excl)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    sync_state_locked(mut eng, needs_writer)?
+    bloodb.engine.sync_state_locked(mut eng, needs_writer)?
 
     // Re-check replica read-only and CGI unconfigured-auth guards, then re-verify against freshly synced auth.bdb.
     if eng.state.is_replica && is_write_or_ddl_action(action) {
-        fail DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
+        fail bloodb.doc.DbError.ReplicaReadOnly { msg: "Replica is read-only; promote or write to primary" }
     }
     let principal = reverify_synced_auth(mut eng, action, req, cred, tnow)?
 
     // Ensure primaries persist a 128-bit random DB ID in db_meta.json before WAL writes.
     if !eng.state.is_replica && needs_writer && action != "restorePitr" && action != "replPromote" {
-        let _ = ensure_db_id_random(eng.data_dir)?
+        let _ = bloodb.engine.ensure_db_id_random(eng.data_dir)?
     }
 
     dispatch_locked_command(mut eng, principal, action, req, read_only, needs_excl, needs_writer, tnow)?
@@ -306,7 +283,7 @@ priv fn is_prewarm_read_action(sa: str) -> bool {
 }
 
 priv fn collect_prewarm_cols_from_ops(
-    ops: Vec<DocValue>,
+    ops: Vec<bloodb.doc.DocValue>,
     mut include: Vec<str>,
     mut exclude: std.Set<str>,
 ) {
@@ -330,7 +307,7 @@ priv fn collect_prewarm_cols_from_ops(
     }
 }
 
-priv fn prewarm_command_sidecars(mut eng: Engine, action: str, req: DocValue) needs { std.sys.Fs } {
+priv fn prewarm_command_sidecars(mut eng: bloodb.engine.Engine, action: str, req: bloodb.doc.DocValue) needs { std.sys.Fs } {
     let include: Vec<str> = []
     let exclude: std.Set<str> = std.Set.new<str>()
     if action == "groupCommit" {
@@ -361,8 +338,8 @@ priv fn prewarm_command_sidecars(mut eng: Engine, action: str, req: DocValue) ne
         let cn = include[ti]
         if !exclude.contains(cn) {
             if eng.state.cols.remove(cn) is .Some(col) {
-                prewarm_clean_sidecars_only(mut col, eng.data_dir)
-                prewarm_col_pages_bounded(mut col, eng.data_dir)
+                bloodb.engine.prewarm_clean_sidecars_only(mut col, eng.data_dir)
+                bloodb.engine.prewarm_col_pages_bounded(mut col, eng.data_dir)
                 eng.state.cols.insert(cn.clone(), move col)
             }
         }
@@ -374,38 +351,38 @@ priv fn prewarm_command_sidecars(mut eng: Engine, action: str, req: DocValue) ne
 /// `execute_command_result`'s step-budget frame so cold-start replay and sidecar loading each stay
 /// strictly isolated and unauthenticated callers never acquire exclusive write locks or truncate `wal.log`.
 pub fn pre_sync_for_command(
-    mut eng: Engine,
-    req: DocValue,
+    mut eng: bloodb.engine.Engine,
+    req: bloodb.doc.DocValue,
     supplied_key: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
     if !(req is .Obj(_)) { return }
     let action = match req.get("action") {
         .Some(.Str(s)) => s
         _ => return
     }
     if action == "ping" || action == "health" { return }
-    let tnow = wall_now_ms()
+    let tnow = bloodb.engine.wall_now_ms()
     enforce_cgi_policy_pre(eng, action)?
     if action == "login" {
-        let lock_fd = acquire_lock(eng, false)?
+        let lock_fd = bloodb.engine.acquire_lock(eng, false)?
         defer std.sys.Fs.close_quiet(move lock_fd)
-        sync_state_locked(mut eng, false)?
+        bloodb.engine.sync_state_locked(mut eng, false)?
         return
     }
     if action == "setupAuth" {
         let _ = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
         return
     }
-    if (eng.state.is_replica || is_replica_marker_present(eng.data_dir)?) && is_write_or_ddl_action(action) {
+    if (eng.state.is_replica || bloodb.engine.is_replica_marker_present(eng.data_dir)?) && is_write_or_ddl_action(action) {
         eng.state.is_replica = true
         return
     }
     let pre_principal = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
     let has_tx_id = req_has_nonempty_tx_id(req)
     let (needs_excl, needs_writer) = command_lock_mode(action, req, pre_principal, eng, has_tx_id)
-    let lock_fd = acquire_lock(eng, needs_excl)?
+    let lock_fd = bloodb.engine.acquire_lock(eng, needs_excl)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    sync_state_locked(mut eng, needs_writer)?
+    bloodb.engine.sync_state_locked(mut eng, needs_writer)?
     if eng.state.is_replica && is_write_or_ddl_action(action) {
         return
     }
@@ -418,14 +395,14 @@ pub fn pre_sync_for_command(
 }
 
 /// Execute a JSON RPC command and convert any `DbError` into a structured HTTP/JSON reply.
-pub fn execute_command(mut eng: Engine, req: DocValue, supplied_key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn execute_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue, supplied_key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         if (try { pre_sync_for_command(mut eng, req, supplied_key)? }) is .Err(e) {
             eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
             fail e
         }
         let doc = execute_command_result(mut eng, req, supplied_key)?
-        let body_json = encode_doc_checked(doc, MAX_RESPONSE_BYTES)?
+        let body_json = bloodb.doc.encode_doc_checked(doc, bloodb.doc.MAX_RESPONSE_BYTES)?
         CommandReply { status: 200u16, body_json: body_json }
     } catch {
         e => CommandReply { status: e.http_status(), body_json: e.to_json() }
@@ -433,9 +410,9 @@ pub fn execute_command(mut eng: Engine, req: DocValue, supplied_key: Option<str>
 }
 
 /// Execute a raw JSON string command (used by HTTP, CGI, CLI, and REPL).
-pub fn execute_json_command(mut eng: Engine, body: [u8], supplied_key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn execute_json_command(mut eng: bloodb.engine.Engine, body: [u8], supplied_key: Option<str>) -> CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let req = try {
-        parse_doc_bytes(body)?
+        bloodb.doc.parse_doc_bytes(body)?
     } catch {
         e => return CommandReply { status: e.http_status(), body_json: e.to_json() }
     }
@@ -444,8 +421,8 @@ pub fn execute_json_command(mut eng: Engine, body: [u8], supplied_key: Option<st
 
 /// Execute a `find`, `aggregate`, or `vectorSearch` command and serialize documents as NDJSON lines.
 pub fn execute_ndjson_stream(
-    mut eng: Engine,
-    req: DocValue,
+    mut eng: bloodb.engine.Engine,
+    req: bloodb.doc.DocValue,
     supplied_key: Option<str>,
 ) -> (u16, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let reply = try {
@@ -463,15 +440,15 @@ pub fn execute_ndjson_stream(
             let total_bytes: u64 = 0u64
             let i: u64 = 0u64
             while i < docs.len() {
-                let rem = if total_bytes >= MAX_RESPONSE_BYTES { 0u64 } else { MAX_RESPONSE_BYTES - total_bytes }
+                let rem = if total_bytes >= bloodb.doc.MAX_RESPONSE_BYTES { 0u64 } else { bloodb.doc.MAX_RESPONSE_BYTES - total_bytes }
                 let line = try {
-                    encode_doc_checked(docs[i], rem)?
+                    bloodb.doc.encode_doc_checked(docs[i], rem)?
                 } catch {
                     e => return (e.http_status(), "${e.to_json()}\n")
                 }
                 let line_bytes = line.len()
                 if line_bytes >= rem {
-                    let e = DbError.InvalidQuery { msg: "Response exceeds maximum size (${MAX_RESPONSE_BYTES} bytes)" }
+                    let e = bloodb.doc.DbError.InvalidQuery { msg: "Response exceeds maximum size (${bloodb.doc.MAX_RESPONSE_BYTES} bytes)" }
                     return (e.http_status(), "${e.to_json()}\n")
                 }
                 total_bytes = total_bytes + line_bytes + 1u64
@@ -483,7 +460,7 @@ pub fn execute_ndjson_stream(
         }
         if res.get("document") is .Some(doc) {
             let line = try {
-                encode_doc_checked(doc, MAX_RESPONSE_BYTES - 1u64)?
+                bloodb.doc.encode_doc_checked(doc, bloodb.doc.MAX_RESPONSE_BYTES - 1u64)?
             } catch {
                 e => return (e.http_status(), "${e.to_json()}\n")
             }
@@ -491,7 +468,7 @@ pub fn execute_ndjson_stream(
         }
     }
     let line = try {
-        encode_doc_checked(reply, MAX_RESPONSE_BYTES - 1u64)?
+        bloodb.doc.encode_doc_checked(reply, bloodb.doc.MAX_RESPONSE_BYTES - 1u64)?
     } catch {
         e => return (e.http_status(), "${e.to_json()}\n")
     }
