@@ -397,3 +397,60 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         assert (unauth_ins.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("UNAUTHORIZED")
     }
 }
+
+test "pr2-1 wire bson auto objectid 0x07 and binary 0x05 subtypes roundtrip and sort" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wbt_pr21_oid_bin", .None)
+
+        // Wire insert without _id generates ObjectId and preserves Binary subtypes 0x00, 0x04, 0x80
+        let ins_cmd = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "insert", val: bloodb.doc.DocValue.Str("items") },
+            bloodb.doc.DocField { key: r"$db", val: bloodb.doc.DocValue.Str("bloodb") },
+            bloodb.doc.DocField { key: "documents", val: bloodb.doc.DocValue.Arr([
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Str("uuid") },
+                    bloodb.doc.DocField { key: "bin", val: bloodb.doc.DocValue.Binary { subtype: 4u8, data: [0xFFu8] } },
+                ]),
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Str("gen") },
+                    bloodb.doc.DocField { key: "bin", val: bloodb.doc.DocValue.Binary { subtype: 0u8, data: [0xFFu8] } },
+                ]),
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Str("user") },
+                    bloodb.doc.DocField { key: "bin", val: bloodb.doc.DocValue.Binary { subtype: 0x80u8, data: [0x01u8] } },
+                ]),
+            ]) },
+        ])
+        let ins_raw = bloodb.doc.encode_wire_bson(ins_cmd)?
+        let (ins_dec, _) = bloodb.doc.decode_wire_bson_prefix(ins_raw.view_of(), 0u64)?
+        let ins_rep = test_dispatch_mongo_cmd(mut eng, ins_dec)
+        assert (ins_rep.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (ins_rep.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(3i64)
+
+        // Wire upsert without _id returns ObjectId in upserted[0]._id
+        let up_rep = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"items","$db":"bloodb","updates":[{"q":{"tag":"up"},"u":{"$set":{"bin":{"$binary":{"base64":"AAA=","subType":"00"}}}},"upsert":true}]}"#)?)
+        assert (up_rep.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        match up_rep.get("upserted") {
+            .Some(.Arr(ups)) => assert ups.len() == 1u64 && (ups[0].get("_id") ?? bloodb.doc.DocValue.Null) is .ObjectId(_)
+            _ => assert false
+        }
+
+        // Wire find sorted by bin ascending yields gen (len 1, sub 0) < uuid (len 1, sub 4) < user (len 1, sub 0x80) < up (len 2, sub 0)
+        let f_rep = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"find":"items","$db":"bloodb","filter":{},"sort":{"bin":1}}"#)?)
+        let f_wire = bloodb.doc.encode_wire_bson(f_rep)?
+        let (f_dec, _) = bloodb.doc.decode_wire_bson_prefix(f_wire.view_of(), 0u64)?
+        let batch = match (f_dec.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") {
+            .Some(.Arr(a)) => a
+            _ => []
+        }
+        assert batch.len() == 4u64
+        assert (batch[0].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("gen")
+        assert (batch[1].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("uuid")
+        assert (batch[2].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("user")
+        assert (batch[3].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("up")
+        assert (batch[0].get("_id") ?? bloodb.doc.DocValue.Null) is .ObjectId(_)
+        assert (batch[1].get("bin") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Binary { subtype: 4u8, data: [0xFFu8] }
+        assert (batch[2].get("bin") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Binary { subtype: 0x80u8, data: [0x01u8] }
+    }
+}
+

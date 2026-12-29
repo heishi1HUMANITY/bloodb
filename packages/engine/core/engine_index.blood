@@ -1,5 +1,20 @@
 namespace bloodb.engine
 
+priv fn resolve_page_loc_id_val(
+    mut col: Collection,
+    data_dir: str,
+    lk: str,
+    move parsed: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if data_dir.is_empty() || col.page_spans.is_empty() { return parsed }
+    if col.oid_keys_exact && (parsed is .ObjectId(_)) { return parsed }
+    if !bloodb.doc.stored_id_val_is_ambiguous(parsed) { return parsed }
+    match col_get_doc(mut col, data_dir, lk)? {
+        .Some(d) => d.get("_id") ?? parsed
+        .None => parsed
+    }
+}
+
 /// Lazily build `col.id_tree` in RAM from `col.docs` and `col.doc_locs` (resolving
 /// ambiguous legacy `v0.2.1` page keys from `data_dir` when present).
 pub fn ensure_id_tree_loaded(mut col: Collection, data_dir: str) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
@@ -27,17 +42,12 @@ pub fn ensure_id_tree_loaded(mut col: Collection, data_dir: str) needs { std.sys
                     fail e
                 }
             }
-            let id_v = if bloodb.doc.stored_id_val_is_ambiguous(parsed) && !data_dir.is_empty() && !col.page_spans.is_empty() {
-                match (try { col_get_doc(mut col, data_dir, lk)? }) {
-                    .Ok(.Some(d)) => d.get("_id") ?? parsed
-                    .Ok(.None) => parsed
-                    .Err(e) => {
-                        col.id_tree.clear()
-                        fail e
-                    }
+            let id_v = match (try { resolve_page_loc_id_val(mut col, data_dir, lk, move parsed)? }) {
+                .Ok(v) => v
+                .Err(e) => {
+                    col.id_tree.clear()
+                    fail e
                 }
-            } else {
-                parsed
             }
             col.id_tree.insert(IdIndexKey { val: KeyAtom.Val(id_v), doc_id_key: lk.clone() }, lk)
         }
@@ -96,25 +106,29 @@ pub fn id_val_needs_id_tree(v: bloodb.doc.DocValue) -> bool {
         .Float(_) => true
         .Decimal(_) => true
         .DateTime(_) => true
-        .Bytes(_) => true
+        .Binary { .. } => true
         .Obj(_) => true
         .Arr(_) => true
         _ => false
     }
 }
 
-/// Return true if `col` contains any document key with `"$"` (possible legacy `v0.2.1` wrapper/coerced `_id`).
+priv fn is_ambiguous_dollar_id_key(k: str) -> bool {
+    k.contains("\"$") && !bloodb.doc.is_canonical_oid_id_key(k)
+}
+
+/// Return true if `col` contains any non-ObjectId document key with `"$"` (possible legacy `v0.2.1` wrapper/coerced `_id`).
 pub fn col_has_dollar_id_keys(col: view Collection) -> bool {
     let dkeys = col.docs.keys_view()
     let i: u64 = 0u64
     while i < dkeys.len() {
-        if dkeys[i].contains("\"$") { return true }
+        if is_ambiguous_dollar_id_key(dkeys[i]) { return true }
         i = i + 1u64
     }
     let lkeys = col.doc_locs.keys_view()
     let j: u64 = 0u64
     while j < lkeys.len() {
-        if lkeys[j].contains("\"$") { return true }
+        if is_ambiguous_dollar_id_key(lkeys[j]) { return true }
         j = j + 1u64
     }
     false

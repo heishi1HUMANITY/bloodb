@@ -174,7 +174,7 @@ pub fn save_tx_workspace(data_dir: str, ws: TxWorkspace) needs { std.sys.Fs } fa
     bloodb.doc.set_field(mut obj, "writtenKeys", encode_pairs(ws.written_keys))
     bloodb.doc.set_field(mut obj, "writtenCols", encode_strs(ws.written_cols))
     bloodb.doc.set_field(mut obj, "stagedOps", bloodb.doc.DocValue.Str("v2-bson-only"))
-    bloodb.doc.set_field(mut obj, "stagedOpsBson", bloodb.doc.DocValue.Bytes(ops_bson))
+    bloodb.doc.set_field(mut obj, "stagedOpsBson", bloodb.doc.DocValue.Binary { subtype: 0u8, data: ops_bson })
     let raw = std.bytes.of_str(bloodb.doc.encode_doc(obj))
     let p = tx_staging_path(data_dir, ws.tx_id)
     try { sio_write_durable(p, raw.view_of(), std.os.SyncMode.Stable)? } catch {
@@ -184,7 +184,7 @@ pub fn save_tx_workspace(data_dir: str, ws: TxWorkspace) needs { std.sys.Fs } fa
 
 priv fn decode_staged_ops_bson(tx_id: str, bson_val: bloodb.doc.DocValue) -> Vec<TxOp> fails { bloodb.doc.DbError } {
     let bs = match bson_val {
-        .Bytes(v) => v
+        .Binary { data: v, .. } => v
         _ => fail bloodb.doc.DbError.Corrupt { msg: "Transaction '${tx_id}' has non-binary 'stagedOpsBson'" }
     }
     let ops_wrap = bloodb.doc.decode_bson(bs.view_of())?

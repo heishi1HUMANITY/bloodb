@@ -459,14 +459,14 @@ test "m3 iter4 canonical_scalar_key non-finite floats unique index and lookup" {
 test "m3 iter5 canonical_scalar_key separates Bytes from $binary object" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
         let raw: Vec<u8> = [171u8]
-        let b_val = bloodb.doc.DocValue.Bytes(raw)
+        let b_val = bloodb.doc.DocValue.Binary { subtype: 0u8, data: raw }
         let obj_val = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$binary", val: bloodb.doc.DocValue.Str("ab") }])
         let str_val = bloodb.doc.DocValue.Str("bin:ab")
         assert canonical_scalar_key(b_val) != canonical_scalar_key(obj_val)
         assert canonical_scalar_key(b_val) != canonical_scalar_key(str_val)
         assert canonical_scalar_key(obj_val) != canonical_scalar_key(str_val)
 
-        // Unique index accepts both Bytes([0xab]) and {"$binary":"ab"} while rejecting dup Bytes
+        // Unique index accepts both Binary([0xab]) and {"$binary":"ab"} while rejecting dup Binary
         let col = Collection.new("bin_u")
         let u_def = index_def_from_doc(bloodb.doc.parse_doc(r#"{"key":{"v":1},"unique":true}"#)?)?
         col_create_index(mut col, u_def, 1u64)?
@@ -486,7 +486,7 @@ test "m3 iter5 canonical_scalar_key separates Bytes from $binary object" {
         }
         assert dup_b is .Err(_)
 
-        // $lookup keeps Bytes([0xab]) and {"$binary":"ab"} separate
+        // $lookup keeps Binary([0xab]) and {"$binary":"ab"} separate
         let left: Vec<bloodb.doc.DocValue> = [
             bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("lb") }, bloodb.doc.DocField { key: "v", val: b_val.clone() }]),
             bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("lo") }, bloodb.doc.DocField { key: "v", val: obj_val.clone() }]),
@@ -548,7 +548,7 @@ test "m4 bidx v1 roundtrip btree text vector and tamper rejection" {
         mk_idx.insert_doc(bloodb.doc.parse_doc(r#"{"_id":"m2","tag":"c"}"#)?, "\"m2\"")? // missing score
         let mk_bin = bloodb.doc.DocValue.Obj([
             bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Str("m3") },
-            bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Bytes([1u8, 2u8, 3u8]) },
+            bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Binary { subtype: 0u8, data: [1u8, 2u8, 3u8] } },
             bloodb.doc.DocField { key: "score", val: bloodb.doc.DocValue.Decimal(bloodb.doc.Decimal128 { unscaled: 425i64, scale: 1i32 }) },
         ])
         mk_idx.insert_doc(mk_bin, "\"m3\"")?
@@ -1800,5 +1800,167 @@ test "p2_21 id in range and and secondary in query planning" {
         assert or_plan.label() == "OR_INDEX_MERGE"
     }
 }
+
+test "pr2-1 mixed bson sort order binData subtypes objectid across collscan ixscan id_tree unique group lookup and bidx sidecar" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let dir = "/pr21_idx_sort"
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Canonical ascending order per MongoDB 8.3:
+        // null < number < string < object < array < binData(len->subtype->bytes) < objectId < bool < date
+        let arr_doc = bloodb.doc.parse_doc(r#"{"_id":"k_arr","v":[99]}"#)?
+        let docs: Vec<bloodb.doc.DocValue> = [
+            bloodb.doc.parse_doc(r#"{"_id":"k_date","v":{"$date":0}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_bool","v":false}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_oid2","v":{"$oid":"507f1f77bcf86cd799439012"}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_oid1","v":{"$oid":"507f1f77bcf86cd799439011"}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_bin_l2","v":{"$binary":{"base64":"AAA=","subType":"00"}}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_bin_s4","v":{"$binary":{"base64":"/w==","subType":"04"}}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_bin_s0_hi","v":{"$binary":{"base64":"/w==","subType":"00"}}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_bin_s0_lo","v":{"$binary":{"base64":"AQ==","subType":"00"}}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_obj","v":{"a":1}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_str","v":"507f1f77bcf86cd799439011"}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_num","v":1}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"k_null","v":null}"#)?,
+        ]
+        let expected_non_arr_asc: Vec<str> = [
+            "k_null", "k_num", "k_str", "k_obj",
+            "k_bin_s0_lo", "k_bin_s0_hi", "k_bin_s4", "k_bin_l2",
+            "k_oid1", "k_oid2", "k_bool", "k_date",
+        ]
+
+        let base_col = Collection.new("sort_eq")
+        let idx_col = Collection.new("sort_eq")
+        let u_def = index_def_from_doc(bloodb.doc.parse_doc(r#"{"name":"v_uniq","key":{"v":1},"unique":true}"#)?)?
+        let d_def = index_def_from_doc(bloodb.doc.parse_doc(r#"{"name":"v_desc","key":{"v":-1}}"#)?)?
+        col_create_index(mut idx_col, u_def.clone(), 1u64)?
+        col_create_index(mut idx_col, d_def.clone(), 1u64)?
+
+        let i: u64 = 0u64
+        while i < docs.len() {
+            let idk = id_to_key(docs[i].get("_id") ?? bloodb.doc.DocValue.Null)
+            col_put_doc(mut base_col, idk, i + 1u64, docs[i].clone())?
+            col_put_doc(mut idx_col, idk, i + 1u64, docs[i].clone())?
+            i = i + 1u64
+        }
+
+        // Duplicate same-subtype Binary and duplicate ObjectId rejected; different-subtype Binary already accepted above
+        assert (try {
+            col_put_doc(mut idx_col, "\"dup_oid\"", 99u64, bloodb.doc.parse_doc(r#"{"_id":"dup_oid","v":{"$oid":"507f1f77bcf86cd799439011"}}"#)?)?
+        }) is .Err(bloodb.doc.DbError.DuplicateKey { .. })
+        assert (try {
+            col_put_doc(mut idx_col, "\"dup_bin\"", 100u64, bloodb.doc.parse_doc(r#"{"_id":"dup_bin","v":{"$binary":{"base64":"/w==","subType":"04"}}}"#)?)?
+        }) is .Err(bloodb.doc.DbError.DuplicateKey { .. })
+
+        // Verify COLLSCAN vs IXSCAN(v_uniq) ascending & IXSCAN(v_desc) descending
+        let (cs_asc, _) = query_collection(base_col, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"v":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None)?
+        let (ix_asc, st_asc) = query_collection(idx_col, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"v":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None)?
+        assert st_asc.plan == "IXSCAN_SORT_LIMIT(v_uniq)"
+        assert_docs_equal_ordered(cs_asc, ix_asc)
+        let ai: u64 = 0u64
+        while ai < expected_non_arr_asc.len() {
+            assert (ix_asc[ai].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str(expected_non_arr_asc[ai].clone())
+            ai = ai + 1u64
+        }
+
+        let (cs_desc, _) = query_collection(base_col, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"v":-1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None)?
+        let (ix_desc, st_desc) = query_collection(idx_col, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"v":-1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None)?
+        assert st_desc.plan.starts_with("IXSCAN_SORT_LIMIT(")
+        assert_docs_equal_ordered(cs_desc, ix_desc)
+        let d_only_col = Collection.new("sort_eq")
+        d_only_col.docs = idx_col.docs.clone()
+        d_only_col.indexes = [idx_col.indexes[1].clone()]
+        let (ix_desc2, st_desc2) = query_collection(d_only_col, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"v":-1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None)?
+        assert st_desc2.plan == "IXSCAN_SORT_LIMIT(v_desc)"
+        assert_docs_equal_ordered(cs_desc, ix_desc2)
+
+        // Sidecar save + reload preserves exact B-tree order and unique enforcement
+        let side_f = save_btree_index_sidecar(dir, "sort_eq", 0u64, 1u64, 12u64, idx_col.indexes[0].clone())?
+        let reloaded = load_btree_index_sidecar(dir, side_f, "sort_eq", 1u64, 12u64, u_def)?
+        let re_col = Collection.new("sort_eq")
+        re_col.docs = idx_col.docs.clone()
+        re_col.indexes = [reloaded]
+        let (re_docs, re_st) = query_collection(
+            re_col, bloodb.doc.doc_empty_obj(),
+            bloodb.doc.parse_doc(r#"{"v":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None,
+        )?
+        assert re_st.plan == "IXSCAN_SORT_LIMIT(v_uniq)"
+        assert_docs_equal_ordered(cs_asc, re_docs)
+
+        // Now add array value (object < array < binData) and confirm COLLSCAN + multikey fallback match
+        col_put_doc(mut base_col, "\"k_arr\"", 13u64, arr_doc.clone())?
+        col_put_doc(mut idx_col, "\"k_arr\"", 13u64, arr_doc.clone())?
+        docs.push(arr_doc)
+        let (cs_full, _) = query_collection(base_col, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"v":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None)?
+        let (ix_full, _) = query_collection(idx_col, bloodb.doc.doc_empty_obj(), bloodb.doc.parse_doc(r#"{"v":1}"#)?, bloodb.doc.DocValue.Null, 0u64, .None)?
+        assert_docs_equal_ordered(cs_full, ix_full)
+        let expected_asc: Vec<str> = [
+            "k_null", "k_num", "k_str", "k_obj", "k_arr",
+            "k_bin_s0_lo", "k_bin_s0_hi", "k_bin_s4", "k_bin_l2",
+            "k_oid1", "k_oid2", "k_bool", "k_date",
+        ]
+        let fi: u64 = 0u64
+        while fi < expected_asc.len() {
+            assert (cs_full[fi].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str(expected_asc[fi].clone())
+            fi = fi + 1u64
+        }
+
+        // Primary id_tree range scans for Binary and ObjectId _id values match COLLSCAN
+        let id_tree: std.BTreeMap<IdIndexKey, str> = std.BTreeMap.new<IdIndexKey, str>()
+        let j: u64 = 0u64
+        while j < docs.len() {
+            let v = docs[j].get("v") ?? bloodb.doc.DocValue.Null
+            let ik = id_to_key(v)
+            id_tree.insert(IdIndexKey { val: KeyAtom.Val(v), doc_id_key: ik.clone() }, ik)
+            j = j + 1u64
+        }
+        let bin_rng = id_tree_scan_range(
+            id_tree,
+            .Some((bloodb.doc.DocValue.Binary { subtype: 0u8, data: [1u8] }, true)),
+            .None,
+            false,
+        )
+        assert bin_rng.0.len() == 4u64
+        let oid_rng = id_tree_scan_range(
+            id_tree,
+            .Some((bloodb.doc.DocValue.ObjectId(bloodb.doc.parse_object_id_hex("507f1f77bcf86cd799439011")?), true)),
+            .Some((bloodb.doc.DocValue.ObjectId(bloodb.doc.parse_object_id_hex("507f1f77bcf86cd799439012")?), true)),
+            false,
+        )
+        assert oid_rng.0.len() == 2u64
+
+        // $group keeps ObjectId distinct from same-hex Str and keeps Binary subtypes distinct
+        let grp_pipe = match bloodb.doc.parse_doc(r#"[{"$group":{"_id":"$v","c":{"$sum":1}}}]"#)? {
+            .Arr(p) => p
+            _ => []
+        }
+        let gout = run_pipeline(docs.clone(), grp_pipe, std.Map.new<str, Vec<bloodb.doc.DocValue>>())?
+        assert gout.len() == docs.len()
+
+        // $lookup keeps ObjectId distinct from Str and Binary 0x00 distinct from 0x04
+        let l_tables: std.Map<str, Vec<bloodb.doc.DocValue>> = std.Map.new<str, Vec<bloodb.doc.DocValue>>()
+        l_tables.insert("rhs", docs.clone())
+        let l_pipe = match bloodb.doc.parse_doc(r#"[{"$lookup":{"from":"rhs","localField":"v","foreignField":"v","as":"hits"}}]"#)? {
+            .Arr(p) => p
+            _ => []
+        }
+        let l_probes: Vec<bloodb.doc.DocValue> = [
+            bloodb.doc.parse_doc(r#"{"_id":"p1","v":{"$oid":"507f1f77bcf86cd799439011"}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"p2","v":"507f1f77bcf86cd799439011"}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"p3","v":{"$binary":{"base64":"/w==","subType":"04"}}}"#)?,
+            bloodb.doc.parse_doc(r#"{"_id":"p4","v":{"$binary":{"base64":"/w==","subType":"00"}}}"#)?,
+        ]
+        let lout = run_pipeline(move l_probes, l_pipe, l_tables)?
+        let expected_hits: Vec<str> = ["k_oid1", "k_str", "k_bin_s4", "k_bin_s0_hi"]
+        let li: u64 = 0u64
+        while li < expected_hits.len() {
+            let hs = match lout[li].get("hits") { .Some(.Arr(xs)) => xs, _ => [] }
+            assert hs.len() == 1u64
+            assert (hs[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str(expected_hits[li].clone())
+            li = li + 1u64
+        }
+    }
+}
+
 
 
