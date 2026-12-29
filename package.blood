@@ -2,7 +2,7 @@ Package {
     name: "bloodb"
     version: "0.2.1"
     entry: "bloodb.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "regex", source: .Blood }

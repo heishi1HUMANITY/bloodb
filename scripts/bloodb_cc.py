@@ -162,6 +162,16 @@ DECL = re.compile(
 def scope_of(file):
     if file.startswith(".blood/"):
         return "dependencies"
+    p = Path(file)
+    if p.is_absolute():
+        try:
+            file = p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        except ValueError:
+            return "dependencies"
+        if file.startswith(".blood/"):
+            return "dependencies"
+    elif ".." in p.parts:
+        return "dependencies"
     if file.startswith(("scripts/", ".agents/")):
         return "other"
     return "tests" if test_path(file) else "production"

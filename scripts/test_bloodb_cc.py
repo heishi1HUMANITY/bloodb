@@ -250,9 +250,17 @@ class QualityChecks(unittest.TestCase):
         bare_fn = dict(file="forgot_ns.blood", name="bare_hot", kind="fn", cc=22)
         sub_fn = dict(file="helper_ns.blood", name="helper.sub_dead", kind="fn", cc=3)
         dep_fn = dict(file=".blood/pkgs/http/http.blood", name="http.serve", kind="fn", cc=45)
+        cached_dep_fn = dict(
+            file="/home/ci/.cache/blood/v1/pkgs/4132cdf34e913d48/http.blood",
+            name="http.walk_head",
+            kind="fn",
+            cc=56,
+        )
         self.assertTrue(cc.local(bare_fn))
         self.assertTrue(cc.local(sub_fn))
         self.assertFalse(cc.local(dep_fn))
+        self.assertFalse(cc.local(cached_dep_fn))
+        self.assertEqual(cc.scope_of(cached_dep_fn["file"]), "dependencies")
         raw = dict(
             findings=[
                 dict(def_name="bare_hot", severity="warning", span=dict(file="forgot_ns.blood")),

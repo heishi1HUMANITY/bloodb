@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-dc1f3a?style=flat-square&labelColor=090909"></a>
+  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-dc1f3a?style=flat-square&labelColor=090909"></a>
   <a href="package.blood"><img alt="Version 0.2.1" src="https://img.shields.io/badge/Version-0.2.1-2a3042?style=flat-square&labelColor=090909"></a>
   <a href="#why-bloodb"><img alt="Safety: 0 unsafe, no C FFI" src="https://img.shields.io/badge/Safety-0%20unsafe%20%C2%B7%20no%20C%20FFI-2ea043?style=flat-square&labelColor=090909"></a>
   <a href="#notes--limits"><img alt="Status: pre-alpha" src="https://img.shields.io/badge/Status-pre--alpha-d29922?style=flat-square&labelColor=090909"></a>
@@ -24,7 +24,7 @@
 ## Why BlooDB?
 
 - **Single Native Binary, Zero Dependencies** — Storage engine, HTTP/TLS 1.3 server, MongoDB wire gateway, CLI, REPL, RFC 3875 CGI mode, and web Studio UI compile into one executable with no GC pauses and no external runtime.
-- **Memory-Safe Systems Engine** — Written purely in safe Blood (`v0.0.25`) with **zero `unsafe`**, **zero raw C FFI**, compile-time ownership, and explicit capability grants (`Fs`, `Net`, `Clock`, `Random`).
+- **Memory-Safe Systems Engine** — Written purely in safe Blood (`v0.0.26`) with **zero `unsafe`**, **zero raw C FFI**, compile-time ownership, and explicit capability grants (`Fs`, `Net`, `Clock`, `Random`).
 - **MongoDB Ergonomics Without Cluster Overhead** — Speaks MongoDB Query Language (MQL), 12-stage aggregation pipelines, multi-document ACID transactions, and the MongoDB Wire Protocol (`OP_MSG` / `OP_QUERY`) on a single node or primary-replica pair.
 - **Built-In Hybrid Search** — B-tree indexes, BM25 full-text search (ASCII + CJK bigrams), and NSW vector similarity search live in the same engine — no separate search or vector service required.
 - **Crash-Safe by Construction** — Generational Zstd-compressed slotted pages, SHA-256 checksummed snapshots and WAL, atomic differential checkpoints, online hot backups, and Point-in-Time Recovery (PITR), verified with Deterministic Simulation Testing (DST).
@@ -51,7 +51,7 @@
 
 ### Build & Verify
 
-Requires **[Blood `0.0.25`](https://github.com/anomalyco/blood)** (pinned in [`package.blood`](package.blood)) and **Clang 16+**.
+Requires **[Blood `0.0.26`](https://github.com/anomalyco/blood)** (pinned in [`package.blood`](package.blood)) and **Clang 16+**.
 
 ```bash
 blood check --all-errors
@@ -171,7 +171,7 @@ Native single-node benchmarks of BlooDB `v0.2.0` (`26cb708`, per-write WAL `fsyn
 
 ## Notes & Limits
 
-- **Pre-alpha toolchain** — Blood `0.0.25` is pre-alpha and its `pkg/tls` and cryptography packages are unaudited; terminate TLS in front of BlooDB (e.g. Caddy, nginx, HAProxy) on untrusted networks.
+- **Pre-alpha toolchain** — Blood `0.0.26` is pre-alpha and its `pkg/tls` and cryptography packages are unaudited; terminate TLS in front of BlooDB (e.g. Caddy, nginx, HAProxy) on untrusted networks.
 - **Isolation scope** — Implements Optimistic Snapshot Isolation (plus full/empty scan and DDL conflict checks), not full SSI for range phantoms; stateless CGI/CLI transactions fail fast with `409 TX_CONFLICT` if required WAL undo history has been checkpointed.
 - **Wire gateway auth &amp; concurrency** — The TCP MongoDB Wire gateway does not support SASL or per-command credentials (fails closed when auth is enabled) and currently serves one TCP connection at a time (`pymongo` driver pools time out); use HTTP/REST/CLI/CGI for authenticated or multi-connection access.
 - **Data directory permissions &amp; scale limits** — Keep the data directory owned and writable only by the BlooDB OS user (`chmod 700`), and review the [v0.2.0 scale bottlenecks](#strengths--weaknesses) (50k bulk-ingest RSS retention and `O(N²)` checkpoint latency) before running sustained write-heavy workloads.
