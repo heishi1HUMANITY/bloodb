@@ -168,12 +168,44 @@ priv fn check_osi_col_conflicts(
     }
 }
 
+priv fn check_osi_canon_put(
+    state: DbState,
+    col: str,
+    canon_key: str,
+    read_lsn: u64,
+) fails { DbError } {
+    check_osi_col_ddl(state, col, read_lsn)?
+    if state.cols.get_view(col) is .Some(c) {
+        if c.ddl_lsn > read_lsn {
+            fail DbError.TxConflict { msg: "Collection '${col}' DDL changed since snapshot readLsn=${read_lsn}" }
+        }
+        if (c.key_lsns.lookup(canon_key) ?? 0u64) > read_lsn {
+            fail DbError.TxConflict { msg: "Write-write conflict on ${col}/${canon_key}" }
+        }
+    }
+}
+
+priv fn check_osi_legacy_canon_conflicts(state: DbState, ws: TxWorkspace) fails { DbError } {
+    let i: u64 = 0u64
+    while i < ws.staged_ops.len() {
+        if ws.staged_ops[i] is .PutDoc { col, id_key, doc, .. } {
+            let doc_id = doc.get("_id") ?? DocValue.Null
+            let canon_key = id_to_key(doc_id)
+            if canon_key != id_key {
+                check_osi_canon_put(state, col, canon_key, ws.read_lsn)?
+            }
+        }
+        i = i + 1u64
+    }
+}
+
 /// Verify Optimistic Snapshot Isolation read/write conflicts for `ws` against current `state`.
 pub fn check_osi_conflicts(state: DbState, ws: TxWorkspace) fails { DbError } {
     check_osi_key_conflicts(state, ws.read_keys, ws.read_lsn, "Read-write conflict")?
     check_osi_key_conflicts(state, ws.written_keys, ws.read_lsn, "Write-write conflict")?
     check_osi_col_conflicts(state, ws.read_scans, ws.read_lsn, "Phantom/scan conflict on collection")?
     check_osi_col_conflicts(state, ws.written_cols, ws.read_lsn, "Concurrent mutation conflicts with DDL on")?
+    check_osi_legacy_canon_conflicts(state, ws)?
 }
 
 priv fn copy_snapshot_defs(mut snap_col: Collection, live_col: view Collection, ddl_unchanged: bool) {

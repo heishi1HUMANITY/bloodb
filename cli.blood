@@ -540,15 +540,19 @@ priv fn exec_cli_export(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.C
     set_field(mut req, "collection", DocValue.Str(opts.col.clone()))
     set_field(mut req, "filter", doc_empty_obj())
     let eng = Engine.new(opts.data_dir, .None)
-    let reply = execute_command(mut eng, req, opts.api_key)
-    if reply.status != 200u16 {
-        println_out(reply.body_json)
-        return 1u8
+    let reply = try {
+        if (try { pre_sync_for_command(mut eng, req, opts.api_key)? }) is .Err(e) {
+            eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+            fail e
+        }
+        execute_command_result(mut eng, req, opts.api_key)?
+    } catch {
+        e => {
+            println_out(e.to_json())
+            return 1u8
+        }
     }
-    let parsed = try { parse_doc(reply.body_json)? } catch {
-        e => { println_out(e.to_json()); return 1u8 }
-    }
-    if parsed.get("result") is .Some(res) {
+    if reply.get("result") is .Some(res) {
         if res.get("documents") is .Some(.Arr(docs)) {
             let d: u64 = 0u64
             while d < docs.len() {

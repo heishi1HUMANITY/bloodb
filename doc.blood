@@ -1748,7 +1748,7 @@ priv fn parse_json_num(data: [u8], mut pos: u64) -> DocValue fails { DbError } {
     DocValue.Float(f)
 }
 
-priv fn parse_json_arr(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
+priv fn parse_json_arr(data: [u8], mut pos: u64, depth: u64, check_max_keys: bool) -> DocValue fails { DbError } {
     if depth > MAX_DOC_DEPTH {
         fail DbError.InvalidJson { msg: "JSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
     }
@@ -1760,7 +1760,7 @@ priv fn parse_json_arr(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
         return DocValue.Arr(arr)
     }
     loop {
-        let item = parse_json_val(data, mut pos, depth + 1u64)?
+        let item = parse_json_val(data, mut pos, depth + 1u64, check_max_keys)?
         arr.push(move item)
         skip_ws(data, mut pos)
         if pos >= data.len { fail DbError.InvalidJson { msg: "Unterminated JSON array" } }
@@ -1810,7 +1810,7 @@ priv fn insert_parsed_json_field(
     }
 }
 
-priv fn parse_json_obj(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
+priv fn parse_json_obj(data: [u8], mut pos: u64, depth: u64, check_max_keys: bool) -> DocValue fails { DbError } {
     if depth > MAX_DOC_DEPTH {
         fail DbError.InvalidJson { msg: "JSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
     }
@@ -1826,7 +1826,7 @@ priv fn parse_json_obj(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
     }
     loop {
         pair_count = pair_count + 1u64
-        if pair_count > MAX_OBJECT_KEYS {
+        if check_max_keys && pair_count > MAX_OBJECT_KEYS {
             fail DbError.InvalidJson { msg: "JSON object exceeds maximum ${MAX_OBJECT_KEYS} keys" }
         }
         skip_ws(data, mut pos)
@@ -1836,7 +1836,7 @@ priv fn parse_json_obj(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
             fail DbError.InvalidJson { msg: "Expected ':' after object key" }
         }
         pos = pos + 1u64
-        let val = parse_json_val(data, mut pos, depth + 1u64)?
+        let val = parse_json_val(data, mut pos, depth + 1u64, check_max_keys)?
         insert_parsed_json_field(mut fields, mut key_idx, mut use_map, move key, move val)
         skip_ws(data, mut pos)
         if pos >= data.len { fail DbError.InvalidJson { msg: "Unterminated JSON object" } }
@@ -1847,7 +1847,7 @@ priv fn parse_json_obj(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
     maybe_decode_ext_json(fields)?
 }
 
-priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
+priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64, check_max_keys: bool) -> DocValue fails { DbError } {
     skip_ws(data, mut pos)
     if pos >= data.len { fail DbError.InvalidJson { msg: "Unexpected end of JSON input" } }
     let b = data[pos]
@@ -1865,16 +1865,15 @@ priv fn parse_json_val(data: [u8], mut pos: u64, depth: u64) -> DocValue fails {
             else { fail DbError.InvalidJson { msg: "Invalid literal" } }
         }
         34u8 => DocValue.Str(parse_json_str(data, mut pos)?)
-        91u8 => parse_json_arr(data, mut pos, depth)?
-        123u8 => parse_json_obj(data, mut pos, depth)?
+        91u8 => parse_json_arr(data, mut pos, depth, check_max_keys)?
+        123u8 => parse_json_obj(data, mut pos, depth, check_max_keys)?
         _ => parse_json_num(data, mut pos)?
     }
 }
 
-/// Parse UTF-8 JSON bytes into a `DocValue`, rejecting trailing garbage.
-pub fn parse_doc_bytes(data: [u8]) -> DocValue fails { DbError } {
+priv fn parse_doc_bytes_opts(data: [u8], check_max_keys: bool) -> DocValue fails { DbError } {
     let pos: u64 = 0u64
-    let v = parse_json_val(data, mut pos, 0u64)?
+    let v = parse_json_val(data, mut pos, 0u64, check_max_keys)?
     skip_ws(data, mut pos)
     if pos != data.len {
         fail DbError.InvalidJson { msg: "Trailing characters after JSON value at byte ${pos}" }
@@ -1882,9 +1881,19 @@ pub fn parse_doc_bytes(data: [u8]) -> DocValue fails { DbError } {
     v
 }
 
+/// Parse UTF-8 JSON bytes into a `DocValue`, rejecting trailing garbage.
+pub fn parse_doc_bytes(data: [u8]) -> DocValue fails { DbError } {
+    parse_doc_bytes_opts(data, true)?
+}
+
 /// Parse a JSON string into a `DocValue`.
 pub fn parse_doc(input: str) -> DocValue fails { DbError } {
     parse_doc_bytes(std.bytes.of_str(input))?
+}
+
+/// Parse an internal JSON document string without `MAX_OBJECT_KEYS` key-count limit.
+pub fn parse_unbounded_json_doc(txt: str) -> DocValue fails { DbError } {
+    parse_doc_bytes_opts(std.bytes.of_str(txt), false)?
 }
 
 /// Parse NDJSON (one JSON document per non-empty line) or a JSON array into `Vec<DocValue>`.
@@ -2276,12 +2285,16 @@ priv fn parse_stored_key_obj(data: [u8], mut pos: u64, depth: u64) -> DocValue f
     }
     pos = pos + 1u64
     let fields: Vec<DocField> = []
+    let seen: std.Set<str> = std.Set.new<str>()
     if pos < data.len && data[pos] == 125u8 {
         pos = pos + 1u64
         return DocValue.Obj(fields)
     }
     loop {
         let key = parse_json_str(data, mut pos)?
+        if !seen.insert(key.clone()) {
+            fail DbError.InvalidJson { msg: "Duplicate field '${key}' in stored key object" }
+        }
         if pos >= data.len || data[pos] != 58u8 {
             fail DbError.InvalidJson { msg: "Expected ':' after stored key field" }
         }
@@ -2320,7 +2333,7 @@ priv fn parse_stored_key_val(data: [u8], mut pos: u64, depth: u64) -> DocValue f
 
 /// Parse and validate a stored canonical document `_id` key without coercing non-`encode_doc`
 /// Extended JSON wrappers (such as `{"$numberLong":"42"}`), failing `DbError.Corrupt` on empty,
-/// malformed, or non-canonical JSON.
+/// malformed, duplicate-keyed, or non-canonical JSON.
 pub fn parse_stored_id_key(id_key: str) -> DocValue fails { DbError } {
     if id_key.is_empty() {
         fail DbError.Corrupt { msg: "Stored document id key is empty" }
@@ -2335,6 +2348,146 @@ pub fn parse_stored_id_key(id_key: str) -> DocValue fails { DbError } {
         fail DbError.Corrupt { msg: "Non-canonical stored document id key" }
     }
     parsed
+}
+
+priv fn id_val_has_dup_obj_keys(v: DocValue) -> bool {
+    match v {
+        .Obj(fields) => {
+            let seen: std.Set<str> = std.Set.new<str>()
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if !seen.insert(fields[i].key.clone()) || id_val_has_dup_obj_keys(fields[i].val) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        .Arr(items) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if id_val_has_dup_obj_keys(items[i]) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Return true if `v` parsed from a stored `id_key` could represent an ambiguous
+/// `v0.2.1` type/wrapper mismatch (`DateTime`, `Bytes`, `Decimal`, non-finite `Float`,
+/// or a container holding one or any `$`-prefixed key).
+pub fn stored_id_val_is_ambiguous(v: DocValue) -> bool {
+    match v {
+        .DateTime(_) => true
+        .Bytes(_) => true
+        .Decimal(_) => true
+        .Float(f) => !std.f64.is_finite(f)
+        .Arr(items) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if stored_id_val_is_ambiguous(items[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Obj(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key.starts_with(r"$") || stored_id_val_is_ambiguous(fields[i].val) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn extract_single_stored_doc_id(id_key: str, doc: DocValue, ctx: str) -> DocValue fails { DbError } {
+    if id_key.is_empty() {
+        fail DbError.Corrupt { msg: "${ctx} has empty document id key" }
+    }
+    let found: Option<DocValue> = match doc {
+        .Obj(fields) => {
+            let acc: Option<DocValue> = .None
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == "_id" {
+                    if acc is .Some(_) {
+                        fail DbError.Corrupt { msg: "${ctx} document has duplicate '_id' fields" }
+                    }
+                    acc = .Some(fields[i].val.clone())
+                }
+                i = i + 1u64
+            }
+            acc
+        }
+        _ => fail DbError.Corrupt { msg: "${ctx} document is not an object" }
+    }
+    match found {
+        .Some(v) => v
+        .None => fail DbError.Corrupt { msg: "${ctx} document missing '_id'" }
+    }
+}
+
+/// Return true only for the legacy v0.2.1 JSON-staged-transaction discrepancy where
+/// `id_key` was `encode_doc(orig_id)` while `doc._id` was coerced by `parse_doc(id_key)`.
+pub fn is_legacy_tx_coerced_id_mismatch(id_key: str, doc_id: DocValue) -> bool {
+    if encode_doc(doc_id) == id_key {
+        return false
+    }
+    if (try { parse_stored_id_key(id_key)? }) is .Err(_) {
+        return false
+    }
+    match (try { parse_unbounded_json_doc(id_key)? }) {
+        .Ok(coerced_id) => strict_doc_key(doc_id) == strict_doc_key(coerced_id)
+        .Err(_) => false
+    }
+}
+
+/// Validate a newly created document `_id` value, rejecting top-level arrays, duplicate object keys,
+/// and any Extended JSON wrapper shapes that would coerce on `parse_doc` or `parse_stored_id_key`.
+pub fn validate_writable_id_val(id_val: DocValue) -> str fails { DbError } {
+    if id_val is .Arr(_) {
+        fail DbError.ValidationFailed { msg: "Document '_id' cannot be an array" }
+    }
+    if id_val_has_dup_obj_keys(id_val) {
+        fail DbError.ValidationFailed { msg: "Document '_id' object cannot contain duplicate field names" }
+    }
+    let id_key = encode_doc(id_val)
+    let parsed_stored = try { parse_stored_id_key(id_key)? } catch {
+        _ => fail DbError.ValidationFailed { msg: "Document '_id' cannot be encoded as a canonical storage key" }
+    }
+    let parsed_json = try { parse_unbounded_json_doc(id_key)? } catch {
+        _ => fail DbError.ValidationFailed { msg: "Document '_id' cannot be encoded as a canonical storage key" }
+    }
+    let want_key = strict_doc_key(id_val)
+    if strict_doc_key(parsed_stored) != want_key || strict_doc_key(parsed_json) != want_key {
+        fail DbError.ValidationFailed { msg: "Document '_id' uses reserved Extended JSON wrapper shape" }
+    }
+    id_key
+}
+
+/// Storage/WAL/tx_staging integrity check verifying `id_key` is canonical with no duplicate object
+/// keys and `doc` has a single non-duplicate-key `_id` matching `id_key` (or `v0.2.1` tx coercion).
+pub fn verify_stored_doc_id_key(id_key: str, doc: DocValue, ctx: str) fails { DbError } {
+    let _ = parse_stored_id_key(id_key)?
+    let doc_id = extract_single_stored_doc_id(id_key, doc, ctx)?
+    if id_val_has_dup_obj_keys(doc_id) {
+        fail DbError.Corrupt { msg: "${ctx} document '_id' contains duplicate field names" }
+    }
+    if encode_doc(doc_id) == id_key {
+        return
+    }
+    if is_legacy_tx_coerced_id_mismatch(id_key, doc_id) {
+        return
+    }
+    fail DbError.Corrupt { msg: "${ctx} document '_id' does not match stored key" }
 }
 
 priv const HEX_DIGITS: [u8; 16] = [

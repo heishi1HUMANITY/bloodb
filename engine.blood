@@ -359,21 +359,38 @@ pub fn ensure_data_dir(eng: Engine) needs { std.sys.Fs } fails { DbError } {
     }
 }
 
-/// Allocate a new `_id` for an inserted document if absent.
+/// Allocate a new `_id` for an inserted document if absent, and validate writable `_id` parity.
 pub fn ensure_doc_id(mut eng: Engine, mut doc: DocValue) -> (str, DocValue) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
-    if !(doc is .Obj(_)) {
-        fail DbError.ValidationFailed { msg: "Document must be a JSON object" }
+    let existing_id: Option<DocValue> = match doc {
+        .Obj(fields) => {
+            let found: Option<DocValue> = .None
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == "_id" {
+                    if found is .Some(_) {
+                        fail DbError.ValidationFailed { msg: "Document cannot contain duplicate '_id' fields" }
+                    }
+                    found = .Some(fields[i].val.clone())
+                }
+                i = i + 1u64
+            }
+            found
+        }
+        _ => fail DbError.ValidationFailed { msg: "Document must be a JSON object" }
     }
     validate_storable_doc(doc)?
-    match doc.get("_id") {
-        .Some(id) => (id_to_key(id), id)
+    match existing_id {
+        .Some(id) => {
+            let idk = validate_writable_id_val(id)?
+            (idk, id)
+        }
         .None => {
             let (pid, nonce) = std.sys.Fs.temp_seed("oid")
             let seq = eng.state.oid_seq
             eng.state.oid_seq = seq + 1u64
             let oid = new_object_id(seq, pid.to_u64() ^ nonce)
             let id_v = DocValue.Str(oid)
-            let idk = id_to_key(id_v)
+            let idk = validate_writable_id_val(id_v)?
             set_field(mut doc, "_id", id_v.clone())
             (idk, id_v)
         }
