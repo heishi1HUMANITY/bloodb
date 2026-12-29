@@ -192,6 +192,32 @@ priv fn record_tx_mutation_reads(
     }
 }
 
+priv fn col_has_duplicate_doc_id(
+    mut col: Collection,
+    data_dir: str,
+    idk: str,
+    id_val: DocValue,
+) -> bool needs { std.sys.Fs } fails { DbError } {
+    if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+        return true
+    }
+    if col_has_dollar_id_keys(col) {
+        ensure_id_tree_loaded(mut col, data_dir)?
+        let alt_ks = id_tree_lookup_exact(col.id_tree, id_val)
+        let want = strict_doc_key(id_val)
+        let i: u64 = 0u64
+        while i < alt_ks.len() {
+            if col_get_doc(mut col, data_dir, alt_ks[i])? is .Some(d) {
+                if strict_doc_key(d.get("_id") ?? DocValue.Null) == want {
+                    return true
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
 priv fn exec_insert_one(
     mut eng: Engine,
     req: DocValue,
@@ -212,7 +238,7 @@ priv fn exec_insert_one(
         }
     }
     let val_res = try {
-        if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+        if col_has_duplicate_doc_id(mut col, eng.data_dir, idk, id_val)? {
             fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
         }
         let _ = col_check_schema(col, .None, doc)?
@@ -293,7 +319,7 @@ priv fn exec_insert_many(
         while i < docs_val.len() {
             let doc = docs_val[i].clone()
             let (idk, id_val) = ensure_doc_id(mut eng, mut doc)?
-            if batch_ids.contains(idk) || col.docs.contains(idk) || col.doc_locs.contains(idk) {
+            if batch_ids.contains(idk) || col_has_duplicate_doc_id(mut col, eng.data_dir, idk, id_val)? {
                 fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
             }
             let _ = col_check_schema(col, .None, doc)?
@@ -329,7 +355,7 @@ priv fn exec_update_upsert(
     seed_upsert_base(filter, mut base)?
     let _ = apply_update(mut base, update, true, tnow)?
     let (idk, id_val) = ensure_doc_id(mut eng, mut base)?
-    if col.docs.contains(idk) || col.doc_locs.contains(idk) {
+    if col_has_duplicate_doc_id(mut col, eng.data_dir, idk, id_val)? {
         fail DbError.DuplicateKey { msg: "Duplicate _id ${idk} in collection '${cname}'" }
     }
     let _ = col_check_schema(col, .None, base)?
@@ -350,12 +376,40 @@ priv fn exec_update_upsert(
     (id_val, base, op)
 }
 
+priv fn verify_updated_doc_id_unchanged(before_id: DocValue, updated: DocValue) fails { DbError } {
+    let id_opt: Option<DocValue> = match updated {
+        .Obj(fields) => {
+            let found: Option<DocValue> = .None
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == "_id" {
+                    if found is .Some(_) {
+                        fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
+                    }
+                    found = .Some(fields[i].val.clone())
+                }
+                i = i + 1u64
+            }
+            found
+        }
+        _ => .None
+    }
+    let id_v = match id_opt {
+        .Some(v) => v
+        .None => fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
+    }
+    if strict_doc_key(id_v) != strict_doc_key(before_id) {
+        fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
+    }
+}
+
 priv fn exec_update_matched_docs(
     mut eng: Engine,
     mut col: Collection,
     mut saved_back: bool,
     cname: str,
     matched: Vec<DocValue>,
+    matched_keys: Vec<str>,
     update: DocValue,
     proj_ret_opt: Option<(DocValue, bool)>,
     ws_opt: Option<TxWorkspace>,
@@ -368,7 +422,8 @@ priv fn exec_update_matched_docs(
     let i: u64 = 0u64
     while i < matched.len() {
         let before_doc = matched[i].clone()
-        let orig_key = id_to_key(before_doc.get("_id") ?? DocValue.Null)
+        let before_id = before_doc.get("_id") ?? DocValue.Null
+        let orig_key = matched_keys[i].clone()
         let updated = before_doc.clone()
         let changed = apply_update(mut updated, update, false, tnow)?
         if proj_ret_opt is .Some((proj, return_after)) {
@@ -379,11 +434,7 @@ priv fn exec_update_matched_docs(
             validate_storable_doc(updated)?
             let old_opt: Option<DocValue> = .Some(move before_doc)
             let _ = col_check_schema(col, old_opt, updated)?
-            let id_v = updated.get("_id") ?? DocValue.Null
-            let idk = id_to_key(id_v)
-            if idk != orig_key {
-                fail DbError.InvalidQuery { msg: "Cannot modify immutable field '_id'" }
-            }
+            verify_updated_doc_id_unchanged(before_id, updated)?
             if !saved_back {
                 let warm_rb = ensure_indexes_loaded_counted(mut col, eng.data_dir)?
                 eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + warm_rb
@@ -398,9 +449,9 @@ priv fn exec_update_matched_docs(
                 }
                 synced_tx_base = true
             }
-            let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, idk, eng.state.last_lsn, updated.clone(), .Some(move old_opt), false)?
+            let rb = col_put_doc_paged_counted_known(mut col, eng.data_dir, orig_key, eng.state.last_lsn, updated.clone(), .Some(move old_opt), false)?
             eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
-            ops_out.push(TxOp.PutDoc { col: cname.clone(), id_key: idk.clone(), lsn: 0u64, doc: updated })
+            ops_out.push(TxOp.PutDoc { col: cname.clone(), id_key: orig_key, lsn: 0u64, doc: updated })
             modified_count = modified_count + 1i64
         }
         i = i + 1u64
@@ -515,7 +566,7 @@ priv fn exec_update_action(
             } else {
                 .None
             }
-            let (mc, fr) = exec_update_matched_docs(mut eng, mut col, mut saved_back, p.cname, matched, p.update, proj_ret_opt, ws_opt, tnow, mut ops_out)?
+            let (mc, fr) = exec_update_matched_docs(mut eng, mut col, mut saved_back, p.cname, matched, qstats.matched_keys, p.update, proj_ret_opt, ws_opt, tnow, mut ops_out)?
             modified_count = mc
             found_ret = fr
         }
@@ -575,10 +626,8 @@ priv fn exec_delete_action(
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
     record_tx_mutation_reads(mut ws_opt, cname, qstats, matched.is_empty())
     let i: u64 = 0u64
-    while i < matched.len() {
-        let id_v = matched[i].get("_id") ?? DocValue.Null
-        let idk = id_to_key(id_v)
-        ops_out.push(TxOp.DelDoc { col: cname.clone(), id_key: idk, lsn: 0u64 })
+    while i < qstats.matched_keys.len() {
+        ops_out.push(TxOp.DelDoc { col: cname.clone(), id_key: qstats.matched_keys[i].clone(), lsn: 0u64 })
         i = i + 1u64
     }
     if ws_opt is .Some(w) && !ops_out.is_empty() {

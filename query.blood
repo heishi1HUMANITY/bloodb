@@ -1067,31 +1067,70 @@ priv fn take_selected_docs(mut docs: Vec<DocValue>, selected: Vec<u64>) -> Vec<D
     out
 }
 
-/// Sort `docs` in place according to `sort_spec`, keeping only the first `top_k_opt` documents when specified.
-/// Pre-extracts sort keys once (`O(N * K)`), bounds comparisons by `MAX_QUERY_COMPARISONS`, and uses a
-/// deterministic max-heap when `top_k < docs.len()`.
-pub fn sort_docs_limit(mut docs: Vec<DocValue>, sort_spec: DocValue, top_k_opt: Option<u64>) fails { DbError } {
+priv fn take_selected_strs(mut strs: Vec<str>, selected: Vec<u64>) -> Vec<str> fails { DbError } {
+    let n = strs.len()
+    let taken: Vec<bool> = Vec.with_capacity<bool>(n)
+    let ti: u64 = 0u64
+    while ti < n {
+        taken.push(false)
+        ti = ti + 1u64
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(selected.len())
+    let oi: u64 = 0u64
+    while oi < selected.len() {
+        let pos = selected[oi]
+        if pos >= n || taken[pos] {
+            fail DbError.Corrupt { msg: "Invalid or duplicate sort selection index ${pos} (len=${n})" }
+        }
+        taken[pos] = true
+        let moved_s = match (try { std.Vec.replace<str>(mut strs, pos, "")? }) {
+            .Ok(s) => s
+            .Err(_) => fail DbError.Corrupt { msg: "Sort selection index ${pos} out of bounds" }
+        }
+        out.push(moved_s)
+        oi = oi + 1u64
+    }
+    out
+}
+
+priv fn build_prefix_indices(k: u64) -> Vec<u64> {
+    let prefix: Vec<u64> = Vec.with_capacity<u64>(k)
+    let pi: u64 = 0u64
+    while pi < k {
+        prefix.push(pi)
+        pi = pi + 1u64
+    }
+    prefix
+}
+
+/// Sort `docs` (and parallel `doc_keys` when non-empty) in place according to `sort_spec`,
+/// keeping only the first `top_k_opt` entries when specified.
+pub fn sort_docs_and_keys_limit(
+    mut docs: Vec<DocValue>,
+    mut doc_keys: Vec<str>,
+    sort_spec: DocValue,
+    top_k_opt: Option<u64>,
+) fails { DbError } {
     let keys = parse_sort_spec(sort_spec)?
     if top_k_opt is .Some(0u64) {
         docs.clear()
+        doc_keys.clear()
         return
     }
+    let n = docs.len()
     if keys.is_empty() {
         if top_k_opt is .Some(k) {
-            if k < docs.len() {
-                let prefix: Vec<u64> = Vec.with_capacity<u64>(k)
-                let pi: u64 = 0u64
-                while pi < k {
-                    prefix.push(pi)
-                    pi = pi + 1u64
-                }
+            if k < n {
+                let prefix = build_prefix_indices(k)
                 docs = take_selected_docs(mut docs, prefix)?
+                if doc_keys.len() == n {
+                    doc_keys = take_selected_strs(mut doc_keys, prefix)?
+                }
             }
         }
         return
     }
-    if docs.len() <= 1u64 { return }
-    let n = docs.len()
+    if n <= 1u64 { return }
     let extracted: Vec<Vec<DocValue>> = Vec.with_capacity<Vec<DocValue>>(n)
     let di: u64 = 0u64
     while di < n {
@@ -1107,6 +1146,17 @@ pub fn sort_docs_limit(mut docs: Vec<DocValue>, sort_spec: DocValue, top_k_opt: 
     }
     let selected = select_sorted_doc_indices(extracted, keys, top_k_opt)?
     docs = take_selected_docs(mut docs, selected)?
+    if doc_keys.len() == n {
+        doc_keys = take_selected_strs(mut doc_keys, selected)?
+    }
+}
+
+/// Sort `docs` in place according to `sort_spec`, keeping only the first `top_k_opt` documents when specified.
+/// Pre-extracts sort keys once (`O(N * K)`), bounds comparisons by `MAX_QUERY_COMPARISONS`, and uses a
+/// deterministic max-heap when `top_k < docs.len()`.
+pub fn sort_docs_limit(mut docs: Vec<DocValue>, sort_spec: DocValue, top_k_opt: Option<u64>) fails { DbError } {
+    let empty_keys: Vec<str> = []
+    sort_docs_and_keys_limit(mut docs, mut empty_keys, sort_spec, top_k_opt)?
 }
 
 /// Sort `docs` in place according to a MongoDB sort object `{a: 1, b: -1}`.

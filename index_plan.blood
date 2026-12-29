@@ -947,7 +947,11 @@ pub fn filter_or_needs_id_tree(filter: DocValue) -> bool {
         if filter.get(r"$or") is .Some(.Arr(branches)) {
             let i: u64 = 0u64
             while i < branches.len() {
-                if filter_has_id_range(branches[i]) || extract_id_in_lookup(branches[i]).is_some() || filter_or_needs_id_tree(branches[i]) {
+                let eq_needs = match extract_id_lookup(branches[i]) {
+                    .Some(iv) => id_val_needs_id_tree(iv)
+                    .None => false
+                }
+                if eq_needs || filter_has_id_range(branches[i]) || extract_id_in_lookup(branches[i]).is_some() || filter_or_needs_id_tree(branches[i]) {
                     return true
                 }
                 i = i + 1u64
@@ -1091,6 +1095,8 @@ priv fn merge_or_id_val(
     if has_id_tree {
         let matched_ks = id_tree_lookup_exact(id_tree, id_val)
         merge_unique_ids(matched_ks, mut seen_ids, mut merged_ids)
+        let idk = id_to_key(id_val)
+        if seen_ids.insert(idk.clone()) { merged_ids.push(idk) }
         return if matched_ks.is_empty() { 1u64 } else { matched_ks.len() }
     }
     let idk = id_to_key(id_val)

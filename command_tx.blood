@@ -686,6 +686,170 @@ priv fn exec_begin_transaction_command(
     ok_envelope(move r)
 }
 
+priv fn map_set_contains(m: view std.Map<str, std.Set<str>>, col: str, k: str) -> bool {
+    match m.get_view(col) {
+        .Some(s) => s.contains(k)
+        .None => false
+    }
+}
+
+priv fn map_set_insert(mut m: std.Map<str, std.Set<str>>, col: str, k: str) {
+    let s = match m.remove(col) {
+        .Some(prev) => prev
+        .None => std.Set.new<str>()
+    }
+    let _ = s.insert(k.clone())
+    m.insert(col.clone(), move s)
+}
+
+priv fn map_set_remove(mut m: std.Map<str, std.Set<str>>, col: str, k: str) {
+    if m.remove(col) is .Some(s) {
+        let _ = s.remove(k)
+        if !s.is_empty() {
+            m.insert(col.clone(), move s)
+        }
+    }
+}
+
+priv fn staged_live_del(mut m: std.Map<str, std.Map<str, str>>, col: str, k: str) {
+    if m.remove(col) is .Some(cm) {
+        let _ = cm.remove(k)
+        if !cm.is_empty() {
+            m.insert(col.clone(), move cm)
+        }
+    }
+}
+
+priv struct StagedPutId {
+    col: str,
+    id_key: str,
+    doc_id: DocValue,
+    doc_sk: str,
+    canon_key: str,
+}
+
+priv fn staged_live_check_dup(
+    m: view std.Map<str, std.Map<str, str>>,
+    sid: view StagedPutId,
+) fails { DbError } {
+    if m.get_view(sid.col) is .Some(cm) {
+        let ks = cm.keys_view()
+        let i: u64 = 0u64
+        while i < ks.len() {
+            let ek = ks[i]
+            if ek != sid.id_key && (cm.lookup(ek) ?? "") == sid.doc_sk {
+                fail DbError.DuplicateKey { msg: "Duplicate _id ${sid.canon_key} in collection '${sid.col}'" }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn staged_live_put(mut m: std.Map<str, std.Map<str, str>>, col: str, id_key: str, doc_sk: str) {
+    let cm = match m.remove(col) {
+        .Some(prev) => prev
+        .None => std.Map.new<str, str>()
+    }
+    cm.insert(id_key.clone(), doc_sk.clone())
+    m.insert(col.clone(), move cm)
+}
+
+priv fn check_col_staged_put_dup_id(
+    mut col: Collection,
+    data_dir: str,
+    sid: view StagedPutId,
+    read_lsn: u64,
+    deleted_keys: view std.Map<str, std.Set<str>>,
+) needs { std.sys.Fs } fails { DbError } {
+    ensure_id_tree_loaded(mut col, data_dir)?
+    let ks = id_tree_lookup_exact(col.id_tree, sid.doc_id)
+    let ki: u64 = 0u64
+    while ki < ks.len() {
+        let ak = ks[ki].clone()
+        if ak != sid.id_key && !map_set_contains(deleted_keys, sid.col, ak) {
+            if col_get_doc(mut col, data_dir, ak)? is .Some(existing) {
+                let existing_id = existing.get("_id") ?? DocValue.Null
+                if strict_doc_key(existing_id) == sid.doc_sk {
+                    if (col.key_lsns.lookup(ak) ?? 0u64) > read_lsn {
+                        fail DbError.TxConflict { msg: "Write-write conflict on ${sid.col}/${ak}" }
+                    }
+                    fail DbError.DuplicateKey { msg: "Duplicate _id ${sid.canon_key} in collection '${sid.col}'" }
+                }
+            }
+        }
+        ki = ki + 1u64
+    }
+}
+
+priv fn check_existing_col_staged_put(
+    mut eng: Engine,
+    sid: view StagedPutId,
+    read_lsn: u64,
+    deleted_keys: view std.Map<str, std.Set<str>>,
+) needs { std.sys.Fs } fails { DbError } {
+    let need_dollar_scan = false
+    if eng.state.cols.get_view(sid.col) is .Some(c) {
+        if sid.canon_key != sid.id_key && !map_set_contains(deleted_keys, sid.col, sid.canon_key) {
+            if c.docs.contains(sid.canon_key) || c.doc_locs.contains(sid.canon_key) {
+                if (c.key_lsns.lookup(sid.canon_key) ?? 0u64) > read_lsn {
+                    fail DbError.TxConflict { msg: "Write-write conflict on ${sid.col}/${sid.canon_key}" }
+                }
+                fail DbError.DuplicateKey { msg: "Duplicate _id ${sid.canon_key} in collection '${sid.col}'" }
+            }
+        }
+        need_dollar_scan = col_has_dollar_id_keys(c)
+    }
+    if need_dollar_scan {
+        if eng.state.cols.remove(sid.col) is .Some(c) {
+            let chk = try {
+                check_col_staged_put_dup_id(mut c, eng.data_dir, sid, read_lsn, deleted_keys)?
+            }
+            eng.state.cols.insert(sid.col.clone(), move c)
+            chk?
+        }
+    }
+}
+
+priv fn check_staged_tx_legacy_dup_ids(mut eng: Engine, ws: TxWorkspace) needs { std.sys.Fs } fails { DbError } {
+    let dropped_cols: std.Set<str> = std.Set.new<str>()
+    let deleted_keys: std.Map<str, std.Set<str>> = std.Map.new<str, std.Set<str>>()
+    let staged_live: std.Map<str, std.Map<str, str>> = std.Map.new<str, std.Map<str, str>>()
+    let i: u64 = 0u64
+    while i < ws.staged_ops.len() {
+        match ws.staged_ops[i] {
+            .DropCol { col } => {
+                let _ = dropped_cols.insert(col.clone())
+                let _ = deleted_keys.remove(col)
+                let _ = staged_live.remove(col)
+            }
+            .DelDoc { col, id_key } => {
+                staged_live_del(mut staged_live, col, id_key)
+                if !dropped_cols.contains(col) {
+                    map_set_insert(mut deleted_keys, col, id_key)
+                }
+            }
+            .PutDoc { col, id_key, doc, .. } => {
+                let doc_id = doc.get("_id") ?? DocValue.Null
+                let sid = StagedPutId {
+                    col: col.clone(),
+                    id_key: id_key.clone(),
+                    doc_sk: strict_doc_key(doc_id),
+                    canon_key: id_to_key(doc_id),
+                    doc_id,
+                }
+                staged_live_check_dup(staged_live, sid)?
+                if !dropped_cols.contains(col) {
+                    check_existing_col_staged_put(mut eng, sid, ws.read_lsn, deleted_keys)?
+                }
+                map_set_remove(mut deleted_keys, col, id_key)
+                staged_live_put(mut staged_live, col, id_key, sid.doc_sk)
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+}
+
 priv fn exec_commit_transaction_command(
     mut eng: Engine,
     principal: Principal,
@@ -712,8 +876,18 @@ priv fn exec_commit_transaction_command(
     }
     let conflict = try { check_osi_conflicts(eng.state, ws)? }
     if conflict is .Err(e) {
-        remove_tx_workspace(eng.data_dir, tx_id)
-        eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+        if e is .TxConflict {
+            remove_tx_workspace(eng.data_dir, tx_id)
+            eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+        }
+        fail e
+    }
+    let dup_chk = try { check_staged_tx_legacy_dup_ids(mut eng, ws)? }
+    if dup_chk is .Err(e) {
+        if e is .TxConflict {
+            remove_tx_workspace(eng.data_dir, tx_id)
+            eng.state.metrics.tx_conflicts_total = eng.state.metrics.tx_conflicts_total + 1u64
+        }
         fail e
     }
     let cp_errs_before = eng.state.metrics.checkpoint_errors_total

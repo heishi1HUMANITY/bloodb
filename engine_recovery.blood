@@ -306,7 +306,7 @@ priv fn replay_pitr_frames_and_encode_wal(
         let wi: u64 = 0u64
         while wi < replayed {
             let f = frames[wi]
-            let fb = encode_wal_frame(f.lsn, f.tx_id, f.timestamp_ms, f.ops)?
+            let fb = encode_wal_frame_opts(f.lsn, f.tx_id, f.timestamp_ms, f.ops, true)?
             seg_buf.push_bytes(fb.view_of())
             wi = wi + 1u64
         }
