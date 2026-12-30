@@ -9,7 +9,7 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 | **Catalog** | MongoDB Compatibility Catalog `v1.0.0` |
 | **Target MongoDB Version** | `mongod 8.3.16` |
 | **BlooDB Version** | `0.3.0` |
-| **BlooDB Commit** | `d241accfe0af5406671801edbdd39bab8109a48f` |
+| **BlooDB Commit** | `3b743fb4f0660749a5ce0930af16381b08d94715` |
 | **Last Verified Date** | `2026-12-30` |
 | **Total Catalog Features** | `127` |
 | **Reproduction Command** | `.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` |
