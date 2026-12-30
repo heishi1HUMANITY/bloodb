@@ -9,6 +9,7 @@ pub struct ServeOpts {
     pub tls_cert: Option<str>,
     pub tls_key: Option<str>,
     pub mongo_port: Option<u16>,
+    pub mongo_max_conns: u64 = bloodb.wire.DEFAULT_MAX_WIRE_CONNS,
     pub replica_of: Option<str>,
     pub in_memory: bool = false,
 }
@@ -1237,7 +1238,8 @@ priv fn run_mongo_wire_task(
     mongo_h: http.ServerHandle,
     mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
     ready_flag: view std.sync.WaitFlag,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    max_conns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let host_m = std.sync.Shared.share<std.sync.Mutex<bloodb.command.CommandHost>>(host_shared)
     let mh = mongo_h.share()
     defer mh.release()
@@ -1250,7 +1252,7 @@ priv fn run_mongo_wire_task(
         if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
     })
     if move fd_opt is .Some(local_fd) {
-        bloodb.wire.run_mongo_wire_loop(move local_fd, host_m, { => mh.is_stopping() || mh.is_done() })
+        bloodb.wire.run_mongo_wire_loop(move local_fd, host_m, { => mh.is_stopping() || mh.is_done() }, max_conns)
     }
     std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_m)
 }
@@ -1291,6 +1293,7 @@ priv fn run_server_task_scope(
     rt_shared: std.sync.Shared<BloodbServerState>,
     pool: http.WorkerPool,
     has_mongo: bool,
+    mongo_max_conns: u64,
     has_replica: bool,
     mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
 ) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
@@ -1318,7 +1321,7 @@ priv fn run_server_task_scope(
             }
             let mt: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_mongo {
                 let t = fork {
-                    run_mongo_wire_task(host_shared, mongo_h, mfd_box, ready_flag)
+                    run_mongo_wire_task(host_shared, mongo_h, mfd_box, ready_flag, mongo_max_conns)
                 }
                 let _ = ready_flag.wait_timeout(5_000_000_000u64)
                 Option.Some<std.tasks.Task<(), std.tasks.NoError>>(move t)
@@ -1428,6 +1431,7 @@ priv fn run_bound_server_inner(
         rt_shared,
         pool,
         has_mongo,
+        opts.mongo_max_conns,
         has_replica,
         mfd_box,
     )
