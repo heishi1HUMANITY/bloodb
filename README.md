@@ -76,31 +76,45 @@ Measured on Ubuntu 24.04 (4 vCPU Xeon 8581C, Linux `6.18.65`, `127.0.0.1` loopba
 
 *Primary limiter note:* `bloodb` (`disk`) executes synchronous per-write WAL `fsync`/`fdatasync` (`SyncMode.Stable`: 85 sync calls, 497.86 ms in `strace -c -w -f` during Bench 2), making its 140-op workload slower than **both** `mongoms` (`j:false`) **and** `mongoms` (`j:true`), while fast startup/teardown makes total test runs **1.55×** (Bench 2 vs `j:false`), **1.84×** (Bench 2 vs `j:true`), and **3.38×** (Bench 3 Mongoose) faster. `--in-memory` (`std.sys.MemFs`, 0 host files, 0 sync calls) eliminates disk fsync overhead and is limited only by synchronous TCP/BSON roundtrips (**6.86×** faster Mongoose total, **18.53×** faster startup+ping+stop). Bench 1–3 measured host-native `dist/bloodb`, whereas the `npm` release tarball ships the portable `BLOOD_CPU=generic` build.
 
-## MongoDB Compatibility Matrix (vs Real `mongod 8.3.16`)
+<!-- BEGIN:COMPAT_SCORECARD -->
+## MongoDB Compatibility Scorecard (vs Real `mongod 8.3.16`)
 
-Verified via `scripts/mongo_compat/run_compat.py --target both --strict` against `mongod 8.3.16`:
+Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on `2026-12-30` (`127` cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):
 
-| Suite | Driver | Cases | Match | Mismatches | Silent-Ignore Violations |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| `pymongo` | Python `pymongo` | 36 | **36** | 0 | 0 |
-| `node_driver` | Node.js `mongodb` v7 | 36 | **36** | 0 | 0 |
-| `mongoose_app` | Node.js `mongoose` v9 | 13 | **13** | 0 | 0 |
-| **Total** | | **85** | **85** | **0** | **0** |
+| Metric | Value | Breakdown |
+| :--- | ---: | :--- |
+| **MongoDB Compatibility Catalog Coverage (Verified)** | **37.01%** | `47/127` strict (`55/127` = `43.31%` incl. partial) |
+| **Core CRUD Coverage (Verified)** | **88.24%** | `15/17` strict (`16/17` = `94.12%` incl. partial) |
+| **Driver Compatibility (Live vs `mongod`)** | **100.00%** | `97/97` cases (`0` diffs) |
+| **Explicit Rejection Coverage** | **25.00%** | `10/40` Wire-unsupported catalog features live-verified |
+| **Silent-Ignore Violations** | **0** | Required `0` |
 
-### Unsupported Features (Fail-Closed Error Codes)
+| Suite | Driver | Version | Cases | Match | `parity` | `error_parity` | `unsupported_must_error` | Silent Ignores |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pymongo` | Python `pymongo` | `4.20.3` | 42 | **42** | 31/31 | 1/1 | 10/10 | 0 |
+| `node_driver` | Node.js `mongodb` | `7.10.1` | 42 | **42** | 31/31 | 1/1 | 10/10 | 0 |
+| `mongoose_app` | Node.js `mongoose` | `9.13.7` | 13 | **13** | 12/12 | 1/1 | 0/0 | 0 |
+| **Total** | | | **97** | **97** | **74/74** | **3/3** | **20/20** | **0** |
 
-BlooDB refuses unsupported Wire commands and options with explicit error codes instead of silently ignoring them:
+### Verified Fail-Closed Wire Rejections
 
-| Unsupported Wire Feature | Fail-Closed Error Code / Name | Notes |
-| :--- | :--- | :--- |
-| Wire transactions (`startTransaction`, `commitTransaction`, `abortTransaction`, `prepareTransaction`, `autocommit`, `txnNumber`) | `20` (`IllegalOperation`) | Multi-document ACID transactions are supported over HTTP (`/api`), CLI, and Shell (`transaction` / `beginTransaction`) |
-| Wire commands when auth is enabled (`auth.bdb` / `--api-key`) | `13` (`UNAUTHORIZED`) | Use HTTP `/api`, REST, CLI, or CGI for authenticated access; `saslStart`/`saslContinue` fail with `MechanismUnavailable` |
-| `collation`, `hint`, `let`, `arrayFilters` | `2` (`INVALID_QUERY`) | Rejected across `find`, `aggregate`, `update`, `delete`, and `findAndModify` |
-| Aggregation pipeline updates (`update` / `findAndModify` array updates) | `2` (`INVALID_QUERY`) | Use standard MQL update operators (`$set`, `$inc`, `$push`, etc.) |
-| `capped: true`, `timeseries`, `viewOn`, `clusteredIndex`, `size`/`max`, `expireAfterSeconds`, `encryptedFields`, `storageEngine`, `autoIndexId` | `2` (`INVALID_QUERY`) | Rejected on `create` collection commands |
-| `bypassDocumentValidation: true` | `2` (`INVALID_QUERY`) | Schema validation cannot be bypassed over Wire |
-| `$out` / `$merge` aggregation stages | `2` (`INVALID_QUERY`) | 12 read/transform stages supported (`$match`, `$group`, `$lookup`, `$facet`, `$unwind`, `$project`, `$sort`, etc.) |
-| Malformed `$db` or invalid `<db>.<collection>` namespaces | `73` (`InvalidNamespace`) | Arbitrary validated DB names (`[a-zA-Z0-9_-]{1,63}`) are isolated per `<db>.<col>` |
+BlooDB refuses unsupported Wire commands and options with explicit MongoDB error codes instead of silently ignoring them:
+
+| Unsupported Wire Feature | Status | Fail-Closed Error | Details |
+| :--- | :--- | :--- | :--- |
+| Multi-document ACID transactions | `supported_http_only` | `20` (`IllegalOperation`) | Alternative: HTTP /api (transaction, beginTransaction/commitTransaction/abortTransaction), CLI, Shell; 2 live compat case(s) |
+| collation option | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| hint index override option | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| let variable bindings option | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| arrayFilters positional update option | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| Aggregation pipeline updates (update / findAndModify array update) | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| capped: true collections | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| bypassDocumentValidation: true option | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| $out aggregation stage | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+| $merge aggregation stage | `fail_closed_unsupported` | `2` (`INVALID_QUERY`) | 2 live compat case(s) |
+
+> *Additional fail-closed Wire gates verified in `scripts/e2e_review_suite.py` and Blood unit tests:* auth-enabled Wire commands (`13` `UNAUTHORIZED`) and malformed `$db` / `<db>.<col>` namespaces (`73` `InvalidNamespace`).
+<!-- END:COMPAT_SCORECARD -->
 
 ## Non-Production Notice
 
