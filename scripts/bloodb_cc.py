@@ -241,7 +241,7 @@ ALLOWED_MANIFEST_DEPS = {
     "packages/engine": {"bloodb.doc", "regex"},
     "packages/command": {"bloodb.doc", "bloodb.engine"},
     "packages/wire": {"bloodb.doc", "bloodb.command"},
-    "app/bloodb": {"bloodb.doc", "bloodb.engine", "bloodb.command", "bloodb.wire", "http", "tls"},
+    "app/bloodb": {"bloodb.doc", "bloodb.engine", "bloodb.command", "bloodb.wire", "http", "tls", "tls.io"},
 }
 
 DIRECT_FS_RE = re.compile(
