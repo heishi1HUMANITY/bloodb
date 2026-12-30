@@ -71,6 +71,9 @@ jobs:
       - name: Run Quality V3 measurement unit tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
+      - name: Verify MongoDB compatibility catalog & scorecard freshness
+        run: python3 scripts/mongo_compat/compat_coverage.py check
+
       - name: Run Quality V3 Zero-Gate (CC <= 20, 0 prod lints, 0 dead/test-only)
         run: |
           set -euo pipefail

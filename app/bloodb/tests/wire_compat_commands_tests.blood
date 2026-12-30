@@ -472,3 +472,197 @@ test "pr2-4 adv2 mvcc tx listCollections dropDatabase listIndexes createCollecti
     }
 }
 
+test "wire insert and update reject bypassDocumentValidation true with code 2 and allow false" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wcc_bypass_val", .None)
+        let ins_ok = wcc_dispatch(mut eng, r#"{"insert":"items","$db":"bloodb","documents":[{"_id":"i1","v":1}],"bypassDocumentValidation":false}"#)?
+        assert (ins_ok.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (ins_ok.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
+
+        let ins_bad = wcc_dispatch(mut eng, r#"{"insert":"items","$db":"bloodb","documents":[{"_id":"i2","v":2}],"bypassDocumentValidation":true}"#)?
+        assert (ins_bad.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (ins_bad.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        let upd_ok = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"i1"},"u":{"$set":{"v":2}}}],"bypassDocumentValidation":false}"#)?
+        assert (upd_ok.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (upd_ok.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
+
+        let upd_bad = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"i1"},"u":{"$set":{"v":3}}}],"bypassDocumentValidation":true}"#)?
+        assert (upd_bad.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (upd_bad.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        let ins_str = wcc_dispatch(mut eng, r#"{"insert":"items","$db":"bloodb","documents":[{"_id":"i3"}],"bypassDocumentValidation":"yes"}"#)?
+        assert (ins_str.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (ins_str.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+    }
+}
+
+priv fn wcc_dispatch_doc(mut eng: bloodb.engine.Engine, cmd: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let saved = std.mem.replace<bloodb.engine.Engine>(mut eng, bloodb.engine.Engine.new("", .None))
+    let host = bloodb.command.CommandHost.new(move saved)
+    let res = bloodb.wire.dispatch_mongo_cmd(mut host, cmd)
+    let _ = std.mem.replace<bloodb.engine.Engine>(mut eng, move host.eng)
+    res
+}
+
+test "wire fail-closed regressions: cmd59, fast-meta, dup-create, count, proj, push, lookup, wildcard" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wcc_fc_regressions", .None)
+        let _ = wcc_dispatch(mut eng, r#"{"insert":"items","$db":"bloodb","documents":[{"_id":"a","arr":[1,2],"tag":"x"}]}"#)?
+
+        // 1. Unknown command + unsupported opts returns 59 CommandNotFound; ping + unsupported opt returns 2
+        let u1 = wcc_dispatch(mut eng, r#"{"noSuchCmdXYZ":1,"bypassDocumentValidation":true,"$db":"bloodb"}"#)?
+        assert (u1.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(59i64)
+        let u2 = wcc_dispatch(mut eng, r#"{"bulkWrite":1,"bypassDocumentValidation":true,"$db":"bloodb"}"#)?
+        assert (u2.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(59i64)
+        let u3 = wcc_dispatch(mut eng, r#"{"bypassDocumentValidation":1,"$db":"bloodb"}"#)?
+        assert (u3.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(59i64)
+        let u4 = wcc_dispatch(mut eng, r#"{"noSuchCmdXYZ":1,"collation":{"locale":"en"},"$db":"bloodb"}"#)?
+        assert (u4.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(59i64)
+        let p_bad = wcc_dispatch(mut eng, r#"{"ping":1,"bypassDocumentValidation":true,"$db":"bloodb"}"#)?
+        assert (p_bad.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 2. Duplicate keys on create (capped:false + capped:true, size:null + size:4096) fail with code 2
+        let dup_cap = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "create", val: bloodb.doc.DocValue.Str("dup_cap_col") },
+            bloodb.doc.DocField { key: r"$db", val: bloodb.doc.DocValue.Str("bloodb") },
+            bloodb.doc.DocField { key: "capped", val: bloodb.doc.DocValue.Bool(false) },
+            bloodb.doc.DocField { key: "capped", val: bloodb.doc.DocValue.Bool(true) },
+        ])
+        let r_dup_cap = wcc_dispatch_doc(mut eng, dup_cap)
+        assert (r_dup_cap.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let dup_sz = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "create", val: bloodb.doc.DocValue.Str("dup_sz_col") },
+            bloodb.doc.DocField { key: r"$db", val: bloodb.doc.DocValue.Str("bloodb") },
+            bloodb.doc.DocField { key: "size", val: bloodb.doc.DocValue.Null },
+            bloodb.doc.DocField { key: "size", val: bloodb.doc.DocValue.Int(4096i64) },
+        ])
+        let r_dup_sz = wcc_dispatch_doc(mut eng, dup_sz)
+        assert (r_dup_sz.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 3. Wire count with limit or skip fails closed with code 2
+        let cnt_lim = wcc_dispatch(mut eng, r#"{"count":"items","$db":"bloodb","limit":1}"#)?
+        assert (cnt_lim.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let cnt_skip = wcc_dispatch(mut eng, r#"{"count":"items","$db":"bloodb","skip":1}"#)?
+        assert (cnt_skip.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 4. Positional projection arr.$ fails with code 2
+        let proj_pos = wcc_dispatch(mut eng, r#"{"find":"items","$db":"bloodb","filter":{"arr":1},"projection":{"arr.$":1}}"#)?
+        assert (proj_pos.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 5. $push with $position and $addToSet with unknown modifier fail with code 2
+        let push_pos = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"a"},"u":{"$push":{"arr":{"$each":[3],"$position":0}}}}]}"#)?
+        let pw = match push_pos.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert pw.len() == 1u64 && (pw[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let ats_bad = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"a"},"u":{"$addToSet":{"arr":{"$each":[3],"$bogus":1}}}}]}"#)?
+        let aw = match ats_bad.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert aw.len() == 1u64 && (aw[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 6. Concise $lookup with localField/foreignField + pipeline fails with code 2
+        let lk_bad = wcc_dispatch(mut eng, r#"{"aggregate":"items","$db":"bloodb","pipeline":[{"$lookup":{"from":"items","localField":"_id","foreignField":"_id","pipeline":[{"$match":{"tag":"nope"}}],"as":"joined"}}],"cursor":{}}"#)?
+        assert (lk_bad.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 7. Wildcard indexes $** and a.$** fail with code 2
+        let wc1 = wcc_dispatch(mut eng, r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"$**":1},"name":"wc1"}]}"#)?
+        assert (wc1.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let wc2 = wcc_dispatch(mut eng, r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"a.$**":1},"name":"wc2"}]}"#)?
+        assert (wc2.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+    }
+}
+
+test "wire fail-closed regressions: addToSet/push mixed & dup, wildcard text, textScore proj, saslStart" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wcc_fc_compat_fixes", .None)
+        let _ = wcc_dispatch(mut eng, r#"{"insert":"items","$db":"bloodb","documents":[{"_id":"a","arr":[1,2],"body":"bloodb text search"}]}"#)?
+
+        // 1. $addToSet mixed objects fail closed with code 2 and leave doc unmodified
+        let ats_mix1 = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"a"},"u":{"$addToSet":{"arr":{"$each":[3,4],"$bogus":1,"x":1}}}}]}"#)?
+        let w1 = match ats_mix1.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert w1.len() == 1u64 && (w1[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        let ats_mix2 = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"a"},"u":{"$addToSet":{"arr":{"$each":[3,4],"$position":0,"x":1}}}}]}"#)?
+        let w2 = match ats_mix2.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert w2.len() == 1u64 && (w2[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        let ats_mix3 = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"a"},"u":{"$addToSet":{"arr":{"$each":[3,4],"x":1}}}}]}"#)?
+        let w3 = match ats_mix3.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert w3.len() == 1u64 && (w3[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        let ats_dup = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "update", val: bloodb.doc.DocValue.Str("items") },
+            bloodb.doc.DocField { key: r"$db", val: bloodb.doc.DocValue.Str("bloodb") },
+            bloodb.doc.DocField { key: "updates", val: bloodb.doc.DocValue.Arr([
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "q", val: bloodb.doc.parse_doc(r#"{"_id":"a"}"#)? },
+                    bloodb.doc.DocField { key: "u", val: bloodb.doc.DocValue.Obj([
+                        bloodb.doc.DocField { key: r"$addToSet", val: bloodb.doc.DocValue.Obj([
+                            bloodb.doc.DocField { key: "arr", val: bloodb.doc.DocValue.Obj([
+                                bloodb.doc.DocField { key: r"$each", val: bloodb.doc.parse_doc("[3]")? },
+                                bloodb.doc.DocField { key: r"$each", val: bloodb.doc.parse_doc("[4]")? },
+                            ]) },
+                        ]) },
+                    ]) },
+                ]),
+            ]) },
+        ])
+        let r_ats_dup = wcc_dispatch_doc(mut eng, ats_dup)
+        let w_ats_dup = match r_ats_dup.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert w_ats_dup.len() == 1u64 && (w_ats_dup[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 2. $push mixed object and duplicate $each fail closed with code 2
+        let push_mix = wcc_dispatch(mut eng, r#"{"update":"items","$db":"bloodb","updates":[{"q":{"_id":"a"},"u":{"$push":{"arr":{"$each":[3],"$position":0,"x":1}}}}]}"#)?
+        let wp1 = match push_mix.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert wp1.len() == 1u64 && (wp1[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        let push_dup = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "update", val: bloodb.doc.DocValue.Str("items") },
+            bloodb.doc.DocField { key: r"$db", val: bloodb.doc.DocValue.Str("bloodb") },
+            bloodb.doc.DocField { key: "updates", val: bloodb.doc.DocValue.Arr([
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "q", val: bloodb.doc.parse_doc(r#"{"_id":"a"}"#)? },
+                    bloodb.doc.DocField { key: "u", val: bloodb.doc.DocValue.Obj([
+                        bloodb.doc.DocField { key: r"$push", val: bloodb.doc.DocValue.Obj([
+                            bloodb.doc.DocField { key: "arr", val: bloodb.doc.DocValue.Obj([
+                                bloodb.doc.DocField { key: r"$each", val: bloodb.doc.parse_doc("[3]")? },
+                                bloodb.doc.DocField { key: r"$each", val: bloodb.doc.parse_doc("[4]")? },
+                            ]) },
+                        ]) },
+                    ]) },
+                ]),
+            ]) },
+        ])
+        let r_push_dup = wcc_dispatch_doc(mut eng, push_dup)
+        let wp2 = match r_push_dup.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert wp2.len() == 1u64 && (wp2[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // Document remains unmodified after all failed updates
+        let check_doc = wcc_dispatch(mut eng, r#"{"find":"items","$db":"bloodb","filter":{"_id":"a"}}"#)?
+        let chk_batch = match (check_doc.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert chk_batch.len() == 1u64 && (chk_batch[0].get("arr") ?? bloodb.doc.DocValue.Null) == bloodb.doc.parse_doc("[1,2]")?
+
+        // 3. Wildcard text indexes fail closed with code 2
+        let wct1 = wcc_dispatch(mut eng, r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"$**":"text"},"name":"wct1"}]}"#)?
+        assert (wct1.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let wct2 = wcc_dispatch(mut eng, r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"a.$**":"text"},"name":"wct2"}]}"#)?
+        assert (wct2.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+
+        // 4. $text query with x.$ textScore projection fails closed with code 2, while score textScore returns score
+        let txt_ok_idx = wcc_dispatch(mut eng, r#"{"createIndexes":"items","$db":"bloodb","indexes":[{"key":{"body":"text"},"name":"body_text"}]}"#)?
+        assert (txt_ok_idx.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        let txt_bad_proj = wcc_dispatch(mut eng, r#"{"find":"items","$db":"bloodb","filter":{"$text":{"$search":"bloodb"}},"projection":{"x.$":{"$meta":"textScore"}}}"#)?
+        assert (txt_bad_proj.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let txt_good_proj = wcc_dispatch(mut eng, r#"{"find":"items","$db":"bloodb","filter":{"$text":{"$search":"bloodb"}},"projection":{"score":{"$meta":"textScore"}}}"#)?
+        assert (txt_good_proj.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        let txt_batch = match (txt_good_proj.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert txt_batch.len() == 1u64 && (txt_batch[0].get("score") ?? bloodb.doc.DocValue.Null) is .Float(_)
+
+        // 5. Auth-enabled saslStart with bypassDocumentValidation:true preserves MechanismUnavailable
+        let auth_eng = bloodb.engine.Engine.new("/wcc_sasl_auth", .None)
+        let _ = wcc_exec_ok(mut auth_eng, r#"{"action":"setupAuth","username":"root","password":"secret-pw-123"}"#, .None)?
+        let sasl_r = wcc_dispatch(mut auth_eng, r#"{"saslStart":1,"mechanism":"SCRAM-SHA-256","bypassDocumentValidation":true,"$db":"admin"}"#)?
+        assert (sasl_r.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (sasl_r.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("MechanismUnavailable")
+    }
+}
+
+

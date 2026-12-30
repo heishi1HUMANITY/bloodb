@@ -320,15 +320,17 @@ priv fn apply_add_to_set_entries(mut doc: bloodb.doc.DocValue, entries: Vec<bloo
             _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Field '${path}' must be an array for $$addToSet" }
         }
         let is_each = false
-        if pval is .Obj(_) {
-            if pval.get(r"$each") is .Some(.Arr(more)) {
-                is_each = true
-                let m: u64 = 0u64
-                while m < more.len() {
-                    if !arr_contains_eq(arr, more[m]) {
-                        arr.push(more[m].clone())
+        if pval is .Obj(pf) {
+            if is_operator_obj(pf) {
+                if pval.get(r"$each") is .Some(.Arr(more)) {
+                    is_each = true
+                    let m: u64 = 0u64
+                    while m < more.len() {
+                        if !arr_contains_eq(arr, more[m]) {
+                            arr.push(more[m].clone())
+                        }
+                        m = m + 1u64
                     }
-                    m = m + 1u64
                 }
             }
         }
@@ -485,23 +487,83 @@ priv fn validate_replacement_fields(fields: Vec<bloodb.doc.DocField>) fails { bl
     }
 }
 
+priv fn has_dollar_field(fields: Vec<bloodb.doc.DocField>) -> bool {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key.starts_with(r"$") { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn validate_push_modifier_val(k: str, v: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    if k == r"$each" {
+        if !(v is .Arr(_)) {
+            fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
+        }
+    } else if k == r"$sort" {
+        match v {
+            .Obj(_) => { let _ = parse_sort_spec(v)? }
+            _ => { let _ = parse_sort_dir(v)? }
+        }
+    } else if k == r"$slice" {
+        let dummy: Vec<bloodb.doc.DocValue> = []
+        apply_push_slice(mut dummy, v)?
+    } else {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported $$push modifier '${k}'" }
+    }
+}
+
 priv fn validate_push_spec(pval: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
     if pval is .Obj(pfields) {
-        if is_operator_obj(pfields) {
-            if pval.get(r"$each") is .Some(ev) {
-                if !(ev is .Arr(_)) {
+        if has_dollar_field(pfields) {
+            let seen_each = false
+            let seen_sort = false
+            let seen_slice = false
+            let pi: u64 = 0u64
+            while pi < pfields.len() {
+                let k = pfields[pi].key
+                if k == r"$each" {
+                    if seen_each {
+                        fail bloodb.doc.DbError.InvalidQuery { msg: r"Duplicate $each modifier in $push" }
+                    }
+                    seen_each = true
+                } else if k == r"$sort" {
+                    if seen_sort {
+                        fail bloodb.doc.DbError.InvalidQuery { msg: r"Duplicate $sort modifier in $push" }
+                    }
+                    seen_sort = true
+                } else if k == r"$slice" {
+                    if seen_slice {
+                        fail bloodb.doc.DbError.InvalidQuery { msg: r"Duplicate $slice modifier in $push" }
+                    }
+                    seen_slice = true
+                }
+                validate_push_modifier_val(k, pfields[pi].val)?
+                pi = pi + 1u64
+            }
+        }
+    }
+}
+
+priv fn validate_add_to_set_spec(val: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    if val is .Obj(pf) {
+        if has_dollar_field(pf) {
+            let seen_each = false
+            let pi: u64 = 0u64
+            while pi < pf.len() {
+                let k = pf[pi].key
+                if k != r"$each" {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported $$addToSet modifier '${k}'" }
+                }
+                if seen_each {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: r"Duplicate $each modifier in $addToSet" }
+                }
+                seen_each = true
+                if !(pf[pi].val is .Arr(_)) {
                     fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
                 }
-            }
-            if pval.get(r"$sort") is .Some(sv) {
-                match sv {
-                    .Obj(_) => { let _ = parse_sort_spec(sv)? }
-                    _ => { let _ = parse_sort_dir(sv)? }
-                }
-            }
-            if pval.get(r"$slice") is .Some(sl) {
-                let dummy: Vec<bloodb.doc.DocValue> = []
-                apply_push_slice(mut dummy, sl)?
+                pi = pi + 1u64
             }
         }
     }
@@ -558,15 +620,7 @@ priv fn validate_update_entry(op: str, entry: bloodb.doc.DocField) fails { blood
     } else if op == r"$push" {
         validate_push_spec(entry.val)?
     } else if op == r"$addToSet" {
-        if entry.val is .Obj(pf) {
-            if is_operator_obj(pf) {
-                if entry.val.get(r"$each") is .Some(ev) {
-                    if !(ev is .Arr(_)) {
-                        fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
-                    }
-                }
-            }
-        }
+        validate_add_to_set_spec(entry.val)?
     }
 }
 
@@ -676,7 +730,7 @@ priv fn parse_proj_flag(v: bloodb.doc.DocValue) -> Option<bool> {
     }
 }
 
-priv fn validate_proj_path(path: str) fails { bloodb.doc.DbError } {
+pub fn validate_proj_path(path: str) fails { bloodb.doc.DbError } {
     if path.is_empty() {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Projection field path cannot be empty" }
     }
@@ -689,6 +743,9 @@ priv fn validate_proj_path(path: str) fails { bloodb.doc.DbError } {
         while i < parts.len() {
             if parts[i].is_empty() {
                 fail bloodb.doc.DbError.InvalidQuery { msg: "Empty segment in projection path '${path}'" }
+            }
+            if parts[i].starts_with(r"$") {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported projection path segment '${parts[i]}' in '${path}'" }
             }
             i = i + 1u64
         }

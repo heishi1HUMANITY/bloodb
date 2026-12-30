@@ -98,12 +98,22 @@ priv fn wire_reject_unsupported_tx_opts(fields: Vec<bloodb.doc.DocField>, cname:
     .None
 }
 
+priv fn wire_reject_bypass_doc_validation(val: bloodb.doc.DocValue, cname: str) fails { bloodb.doc.DbError } {
+    match val {
+        .Null | .Bool(false) => {}
+        .Bool(true) => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'bypassDocumentValidation' in Mongo wire '${cname}'" }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire '${cname}' 'bypassDocumentValidation' must be a boolean" }
+    }
+}
+
 priv fn wire_reject_unsupported_cmd_opts(fields: Vec<bloodb.doc.DocField>, cname: str) fails { bloodb.doc.DbError } {
-    let i: u64 = 0u64
+    let i: u64 = 1u64
     while i < fields.len() {
         let fk = fields[i].key
         if fk == "collation" || fk == "let" || fk == "hint" || fk == "arrayFilters" {
             fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option '${fk}' in Mongo wire '${cname}' command" }
+        } else if fk == "bypassDocumentValidation" {
+            wire_reject_bypass_doc_validation(fields[i].val, cname)?
         }
         i = i + 1u64
     }
@@ -652,13 +662,6 @@ priv fn wire_opt_obj(cmd: bloodb.doc.DocValue, key: str, cname: str) -> Option<b
 }
 
 priv fn wire_validate_fam_update(cmd: bloodb.doc.DocValue) -> (bool, Option<bloodb.doc.DocValue>) fails { bloodb.doc.DbError } {
-    match cmd.get("bypassDocumentValidation") {
-        .None => {}
-        .Some(.Null) => {}
-        .Some(.Bool(false)) => {}
-        .Some(.Bool(true)) => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'bypassDocumentValidation' in Mongo wire 'findAndModify'" }
-        .Some(_) => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire 'findAndModify' 'bypassDocumentValidation' must be a boolean" }
-    }
     match cmd.get("update") {
         .None => (false, .None)
         .Some(.Null) => (false, .None)
@@ -762,24 +765,30 @@ priv fn wire_cmd_find_and_modify(
     wire_fam_exec_update(mut host, db, col, query, update_doc, is_new, is_upsert, sort_opt, fields_opt)?
 }
 
+priv fn wire_is_create_unsupported_opt(fk: str) -> bool {
+    fk == "size" || fk == "max" || fk == "timeseries" || fk == "expireAfterSeconds"
+        || fk == "clusteredIndex" || fk == "changeStreamPreAndPostImages" || fk == "encryptedFields"
+        || fk == "storageEngine" || fk == "indexOptionDefaults" || fk == "viewOn" || fk == "pipeline"
+        || fk == "collation" || fk == "autoIndexId"
+}
+
 priv fn wire_reject_create_unsupported(cmd: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
-    match cmd.get("capped") {
-        .None | .Some(.Null) | .Some(.Bool(false)) => {}
-        .Some(.Bool(true)) => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'capped' in Mongo wire 'create' command" }
-        .Some(_) => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire 'create' 'capped' must be a boolean" }
+    let fields = match cmd {
+        .Obj(fs) => fs
+        _ => return
     }
-    let unsup: Vec<str> = [
-        "size", "max", "timeseries", "expireAfterSeconds",
-        "clusteredIndex", "changeStreamPreAndPostImages", "encryptedFields",
-        "storageEngine", "indexOptionDefaults", "viewOn", "pipeline",
-        "collation", "autoIndexId",
-    ]
-    let i: u64 = 0u64
-    while i < unsup.len() {
-        if cmd.get(unsup[i]) is .Some(v) {
-            if !(v is .Null) {
-                fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option '${unsup[i]}' in Mongo wire 'create' command" }
+    let i: u64 = 1u64
+    while i < fields.len() {
+        let fk = fields[i].key
+        let fv = fields[i].val
+        if fk == "capped" {
+            match fv {
+                .Null | .Bool(false) => {}
+                .Bool(true) => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'capped' in Mongo wire 'create' command" }
+                _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire 'create' 'capped' must be a boolean" }
             }
+        } else if wire_is_create_unsupported_opt(fk) && !(fv is .Null) {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option '${fk}' in Mongo wire 'create' command" }
         }
         i = i + 1u64
     }
@@ -938,6 +947,21 @@ priv fn wire_cmd_aggregate(
     o
 }
 
+priv fn wire_reject_count_unsupported(cmd: bloodb.doc.DocValue, cname: str) fails { bloodb.doc.DbError } {
+    let fields = match cmd {
+        .Obj(fs) => fs
+        _ => return
+    }
+    let i: u64 = 1u64
+    while i < fields.len() {
+        let fk = fields[i].key
+        if (fk == "limit" || fk == "skip") && !(fields[i].val is .Null) {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option '${fk}' in Mongo wire '${cname}' command" }
+        }
+        i = i + 1u64
+    }
+}
+
 priv fn wire_cmd_read_or_ddl(
     mut host: bloodb.command.CommandHost,
     db: str,
@@ -949,6 +973,7 @@ priv fn wire_cmd_read_or_ddl(
         return wire_cmd_aggregate(mut host, db, col, cmd)?
     }
     if cname == "count" || cname == "countDocuments" {
+        wire_reject_count_unsupported(cmd, cname)?
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("count"))
         bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
@@ -1021,6 +1046,28 @@ priv fn wire_is_collection_cmd(cname: str) -> bool {
         || cname == "findAndModify" || cname == "create" || cname == "listIndexes"
 }
 
+priv fn wire_is_known_rpc_cmd(cname: str) -> bool {
+    cname == "listCollections" || cname == "dropDatabase" || cname == "getMore"
+        || wire_is_collection_cmd(cname)
+}
+
+priv fn wire_check_fast_meta_cmd(
+    host: bloodb.command.CommandHost,
+    cname: str,
+    fields: Vec<bloodb.doc.DocField>,
+) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs } {
+    if wire_try_fast_meta_cmd(host, cname) is .Some(meta_doc) {
+        if (meta_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0) {
+            return .Some(meta_doc)
+        }
+        return match (try { wire_reject_unsupported_cmd_opts(fields, cname)? }) {
+            .Ok(()) => .Some(meta_doc)
+            .Err(e) => .Some(wire_err_doc_code(wire_error_code(e), e.code(), e.message()))
+        }
+    }
+    .None
+}
+
 priv fn wire_dispatch_rpc_cmd(
     mut host: bloodb.command.CommandHost,
     db: str,
@@ -1083,7 +1130,7 @@ pub fn dispatch_mongo_cmd(mut host: bloodb.command.CommandHost, cmd: bloodb.doc.
     if wire_reject_unsupported_tx_opts(fields, cname) is .Some(tx_err) {
         return tx_err
     }
-    if wire_try_fast_meta_cmd(host, cname) is .Some(meta_doc) {
+    if wire_check_fast_meta_cmd(host, cname, fields) is .Some(meta_doc) {
         return meta_doc
     }
     let auth_enabled = match (try { bloodb.command.wire_has_auth_enabled(host)? }) {
@@ -1092,6 +1139,9 @@ pub fn dispatch_mongo_cmd(mut host: bloodb.command.CommandHost, cmd: bloodb.doc.
     }
     if auth_enabled {
         return wire_err_doc_code(13i64, "UNAUTHORIZED", "Missing authentication credential")
+    }
+    if !wire_is_known_rpc_cmd(cname) {
+        return wire_err_doc_code(59i64, "CommandNotFound", "Unsupported Mongo wire command '${cname}'")
     }
     try {
         wire_reject_unsupported_cmd_opts(fields, cname)?

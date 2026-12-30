@@ -13,6 +13,7 @@ if str(MONGO_COMPAT_DIR) not in sys.path:
     sys.path.insert(0, str(MONGO_COMPAT_DIR))
 
 import bench_compare as bc  # noqa: E402
+import compat_coverage as cc  # noqa: E402
 import normalizer as norm  # noqa: E402
 import run_compat as rc_mod  # noqa: E402
 import wire_bench_client as wbc  # noqa: E402
@@ -446,6 +447,1294 @@ class WireFramingTests(unittest.TestCase):
         bad_op = wbc.pack_msg_header(21, 1, 0, 2004) + b"\x00" * 5
         with self.assertRaises(ValueError):
             wbc.parse_op_msg_frame(bad_op)
+
+
+class CompatCoverageTests(unittest.TestCase):
+    def _sample_catalog_and_report(self):
+        catalog = {
+            "catalog_version": "1.0.0",
+            "catalog_name": "MongoDB Compatibility Catalog",
+            "target_mongodb_version": "8.3.16",
+            "categories": [
+                {"id": "core_crud", "title": "Core CRUD", "description": "CRUD ops"},
+                {"id": "wire_fail_closed", "title": "Fail Closed", "description": "Rejections"},
+            ],
+            "aggregation_rules": {
+                "statuses": {st: f"Desc for {st}" for st in cc.VALID_STATUSES},
+                "metrics": {
+                    "verified_feature_coverage": "desc",
+                    "core_crud_coverage": "desc",
+                    "driver_compatibility": "desc",
+                    "explicit_rejection_coverage": "desc",
+                    "silent_ignore_violations": "desc",
+                },
+            },
+            "out_of_scope": [
+                {"id": "oos_1", "name": "Sharding", "reason": "Single node"},
+            ],
+            "features": [
+                {
+                    "id": "f_crud_ok",
+                    "name": "insertOne",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "supported_verified",
+                    "evidence_cases": ["pymongo/c_insert"],
+                    "caveats": [],
+                },
+                {
+                    "id": "f_crud_partial",
+                    "name": "find projection",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "supported_partial",
+                    "evidence_cases": ["node_driver/c_proj"],
+                    "caveats": ["Positional $ unsupported"],
+                },
+                {
+                    "id": "f_crud_not_impl",
+                    "name": "bulkWrite",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "not_implemented",
+                    "evidence_cases": [],
+                    "caveats": [],
+                },
+                {
+                    "id": "f_crud_unverified",
+                    "name": "killCursors",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "unverified",
+                    "evidence_cases": [],
+                    "caveats": ["Implemented in engine"],
+                },
+                {
+                    "id": "f_http_only",
+                    "name": "ACID transactions",
+                    "category": "wire_fail_closed",
+                    "core_crud": False,
+                    "status": "supported_http_only",
+                    "evidence_cases": ["pymongo/c_tx"],
+                    "caveats": [],
+                    "http_alternative": "HTTP /api",
+                    "wire_rejection_error": {"code": 20, "codeName": "IllegalOperation"},
+                },
+                {
+                    "id": "f_fail_closed",
+                    "name": "collation",
+                    "category": "wire_fail_closed",
+                    "core_crud": False,
+                    "status": "fail_closed_unsupported",
+                    "evidence_cases": ["mongoose_app/c_col"],
+                    "caveats": [],
+                    "wire_rejection_error": {"code": 2, "codeName": "INVALID_QUERY"},
+                },
+            ],
+        }
+        report = {
+            "meta": {
+                "real_mongo_version": "8.3.16",
+                "driver_versions": {"pymongo": "4.20.3", "node_driver": "7.10.1", "mongoose_app": "9.13.7"},
+            },
+            "suites": {
+                "pymongo": {"total": 2, "match": 2},
+                "node_driver": {"total": 1, "match": 1},
+                "mongoose_app": {"total": 1, "match": 1},
+            },
+            "overall": {"total": 4, "match": 4, "silent_ignore_violation": 0},
+            "diffs": [],
+            "cases": [
+                {"suite": "pymongo", "id": "c_insert", "category": "crud", "kind": "parity", "status": "match"},
+                {"suite": "node_driver", "id": "c_proj", "category": "crud", "kind": "parity", "status": "match"},
+                {"suite": "pymongo", "id": "c_tx", "category": "unsupported_errors", "kind": "unsupported_must_error", "status": "match"},
+                {"suite": "mongoose_app", "id": "c_col", "category": "unsupported_errors", "kind": "unsupported_must_error", "status": "match"},
+            ],
+            "raw": {
+                "real": {
+                    "pymongo": {
+                        "driver_version": "4.20.3",
+                        "cases": [
+                            {"id": "c_insert", "kind": "parity", "ok": True, "result": {"insertedId": "1"}, "error": None},
+                            {"id": "c_tx", "kind": "unsupported_must_error", "ok": True, "result": {"ok": 1}, "error": None},
+                        ],
+                    },
+                    "node_driver": {
+                        "driver_version": "7.10.1",
+                        "cases": [{"id": "c_proj", "kind": "parity", "ok": True, "result": {"docs": [{"_id": 1}]}, "error": None}],
+                    },
+                    "mongoose_app": {
+                        "driver_version": "9.13.7",
+                        "cases": [
+                            {"id": "c_col", "kind": "unsupported_must_error", "ok": True, "result": {"docs": []}, "error": None},
+                        ],
+                    },
+                },
+                "bloodb": {
+                    "pymongo": {
+                        "driver_version": "4.20.3",
+                        "cases": [
+                            {"id": "c_insert", "kind": "parity", "ok": True, "result": {"insertedId": "1"}, "error": None},
+                            {"id": "c_tx", "kind": "unsupported_must_error", "ok": False, "error": {"code": 20, "codeName": "IllegalOperation", "message": "Transactions unsupported over Wire"}},
+                        ],
+                    },
+                    "node_driver": {
+                        "driver_version": "7.10.1",
+                        "cases": [{"id": "c_proj", "kind": "parity", "ok": True, "result": {"docs": [{"_id": 1}]}, "error": None}],
+                    },
+                    "mongoose_app": {
+                        "driver_version": "9.13.7",
+                        "cases": [
+                            {"id": "c_col", "kind": "unsupported_must_error", "ok": False, "error": {"code": 2, "codeName": "INVALID_QUERY", "message": "Collation unsupported"}},
+                        ],
+                    },
+                },
+            },
+        }
+        return catalog, report
+
+    def test_exact_five_metrics_and_anti_inflation_separation(self):
+        catalog, report = self._sample_catalog_and_report()
+        cov = cc.evaluate_catalog(
+            catalog,
+            report,
+            bloodb_version="0.3.0",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        self.assertEqual(cov["total_catalog_features"], 6)
+        self.assertEqual(
+            cov["status_counts"],
+            {
+                "supported_verified": 1,
+                "supported_partial": 1,
+                "supported_http_only": 1,
+                "fail_closed_unsupported": 1,
+                "not_implemented": 1,
+                "unverified": 1,
+            },
+        )
+        m = cov["metrics"]
+        # fail_closed_unsupported and supported_partial must NOT inflate strict verified_feature_coverage
+        vfc = m["verified_feature_coverage"]
+        self.assertEqual(vfc["numerator"], 1)
+        self.assertEqual(vfc["denominator"], 6)
+        self.assertEqual(vfc["percent"], 16.67)
+        self.assertEqual(vfc["including_partial_numerator"], 2)
+        self.assertEqual(vfc["including_partial_percent"], 33.33)
+
+        # core_crud_coverage: 1/4 strict, 2/4 incl. partial
+        ccc = m["core_crud_coverage"]
+        self.assertEqual(ccc["numerator"], 1)
+        self.assertEqual(ccc["denominator"], 4)
+        self.assertEqual(ccc["percent"], 25.0)
+        self.assertEqual(ccc["including_partial_numerator"], 2)
+
+        # driver_compatibility: 4/4 (100%)
+        drv = m["driver_compatibility"]
+        self.assertEqual(drv["overall"]["match"], 4)
+        self.assertEqual(drv["overall"]["total"], 4)
+        self.assertEqual(drv["overall"]["pass_rate_percent"], 100.0)
+        self.assertEqual(drv["overall"]["by_kind"]["parity"], {"matched": 2, "total": 2})
+        self.assertEqual(drv["overall"]["by_kind"]["unsupported_must_error"], {"matched": 2, "total": 2})
+
+        # explicit_rejection_coverage: 2/3 (fail_closed_unsupported + supported_http_only verified, not_implemented unverified)
+        erc = m["explicit_rejection_coverage"]
+        self.assertEqual(erc["numerator"], 2)
+        self.assertEqual(erc["denominator"], 3)
+        self.assertEqual(erc["percent"], 66.67)
+        self.assertEqual(erc["by_status"]["fail_closed_unsupported"], {"verified": 1, "total": 1})
+        self.assertEqual(erc["by_status"]["supported_http_only"], {"verified": 1, "total": 1})
+        self.assertEqual(erc["by_status"]["not_implemented"], {"verified": 0, "total": 1})
+
+        self.assertEqual(m["silent_ignore_violations"], {"value": 0, "required": 0, "ok": True})
+
+    def test_anti_inflation_validation_rejections(self):
+        import copy
+
+        def check_bad(mutator):
+            cat, rep = self._sample_catalog_and_report()
+            mutator(cat, rep)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.evaluate_catalog(
+                    cat,
+                    rep,
+                    bloodb_version="0.3.0",
+                    bloodb_commit="abcdef1234567",
+                    last_verified_date="2026-12-30",
+                    strict=True,
+                )
+
+        # supported_verified without evidence
+        check_bad(lambda c, r: (
+            c["features"][0].update({"evidence_cases": []}),
+            c["features"].append({"id": "extra", "name": "e", "category": "core_crud", "core_crud": False, "status": "supported_verified", "evidence_cases": ["pymongo/c_insert"], "caveats": []}),
+        ))
+        # supported_verified with non-match evidence
+        check_bad(lambda c, r: r["cases"][0].update({"status": "value_mismatch"}))
+        # supported_partial without caveats
+        check_bad(lambda c, r: c["features"][1].update({"caveats": []}))
+        # fail_closed_unsupported without wire_rejection_error
+        check_bad(lambda c, r: c["features"][5].pop("wire_rejection_error"))
+        # fail_closed_unsupported with silent ignore
+        check_bad(lambda c, r: r["cases"][3].update({"status": "silent_ignore_violation"}))
+        # fail_closed_unsupported with mismatched error code
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"].update({"code": 99}))
+        # fail_closed_unsupported with None error code (no raw error code bypass!)
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"].pop("code"))
+        # fail_closed_unsupported with mismatched codeName
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"].update({"codeName": "WrongCodeName"}))
+        # supported_http_only without http_alternative
+        check_bad(lambda c, r: c["features"][4].pop("http_alternative"))
+        # not_implemented with evidence_cases
+        check_bad(lambda c, r: c["features"][2].update({"evidence_cases": ["pymongo/c_insert"]}))
+        # unverified with evidence_cases
+        check_bad(lambda c, r: c["features"][3].update({"evidence_cases": ["pymongo/c_insert"]}))
+        # orphan test case not referenced by any feature
+        check_bad(lambda c, r: r["cases"].append({"suite": "pymongo", "id": "orphan_case", "category": "crud", "kind": "parity", "status": "match"}))
+        # duplicate feature IDs
+        check_bad(lambda c, r: c["features"].append(copy.deepcopy(c["features"][0])))
+        # missing / unknown / mismatched real_mongo_version
+        check_bad(lambda c, r: r["meta"].pop("real_mongo_version"))
+        check_bad(lambda c, r: r["meta"].update({"real_mongo_version": "unknown"}))
+        check_bad(lambda c, r: r["meta"].update({"real_mongo_version": "7.0.0"}))
+        # invalid kind and raw.bloodb contradictions
+        check_bad(lambda c, r: r["cases"][0].update({"kind": "bogus_kind"}))
+        check_bad(lambda c, r: r["raw"]["bloodb"]["pymongo"]["cases"][0].update({"ok": False}))
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0].update({"kind": "parity"}))
+
+        # wire_rejection_verified MUST stay False on supported_verified feature with error_parity case
+        cat_ep, rep_ep = self._sample_catalog_and_report()
+        cat_ep["features"][0]["evidence_cases"] = ["pymongo/c_insert", "pymongo/c_ep"]
+        rep_ep["cases"].append({"suite": "pymongo", "id": "c_ep", "category": "error_parity", "kind": "error_parity", "status": "match"})
+        rep_ep["raw"]["real"]["pymongo"]["cases"].append(
+            {"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound", "message": "no such cmd"}}
+        )
+        rep_ep["raw"]["bloodb"]["pymongo"]["cases"].append(
+            {"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound", "message": "unknown cmd"}}
+        )
+        cov_ep = cc.evaluate_catalog(
+            cat_ep,
+            rep_ep,
+            bloodb_version="0.3.0",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        self.assertFalse(cov_ep["features"][0]["wire_rejection_verified"])
+
+    def test_build_render_check_roundtrip_and_tamper_detection(self):
+        import copy
+        import json
+        import tempfile
+
+        catalog, report = self._sample_catalog_and_report()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text('Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8")
+
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    cases = []\n    cases.append(make_case("c_insert", "crud", lambda: 1))\n    cases.append(make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error"))\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "cases.push(await makeCase('c_proj', 'crud', async () => 1));\n",
+                encoding="utf-8",
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "cases.push(await makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' }));\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+            (root / "README.md").write_text(
+                f"# BlooDB\n\n{cc.README_BEGIN}\nold\n{cc.README_END}\n\n## Tail\n",
+                encoding="utf-8",
+            )
+
+            cov_path = root / "benchmarks" / "results" / "compat_coverage.json"
+            docs_path = root / "docs" / "compatibility.md"
+            rdm_path = root / "README.md"
+
+            rc_build = cc.main([
+                "--repo-root", str(root),
+                "build",
+                "--report", str(rep_path),
+                "--catalog", str(cat_path),
+                "--out", str(cov_path),
+                "--bloodb-commit", "deadbeef1234",
+                "--date", "2026-12-30",
+            ])
+            self.assertEqual(rc_build, 0)
+            rc_render = cc.main([
+                "--repo-root", str(root),
+                "render",
+                "--coverage", str(cov_path),
+                "--docs", str(docs_path),
+                "--readme", str(rdm_path),
+                "--write",
+            ])
+            self.assertEqual(rc_render, 0)
+            rc_check = cc.main(["--repo-root", str(root), "check"])
+            self.assertEqual(rc_check, 0)
+
+            orig_cov_txt = cov_path.read_text(encoding="utf-8")
+            orig_doc = docs_path.read_text(encoding="utf-8")
+            orig_rdm = rdm_path.read_text(encoding="utf-8")
+            orig_cov = json.loads(orig_cov_txt)
+
+            def check_tampered_cov(mutator):
+                bad = copy.deepcopy(orig_cov)
+                mutator(bad)
+                cov_path.write_text(json.dumps(bad, indent=2), encoding="utf-8")
+                with self.assertRaises(cc.CoverageValidationError):
+                    cc.verify_freshness(root)
+                cov_path.write_text(orig_cov_txt, encoding="utf-8")
+
+            # Tamper 1: docs/compatibility.md & README.md drift
+            docs_path.write_text(orig_doc + "\ntampered\n", encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            docs_path.write_text(orig_doc, encoding="utf-8")
+
+            rdm_path.write_text(orig_rdm.replace("100.00%", "99.00%"), encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            rdm_path.write_text(orig_rdm, encoding="utf-8")
+
+            # Tamper 2: compat_catalog.json drift & duplicate feature IDs
+            bad_cat = copy.deepcopy(catalog)
+            bad_cat["features"][0]["name"] = "tampered"
+            cat_path.write_text(json.dumps(bad_cat, indent=2), encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            bad_cat_dup = copy.deepcopy(catalog)
+            bad_cat_dup["features"].append(copy.deepcopy(catalog["features"][0]))
+            cat_path.write_text(json.dumps(bad_cat_dup, indent=2), encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            cat_path.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+
+            # Tamper 3: bloodb_version, stored metrics, pass_rate_percent, by_kind, fabricated driver, driver_versions
+            check_tampered_cov(lambda b: b.update({"bloodb_version": "9.9.9"}))
+            check_tampered_cov(lambda b: b["metrics"]["verified_feature_coverage"].update({"percent": 99.99}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"]["pymongo"].update({"pass_rate_percent": 12.34}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"]["pymongo"]["by_kind"]["parity"].update({"matched": 0}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["overall"]["by_kind"]["parity"].update({"matched": 0}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"].update({"fake": copy.deepcopy(b["metrics"]["driver_compatibility"]["drivers"]["pymongo"])}))
+            check_tampered_cov(lambda b: b["driver_versions"].update({"pymongo": "0.0.0"}))
+            check_tampered_cov(lambda b: b["driver_versions"].pop("pymongo"))
+
+            # Tamper 4: bool-as-int tampering (False == 0, True == 1)
+            check_tampered_cov(lambda b: b["metrics"]["silent_ignore_violations"].update({"value": False}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["overall"].update({"diffs": False}))
+            check_tampered_cov(lambda b: b["status_counts"].update({"supported_verified": True}))
+
+            # Tamper 5: forged evidence kind & None bloodb_error_code
+            check_tampered_cov(lambda b: b["features"][0]["evidence"][0].update({"kind": "unsupported_must_error"}))
+            check_tampered_cov(lambda b: b["features"][5]["evidence"][0].update({"bloodb_error_code": None}))
+            check_tampered_cov(lambda b: b["features"][5]["evidence"][0].update({"bloodb_error_code_name": "WrongName"}))
+
+            # Tamper 6: suite parser edge cases (unmapped kwarg, template literal, commented-out case)
+            orig_py = (mc_dir / "pymongo_suite.py").read_text(encoding="utf-8")
+            (mc_dir / "pymongo_suite.py").write_text(
+                orig_py + '    cases.append(make_case(case_id="extra_kwarg", category="crud", fn=lambda: 1))\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            (mc_dir / "pymongo_suite.py").write_text(orig_py, encoding="utf-8")
+
+            orig_nd = (mc_dir / "node_driver_suite.mjs").read_text(encoding="utf-8")
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "// makeCase('commented_out', 'crud', async () => 1);\nconst s = \"makeCase('in_string', 'crud')\";\nfunction helper_makeCase() {}\nobj.makeCase('in_member', 'crud');\n"
+                + orig_nd,
+                encoding="utf-8",
+            )
+            extracted_nd = cc.extract_suite_cases(root)["node_driver"]
+            self.assertEqual(extracted_nd, {"c_proj": "parity"})
+
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                orig_nd + "cases.push(await makeCase(`tpl_case`, 'crud', async () => 1));\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+
+    def test_markdown_escaping_and_dirty_tree_guard(self):
+        cat, rep = self._sample_catalog_and_report()
+        cat["catalog_name"] = "MongoDB Compatibility Catalog"
+        cat["categories"][0]["title"] = "Core\r\nCRUD"
+        cat["categories"][0]["description"] = "Line1\nLine2"
+        cat["aggregation_rules"]["statuses"]["supported_verified"] = "Status\r\nline2"
+        cat["features"][0]["name"] = r"insert\|One"
+        cat["features"][5]["wire_rejection_error"]["codeName"] = "BAD|NAME\r\nLINE2"
+        rep["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"]["codeName"] = "BAD|NAME\r\nLINE2"
+        rep["meta"]["driver_versions"]["pymongo"] = "4.20|evil\n"
+        cov = cc.evaluate_catalog(
+            cat,
+            rep,
+            bloodb_version="0.3|rc`1",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        doc_md = cc.render_compatibility_md(cov)
+        rdm_md = cc.render_readme_section(cov)
+        self.assertIn("4.20&#124;evil", doc_md)
+        self.assertIn("4.20&#124;evil", rdm_md)
+        self.assertIn("BAD&#124;NAME  LINE2", doc_md)
+        self.assertIn("BAD&#124;NAME  LINE2", rdm_md)
+        self.assertIn("``0.3&#124;rc`1``", doc_md)
+        self.assertIn(r"insert\&#124;One", doc_md)
+        self.assertIn("### Core  CRUD (`core_crud`)", doc_md)
+        self.assertIn("\nLine1 Line2\n", doc_md)
+        self.assertIn("- **`supported_verified`**: Status  line2", doc_md)
+        self.assertEqual(cc._md_esc(r"a\|b"), r"a\&#124;b")
+        self.assertEqual(cc._md_code("a`b"), "``a`b``")
+        self.assertEqual(cc._md_code("`foo`"), "`` `foo` ``")
+        self.assertEqual(cc._md_code("plain"), "`plain`")
+
+        # Dirty-tree provenance guard refuses --update-scorecard when Blood or mongo_compat sources are dirty
+        with patch.object(rc_mod, "_check_bloodb_sources_clean", return_value=[" M packages/wire/wire_mongo.blood"]):
+            with patch.object(sys, "argv", ["run_compat.py", "--target", "both", "--strict", "--update-scorecard"]):
+                self.assertEqual(rc_mod.main(), 2)
+        with patch.object(
+            rc_mod, "_check_bloodb_sources_clean", return_value=[" M scripts/mongo_compat/compat_catalog.json"]
+        ):
+            with patch.object(sys, "argv", ["run_compat.py", "--target", "both", "--strict", "--update-scorecard"]):
+                self.assertEqual(rc_mod.main(), 2)
+
+    def test_hardened_tamper_and_malformed_input_rejections(self):
+        import copy
+        import io
+        import json
+        import tempfile
+
+        cat, rep = self._sample_catalog_and_report()
+
+        def expect_eval_err(mutator):
+            c, r = copy.deepcopy(cat), copy.deepcopy(rep)
+            mutator(c, r)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.evaluate_catalog(
+                    c,
+                    r,
+                    bloodb_version="0.3.0",
+                    bloodb_commit="abcdef1234567",
+                    last_verified_date="2026-12-30",
+                    strict=True,
+                )
+
+        # parity case with error code or codeName
+        expect_eval_err(lambda c, r: r["raw"]["bloodb"]["pymongo"]["cases"][0].update({"error": {"code": 2}}))
+        expect_eval_err(
+            lambda c, r: r["raw"]["bloodb"]["pymongo"]["cases"][0].update({"error": {"codeName": "BadValue"}})
+        )
+        # error_parity on supported_verified without positive int code or without codeName
+        def add_sv_ep(c, r, err_obj):
+            c["features"][0]["evidence_cases"].append("pymongo/c_ep")
+            r["cases"].append({"suite": "pymongo", "id": "c_ep", "category": "error_parity", "kind": "error_parity", "status": "match"})
+            r["raw"]["real"]["pymongo"]["cases"].append({"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound", "message": "no cmd"}})
+            r["raw"]["bloodb"]["pymongo"]["cases"].append({"id": "c_ep", "kind": "error_parity", "ok": False, "error": err_obj})
+
+        expect_eval_err(lambda c, r: add_sv_ep(c, r, {"code": 0, "codeName": "Zero"}))
+        expect_eval_err(lambda c, r: add_sv_ep(c, r, {"code": 59}))
+        expect_eval_err(lambda c, r: add_sv_ep(c, r, {"code": 59, "codeName": ""}))
+        # wire_rejection_error disallowed on not_implemented / supported_verified / unverified / supported_partial
+        expect_eval_err(lambda c, r: c["features"][2].update({"wire_rejection_error": {"code": 2, "codeName": "X"}}))
+        expect_eval_err(lambda c, r: c["features"][0].update({"wire_rejection_error": {"code": 2, "codeName": "X"}}))
+        # extra keys inside wire_rejection_error
+        expect_eval_err(lambda c, r: c["features"][5]["wire_rejection_error"].update({"extra": 1}))
+        # unknown driver version in strict mode
+        expect_eval_err(lambda c, r: r["meta"]["driver_versions"].update({"pymongo": "unknown"}))
+        expect_eval_err(lambda c, r: r["meta"]["driver_versions"].update({"pymongo": "Unknown"}))
+        # empty / non-string notes & http_alternative
+        expect_eval_err(lambda c, r: c["features"][0].update({"notes": ""}))
+        expect_eval_err(lambda c, r: c["features"][0].update({"notes": 123}))
+        expect_eval_err(lambda c, r: c["features"][0].update({"http_alternative": 123}))
+        expect_eval_err(lambda c, r: c["features"][4].update({"http_alternative": ""}))
+        # malformed aggregation_rules
+        expect_eval_err(lambda c, r: c.update({"aggregation_rules": {}}))
+        expect_eval_err(lambda c, r: c["aggregation_rules"]["statuses"].pop("unverified"))
+        expect_eval_err(lambda c, r: c["aggregation_rules"]["statuses"].update({"supported_verified": " "}))
+        expect_eval_err(lambda c, r: c["aggregation_rules"]["metrics"].pop("silent_ignore_violations"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    return [make_case("c_insert", "crud", lambda: 1), make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error")]\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "makeCase('c_proj', 'crud', async () => 1);\n", encoding="utf-8"
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' });\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            (root / "README.md").write_text(f"# T\n{cc.README_BEGIN}\nold\n{cc.README_END}\n", encoding="utf-8")
+            cov_path = root / "benchmarks" / "results" / "compat_coverage.json"
+            docs_path = root / "docs" / "compatibility.md"
+            rdm_path = root / "README.md"
+
+            self.assertEqual(
+                cc.main([
+                    "--repo-root", str(root), "build",
+                    "--report", str(rep_path), "--catalog", str(cat_path), "--out", str(cov_path),
+                    "--bloodb-commit", "ABCDEF1234", "--date", "2026-12-30", "--write-docs",
+                ]),
+                0,
+            )
+            self.assertEqual(cc.main(["--repo-root", str(root), "check"]), 0)
+            orig_cov_txt = cov_path.read_text(encoding="utf-8")
+            orig_cov = json.loads(orig_cov_txt)
+            self.assertEqual(orig_cov["bloodb_commit"], "abcdef1234")
+            orig_docs = docs_path.read_text(encoding="utf-8")
+            orig_rdm = rdm_path.read_text(encoding="utf-8")
+
+            def check_bad_cov(mutator):
+                bad = copy.deepcopy(orig_cov)
+                mutator(bad)
+                cov_path.write_text(json.dumps(bad, indent=2), encoding="utf-8")
+                with self.assertRaises(cc.CoverageValidationError):
+                    cc.verify_freshness(root)
+                cov_path.write_text(orig_cov_txt, encoding="utf-8")
+
+            # Extra injected keys, uppercase commit, unknown driver version, missing suite, non-dict evidence, forged metrics
+            check_bad_cov(lambda b: b.update({"extra_root": 1}))
+            check_bad_cov(lambda b: b["features"][0].update({"extra_feat": 1}))
+            check_bad_cov(lambda b: b["categories"][0].update({"extra_cat": 1}))
+            check_bad_cov(lambda b: b["metrics"]["driver_compatibility"].update({"extra": 1}))
+            check_bad_cov(lambda b: b["metrics"]["driver_compatibility"]["overall"].update({"extra": 1}))
+            check_bad_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"]["pymongo"].update({"extra": 1}))
+            check_bad_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"]["pymongo"]["by_kind"]["parity"].update({"extra": 1}))
+            check_bad_cov(lambda b: b["features"][0]["evidence"][0].update({"extra_ev": 1}))
+            check_bad_cov(lambda b: b.update({"bloodb_commit": "ABCDEF1234"}))
+            check_bad_cov(lambda b: (b["driver_versions"].update({"pymongo": "unknown"}), b["metrics"]["driver_compatibility"]["drivers"]["pymongo"].update({"driver_version": "unknown"})))
+            check_bad_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"]["pymongo"].pop("suite"))
+            check_bad_cov(lambda b: b["features"][0].update({"evidence": ["not_a_dict"]}))
+            check_bad_cov(lambda b: b["features"][0].update({"notes": ""}))
+
+            # Non-dict root JSON in verify_freshness & render
+            cov_path.write_text("[]", encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            with patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(
+                    cc.main([
+                        "--repo-root", str(root), "render",
+                        "--coverage", str(cov_path), "--docs", str(docs_path), "--readme", str(rdm_path), "--write",
+                    ]),
+                    1,
+                )
+
+            # render --write rejects forged metrics JSON without touching docs
+            forged = copy.deepcopy(orig_cov)
+            forged["metrics"]["verified_feature_coverage"]["percent"] = 99.99
+            cov_path.write_text(json.dumps(forged, indent=2), encoding="utf-8")
+            with patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(
+                    cc.main([
+                        "--repo-root", str(root), "render",
+                        "--coverage", str(cov_path), "--docs", str(docs_path), "--readme", str(rdm_path), "--write",
+                    ]),
+                    1,
+                )
+            self.assertEqual(docs_path.read_text(encoding="utf-8"), orig_docs)
+            self.assertEqual(rdm_path.read_text(encoding="utf-8"), orig_rdm)
+
+    def test_suite_extractor_edge_cases(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mc = root / "scripts" / "mongo_compat"
+            mc.mkdir(parents=True)
+
+            # Valid tricky JS constructs: regex after if (...), regex containing ', regex /}/ inside ${...}, ternary with `kind :`, nested spread,
+            # destructured object params with nested function-arg defaults in makeCase / makeUnsupportedCase definitions, and rest param inside callback
+            valid_js = """
+            async function makeCase(id, cat, fn = () => ({}), { kind = 'parity', dynamicFields = [] } = {}) {
+                return makeCase(id, cat, fn);
+            }
+            async function makeUnsupportedCase(id, cat, fn = async () => {}, { extra = 1 } = {}) {
+                return await makeCase(id, cat, fn, { kind: 'unsupported_must_error' });
+            }
+            if (ok) /makeCase('phantom_after_if', 'crud')/.test(x);
+            while (ok) /'/.test(x);
+            for (let i = 0; i < 1; i++) /makeCase('phantom_after_for', 'crud')/;
+            const tpl = `${/}/.test(s)} ok`;
+            cases.push(await makeCase('c1', 'crud', async (...cbArgs) => cbArgs.length, { meta: cond ? kind : 'error_parity', nested: { ...base } }));
+            cases.push(await makeCase('c2', 'crud', async () => 1, { nested: { ...base }, kind: 'error_parity' }));
+            """
+            js_path = mc / "node_driver_suite.mjs"
+            js_path.write_text(valid_js, encoding="utf-8")
+            self.assertEqual(cc._extract_js_cases(js_path), {"c1": "parity", "c2": "error_parity"})
+
+            # Invalid JS options constructs and top-level spread call arguments
+            bad_js_snippets = [
+                "makeCase('c1', 'crud', fn, { kind: 'parity', kind: 'error_parity' });",
+                "makeCase('c1', 'crud', fn, { kind });",
+                "makeCase('c1', 'crud', fn, { kind, other: 1 });",
+                "makeCase('c1', 'crud', fn, { ...opts });",
+                "makeCase('c1', 'crud', fn, { a: 1, ...opts });",
+                "makeCase('c1', 'crud', fn, { ['kind']: 'error_parity' });",
+                "makeCase('c1', 'crud', fn, { get kind() { return 'error_parity'; } });",
+                "makeCase('c1', 'crud', fn, { get 'kind'() { return 'error_parity'; } });",
+                "makeCase('c1', 'crud', fn, { set \"kind\"(v) {} });",
+                "makeCase('c1', 'crud', fn, { async 'kind'() {} });",
+                "makeCase('c1', 'crud', fn, { *kind() {} });",
+                "makeCase('c1', 'crud', fn, { *'kind'() {} });",
+                "makeCase('c1', 'crud', fn, { async *kind() {} });",
+                "makeCase('c1', 'crud', fn, { async *\"kind\"() {} });",
+                "makeCase('c1', 'crud', fn, ...opts);",
+                "makeCase('c1', ...rest);",
+                "makeCase(...args);",
+                "makeUnsupportedCase('u1', 'unsupported_errors', setup, ...rest);",
+            ]
+            for snippet in bad_js_snippets:
+                js_path.write_text(snippet, encoding="utf-8")
+                with self.assertRaises(cc.CoverageValidationError, msg=snippet):
+                    cc._extract_js_cases(js_path)
+
+            # Python *args rejected
+            py_path = mc / "pymongo_suite.py"
+            py_path.write_text("make_case('c1', *rest)\n", encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc._extract_pymongo_cases(py_path)
+
+    def test_render_anti_bypass_and_null_extra_key_rejections(self):
+        import copy
+        import io
+        import json
+        import tempfile
+
+        cat, rep = self._sample_catalog_and_report()
+        base_cov = cc.evaluate_catalog(
+            cat,
+            rep,
+            bloodb_version="0.3.0",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        # Valid coverage passes _validate_coverage_for_render
+        cc._validate_coverage_for_render(copy.deepcopy(base_cov))
+
+        def recompute_cov(cov_obj):
+            re_drv = cov_obj["metrics"]["driver_compatibility"]
+            cat_defs = [{"id": c["id"], "title": c["title"], "description": c["description"]} for c in cov_obj["categories"]]
+            sc, cats_out, metrics_out = cc._compute_aggregates(cat_defs, cov_obj["features"], re_drv)
+            cov_obj["status_counts"] = sc
+            cov_obj["categories"] = cats_out
+            cov_obj["metrics"] = metrics_out
+            return cov_obj
+
+        # 1a. render rejects 0-test overall["total"] == 0 even when aggregates are self-consistent
+        zero_cov = copy.deepcopy(base_cov)
+        for s, sd in zero_cov["metrics"]["driver_compatibility"]["drivers"].items():
+            sd["total"] = 0
+            sd["match"] = 0
+            sd["diffs"] = 0
+            sd["pass_rate_percent"] = 0.0
+            sd["silent_ignore_violations"] = 0
+            sd["by_kind"] = {k: {"matched": 0, "total": 0} for k in cc.CASE_KINDS}
+        ov = zero_cov["metrics"]["driver_compatibility"]["overall"]
+        ov["total"] = 0
+        ov["match"] = 0
+        ov["diffs"] = 0
+        ov["pass_rate_percent"] = 0.0
+        ov["silent_ignore_violations"] = 0
+        ov["by_kind"] = {k: {"matched": 0, "total": 0} for k in cc.CASE_KINDS}
+        for f in zero_cov["features"]:
+            f["status"] = "unverified"
+            f["evidence_cases"] = []
+            f["evidence"] = []
+            f["wire_rejection_verified"] = False
+            f.pop("http_alternative", None)
+            f.pop("wire_rejection_error", None)
+        recompute_cov(zero_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(zero_cov)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cov_p = root / "cov.json"
+            doc_p = root / "compatibility.md"
+            rdm_p = root / "README.md"
+            doc_p.write_text("KEEP_DOC", encoding="utf-8")
+            rdm_p.write_text(f"{cc.README_BEGIN}\nKEEP_RDM\n{cc.README_END}\n", encoding="utf-8")
+            cov_p.write_text(json.dumps(zero_cov), encoding="utf-8")
+            with patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(
+                    cc.main(["--repo-root", str(root), "render", "--coverage", str(cov_p), "--docs", str(doc_p), "--readme", str(rdm_p), "--write"]),
+                    1,
+                )
+            self.assertEqual(doc_p.read_text(encoding="utf-8"), "KEEP_DOC")
+
+        # 1b. render rejects ghost suite in feat["evidence"]
+        ghost_cov = copy.deepcopy(base_cov)
+        ghost_cov["features"][0]["evidence_cases"] = ["ghost_suite/c_ghost"]
+        ghost_cov["features"][0]["evidence"] = [
+            {"suite": "ghost_suite", "case_id": "c_ghost", "kind": "parity", "status": "match", "bloodb_error_code": None}
+        ]
+        recompute_cov(ghost_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(ghost_cov)
+
+        # 1c. render rejects per-suite unique referenced cases exceeding drivers[s]["total"]
+        over_ref_cov = copy.deepcopy(base_cov)
+        over_ref_cov["features"][0]["evidence_cases"].append("pymongo/c_extra")
+        over_ref_cov["features"][0]["evidence"].append(
+            {"suite": "pymongo", "case_id": "c_extra", "kind": "parity", "status": "match", "bloodb_error_code": None}
+        )
+        recompute_cov(over_ref_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(over_ref_cov)
+
+        # 1d. render rejects per-(suite, kind) unique matched count exceeding drivers[s]["by_kind"][kind]["matched"]
+        bad_kind_cov = copy.deepcopy(base_cov)
+        # node_driver has total=1, parity matched=1, unsupported_must_error matched=0
+        bad_kind_cov["features"][5]["evidence_cases"] = ["node_driver/c_proj"]
+        bad_kind_cov["features"][5]["evidence"] = [
+            {
+                "suite": "node_driver",
+                "case_id": "c_proj",
+                "kind": "unsupported_must_error",
+                "status": "match",
+                "bloodb_error_code": 2,
+                "bloodb_error_code_name": "INVALID_QUERY",
+            }
+        ]
+        recompute_cov(bad_kind_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(bad_kind_cov)
+
+        # 1e. shared legitimate case across two features stays valid in _validate_coverage_for_render
+        shared_cov = copy.deepcopy(base_cov)
+        shared_cov["features"][1]["evidence_cases"].append("pymongo/c_insert")
+        shared_cov["features"][1]["evidence"].append(copy.deepcopy(shared_cov["features"][0]["evidence"][0]))
+        recompute_cov(shared_cov)
+        cc._validate_coverage_for_render(shared_cov)
+
+        # 2a. extra keys & non-strings in aggregation_rules / out_of_scope rejected by evaluate_catalog and render
+        def expect_eval_and_render_err(cat_mut, cov_mut):
+            c_bad = copy.deepcopy(cat)
+            cat_mut(c_bad)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.evaluate_catalog(
+                    c_bad,
+                    rep,
+                    bloodb_version="0.3.0",
+                    bloodb_commit="abcdef1234567",
+                    last_verified_date="2026-12-30",
+                    strict=True,
+                )
+            v_bad = copy.deepcopy(base_cov)
+            cov_mut(v_bad)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc._validate_coverage_for_render(v_bad)
+
+        expect_eval_and_render_err(
+            lambda c: c["aggregation_rules"].update({"extra": 1}),
+            lambda v: v["aggregation_rules"].update({"extra": 1}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["aggregation_rules"]["metrics"].update({"extra_metric": "desc"}),
+            lambda v: v["aggregation_rules"]["metrics"].update({"extra_metric": "desc"}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["aggregation_rules"]["metrics"].update({"driver_compatibility": 123}),
+            lambda v: v["aggregation_rules"]["metrics"].update({"driver_compatibility": 123}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["out_of_scope"][0].update({"extra": "x"}),
+            lambda v: v["out_of_scope"][0].update({"extra": "x"}),
+        )
+
+        # 2b. explicit None (null) for optional feature keys and parity bloodb_error_code_name rejected
+        expect_eval_and_render_err(
+            lambda c: c["features"][0].update({"notes": None}),
+            lambda v: v["features"][0].update({"notes": None}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["features"][0].update({"http_alternative": None}),
+            lambda v: v["features"][0].update({"http_alternative": None}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["features"][0].update({"wire_rejection_error": None}),
+            lambda v: v["features"][0].update({"wire_rejection_error": None}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["features"][4].update({"wire_rejection_error": None}),
+            lambda v: v["features"][4].update({"wire_rejection_error": None}),
+        )
+        # Explicit bloodb_error_code_name: None on parity evidence
+        parity_null_bname = copy.deepcopy(base_cov)
+        parity_null_bname["features"][0]["evidence"][0]["bloodb_error_code_name"] = None
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(parity_null_bname)
+
+        # 2c. verify_freshness rejects explicit null injection in compat_coverage.json alone
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    return [make_case("c_insert", "crud", lambda: 1), make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error")]\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "makeCase('c_proj', 'crud', async () => 1);\n", encoding="utf-8"
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' });\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            (root / "README.md").write_text(f"# T\n{cc.README_BEGIN}\nold\n{cc.README_END}\n", encoding="utf-8")
+            cov_path = root / "benchmarks" / "results" / "compat_coverage.json"
+            docs_path = root / "docs" / "compatibility.md"
+            self.assertEqual(
+                cc.main([
+                    "--repo-root", str(root), "build",
+                    "--report", str(rep_path), "--catalog", str(cat_path), "--out", str(cov_path),
+                    "--bloodb-commit", "abcdef1234567", "--date", "2026-12-30", "--write-docs",
+                ]),
+                0,
+            )
+            orig_cov_txt = cov_path.read_text(encoding="utf-8")
+            orig_cov = json.loads(orig_cov_txt)
+            for null_mut in (
+                lambda b: b["features"][0].update({"notes": None}),
+                lambda b: b["features"][0].update({"http_alternative": None}),
+                lambda b: b["features"][0].update({"wire_rejection_error": None}),
+                lambda b: b["features"][0]["evidence"][0].update({"bloodb_error_code_name": None}),
+                lambda b: b["aggregation_rules"].update({"extra": 1}),
+                lambda b: b["out_of_scope"][0].update({"extra": 1}),
+            ):
+                bad = copy.deepcopy(orig_cov)
+                null_mut(bad)
+                cov_path.write_text(json.dumps(bad, indent=2), encoding="utf-8")
+                with self.assertRaises(cc.CoverageValidationError):
+                    cc.verify_freshness(root)
+                cov_path.write_text(orig_cov_txt, encoding="utf-8")
+            self.assertTrue(docs_path.is_file())
+
+    def test_run_compat_provenance_and_doc_write_guards(self):
+        import copy
+        import io
+        import json
+        import tempfile
+
+        # _check_bloodb_sources_clean includes scripts/mongo_compat/
+        with patch.object(rc_mod.subprocess, "run") as mock_run:
+            mock_run.return_value.stdout = " M scripts/mongo_compat/compat_coverage.py\n"
+            dirty = rc_mod._check_bloodb_sources_clean(Path("/tmp"))
+            self.assertEqual(dirty, [" M scripts/mongo_compat/compat_coverage.py"])
+            cmd = mock_run.call_args[0][0]
+            self.assertIn("scripts/mongo_compat/", cmd)
+
+        # --real-uri and partial --suites rejected for --update-scorecard
+        for bad_argv in (
+            ["run_compat.py", "--target", "both", "--update-scorecard", "--real-uri", "mongodb://127.0.0.1:27017"],
+            ["run_compat.py", "--target", "both", "--update-scorecard", "--suites", "pymongo"],
+        ):
+            with patch.object(sys, "argv", bad_argv), patch.object(sys, "stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as cm:
+                    rc_mod.main()
+                self.assertEqual(cm.exception.code, 2)
+
+        # Binary version mismatch fails fast with rc 2
+        with patch.object(rc_mod, "_check_bloodb_sources_clean", return_value=[]), patch.object(
+            rc_mod, "_rebuild_bloodb_from_head", return_value=None
+        ), patch.object(
+            rc_mod.Path, "is_file", return_value=True
+        ), patch.object(rc_mod, "_detect_bloodb_binary_version", return_value="0.2.0"), patch.object(
+            rc_mod, "read_bloodb_package_version", return_value="0.3.0"
+        ), patch.object(
+            sys, "argv", ["run_compat.py", "--target", "both", "--update-scorecard"]
+        ), patch.object(
+            sys, "stderr", new_callable=io.StringIO
+        ):
+            self.assertEqual(rc_mod.main(), 2)
+
+        # Custom --coverage-out (and --no-write-docs) leaves repo docs untouched; CoverageValidationError exits 1
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc = root / "scripts" / "mongo_compat"
+            mc.mkdir(parents=True)
+            cat, rep = self._sample_catalog_and_report()
+            for s_entry in rep["suites"].values():
+                s_entry.update({
+                    "bloodb_error": 0,
+                    "type_mismatch": 0,
+                    "value_mismatch": 0,
+                    "error_code_mismatch": 0,
+                    "silent_ignore_violation": 0,
+                    "real_error": 0,
+                })
+            rep["overall"].update({
+                "bloodb_error": 0,
+                "type_mismatch": 0,
+                "value_mismatch": 0,
+                "error_code_mismatch": 0,
+                "real_error": 0,
+            })
+            (mc / "compat_catalog.json").write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            (root / "docs").mkdir(parents=True)
+            (root / "docs" / "compatibility.md").write_text("KEEP_DOCS", encoding="utf-8")
+            (root / "README.md").write_text(f"# R\n{cc.README_BEGIN}\nKEEP_README\n{cc.README_END}\n", encoding="utf-8")
+            fake_bin = root / "dist" / "bloodb"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            real_runs = copy.deepcopy(rep["raw"]["real"])
+            bloodb_runs = copy.deepcopy(rep["raw"]["bloodb"])
+            custom_cov = root / "tmp_cov.json"
+
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "start_mongoms", return_value=(None, {"uri": "mongodb://127.0.0.1:27017", "mongoVersion": "8.3.16"})
+            ), patch.object(rc_mod, "stop_mongoms", return_value=1.0), patch.object(
+                rc_mod, "start_bloodb", return_value=(None, None, 7654, 27018, 1.0)
+            ), patch.object(rc_mod, "stop_bloodb", return_value=(1.0, "")), patch.object(
+                rc_mod, "_detect_git_commit", return_value="abcdef1234567"
+            ), patch.object(
+                rc_mod, "run_target_suites", side_effect=[real_runs, bloodb_runs]
+            ), patch.object(
+                rc_mod, "build_diff_report", return_value=copy.deepcopy(rep)
+            ), patch.object(
+                rc_mod, "render_markdown_report", return_value="# diff"
+            ), patch.object(
+                sys,
+                "argv",
+                [
+                    "run_compat.py",
+                    "--target", "both",
+                    "--strict",
+                    "--update-scorecard",
+                    "--allow-dirty",
+                    "--coverage-out", str(custom_cov),
+                    "--out-dir", str(root / "out"),
+                ],
+            ):
+                self.assertEqual(rc_mod.main(), 0)
+            self.assertTrue(custom_cov.is_file())
+            self.assertEqual((root / "docs" / "compatibility.md").read_text(encoding="utf-8"), "KEEP_DOCS")
+            self.assertIn("KEEP_README", (root / "README.md").read_text(encoding="utf-8"))
+
+            # --no-write-docs with default --coverage-out writes default coverage JSON while keeping docs untouched
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "start_mongoms", return_value=(None, {"uri": "mongodb://127.0.0.1:27017", "mongoVersion": "8.3.16"})
+            ), patch.object(rc_mod, "stop_mongoms", return_value=1.0), patch.object(
+                rc_mod, "start_bloodb", return_value=(None, None, 7654, 27018, 1.0)
+            ), patch.object(rc_mod, "stop_bloodb", return_value=(1.0, "")), patch.object(
+                rc_mod, "_detect_git_commit", return_value="abcdef1234567"
+            ), patch.object(
+                rc_mod, "run_target_suites", side_effect=[real_runs, bloodb_runs]
+            ), patch.object(
+                rc_mod, "build_diff_report", return_value=copy.deepcopy(rep)
+            ), patch.object(
+                rc_mod, "render_markdown_report", return_value="# diff"
+            ), patch.object(
+                sys,
+                "argv",
+                [
+                    "run_compat.py",
+                    "--target", "both",
+                    "--strict",
+                    "--update-scorecard",
+                    "--allow-dirty",
+                    "--no-write-docs",
+                    "--out-dir", str(root / "out"),
+                ],
+            ):
+                self.assertEqual(rc_mod.main(), 0)
+            self.assertTrue((root / cc.DEFAULT_COVERAGE_REL).is_file())
+            self.assertEqual((root / "docs" / "compatibility.md").read_text(encoding="utf-8"), "KEEP_DOCS")
+            self.assertIn("KEEP_README", (root / "README.md").read_text(encoding="utf-8"))
+
+            # CoverageValidationError during evaluate_catalog returns exit code 1 with clean ERROR: message
+            bad_rep = copy.deepcopy(rep)
+            bad_rep["meta"]["real_mongo_version"] = "7.0.0"
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "start_mongoms", return_value=(None, {"uri": "mongodb://127.0.0.1:27017", "mongoVersion": "7.0.0"})
+            ), patch.object(rc_mod, "stop_mongoms", return_value=1.0), patch.object(
+                rc_mod, "start_bloodb", return_value=(None, None, 7654, 27018, 1.0)
+            ), patch.object(rc_mod, "stop_bloodb", return_value=(1.0, "")), patch.object(
+                rc_mod, "_detect_git_commit", return_value="abcdef1234567"
+            ), patch.object(
+                rc_mod, "run_target_suites", side_effect=[real_runs, bloodb_runs]
+            ), patch.object(
+                rc_mod, "build_diff_report", return_value=bad_rep
+            ), patch.object(
+                rc_mod, "render_markdown_report", return_value="# diff"
+            ), patch.object(
+                sys,
+                "argv",
+                [
+                    "run_compat.py",
+                    "--target", "both",
+                    "--strict",
+                    "--update-scorecard",
+                    "--allow-dirty",
+                    "--no-write-docs",
+                    "--out-dir", str(root / "out"),
+                ],
+            ), patch.object(
+                sys, "stderr", new_callable=io.StringIO
+            ) as err_buf:
+                self.assertEqual(rc_mod.main(), 1)
+                self.assertIn("ERROR:", err_buf.getvalue())
+
+    def test_raw_real_missing_and_forged_status_rejected(self):
+        import copy
+
+        cat, rep = self._sample_catalog_and_report()
+
+        def expect_err(mutator):
+            c, r = copy.deepcopy(cat), copy.deepcopy(rep)
+            mutator(c, r)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.evaluate_catalog(
+                    c,
+                    r,
+                    bloodb_version="0.3.0",
+                    bloodb_commit="abcdef1234567",
+                    last_verified_date="2026-12-30",
+                    strict=True,
+                )
+
+        # Missing raw.real entirely
+        expect_err(lambda c, r: r["raw"].pop("real"))
+        expect_err(lambda c, r: r.pop("raw"))
+        # Missing single case in raw.real
+        expect_err(lambda c, r: r["raw"]["real"]["pymongo"]["cases"].pop(0))
+        # Forged status='match' when raw.real vs raw.bloodb disagree on parity value
+        expect_err(lambda c, r: r["raw"]["bloodb"]["pymongo"]["cases"][0].update({"result": {"insertedId": "999"}}))
+        # Forged status='match' when raw.bloodb silently ignores an unsupported_must_error case
+        expect_err(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0].update({"ok": True, "result": {"docs": []}, "error": None}))
+
+    def test_update_scorecard_rejects_custom_bin_and_rebuilds_from_head(self):
+        import copy
+        import io
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc = root / "scripts" / "mongo_compat"
+            mc.mkdir(parents=True)
+            cat, rep = self._sample_catalog_and_report()
+            (mc / "compat_catalog.json").write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            fake_bin = root / "dist" / "bloodb"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            custom_bin = root / "custom_bloodb"
+            custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # 1. Custom --bloodb-bin rejected without --allow-dirty (rc=2)
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "_rebuild_bloodb_from_head"
+            ) as mock_rebuild, patch.object(
+                sys,
+                "argv",
+                ["run_compat.py", "--target", "both", "--update-scorecard", "--bloodb-bin", str(custom_bin)],
+            ), patch.object(
+                sys, "stderr", new_callable=io.StringIO
+            ) as err_buf:
+                self.assertEqual(rc_mod.main(), 2)
+                self.assertIn("ERROR:", err_buf.getvalue())
+                self.assertIn("--bloodb-bin", err_buf.getvalue())
+                mock_rebuild.assert_not_called()
+
+            # 2. Post-rebuild dirty tracked files fail closed with rc=2
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "_check_bloodb_sources_clean", side_effect=[[], [" M package.lock"]]
+            ), patch.object(
+                rc_mod, "_rebuild_bloodb_from_head", return_value=None
+            ) as mock_rebuild, patch.object(
+                sys,
+                "argv",
+                ["run_compat.py", "--target", "both", "--update-scorecard"],
+            ), patch.object(
+                sys, "stderr", new_callable=io.StringIO
+            ) as err_buf:
+                self.assertEqual(rc_mod.main(), 2)
+                self.assertIn("package.lock", err_buf.getvalue())
+                mock_rebuild.assert_called_once_with(root)
+
+            # 3. Clean rebuild runs _rebuild_bloodb_from_head BEFORE running suites
+            call_order: list[str] = []
+            real_runs = copy.deepcopy(rep["raw"]["real"])
+            bloodb_runs = copy.deepcopy(rep["raw"]["bloodb"])
+
+            def rec_rebuild(r_arg):
+                call_order.append("rebuild")
+
+            def rec_suites(target_name, *args, **kwargs):
+                call_order.append(f"suites:{target_name}")
+                return real_runs if target_name == "real" else bloodb_runs
+
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "_check_bloodb_sources_clean", side_effect=[[], []]
+            ), patch.object(
+                rc_mod, "_rebuild_bloodb_from_head", side_effect=rec_rebuild
+            ), patch.object(
+                rc_mod, "_detect_bloodb_binary_version", return_value="0.3.0"
+            ), patch.object(
+                rc_mod, "start_mongoms", return_value=(None, {"uri": "mongodb://127.0.0.1:27017", "mongoVersion": "8.3.16"})
+            ), patch.object(rc_mod, "stop_mongoms", return_value=1.0), patch.object(
+                rc_mod, "start_bloodb", return_value=(None, None, 7654, 27018, 1.0)
+            ), patch.object(rc_mod, "stop_bloodb", return_value=(1.0, "")), patch.object(
+                rc_mod, "_detect_git_commit", return_value="abcdef1234567"
+            ), patch.object(
+                rc_mod, "run_target_suites", side_effect=rec_suites
+            ), patch.object(
+                sys,
+                "argv",
+                [
+                    "run_compat.py",
+                    "--target", "both",
+                    "--strict",
+                    "--update-scorecard",
+                    "--no-write-docs",
+                    "--coverage-out", str(root / "cov.json"),
+                    "--out-dir", str(root / "out"),
+                ],
+            ):
+                self.assertEqual(rc_mod.main(), 0)
+            self.assertEqual(call_order, ["rebuild", "suites:real", "suites:bloodb"])
+
+            # 4. _rebuild_bloodb_from_head adds ~/.blood/bin when blood not on PATH and raises RuntimeError on failure
+            with patch.object(rc_mod.shutil, "which", return_value=None), patch.dict(
+                rc_mod.os.environ, {"PATH": "/usr/bin"}, clear=True
+            ), patch.object(rc_mod.subprocess, "run") as mock_run:
+                mock_run.return_value.returncode = 0
+                rc_mod._rebuild_bloodb_from_head(root)
+                call_cmd = mock_run.call_args[0][0]
+                call_env = mock_run.call_args[1]["env"]
+                self.assertEqual(call_cmd, ["blood", "run", "scripts/build.blood"])
+                self.assertEqual(mock_run.call_args[1]["cwd"], str(root))
+                self.assertIn(str(Path.home() / ".blood" / "bin"), call_env["PATH"].split(rc_mod.os.pathsep))
+
+                mock_run.return_value.returncode = 1
+                mock_run.return_value.stderr = "build failed"
+                mock_run.return_value.stdout = ""
+                with self.assertRaises(RuntimeError):
+                    rc_mod._rebuild_bloodb_from_head(root)
+
+    def test_aggregate_pipeline_stage_ablation_all_five_stages_observable(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        py_src = (repo_root / "scripts" / "mongo_compat" / "pymongo_suite.py").read_text(encoding="utf-8")
+        nd_src = (repo_root / "scripts" / "mongo_compat" / "node_driver_suite.mjs").read_text(encoding="utf-8")
+        for marker in ('"hr"', '"sales"', '"eng"', '"ops"', '"$match"', '"$group"', '"$sort"', '"$project"', '"$limit"'):
+            self.assertIn(marker, py_src)
+        for marker in ("'hr'", "'sales'", "'eng'", "'ops'", "$match", "$group", "$sort", "$project", "$limit"):
+            self.assertIn(marker, nd_src)
+        self.assertNotIn('{"$project": {"_id": 1, "total": 1, "cnt": 1}}', py_src)
+        self.assertNotIn("{ $project: { _id: 1, total: 1, cnt: 1 } }", nd_src)
+
+        docs = [
+            {"_id": 1, "dept": "hr", "sal": 120},
+            {"_id": 2, "dept": "sales", "sal": 150},
+            {"_id": 3, "dept": "eng", "sal": 100},
+            {"_id": 4, "dept": "eng", "sal": 200},
+            {"_id": 5, "dept": "eng", "sal": 50},
+            {"_id": 6, "dept": "ops", "sal": 50},
+        ]
+
+        def eval_pipeline(omit_stage: str | None = None) -> list[dict[str, object]]:
+            rows = [dict(d) for d in docs]
+            if omit_stage != "$match":
+                rows = [d for d in rows if d["sal"] >= 100]
+            if omit_stage != "$group":
+                grouped: dict[object, dict[str, object]] = {}
+                for d in rows:
+                    k = d["dept"]
+                    if k not in grouped:
+                        grouped[k] = {"_id": k, "total": 0, "cnt": 0}
+                    grouped[k]["total"] += d["sal"]
+                    grouped[k]["cnt"] += 1
+                rows = list(grouped.values())
+            if omit_stage != "$sort":
+                # Sort by (total desc, _id asc); missing total sorts before numbers as None/0
+                rows = sorted(rows, key=lambda d: (-(d["total"]) if "total" in d else 1, str(d["_id"])))
+            if omit_stage != "$project":
+                rows = [{k: d[k] for k in ("_id", "total") if k in d} for d in rows]
+            if omit_stage != "$limit":
+                rows = rows[:2]
+            return rows
+
+        full = eval_pipeline()
+        self.assertEqual(full, [{"_id": "eng", "total": 300}, {"_id": "sales", "total": 150}])
+        for stage in ("$match", "$group", "$sort", "$project", "$limit"):
+            ablated = eval_pipeline(omit_stage=stage)
+            self.assertNotEqual(ablated, full, msg=f"Omitting {stage} did not change aggregate_pipeline output")
+
+    def test_live_repo_compat_catalog_structure_and_classifications(self):
+        import json
+
+        repo_root = Path(__file__).resolve().parent.parent
+        catalog = json.loads((repo_root / cc.DEFAULT_CATALOG_REL).read_text(encoding="utf-8"))
+        _, cat_map = cc._validate_catalog_structure(catalog)
+        by_id = {f["id"]: f for f in catalog["features"]}
+        self.assertEqual(by_id["cmd_drop_indexes"]["status"], "supported_partial")
+        self.assertTrue(by_id["cmd_drop_indexes"]["caveats"])
+        self.assertIn("pymongo/index_vs_collscan_equivalence", by_id["idx_create_indexes"]["evidence_cases"])
+        self.assertIn("node_driver/index_vs_collscan_equivalence", by_id["idx_create_indexes"]["evidence_cases"])
+        self.assertIn("isMaster live-verified", by_id["wire_handshake_meta"]["name"])
+        self.assertIn("query_update.blood", by_id["crud_find_projection"]["caveats"][0])
+        for fid, feat in by_id.items():
+            self.assertIn(feat["category"], cat_map, msg=fid)
+            if feat["status"] in ("fail_closed_unsupported", "supported_http_only") and feat.get("wire_rejection_error") is not None:
+                cc._validate_wire_rejection_error(feat["wire_rejection_error"], fid)
+            elif feat["status"] not in ("fail_closed_unsupported", "supported_http_only"):
+                self.assertIsNone(feat.get("wire_rejection_error"), msg=fid)
+
+    def test_live_repo_suite_case_extraction_matches_97_cases(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        extracted = cc.extract_suite_cases(repo_root)
+        self.assertEqual(len(extracted["pymongo"]), 42)
+        self.assertEqual(len(extracted["node_driver"]), 42)
+        self.assertEqual(len(extracted["mongoose_app"]), 13)
+        self.assertEqual(sum(len(v) for v in extracted.values()), 97)
+        self.assertEqual(list(extracted["pymongo"].keys()), list(extracted["node_driver"].keys()))
+        self.assertEqual(extracted["pymongo"], extracted["node_driver"])
 
 
 if __name__ == "__main__":
