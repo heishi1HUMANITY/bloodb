@@ -8,7 +8,7 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 | :--- | :--- |
 | **Catalog** | MongoDB Compatibility Catalog `v1.0.0` |
 | **Target MongoDB Version** | `mongod 8.3.16` |
-| **BlooDB Version** | `0.3.0` |
+| **BlooDB Version** | `0.3.1` |
 | **BlooDB Commit** | `3b743fb4f0660749a5ce0930af16381b08d94715` |
 | **Last Verified Date** | `2026-12-30` |
 | **Total Catalog Features** | `127` |

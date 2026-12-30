@@ -6,14 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-30
+
 ### Added
 - **Multi-platform ARM64 releases & release verification ([#18](https://github.com/heishi1HUMANITY/bloodb/issues/18)):** Expanded CI and GitHub Release workflows to build, package, and verify `linux-x64`, `linux-arm64` (glibc), and `darwin-arm64` (Apple Silicon) artifacts, added pure-Node USTAR/PAX tar extraction and Linux glibc/musl detection with actionable diagnostics in `@bloodb/bloodb`, and added [`scripts/verify_release.py`](scripts/verify_release.py) plus architecture-specific ELF/Mach-O header validation and `--aggregate-dir` checksum manifests in [`scripts/package_release.py`](scripts/package_release.py).
+- **Quantitative MongoDB compatibility catalog & public scorecard ([#19](https://github.com/heishi1HUMANITY/bloodb/issues/19)):** Added [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json), [`scripts/mongo_compat/compat_coverage.py`](scripts/mongo_compat/compat_coverage.py), [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json), and [`docs/compatibility.md`](docs/compatibility.md) with CI-enforced anti-inflation freshness checks across 127 cataloged MongoDB features and 97 live differential driver cases.
 
 ### Changed
 - **Domain-based test file naming ([#23](https://github.com/heishi1HUMANITY/bloodb/issues/23)):** Renamed 13 legacy development-history `.blood` test files across [`app/bloodb/tests/`](app/bloodb/tests/) and [`packages/engine/`](packages/engine/) to domain-based names, updated [`scripts/e2e_review_suite.py`](scripts/e2e_review_suite.py) references, and added a filename-hygiene regression test in [`scripts/test_bloodb_cc.py`](scripts/test_bloodb_cc.py).
 - **npm package scope & CLI bin:** Scoped the npm package to `@bloodb/bloodb` and normalized the `bin.bloodb` executable entry in [`npm/package.json`](npm/package.json).
-- **Blood toolchain upgrade (`0.0.25` -> `0.0.27`):** Updated the pinned Blood toolchain in [`workspace.blood`](workspace.blood) and [`scripts/install_blood_ci.sh`](scripts/install_blood_ci.sh), adopted explicit `tls.Tls` capability handling, and separated `deps` vs. `test_deps` in [`app/bloodb/package.blood`](app/bloodb/package.blood) and [`scripts/bloodb_cc.py`](scripts/bloodb_cc.py).
-- **OSS governance & contributor docs:** Added Git & OSS contribution policies to [`AGENTS.md`](AGENTS.md), along with [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md), issue forms, and a pull request template.
+- **Blood toolchain upgrade (`0.0.25` -> `0.0.27`, [#17](https://github.com/heishi1HUMANITY/bloodb/issues/17)):** Updated the pinned Blood toolchain in [`workspace.blood`](workspace.blood) and [`scripts/install_blood_ci.sh`](scripts/install_blood_ci.sh), adopted explicit `tls.Tls` capability handling, and separated `deps` vs. `test_deps` in [`app/bloodb/package.blood`](app/bloodb/package.blood) and [`scripts/bloodb_cc.py`](scripts/bloodb_cc.py).
+- **OSS governance & contributor docs ([#32](https://github.com/heishi1HUMANITY/bloodb/issues/32)):** Added Git & OSS contribution policies to [`AGENTS.md`](AGENTS.md), along with [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md), issue forms, and a pull request template.
 
 ## [0.3.0] - 2026-12-30
 
@@ -81,7 +84,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Security & operations:** `$jsonSchema` validation, Argon2id multi-user RBAC, HMAC-SHA256 sessions, per-user API keys, Change Streams (SSE & polling), Prometheus `/metrics`, and Primary-to-Replica WAL streaming replication.
   - **Visual identity:** Dark/light adaptive SVG and PNG brand assets ([`assets/`](assets/)) and generator tooling.
 
-[unreleased]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.0...HEAD
+[unreleased]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.1.2...v0.2.0

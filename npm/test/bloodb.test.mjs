@@ -329,7 +329,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
     const installedVendorBin = path.join(projDir, "node_modules", ...PKG_NAME.split("/"), "vendor", `bloodb-${HOST_PLATFORM}`);
     assert.ok(fs.existsSync(installedVendorBin), `Expected postinstall to download vendor/bloodb-${HOST_PLATFORM}`);
 
-    // 5. Verify npx bloodb --version outputs bloodb 0.3.0
+    // 5. Verify npx bloodb --version outputs bloodb <PKG_VERSION>
     const { stdout: verStdout } = await execFileAsync("npx", ["--no-install", "bloodb", "--version"], {
       cwd: projDir,
       env: noBloodEnv,

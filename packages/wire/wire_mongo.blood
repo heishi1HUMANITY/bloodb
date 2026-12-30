@@ -197,8 +197,8 @@ priv fn wire_try_fast_meta_cmd(host: bloodb.command.CommandHost, cname: str) -> 
     }
     if cname == "buildInfo" || cname == "buildinfo" {
         let o = wire_ok_doc()
-        bloodb.doc.set_field(mut o, "version", bloodb.doc.DocValue.Str("7.0.0-bloodb-0.3.0"))
-        bloodb.doc.set_field(mut o, "bloodbVersion", bloodb.doc.DocValue.Str("0.3.0"))
+        bloodb.doc.set_field(mut o, "version", bloodb.doc.DocValue.Str("7.0.0-bloodb-0.3.1"))
+        bloodb.doc.set_field(mut o, "bloodbVersion", bloodb.doc.DocValue.Str("0.3.1"))
         return .Some(o)
     }
     if cname == "whatsmyuri" {
