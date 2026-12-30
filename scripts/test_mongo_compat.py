@@ -1047,20 +1047,27 @@ class CompatCoverageTests(unittest.TestCase):
             mc = root / "scripts" / "mongo_compat"
             mc.mkdir(parents=True)
 
-            # Valid tricky JS constructs: regex after if (...), regex containing ', regex /}/ inside ${...}, ternary with `kind :`, nested spread
+            # Valid tricky JS constructs: regex after if (...), regex containing ', regex /}/ inside ${...}, ternary with `kind :`, nested spread,
+            # destructured object params with nested function-arg defaults in makeCase / makeUnsupportedCase definitions, and rest param inside callback
             valid_js = """
+            async function makeCase(id, cat, fn = () => ({}), { kind = 'parity', dynamicFields = [] } = {}) {
+                return makeCase(id, cat, fn);
+            }
+            async function makeUnsupportedCase(id, cat, fn = async () => {}, { extra = 1 } = {}) {
+                return await makeCase(id, cat, fn, { kind: 'unsupported_must_error' });
+            }
             if (ok) /makeCase('phantom_after_if', 'crud')/.test(x);
             while (ok) /'/.test(x);
             for (let i = 0; i < 1; i++) /makeCase('phantom_after_for', 'crud')/;
             const tpl = `${/}/.test(s)} ok`;
-            cases.push(await makeCase('c1', 'crud', async () => 1, { meta: cond ? kind : 'error_parity', nested: { ...base } }));
+            cases.push(await makeCase('c1', 'crud', async (...cbArgs) => cbArgs.length, { meta: cond ? kind : 'error_parity', nested: { ...base } }));
             cases.push(await makeCase('c2', 'crud', async () => 1, { nested: { ...base }, kind: 'error_parity' }));
             """
             js_path = mc / "node_driver_suite.mjs"
             js_path.write_text(valid_js, encoding="utf-8")
             self.assertEqual(cc._extract_js_cases(js_path), {"c1": "parity", "c2": "error_parity"})
 
-            # Invalid JS options constructs
+            # Invalid JS options constructs and top-level spread call arguments
             bad_js_snippets = [
                 "makeCase('c1', 'crud', fn, { kind: 'parity', kind: 'error_parity' });",
                 "makeCase('c1', 'crud', fn, { kind });",
@@ -1068,6 +1075,18 @@ class CompatCoverageTests(unittest.TestCase):
                 "makeCase('c1', 'crud', fn, { ...opts });",
                 "makeCase('c1', 'crud', fn, { a: 1, ...opts });",
                 "makeCase('c1', 'crud', fn, { ['kind']: 'error_parity' });",
+                "makeCase('c1', 'crud', fn, { get kind() { return 'error_parity'; } });",
+                "makeCase('c1', 'crud', fn, { get 'kind'() { return 'error_parity'; } });",
+                "makeCase('c1', 'crud', fn, { set \"kind\"(v) {} });",
+                "makeCase('c1', 'crud', fn, { async 'kind'() {} });",
+                "makeCase('c1', 'crud', fn, { *kind() {} });",
+                "makeCase('c1', 'crud', fn, { *'kind'() {} });",
+                "makeCase('c1', 'crud', fn, { async *kind() {} });",
+                "makeCase('c1', 'crud', fn, { async *\"kind\"() {} });",
+                "makeCase('c1', 'crud', fn, ...opts);",
+                "makeCase('c1', ...rest);",
+                "makeCase(...args);",
+                "makeUnsupportedCase('u1', 'unsupported_errors', setup, ...rest);",
             ]
             for snippet in bad_js_snippets:
                 js_path.write_text(snippet, encoding="utf-8")
@@ -1079,6 +1098,231 @@ class CompatCoverageTests(unittest.TestCase):
             py_path.write_text("make_case('c1', *rest)\n", encoding="utf-8")
             with self.assertRaises(cc.CoverageValidationError):
                 cc._extract_pymongo_cases(py_path)
+
+    def test_render_anti_bypass_and_null_extra_key_rejections(self):
+        import copy
+        import io
+        import json
+        import tempfile
+
+        cat, rep = self._sample_catalog_and_report()
+        base_cov = cc.evaluate_catalog(
+            cat,
+            rep,
+            bloodb_version="0.3.0",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        # Valid coverage passes _validate_coverage_for_render
+        cc._validate_coverage_for_render(copy.deepcopy(base_cov))
+
+        def recompute_cov(cov_obj):
+            re_drv = cov_obj["metrics"]["driver_compatibility"]
+            cat_defs = [{"id": c["id"], "title": c["title"], "description": c["description"]} for c in cov_obj["categories"]]
+            sc, cats_out, metrics_out = cc._compute_aggregates(cat_defs, cov_obj["features"], re_drv)
+            cov_obj["status_counts"] = sc
+            cov_obj["categories"] = cats_out
+            cov_obj["metrics"] = metrics_out
+            return cov_obj
+
+        # 1a. render rejects 0-test overall["total"] == 0 even when aggregates are self-consistent
+        zero_cov = copy.deepcopy(base_cov)
+        for s, sd in zero_cov["metrics"]["driver_compatibility"]["drivers"].items():
+            sd["total"] = 0
+            sd["match"] = 0
+            sd["diffs"] = 0
+            sd["pass_rate_percent"] = 0.0
+            sd["silent_ignore_violations"] = 0
+            sd["by_kind"] = {k: {"matched": 0, "total": 0} for k in cc.CASE_KINDS}
+        ov = zero_cov["metrics"]["driver_compatibility"]["overall"]
+        ov["total"] = 0
+        ov["match"] = 0
+        ov["diffs"] = 0
+        ov["pass_rate_percent"] = 0.0
+        ov["silent_ignore_violations"] = 0
+        ov["by_kind"] = {k: {"matched": 0, "total": 0} for k in cc.CASE_KINDS}
+        for f in zero_cov["features"]:
+            f["status"] = "unverified"
+            f["evidence_cases"] = []
+            f["evidence"] = []
+            f["wire_rejection_verified"] = False
+            f.pop("http_alternative", None)
+            f.pop("wire_rejection_error", None)
+        recompute_cov(zero_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(zero_cov)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cov_p = root / "cov.json"
+            doc_p = root / "compatibility.md"
+            rdm_p = root / "README.md"
+            doc_p.write_text("KEEP_DOC", encoding="utf-8")
+            rdm_p.write_text(f"{cc.README_BEGIN}\nKEEP_RDM\n{cc.README_END}\n", encoding="utf-8")
+            cov_p.write_text(json.dumps(zero_cov), encoding="utf-8")
+            with patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(
+                    cc.main(["--repo-root", str(root), "render", "--coverage", str(cov_p), "--docs", str(doc_p), "--readme", str(rdm_p), "--write"]),
+                    1,
+                )
+            self.assertEqual(doc_p.read_text(encoding="utf-8"), "KEEP_DOC")
+
+        # 1b. render rejects ghost suite in feat["evidence"]
+        ghost_cov = copy.deepcopy(base_cov)
+        ghost_cov["features"][0]["evidence_cases"] = ["ghost_suite/c_ghost"]
+        ghost_cov["features"][0]["evidence"] = [
+            {"suite": "ghost_suite", "case_id": "c_ghost", "kind": "parity", "status": "match", "bloodb_error_code": None}
+        ]
+        recompute_cov(ghost_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(ghost_cov)
+
+        # 1c. render rejects per-suite unique referenced cases exceeding drivers[s]["total"]
+        over_ref_cov = copy.deepcopy(base_cov)
+        over_ref_cov["features"][0]["evidence_cases"].append("pymongo/c_extra")
+        over_ref_cov["features"][0]["evidence"].append(
+            {"suite": "pymongo", "case_id": "c_extra", "kind": "parity", "status": "match", "bloodb_error_code": None}
+        )
+        recompute_cov(over_ref_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(over_ref_cov)
+
+        # 1d. render rejects per-(suite, kind) unique matched count exceeding drivers[s]["by_kind"][kind]["matched"]
+        bad_kind_cov = copy.deepcopy(base_cov)
+        # node_driver has total=1, parity matched=1, unsupported_must_error matched=0
+        bad_kind_cov["features"][5]["evidence_cases"] = ["node_driver/c_proj"]
+        bad_kind_cov["features"][5]["evidence"] = [
+            {
+                "suite": "node_driver",
+                "case_id": "c_proj",
+                "kind": "unsupported_must_error",
+                "status": "match",
+                "bloodb_error_code": 2,
+                "bloodb_error_code_name": "INVALID_QUERY",
+            }
+        ]
+        recompute_cov(bad_kind_cov)
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(bad_kind_cov)
+
+        # 1e. shared legitimate case across two features stays valid in _validate_coverage_for_render
+        shared_cov = copy.deepcopy(base_cov)
+        shared_cov["features"][1]["evidence_cases"].append("pymongo/c_insert")
+        shared_cov["features"][1]["evidence"].append(copy.deepcopy(shared_cov["features"][0]["evidence"][0]))
+        recompute_cov(shared_cov)
+        cc._validate_coverage_for_render(shared_cov)
+
+        # 2a. extra keys & non-strings in aggregation_rules / out_of_scope rejected by evaluate_catalog and render
+        def expect_eval_and_render_err(cat_mut, cov_mut):
+            c_bad = copy.deepcopy(cat)
+            cat_mut(c_bad)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.evaluate_catalog(
+                    c_bad,
+                    rep,
+                    bloodb_version="0.3.0",
+                    bloodb_commit="abcdef1234567",
+                    last_verified_date="2026-12-30",
+                    strict=True,
+                )
+            v_bad = copy.deepcopy(base_cov)
+            cov_mut(v_bad)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc._validate_coverage_for_render(v_bad)
+
+        expect_eval_and_render_err(
+            lambda c: c["aggregation_rules"].update({"extra": 1}),
+            lambda v: v["aggregation_rules"].update({"extra": 1}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["aggregation_rules"]["metrics"].update({"extra_metric": "desc"}),
+            lambda v: v["aggregation_rules"]["metrics"].update({"extra_metric": "desc"}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["aggregation_rules"]["metrics"].update({"driver_compatibility": 123}),
+            lambda v: v["aggregation_rules"]["metrics"].update({"driver_compatibility": 123}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["out_of_scope"][0].update({"extra": "x"}),
+            lambda v: v["out_of_scope"][0].update({"extra": "x"}),
+        )
+
+        # 2b. explicit None (null) for optional feature keys and parity bloodb_error_code_name rejected
+        expect_eval_and_render_err(
+            lambda c: c["features"][0].update({"notes": None}),
+            lambda v: v["features"][0].update({"notes": None}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["features"][0].update({"http_alternative": None}),
+            lambda v: v["features"][0].update({"http_alternative": None}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["features"][0].update({"wire_rejection_error": None}),
+            lambda v: v["features"][0].update({"wire_rejection_error": None}),
+        )
+        expect_eval_and_render_err(
+            lambda c: c["features"][4].update({"wire_rejection_error": None}),
+            lambda v: v["features"][4].update({"wire_rejection_error": None}),
+        )
+        # Explicit bloodb_error_code_name: None on parity evidence
+        parity_null_bname = copy.deepcopy(base_cov)
+        parity_null_bname["features"][0]["evidence"][0]["bloodb_error_code_name"] = None
+        with self.assertRaises(cc.CoverageValidationError):
+            cc._validate_coverage_for_render(parity_null_bname)
+
+        # 2c. verify_freshness rejects explicit null injection in compat_coverage.json alone
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    return [make_case("c_insert", "crud", lambda: 1), make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error")]\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "makeCase('c_proj', 'crud', async () => 1);\n", encoding="utf-8"
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' });\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            (root / "README.md").write_text(f"# T\n{cc.README_BEGIN}\nold\n{cc.README_END}\n", encoding="utf-8")
+            cov_path = root / "benchmarks" / "results" / "compat_coverage.json"
+            docs_path = root / "docs" / "compatibility.md"
+            self.assertEqual(
+                cc.main([
+                    "--repo-root", str(root), "build",
+                    "--report", str(rep_path), "--catalog", str(cat_path), "--out", str(cov_path),
+                    "--bloodb-commit", "abcdef1234567", "--date", "2026-12-30", "--write-docs",
+                ]),
+                0,
+            )
+            orig_cov_txt = cov_path.read_text(encoding="utf-8")
+            orig_cov = json.loads(orig_cov_txt)
+            for null_mut in (
+                lambda b: b["features"][0].update({"notes": None}),
+                lambda b: b["features"][0].update({"http_alternative": None}),
+                lambda b: b["features"][0].update({"wire_rejection_error": None}),
+                lambda b: b["features"][0]["evidence"][0].update({"bloodb_error_code_name": None}),
+                lambda b: b["aggregation_rules"].update({"extra": 1}),
+                lambda b: b["out_of_scope"][0].update({"extra": 1}),
+            ):
+                bad = copy.deepcopy(orig_cov)
+                null_mut(bad)
+                cov_path.write_text(json.dumps(bad, indent=2), encoding="utf-8")
+                with self.assertRaises(cc.CoverageValidationError):
+                    cc.verify_freshness(root)
+                cov_path.write_text(orig_cov_txt, encoding="utf-8")
+            self.assertTrue(docs_path.is_file())
 
     def test_run_compat_provenance_and_doc_write_guards(self):
         import copy

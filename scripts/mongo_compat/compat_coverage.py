@@ -493,7 +493,27 @@ def _extract_js_kind_opt(arg_tokens: list[tuple[str, str]], cid: str, js_path: P
                 raise CoverageValidationError(
                     f"Computed property key not supported in makeCase({cid!r}) options in {js_path}"
                 )
-            if tk == "ident" and tv in ("get", "set", "async") and i + 1 < end and arg_tokens[i + 1] == ("ident", "kind"):
+            if (
+                (
+                    tk == "ident"
+                    and tv in ("get", "set", "async")
+                    and i + 1 < end
+                    and arg_tokens[i + 1] in (("ident", "kind"), ("str", "kind"))
+                )
+                or (
+                    tk == "punct"
+                    and tv == "*"
+                    and i + 1 < end
+                    and arg_tokens[i + 1] in (("ident", "kind"), ("str", "kind"))
+                )
+                or (
+                    tk == "ident"
+                    and tv == "async"
+                    and i + 2 < end
+                    and arg_tokens[i + 1] == ("punct", "*")
+                    and arg_tokens[i + 2] in (("ident", "kind"), ("str", "kind"))
+                )
+            ):
                 raise CoverageValidationError(
                     f"Unsupported accessor/method 'kind' in makeCase({cid!r}) in {js_path}"
                 )
@@ -532,6 +552,25 @@ def _extract_js_kind_opt(arg_tokens: list[tuple[str, str]], cid: str, js_path: P
     return found_kind if found_kind is not None else "parity"
 
 
+def _has_top_level_spread(arg_tokens: list[tuple[str, str]]) -> bool:
+    depth = 0
+    n = len(arg_tokens)
+    for i, (tk, tv) in enumerate(arg_tokens):
+        if tk == "punct" and tv in ("(", "[", "{"):
+            depth += 1
+        elif tk == "punct" and tv in (")", "]", "}"):
+            depth -= 1
+        elif (
+            depth == 0
+            and i + 2 < n
+            and arg_tokens[i] == ("punct", ".")
+            and arg_tokens[i + 1] == ("punct", ".")
+            and arg_tokens[i + 2] == ("punct", ".")
+        ):
+            return True
+    return False
+
+
 def _extract_js_cases(js_path: Path) -> dict[str, str]:
     tokens = _tokenize_js(js_path.read_text(encoding="utf-8"))
     cases: dict[str, str] = {}
@@ -543,6 +582,17 @@ def _extract_js_cases(js_path: Path) -> dict[str, str]:
             ("ident", "makeUnsupportedCase"),
         ):
             j = i + 2
+            while j < len(tokens) and tokens[j] != ("punct", "("):
+                j += 1
+            if j < len(tokens) and tokens[j] == ("punct", "("):
+                pdepth = 1
+                j += 1
+                while j < len(tokens) and pdepth > 0:
+                    if tokens[j] == ("punct", "("):
+                        pdepth += 1
+                    elif tokens[j] == ("punct", ")"):
+                        pdepth -= 1
+                    j += 1
             while j < len(tokens) and tokens[j] != ("punct", "{"):
                 j += 1
             if j < len(tokens) and tokens[j] == ("punct", "{"):
@@ -560,6 +610,8 @@ def _extract_js_cases(js_path: Path) -> dict[str, str]:
             is_member = i > 0 and tokens[i - 1] == ("punct", ".")
             if not is_member and i + 1 < len(tokens) and tokens[i + 1] == ("punct", "("):
                 args, end_idx = _split_js_call_args(tokens, i + 1)
+                if any(_has_top_level_spread(a) for a in args):
+                    raise CoverageValidationError(f"Spread argument not supported in {tv}() in {js_path}")
                 if not args or len(args[0]) != 1 or args[0][0][0] != "str" or not args[0][0][1]:
                     raise CoverageValidationError(f"Non-literal case id in {tv}() in {js_path}")
                 cid = args[0][0][1]
@@ -640,6 +692,10 @@ def _validate_wire_rejection_error(err_obj: Any, feature_id: str) -> dict[str, A
 def _validate_aggregation_rules(agg_rules: Any) -> None:
     if not isinstance(agg_rules, dict):
         raise CoverageValidationError("aggregation_rules must be an object")
+    if set(agg_rules.keys()) != {"statuses", "metrics"}:
+        raise CoverageValidationError(
+            f"aggregation_rules keys must be ['metrics', 'statuses'], got {sorted(agg_rules.keys())}"
+        )
     statuses = agg_rules.get("statuses")
     if not isinstance(statuses, dict):
         raise CoverageValidationError("aggregation_rules.statuses must be an object")
@@ -655,12 +711,34 @@ def _validate_aggregation_rules(agg_rules: Any) -> None:
     metrics = agg_rules.get("metrics")
     if not isinstance(metrics, dict) or not metrics:
         raise CoverageValidationError("aggregation_rules.metrics must be a non-empty object")
+    if set(metrics.keys()) != set(METRIC_KEYS):
+        raise CoverageValidationError(
+            f"aggregation_rules.metrics keys must match METRIC_KEYS, got {sorted(metrics.keys())}"
+        )
     for mk in METRIC_KEYS:
-        if mk not in metrics:
-            raise CoverageValidationError(f"aggregation_rules.metrics missing required key {mk!r}")
         mval = metrics.get(mk)
         if not isinstance(mval, str) or not mval.strip():
             raise CoverageValidationError(f"aggregation_rules.metrics[{mk!r}] must be a non-empty string")
+
+
+def _validate_out_of_scope(oos: Any) -> None:
+    if not isinstance(oos, list):
+        raise CoverageValidationError("out_of_scope must be a list")
+    oos_ids: set[str] = set()
+    for item in oos:
+        if not isinstance(item, dict):
+            raise CoverageValidationError("Each out_of_scope entry must be an object")
+        if set(item.keys()) != {"id", "name", "reason"}:
+            raise CoverageValidationError(
+                f"out_of_scope entry must have exact keys ['id', 'name', 'reason'], got {sorted(item.keys())}"
+            )
+        oid = item.get("id")
+        if not isinstance(oid, str) or not oid or oid in oos_ids:
+            raise CoverageValidationError(f"Invalid or duplicate out_of_scope id: {oid!r}")
+        oos_ids.add(oid)
+        for req_k in ("name", "reason"):
+            if not isinstance(item.get(req_k), str) or not item[req_k].strip():
+                raise CoverageValidationError(f"out_of_scope {oid!r} missing non-empty {req_k!r}")
 
 
 def _validate_catalog_structure(catalog: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -675,20 +753,7 @@ def _validate_catalog_structure(catalog: dict[str, Any]) -> tuple[list[dict[str,
     if not isinstance(catalog.get("target_mongodb_version"), str) or not catalog["target_mongodb_version"].strip():
         raise CoverageValidationError("target_mongodb_version must be a non-empty string")
     _validate_aggregation_rules(catalog.get("aggregation_rules"))
-    if not isinstance(catalog.get("out_of_scope"), list):
-        raise CoverageValidationError("out_of_scope must be a list")
-
-    oos_ids: set[str] = set()
-    for item in catalog["out_of_scope"]:
-        if not isinstance(item, dict):
-            raise CoverageValidationError("Each out_of_scope entry must be an object")
-        oid = item.get("id")
-        if not isinstance(oid, str) or not oid or oid in oos_ids:
-            raise CoverageValidationError(f"Invalid or duplicate out_of_scope id: {oid!r}")
-        oos_ids.add(oid)
-        for req_k in ("name", "reason"):
-            if not isinstance(item.get(req_k), str) or not item[req_k].strip():
-                raise CoverageValidationError(f"out_of_scope {oid!r} missing non-empty {req_k!r}")
+    _validate_out_of_scope(catalog.get("out_of_scope"))
 
     categories = catalog.get("categories")
     if not isinstance(categories, list) or not categories:
@@ -754,7 +819,7 @@ def _validate_feature_rules(
         raise CoverageValidationError(f"Feature {fid!r} caveats must be a list of non-empty strings")
 
     for opt_k in ("notes", "http_alternative"):
-        if opt_k in feat and feat[opt_k] is not None:
+        if opt_k in feat:
             opt_val = feat[opt_k]
             if not isinstance(opt_val, str) or not opt_val.strip():
                 raise CoverageValidationError(
@@ -763,10 +828,12 @@ def _validate_feature_rules(
 
     http_alt = feat.get("http_alternative")
     wire_err = feat.get("wire_rejection_error")
-    if status not in ("fail_closed_unsupported", "supported_http_only") and wire_err is not None:
-        raise CoverageValidationError(
-            f"Feature {fid!r} with status {status!r} must not define wire_rejection_error"
-        )
+    if "wire_rejection_error" in feat:
+        if status not in ("fail_closed_unsupported", "supported_http_only"):
+            raise CoverageValidationError(
+                f"Feature {fid!r} with status {status!r} must not define wire_rejection_error"
+            )
+        _validate_wire_rejection_error(wire_err, fid)
 
     for ev in live_evidence:
         if not isinstance(ev, dict):
@@ -792,7 +859,7 @@ def _validate_feature_rules(
                 raise CoverageValidationError(
                     f"Feature {fid!r} parity evidence {ev['suite']}/{ev['case_id']} must have bloodb_error_code=None, got {bcode!r}"
                 )
-            if bname is not None:
+            if "bloodb_error_code_name" in ev:
                 raise CoverageValidationError(
                     f"Feature {fid!r} parity evidence {ev['suite']}/{ev['case_id']} must not have bloodb_error_code_name, got {bname!r}"
                 )
@@ -1706,7 +1773,7 @@ def verify_freshness(
             )
         seen_cov_fids.add(vf["id"])
         for fld in sync_fields:
-            if not _strict_equal(cf.get(fld), vf.get(fld)):
+            if (fld in cf) != (fld in vf) or not _strict_equal(cf.get(fld), vf.get(fld)):
                 raise CoverageValidationError(
                     f"Feature {cf.get('id')!r} field {fld!r} in compat_coverage.json drifted from compat_catalog.json"
                 )
@@ -1805,20 +1872,7 @@ def _validate_coverage_for_render(coverage: Any) -> dict[str, Any]:
     _validate_iso_date(coverage.get("last_verified_date"))
     _validate_aggregation_rules(coverage.get("aggregation_rules"))
 
-    oos = coverage.get("out_of_scope")
-    if not isinstance(oos, list):
-        raise CoverageValidationError("out_of_scope must be a list")
-    oos_ids: set[str] = set()
-    for item in oos:
-        if not isinstance(item, dict):
-            raise CoverageValidationError("Each out_of_scope entry must be an object")
-        oid = item.get("id")
-        if not isinstance(oid, str) or not oid or oid in oos_ids:
-            raise CoverageValidationError(f"Invalid or duplicate out_of_scope id: {oid!r}")
-        oos_ids.add(oid)
-        for req_k in ("name", "reason"):
-            if not isinstance(item.get(req_k), str) or not item[req_k].strip():
-                raise CoverageValidationError(f"out_of_scope {oid!r} missing non-empty {req_k!r}")
+    _validate_out_of_scope(coverage.get("out_of_scope"))
 
     cov_cats = coverage.get("categories")
     if not isinstance(cov_cats, list) or not cov_cats:
@@ -1946,9 +2000,15 @@ def _validate_coverage_for_render(coverage: Any) -> dict[str, Any]:
     }
     if not _strict_equal(overall, re_overall):
         raise CoverageValidationError("driver_compatibility.overall does not match recomputed driver sums")
+    if overall["total"] <= 0:
+        raise CoverageValidationError("driver_compatibility.overall.total must be > 0")
     re_drv = {"overall": re_overall, "drivers": re_drivers}
 
     seen_fids: set[str] = set()
+    suite_refs: dict[str, set[str]] = {s: set() for s in re_drivers}
+    suite_kind_matched_refs: dict[tuple[str, str], set[str]] = {
+        (s, k): set() for s in re_drivers for k in CASE_KINDS
+    }
     for vf in cov_features:
         if not isinstance(vf, dict):
             raise CoverageValidationError("Each feature in compat_coverage.json must be an object")
@@ -1978,6 +2038,29 @@ def _validate_coverage_for_render(coverage: Any) -> dict[str, Any]:
             raise CoverageValidationError(
                 f"Feature {fid!r} wire_rejection_verified={vf.get('wire_rejection_verified')!r} != {recomputed_wrv!r}"
             )
+        for ev in ev_list:
+            esuite = ev["suite"]
+            ecid = ev["case_id"]
+            ekind = ev["kind"]
+            if esuite not in re_drivers:
+                raise CoverageValidationError(
+                    f"Feature {fid!r} evidence references unknown suite {esuite!r}"
+                )
+            suite_refs[esuite].add(ecid)
+            if ev["status"] == "match":
+                suite_kind_matched_refs[(esuite, ekind)].add(ecid)
+
+    for s, sd in re_drivers.items():
+        if len(suite_refs[s]) > sd["total"]:
+            raise CoverageValidationError(
+                f"Evidence references {len(suite_refs[s])} unique cases for suite {s!r}, exceeding driver total {sd['total']}"
+            )
+        for k in CASE_KINDS:
+            matched_cnt = len(suite_kind_matched_refs[(s, k)])
+            if matched_cnt > sd["by_kind"][k]["matched"]:
+                raise CoverageValidationError(
+                    f"Evidence references {matched_cnt} unique matched {k!r} cases for suite {s!r}, exceeding by_kind matched {sd['by_kind'][k]['matched']}"
+                )
 
     re_status, re_cats, re_metrics = _compute_aggregates(cat_defs, cov_features, re_drv)
     if not _strict_equal(coverage.get("status_counts"), re_status):
