@@ -49,17 +49,17 @@ Generated deterministically from [`benchmarks/results/bench_compare.json`](../be
 
 ## Bench 2: Start + 140-op `OP_MSG` CRUD Workload + Verify + Stop (5 interleaved quadruplets)
 
-Five rounds totaling 140 wire operations (~80 write commands) with post-insert `find`/`count`, post-update verification, and post-delete verification executed inside the timed workload window before `drop`.
+Five rounds totaling 140 wire operations (~80 write commands) with post-insert `find`/`count`, post-update verification, and post-delete verification executed inside the timed workload window before `drop`. `mongoms_j_true` requests `{w: 1, j: true}` on `insert`, `update`, and `delete` writes (while `drop` commands use default write concern).
 
 | Target | Startup | Workload (140 ops) | Teardown | Total | Errors | Verified Counts | Total Speedup |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
 | `mongoms_default` (`w:1`, `j:false`) | 344.25 ms *(min–max 330.80–407.43 ms)* | 201.27 ms *(min–max 181.65–221.26 ms)* | 171.52 ms *(min–max 162.49–183.36 ms)* | 729.22 ms *(min–max 674.93–783.35 ms)* | `0/5` runs | `[12, 12, 12, 12, 12]` | `1.00×` |
-| `mongoms_j_true` (`w:1`, `j:true` parity) | 343.83 ms *(min–max 305.65–362.99 ms)* | 352.52 ms *(min–max 350.05–367.58 ms)* | 175.39 ms *(min–max 167.39–186.18 ms)* | 874.06 ms *(min–max 833.57–906.72 ms)* | `0/5` runs | `[12, 12, 12, 12, 12]` | `0.83×` vs `j:false` |
-| `dist/bloodb` (`disk`, `SyncMode.Stable`) | 21.16 ms *(min–max 19.07–25.93 ms)* | 397.83 ms *(min–max 396.61–480.63 ms)* | 26.34 ms *(min–max 26.08–26.38 ms)* | 448.88 ms *(min–max 444.02–526.09 ms)* | `0/5` runs | `[12, 12, 12, 12, 12]` | **1.62×** vs `j:false` / **1.95×** vs `j:true` |
+| `mongoms_j_true` (`w:1`, `j:true` on CRUD writes) | 343.83 ms *(min–max 305.65–362.99 ms)* | 352.52 ms *(min–max 350.05–367.58 ms)* | 175.39 ms *(min–max 167.39–186.18 ms)* | 874.06 ms *(min–max 833.57–906.72 ms)* | `0/5` runs | `[12, 12, 12, 12, 12]` | `0.83×` vs `j:false` |
+| `dist/bloodb` (`disk`, `SyncMode.Stable`) | 21.16 ms *(min–max 19.07–25.93 ms)* | 397.83 ms *(min–max 396.61–480.63 ms)* | 26.34 ms *(min–max 26.08–26.38 ms)* | 448.88 ms *(min–max 444.02–526.09 ms)* | `0/5` runs | `[12, 12, 12, 12, 12]` | **1.95×** vs `j:true` / **1.62×** vs `j:false` |
 | `dist/bloodb --in-memory` (`MemFs`) | 3.12 ms *(min–max 2.73–3.15 ms)* | 15.60 ms *(min–max 14.81–19.95 ms)* | 26.02 ms *(min–max 25.97–26.10 ms)* | 44.70 ms *(min–max 43.64–49.15 ms)* | `0/5` runs | `[12, 12, 12, 12, 12]` | **16.31×** vs `j:false` / **19.55×** vs `j:true` |
 
-- **Honesty disclosure (workload-only vs total):** `bloodb_disk` executes synchronous per-append WAL `fsync` (`SyncMode.Stable`), so its **140-op workload-only** median (397.83 ms) is `slower` than **both** `mongoms_default` (201.27 ms) and `mongoms_j_true` (352.52 ms), while sub-25 ms startup/teardown keeps its **total** test run **1.62×** (`faster`) faster than `j:false` and **1.95×** (`faster`) faster than `j:true`.
-- **`--in-memory` (`MemFs`) workload:** eliminates disk sync calls completely (15.60 ms workload-only, **12.90×** faster than `mongoms_default`; 44.70 ms total, **16.31×** faster).
+- **Honesty disclosure (workload-only vs total):** `bloodb_disk` executes synchronous per-append WAL `fsync` (`SyncMode.Stable`), so its **140-op workload-only** median (397.83 ms) is slower than (`slower`) `mongoms_default` (201.27 ms) and slower than (`slower`) `mongoms_j_true` (352.52 ms), while 21.16 ms startup + 26.34 ms teardown yields a **total** test run of **1.62×** (`faster`) vs `j:false` and **1.95×** (`faster`) vs `j:true`.
+- **`--in-memory` (`MemFs`) workload:** eliminates host disk files and sync syscalls (`0` `fsync`/`fdatasync` calls observed under `strace -c -w -f`), leaving synchronous TCP/BSON roundtrips and single-connection request execution as the observed bottleneck (15.60 ms workload-only, **12.90×** (`faster`) vs `mongoms_default`; 44.70 ms total, **16.31×** (`faster`) vs `j:false` and **19.55×** (`faster`) vs `j:true`).
 - **Bench 2 Peak RSS (`VmHWM`):** `bloodb_disk` 7.35 MiB *(7,528 KiB; 7,496–7,652 KiB)*; `bloodb_memory` 7.36 MiB *(7,532 KiB; 7,444–7,648 KiB)*.
 
 ## Bench 3: Real Mongoose v9 App Suite (13 cases, 5 interleaved triplets)
@@ -199,8 +199,8 @@ Runs the full 13-case Mongoose v9 ODM compatibility suite (`12` parity + `1` err
 ## 7-Question Benchmark Checklist
 
 1. **Why not double? (Primary Limiter):** disk: synchronous single-connection OP_MSG roundtrips + WAL fsync/fdatasync durability (85 sync calls, 413.04 ms wall time in strace -c -w vs 397.83 ms un-straced workload); top disk active syscall: fsync (84 calls, 407.17 ms); in-memory: pure synchronous single-connection OP_MSG TCP/BSON roundtrips with 0 sync calls (15.60 ms un-straced workload); top memory active syscall: sendto (141 calls, 6.97 ms).
-2. **Both sides tuned identically?:** Fresh tmpdir per run and identical 140-op `OP_MSG` sequence with `TCP_NODELAY`. `mongoms_default` runs WiredTiger's default `{w: 1, j: false}` (group-commit journal without per-write `fdatasync`); `mongoms_j_true` enforces `{w: 1, j: true}` per-write journal `fdatasync` parity with `bloodb_disk` (`SyncMode.Stable`); `bloodb_memory` runs opt-in `--in-memory` (`std.sys.MemFs`, `0` host disk files, `0` sync syscalls).
-3. **Physical limits arithmetic:** `bloodb_disk` executes `85` sync calls (`413.04` ms wall time under `strace -c -w`) for ~80 write commands (~1 sync per durable WAL frame/DDL op); `bloodb_memory` executes `0` sync calls (leaving only synchronous TCP/BSON roundtrips in `15.60` ms).
+2. **Both sides tuned identically?:** Fresh tmpdir per run and identical 140-op `OP_MSG` sequence with `TCP_NODELAY`. `mongoms_default` uses WiredTiger's default write concern (`{w: 1, j: false}`); `mongoms_j_true` requests `{w: 1, j: true}` on `insert`, `update`, and `delete` writes (while `drop` commands use default write concern). `strace -c -w -f` profiling is performed on `bloodb` only: `bloodb_disk` runs `SyncMode.Stable` (`85` sync calls observed), and `bloodb_memory` runs opt-in `--in-memory` (`std.sys.MemFs`, `0` host disk files, `0` `fsync`/`fdatasync` calls observed).
+3. **Physical limits arithmetic:** `bloodb_disk` executes `85` sync calls (`413.04` ms wall time under `strace -c -w`) for ~80 write commands (~1 sync per durable WAL frame/DDL op); `bloodb_memory` executes `0` sync calls (leaving synchronous TCP/BSON roundtrips and single-connection request execution as the observed bottleneck in `15.60` ms).
 4. **Errors or silent degradation?:** Verified `errors == 0` on all `5/5` interleaved quadruplets in Bench 2 and `13/13` Mongoose cases (`12` parity + `1` error_parity) on all `5/5` interleaved triplets in Bench 3.
 5. **Reproducibility:** `5` interleaved quadruplets/triplets reported with median and min–max range; non-overlapping range verdicts: Bench 2 `bloodb_disk` vs `mongoms_default` total=`faster`, `bloodb_disk` vs `mongoms_j_true` total=`faster`, `bloodb_memory` vs `mongoms_default` total=`faster`; Bench 3 Mongoose `bloodb_disk` vs `mongoms` total=`faster`, `bloodb_memory` vs `mongoms` total=`faster`.
 6. **End-to-end relevance:** Full subprocess start + real TCP `OP_MSG` wire framing + CRUD / Mongoose v9 ODM suite + payload verification + teardown measured.
@@ -213,8 +213,8 @@ blood run scripts/build.blood
 bash scripts/mongo_compat/setup.sh
 .cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs 5
 
-# Re-render SVGs, docs/benchmarks.md, and README.md summary from benchmarks/results/bench_compare.json:
-python3 scripts/render_benchmarks.py render --write
+# Import raw bench_report.json, normalize paths, attach provenance, and re-render all SVGs & docs:
+python3 scripts/render_benchmarks.py import --report .cache/mongo_compat/reports/bench_report.json --write
 
 # Verify provenance, recomputed stats, SVG XML, and byte-for-byte doc freshness offline:
 python3 scripts/render_benchmarks.py check

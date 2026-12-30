@@ -8,6 +8,7 @@
 
 <p align="center">
   <strong>Tiny MongoDB-compatible database for fast tests and local development — ~6.7 MB · Zero npm deps · No Docker</strong><br>
+  Exact Linux x64 sizes: <code>6.53 MiB</code> (<code>6.84 MB</code>) portable generic binary in npm · <code>6.28 MiB</code> (<code>6.59 MB</code>) host-native binary · <code>3.10 MiB</code> compressed tarball<br>
   Pure safe <a href="https://github.com/anomalyco/blood">Blood</a> (<code>0.0.27</code>) · Zero <code>unsafe</code> · Zero C FFI · Prebuilt binaries for <code>linux-x64</code>, <code>linux-arm64</code>, and <code>darwin-arm64</code> (Apple Silicon).
 </p>
 
@@ -70,12 +71,12 @@ Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` 
 | Benchmark / Footprint | `mongodb-memory-server` (`mongod 8.3.16`) | BlooDB `v0.3.1` (`disk`, `SyncMode.Stable`) | BlooDB `v0.3.1` (`--in-memory`, `MemFs`) |
 | :--- | ---: | ---: | ---: |
 | **Startup + Ping + Stop** *(median of 5)* | 519.4 ms | 50.1 ms (**10.4×**) | **4.5 ms** (**116.3×**) |
-| **140-op `OP_MSG` CRUD Total** *(median of 5)* | 729.2 ms *(`j:false`)* / 874.1 ms *(`j:true`)* | 448.9 ms (**1.6× / 1.9×**) | **44.7 ms** (**16.3×**) |
+| **140-op `OP_MSG` CRUD Total** *(median of 5)* | 874.1 ms *(`j:true`)* / 729.2 ms *(`j:false`)* | 448.9 ms (**1.9× vs `j:true` · 1.6× vs `j:false`**) | **44.7 ms** (**16.3× vs `j:false`**) |
 | **Mongoose v9 Suite (13 cases) Total** *(median of 5)* | 719.2 ms | 213.1 ms (**3.4×**) | **102.2 ms** (**7.0×**) |
 | **Peak RSS (`VmHWM`, Mongoose Suite)** | 185.5 MiB | **7.3 MiB** (**~25× less**) | **7.3 MiB** (**~25× less**) |
-| **Binary / npm Footprint** | 161.4 MiB `mongod` / 13.9 MiB npm (50 pkgs) | **6.5 MiB** portable / **66.7 KiB** npm (0 deps) | **6.5 MiB** portable / **66.7 KiB** npm (0 deps) |
+| **Binary / npm Footprint** | 161.4 MiB `mongod` / 13.9 MiB npm (50 pkgs) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `.tar.gz`) / **66.7 KiB** npm (0 deps) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `.tar.gz`) / **66.7 KiB** npm (0 deps) |
 
-*Measured on Ubuntu 24.04 (4 vCPU Xeon 8581C, Linux `6.18.65`) comparing `mongod 8.3.16` against BlooDB `0.3.1` (`f0b396f`): Bench 1–3 used the host-native `dist/bloodb` binary (the `npm` release tarball ships the portable `BLOOD_CPU=generic` build). `--in-memory` (`std.sys.MemFs`, `0` disk files, `0` sync calls) is limited only by synchronous TCP/BSON roundtrips; `disk` mode enforces per-append WAL `fsync` (`SyncMode.Stable`: 85 sync calls, 413.04 ms in `strace -c -w`), so its 140-op workload-only time (397.8 ms) is slower than both `mongoms` (`j:false`: 201.3 ms; `j:true`: 352.5 ms) while fast startup/teardown keeps total suite time faster. See [`docs/benchmarks.md`](docs/benchmarks.md) for full methodology, min–max ranges, `strace` limiter analysis, and exact reproduction commands.*
+*Measured on Ubuntu 24.04 (4 vCPU Xeon 8581C, Linux `6.18.65`) comparing `mongod 8.3.16` against BlooDB `0.3.1` (`f0b396f`): Bench 1–3 used the host-native `dist/bloodb` binary (the `npm` release tarball ships the portable `BLOOD_CPU=generic` build). `--in-memory` (`std.sys.MemFs`) eliminates host disk files and sync syscalls (`0` `fsync`/`fdatasync` calls observed under `strace -c -w -f`), leaving synchronous TCP/BSON roundtrips and single-connection request execution as the observed bottleneck; `disk` mode enforces per-append WAL `fsync` (`SyncMode.Stable`: 85 sync calls, 413.04 ms in `strace -c -w`), so its 140-op workload-only time (397.8 ms) is slower than `mongoms` `j:false` (201.3 ms) and slower than `j:true` (352.5 ms; `slower` / `slower`), while total suite time is `faster` vs `j:false` and `faster` vs `j:true`. See [`docs/benchmarks.md`](docs/benchmarks.md) for full methodology, min–max ranges, `strace` limiter analysis, and exact reproduction commands.*
 <!-- END:BENCHMARK_SUMMARY -->
 
 <!-- BEGIN:COMPAT_SCORECARD -->

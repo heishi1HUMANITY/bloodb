@@ -18,7 +18,7 @@
       "mongoms_j_true": "WiredTiger {w:1, j:true} per-write journal fdatasync"
     },
     "pairs": 5,
-    "reproduction_command": "blood run scripts/build.blood && bash scripts/mongo_compat/setup.sh && .cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs 5"
+    "reproduction_command": "blood run scripts/build.blood && bash scripts/mongo_compat/setup.sh && .cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs 5 && python3 scripts/render_benchmarks.py import --report .cache/mongo_compat/reports/bench_report.json --write"
   },
   "pairs": 5,
   "system": {
