@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new feature, MQL/Wire compatibility improvement, or enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to BlooDB! Please check open issues and PRs first to avoid duplicates.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      description: What problem are you trying to solve, or what workflow/test suite is blocked without this?
+      placeholder: "I'm trying to run tests that use..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe the desired behavior, CLI flags, API shape, or MongoDB/MQL specification reference if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I have checked open Issues and Pull Requests to ensure this is not a duplicate.
+          required: true
+        - label: I am interested in submitting a Pull Request for this feature (after discussing the design here).
+          required: false

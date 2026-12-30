@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & Ideas (GitHub Discussions)
+    url: https://github.com/heishi1HUMANITY/bloodb/discussions
+    about: Ask usage questions, share setups, or discuss ideas before opening a feature request.
+  - name: Security Vulnerability (Private Reporting)
+    url: https://github.com/heishi1HUMANITY/bloodb/security/policy
+    about: Please do NOT report security vulnerabilities publicly. Use GitHub Private Vulnerability Reporting instead.
