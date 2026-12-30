@@ -194,7 +194,7 @@ test "p1_12 and p2_23e cgi path validation command policy and *.cgi detection" {
 }
 
 test "p1_11 cli --api-key passes client credential and rejects unknown dash flags with exit code 2" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         assert run_cli(["serve", "--apikey", "secret"]) == 2u8
         assert run_cli(["serve", "--api-key"]) == 2u8
         assert run_cli(["query", "--unknown-flag"]) == 2u8

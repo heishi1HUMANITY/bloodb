@@ -54,7 +54,7 @@ priv fn mem_test_wire_op_msg(port: u16, cmd_json: str) -> bloodb.doc.DocValue ne
     reply_doc
 }
 
-priv fn mem_test_https_get_health(port: u16, cert_pem: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.Error, std.Malformed, std.os.Errno } {
+priv fn mem_test_https_get_health(port: u16, cert_pem: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, tls.Error, std.Malformed, std.os.Errno } {
     let roots = tls.TrustStore.from_pem(std.bytes.of_str(cert_pem).view_of())?
     let cfg = tls.ClientConfig {
         server_name: tls.ServerName.Dns { name: "localhost" },
@@ -72,7 +72,7 @@ priv fn mem_test_https_get_health(port: u16, cert_pem: str) -> str needs { std.s
     let now_ns = std.sys.Clock.now()
     let now_ms = now_ns / 1_000_000u64
     let deadline_ns = now_ns + 5_000_000_000u64
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ms, 5_000u64)
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ms, 5_000u64)?
     let sock = http.Socket.handshake(move hs, deadline_ns)?
     defer http.Socket.close(move sock)
     let req_str = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -264,7 +264,7 @@ test "in_memory watch fails closed when evicted from change ring" {
 }
 
 test "in_memory cli option validation and interactive shell" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         assert run_cli(["serve", "--in-memory", "--data", "/tmp/x"]) == 2u8
         assert run_cli(["serve", "--in-memory", "--replica-of", "http://127.0.0.1:7654"]) == 2u8
         assert run_cli(["shell", "--in-memory", "--data", "/tmp/x"]) == 2u8
@@ -315,14 +315,14 @@ priv fn verify_inmem_http_adv_checks(http_port: u16) -> bool needs { std.sys.Net
 priv fn run_inmem_test_servers_inner(
     move bound_http: http.BoundServer,
     move bound_tls: http.BoundServer,
-    move tls_srv_opt: Option<tls.TlsServer>,
+    move tls_srv_opt: Option<tls.Server>,
     move mongo_fd: std.os.Fd,
     http_port: u16,
     tls_port: u16,
     mongo_port: u16,
     h_http_cli: http.ServerHandle,
     h_tls_cli: http.ServerHandle,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { bloodb.doc.DbError, std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { bloodb.doc.DbError, std.sys.IoError } {
     let eng = bloodb.engine.Engine.new_in_memory(.None)
     if (try { bloodb.engine.ensure_data_dir(eng)? }) is .Err(e) {
         cleanup_bound_server_resources(move bound_http, move tls_srv_opt, .Some(move mongo_fd))
@@ -472,7 +472,7 @@ priv fn run_inmem_test_servers_inner(
 }
 
 test "in_memory server HTTP Wire health repl rejection and TLS host PEM pre-read" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         if http.WorkerPool.max_workers() < 2u64 { return }
         let tmp = std.r#test.TempDir.with_prefix("bloodb_inmem_srv_")?
         defer { std.r#test.TempDir.close(move tmp) ?? () }
@@ -509,7 +509,7 @@ test "in_memory server HTTP Wire health repl rejection and TLS host PEM pre-read
             })?
         } catch {
             e => {
-                if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
+                if move tls_srv_opt is .Some(ts) { tls.Tls.close_server(move ts) }
                 fail e
             }
         }
