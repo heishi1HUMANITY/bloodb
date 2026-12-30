@@ -26,7 +26,7 @@ priv fn mem_test_exec(mut eng: bloodb.engine.Engine, json_req: str) -> bloodb.co
 
 priv fn mem_test_wire_op_msg(port: u16, cmd_json: str) -> bloodb.doc.DocValue needs { std.sys.Net } fails { std.sys.IoError, bloodb.doc.DbError } {
     let cmd_doc = bloodb.doc.parse_doc(cmd_json)?
-    let b0 = bloodb.doc.encode_wire_bson(cmd_doc)?
+    let b0 = test_encode_wire_bson(cmd_doc)?
     let total_len: u32 = (16u64 + 4u64 + 1u64 + b0.len()).to_u32()
     let pkt = std.bytes.Bytes.with_capacity(total_len.to_u64())
     pkt.push_u32_le(total_len)

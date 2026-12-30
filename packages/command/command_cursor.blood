@@ -135,7 +135,7 @@ priv fn save_cursor_if_needed_cols(
     tnow: i64,
 ) -> (Vec<bloodb.doc.DocValue>, Option<str>, bool) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if batch_size_opt is .Some(bs) {
-        if bs > 0u64 && bs < docs.len() {
+        if bs < docs.len() {
             if in_stateful_tx {
                 fail bloodb.doc.DbError.InvalidQuery { msg: "Cursor pagination with batchSize is not supported inside an active txId session; omit batchSize or increase it" }
             }

@@ -17,19 +17,20 @@ priv const BID_I64_MIN_ABS_U64: u64 = 9_223_372_036_854_775_808u64
 priv enum BsonMode {
     Storage,
     Wire,
+    WireCmdReply,
 }
 
 priv fn bson_decode_err(mode: BsonMode, msg: str) -> DbError {
     match mode {
         .Storage => DbError.Corrupt { msg: msg.clone() }
-        .Wire => DbError.InvalidQuery { msg: msg.clone() }
+        .Wire | .WireCmdReply => DbError.InvalidQuery { msg: msg.clone() }
     }
 }
 
 priv fn bson_decimal_err(mode: BsonMode, msg: str) -> DbError {
     match mode {
         .Storage => DbError.Corrupt { msg: msg.clone() }
-        .Wire => DbError.ValidationFailed { msg: msg.clone() }
+        .Wire | .WireCmdReply => DbError.ValidationFailed { msg: msg.clone() }
     }
 }
 
@@ -167,7 +168,7 @@ priv fn push_bson_arr_elem(mut out: std.bytes.Bytes, name: str, items: Vec<DocVa
     while i < items.len() {
         let k = ""
         std.text.push_u64(mut k, i)
-        push_bson_elem(mut out, k, items[i], depth + 1u64, mode)?
+        push_bson_elem(mut out, k, items[i], depth + 1u64, mode, false)?
         i = i + 1u64
     }
     out.push_byte(0u8)
@@ -188,7 +189,19 @@ priv fn push_bson_oid_elem(mut out: std.bytes.Bytes, name: str, oid: ObjectId) f
     }
 }
 
-priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: u64, mode: BsonMode) fails { DbError } {
+priv fn push_bson_int_elem(mut out: std.bytes.Bytes, name: str, n: i64, force_int64: bool) fails { DbError } {
+    if !force_int64 && n >= -2147483648i64 && n <= 2147483647i64 {
+        out.push_byte(0x10u8)
+        push_cstring(mut out, name)?
+        out.push_u32_le(n.to_i32().to_u32())
+    } else {
+        out.push_byte(0x12u8)
+        push_cstring(mut out, name)?
+        out.push_u64_le(n.to_u64())
+    }
+}
+
+priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: u64, mode: BsonMode, in_cursor_doc: bool) fails { DbError } {
     if depth > MAX_DOC_DEPTH {
         fail DbError.InvalidJson { msg: "BSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
     }
@@ -212,7 +225,8 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
         .Obj(fields) => {
             out.push_byte(0x03u8)
             push_cstring(mut out, name)?
-            encode_bson_obj_into(fields, mut out, depth + 1u64, mode)?
+            let child_in_cursor = (mode is .WireCmdReply) && depth == 0u64 && name == "cursor"
+            encode_bson_obj_into(fields, mut out, depth + 1u64, mode, child_in_cursor)?
         }
         .Arr(items) => push_bson_arr_elem(mut out, name, items, depth, mode)?
         .Binary { subtype, data } => {
@@ -240,17 +254,7 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
             out.push_byte(0x0Au8)
             push_cstring(mut out, name)?
         }
-        .Int(n) => {
-            if n >= -2147483648i64 && n <= 2147483647i64 {
-                out.push_byte(0x10u8)
-                push_cstring(mut out, name)?
-                out.push_u32_le(n.to_i32().to_u32())
-            } else {
-                out.push_byte(0x12u8)
-                push_cstring(mut out, name)?
-                out.push_u64_le(n.to_u64())
-            }
-        }
+        .Int(n) => push_bson_int_elem(mut out, name, n, in_cursor_doc && name == "id")?
         .Decimal(d) => {
             let (lo, hi) = encode_bid_decimal128(d)?
             out.push_byte(0x13u8)
@@ -261,7 +265,7 @@ priv fn push_bson_elem(mut out: std.bytes.Bytes, name: str, v: DocValue, depth: 
     }
 }
 
-priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, depth: u64, mode: BsonMode) fails { DbError } {
+priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, depth: u64, mode: BsonMode, in_cursor_doc: bool) fails { DbError } {
     if depth > MAX_DOC_DEPTH {
         fail DbError.InvalidJson { msg: "BSON nesting depth exceeds ${MAX_DOC_DEPTH}" }
     }
@@ -269,7 +273,7 @@ priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, de
     out.push_u32_le(0u32)
     let i: u64 = 0u64
     while i < fields.len() {
-        push_bson_elem(mut out, fields[i].key, fields[i].val, depth, mode)?
+        push_bson_elem(mut out, fields[i].key, fields[i].val, depth, mode, in_cursor_doc)?
         i = i + 1u64
     }
     out.push_byte(0u8)
@@ -282,11 +286,11 @@ priv fn encode_bson_obj_into(fields: Vec<DocField>, mut out: std.bytes.Bytes, de
 
 priv fn encode_bson_into_mode(doc: DocValue, mut out: std.bytes.Bytes, mode: BsonMode) fails { DbError } {
     match doc {
-        .Obj(fields) => encode_bson_obj_into(fields, mut out, 0u64, mode)?
+        .Obj(fields) => encode_bson_obj_into(fields, mut out, 0u64, mode, false)?
         _ => {
             // Wrap non-object root values inside {"_v": doc} if ever needed internally
             let fields: Vec<DocField> = [DocField { key: "_v", val: doc.clone() }]
-            encode_bson_obj_into(fields, mut out, 0u64, mode)?
+            encode_bson_obj_into(fields, mut out, 0u64, mode, false)?
         }
     }
 }
@@ -308,10 +312,15 @@ pub fn encode_wire_bson_into(doc: DocValue, mut out: std.bytes.Bytes) fails { Db
     encode_bson_into_mode(doc, mut out, BsonMode.Wire)?
 }
 
-/// Encode a `DocValue.Obj` into MongoDB Wire Protocol BSON `Vec<u8>`.
-pub fn encode_wire_bson(doc: DocValue) -> Vec<u8> fails { DbError } {
+/// Encode a MongoDB Wire command reply document, encoding top-level `cursor.id` as BSON `Int64` (`0x12`).
+pub fn encode_wire_cmd_reply_into(doc: DocValue, mut out: std.bytes.Bytes) fails { DbError } {
+    encode_bson_into_mode(doc, mut out, BsonMode.WireCmdReply)?
+}
+
+/// Encode a MongoDB Wire command reply document into `Vec<u8>`, encoding top-level `cursor.id` as BSON `Int64`.
+pub fn encode_wire_cmd_reply(doc: DocValue) -> Vec<u8> fails { DbError } {
     let out = std.bytes.Bytes.with_capacity(64u64)
-    encode_wire_bson_into(doc, mut out)?
+    encode_wire_cmd_reply_into(doc, mut out)?
     std.bytes.Bytes.into_vec(move out)
 }
 

@@ -11,6 +11,7 @@ priv fn reset_sync_cache(mut state: DbState) {
     state.wal_valid_bytes = 0u64
     state.wal_frames = 0u64
     state.mvcc_log = []
+    state.mvcc_col_log = []
     state.mvcc_bytes = 0u64
     state.mvcc_dropped_lsn = 0u64
     state.change_ring = []
@@ -411,6 +412,7 @@ priv fn reload_snapshot_into_state(mut eng: Engine, sp: str) needs { std.sys.Fs 
     eng.state.wal_valid_bytes = 0u64
     eng.state.wal_frames = 0u64
     eng.state.mvcc_log = []
+    eng.state.mvcc_col_log = []
     eng.state.mvcc_bytes = 0u64
     eng.state.mvcc_dropped_lsn = 0u64
     eng.state.change_ring = []
@@ -427,6 +429,7 @@ priv fn replay_multi_op_wal_frame(
     defer_vec: bool,
     mut dirty_vec: std.Map<str, u64>,
     mut pending_mvcc: Vec<MvccEntry>,
+    mut pending_col_mvcc: Vec<MvccColEntry>,
     mut pending_changes: Vec<ChangeEvent>,
 ) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     // Stage multi-op frame onto a touched-collection shadow so mid-frame errors never leave half-applied state.
@@ -451,6 +454,7 @@ priv fn replay_multi_op_wal_frame(
     let frame_rb: u64 = 0u64
     let j: u64 = 0u64
     while j < f.ops.len() {
+        capture_op_col_mvcc(shadow, f.lsn, f.ops[j], mut pending_col_mvcc)
         let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, f.lsn, f.timestamp_ms, f.ops[j], mut pending_mvcc, mut pending_changes)?
         let (_, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, f.ops[j], Option.Some(f.lsn), prev_opt, defer_vec, mut frame_dirty)?
         frame_rb = frame_rb + rb
@@ -501,20 +505,23 @@ priv fn replay_wal_frames_into_state(
                 fail bloodb.doc.DbError.Corrupt { msg: "WAL sequence gap during recovery: expected LSN=${eng.state.last_lsn + 1u64}, got LSN=${f.lsn}" }
             }
             let pending_mvcc: Vec<MvccEntry> = []
+            let pending_col_mvcc: Vec<MvccColEntry> = []
             let pending_changes: Vec<ChangeEvent> = []
             if f.ops.len() <= 1u64 {
                 // O(1) fast path for single-op frames so large uncheckpointed replays stay within budget.
                 let j: u64 = 0u64
                 while j < f.ops.len() {
+                    capture_op_col_mvcc(eng.state.cols, f.lsn, f.ops[j], mut pending_col_mvcc)
                     let prev_opt = capture_op_mvcc_and_change_prev(mut eng.state.cols, eng.data_dir, f.lsn, f.timestamp_ms, f.ops[j], mut pending_mvcc, mut pending_changes)?
                     let (_, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut eng.state.cols, mut eng.state.col_ddl_lsns, eng.data_dir, f.ops[j], Option.Some(f.lsn), prev_opt, defer_vec, mut dirty_vec)?
                     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + rb
                     j = j + 1u64
                 }
             } else {
-                replay_multi_op_wal_frame(mut eng, f, defer_vec, mut dirty_vec, mut pending_mvcc, mut pending_changes)?
+                replay_multi_op_wal_frame(mut eng, f, defer_vec, mut dirty_vec, mut pending_mvcc, mut pending_col_mvcc, mut pending_changes)?
             }
             flush_mvcc_frame(mut eng.state, f.lsn, move pending_mvcc)
+            flush_mvcc_col_frame(mut eng.state, f.lsn, move pending_col_mvcc)
             flush_change_events(mut eng.state, move pending_changes)
             eng.state.last_lsn = f.lsn
             if f.tx_id > eng.state.next_tx_num { eng.state.next_tx_num = f.tx_id }

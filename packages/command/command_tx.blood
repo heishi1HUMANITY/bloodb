@@ -250,12 +250,20 @@ priv fn gc_prepare_shadow_cols_for_op(
     sa: str,
     sub: bloodb.doc.DocValue,
 ) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    if sa == "listCollections" {
+    if sa == "listCollections" || sa == "dropDatabase" {
+        let drop_db_opt: Option<str> = if sa == "dropDatabase" { .Some(req_db(sub)?) } else { .None }
         let all_names_v = eng.state.cols.keys_view()
         let all_names: Vec<str> = Vec.with_capacity<str>(all_names_v.len())
         let ki: u64 = 0u64
         while ki < all_names_v.len() {
-            all_names.push(all_names_v[ki].clone())
+            let kn = all_names_v[ki]
+            let want = match drop_db_opt {
+                .Some(db) => bloodb.engine.Namespace.col_in_db(kn, db).is_some()
+                .None => true
+            }
+            if want {
+                all_names.push(kn.clone())
+            }
             ki = ki + 1u64
         }
         let li: u64 = 0u64

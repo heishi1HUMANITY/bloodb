@@ -489,6 +489,7 @@ priv fn parse_update_action_req(action: str, req: bloodb.doc.DocValue) -> Parsed
         .Some(u) => u
         .None => fail bloodb.doc.DbError.InvalidQuery { msg: "${action} requires 'update' object" }
     }
+    bloodb.engine.validate_update_spec(update)?
     let upsert = req.get("upsert") is .Some(.Bool(true))
     let return_after = match req.get("returnDocument") {
         .Some(.Str(s)) => s == "after"
@@ -596,6 +597,45 @@ priv fn exec_update_action(
     r
 }
 
+priv struct ParsedDeleteReq {
+    pub ns: bloodb.engine.Namespace,
+    pub ckey: str,
+    pub filter: bloodb.doc.DocValue,
+    pub is_many: bool,
+    pub is_find_and_del: bool,
+    pub sort_spec: bloodb.doc.DocValue,
+    pub proj: bloodb.doc.DocValue,
+}
+
+priv fn parse_delete_action_req(action: str, req: bloodb.doc.DocValue) -> ParsedDeleteReq fails { bloodb.doc.DbError } {
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
+    let is_find_and_del = action == "findOneAndDelete"
+    let allowed_keys: Vec<str> = if is_find_and_del {
+        ["action", "db", "collection", "filter", "sort", "projection", "txId", "apiKey", "token"]
+    } else {
+        ["action", "db", "collection", "filter", "txId", "apiKey", "token"]
+    }
+    let filter = validate_req_keys_and_filter(req, action, allowed_keys)?
+    let sort_spec = if is_find_and_del { req.get("sort") ?? bloodb.doc.DocValue.Null } else { bloodb.doc.DocValue.Null }
+    let proj = if is_find_and_del { req.get("projection") ?? bloodb.doc.DocValue.Null } else { bloodb.doc.DocValue.Null }
+    if is_find_and_del {
+        if !(filter is .Obj(_) && filter.has_field(r"$text")) {
+            let _ = bloodb.engine.parse_sort_spec(sort_spec)?
+        }
+        bloodb.engine.validate_projection(proj, false)?
+    }
+    ParsedDeleteReq {
+        ns,
+        ckey,
+        filter,
+        is_many: action == "deleteMany",
+        is_find_and_del,
+        sort_spec,
+        proj,
+    }
+}
+
 priv fn exec_delete_action(
     mut eng: bloodb.engine.Engine,
     action: str,
@@ -603,39 +643,41 @@ priv fn exec_delete_action(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
-    let ns = req_ns(req)?
-    let ckey = ns.storage_key()
-    let filter = validate_req_keys_and_filter(req, action, ["action", "db", "collection", "filter", "txId", "apiKey", "token"])?
-    let is_many = action == "deleteMany"
+    let p = parse_delete_action_req(action, req)?
     let (existed, col) = match ws_opt {
-        .Some(w) => (false, overlay_col_for_tx(mut eng, w, ckey)?)
-        .None => match eng.take_col(ns) {
+        .Some(w) => (false, overlay_col_for_tx(mut eng, w, p.ckey)?)
+        .None => match eng.take_col(p.ns) {
             .Some(c) => (true, c)
-            .None => (false, bloodb.engine.Collection.new(ckey))
+            .None => (false, bloodb.engine.Collection.new(p.ckey))
         }
     }
     let res_r = try {
         if ws_opt is .Some(w) {
-            bloodb.engine.check_text_snapshot_conflict(eng.state, col, filter, w.read_lsn)?
+            bloodb.engine.check_text_snapshot_conflict(eng.state, col, p.filter, w.read_lsn)?
         }
-        let lim: Option<u64> = if is_many { .None } else { .Some(1u64) }
-        bloodb.engine.query_collection_paged(mut col, eng.data_dir, filter, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, lim)?
+        let lim: Option<u64> = if p.is_many { .None } else { .Some(1u64) }
+        bloodb.engine.query_collection_paged(mut col, eng.data_dir, p.filter, p.sort_spec, bloodb.doc.DocValue.Null, 0u64, lim)?
     }
     if !existed {
         if res_r is .Ok(_) {
             if ws_opt is .Some(w) {
-                sync_tx_loaded_indexes_if_safe(mut eng, w, ckey, col)
+                sync_tx_loaded_indexes_if_safe(mut eng, w, p.ckey, col)
             }
         }
     } else {
-        eng.put_col(ns, move col)
+        eng.put_col(p.ns, move col)
     }
     let (matched, qstats) = res_r?
+    let found_doc = if p.is_find_and_del && !matched.is_empty() {
+        bloodb.engine.apply_projection_mode(matched[0].clone(), p.proj, false)?
+    } else {
+        bloodb.doc.DocValue.Null
+    }
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
-    record_tx_mutation_reads(mut ws_opt, ckey, qstats, matched.is_empty())
+    record_tx_mutation_reads(mut ws_opt, p.ckey, qstats, matched.is_empty())
     let i: u64 = 0u64
     while i < qstats.matched_keys.len() {
-        ops_out.push(bloodb.engine.TxOp.DelDoc { col: ckey.clone(), id_key: qstats.matched_keys[i].clone(), lsn: 0u64 })
+        ops_out.push(bloodb.engine.TxOp.DelDoc { col: p.ckey.clone(), id_key: qstats.matched_keys[i].clone(), lsn: 0u64 })
         i = i + 1u64
     }
     if ws_opt is .Some(w) && !ops_out.is_empty() {
@@ -643,7 +685,7 @@ priv fn exec_delete_action(
         let si: u64 = 0u64
         while si < ops_out.len() {
             if ops_out[si] is .DelDoc { id_key, .. } {
-                nw.record_write_key(ckey, id_key)
+                nw.record_write_key(p.ckey, id_key)
             }
             nw.staged_ops.push(ops_out[si].clone())
             si = si + 1u64
@@ -652,5 +694,8 @@ priv fn exec_delete_action(
     }
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "deletedCount", bloodb.doc.DocValue.Int(matched.len().to_i64()))
+    if p.is_find_and_del {
+        bloodb.doc.set_field(mut r, "document", move found_doc)
+    }
     r
 }

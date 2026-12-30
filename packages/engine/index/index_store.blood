@@ -458,10 +458,15 @@ pub fn save_btree_index_sidecar(
     idx.tree.for_each({ ek, doc_id_k =>
         if encode_err is .Some(_) { return }
         let p_arr: Vec<bloodb.doc.DocValue> = []
+        let e_arr: Vec<bloodb.doc.DocValue> = []
         let pi: u64 = 0u64
         while pi < ek.parts.len() {
             match ek.parts[pi] {
                 .Val(v) => p_arr.push(v.clone())
+                .EmptyArr => {
+                    p_arr.push(bloodb.doc.DocValue.Null)
+                    e_arr.push(bloodb.doc.DocValue.Int(pi.to_i64()))
+                }
                 _ => {
                     encode_err = .Some(bloodb.doc.DbError.Corrupt { msg: "Unexpected sentinel KeyAtom in MemIndex" })
                     return
@@ -471,6 +476,9 @@ pub fn save_btree_index_sidecar(
         }
         let pdoc = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut pdoc, "p", bloodb.doc.DocValue.Arr(p_arr))
+        if !e_arr.is_empty() {
+            bloodb.doc.set_field(mut pdoc, "e", bloodb.doc.DocValue.Arr(e_arr))
+        }
         match try bloodb.doc.encode_bson(pdoc) {
             .Ok(pb) => {
                 if doc_id_k.len() > MAX_U32_LEN || pb.len() > MAX_U32_LEN {
@@ -504,6 +512,43 @@ pub fn save_btree_index_sidecar(
     }
     write_bidx_file(data_dir, fname, BIDX_KIND_BTREE, gen, lsn, payload.view_of())?
     fname
+}
+
+priv fn decode_bidx_key_parts(pdoc: bloodb.doc.DocValue, arity: u64) -> Vec<KeyAtom> fails { bloodb.doc.DbError } {
+    let parts_vals = match pdoc.get("p") {
+        .Some(.Arr(xs)) => xs
+        _ => fail bloodb.doc.DbError.Corrupt { msg: "Invalid key parts in btree BIDX sidecar" }
+    }
+    if parts_vals.len() != arity {
+        fail bloodb.doc.DbError.Corrupt { msg: "Key arity mismatch in btree BIDX sidecar" }
+    }
+    let parts: Vec<KeyAtom> = []
+    let pi: u64 = 0u64
+    while pi < parts_vals.len() {
+        parts.push(KeyAtom.Val(parts_vals[pi].clone()))
+        pi = pi + 1u64
+    }
+    if pdoc.get("e") is .Some(ev) {
+        match ev {
+            .Arr(eidxs) => {
+                let ei: u64 = 0u64
+                while ei < eidxs.len() {
+                    match eidxs[ei] {
+                        .Int(idx_i) => {
+                            if idx_i < 0i64 || idx_i.to_u64() >= parts.len() {
+                                fail bloodb.doc.DbError.Corrupt { msg: "Out-of-range empty-array marker index in btree BIDX sidecar" }
+                            }
+                            parts[idx_i.to_u64()] = KeyAtom.EmptyArr
+                        }
+                        _ => fail bloodb.doc.DbError.Corrupt { msg: "Invalid empty-array marker in btree BIDX sidecar" }
+                    }
+                    ei = ei + 1u64
+                }
+            }
+            _ => fail bloodb.doc.DbError.Corrupt { msg: "Invalid empty-array marker list in btree BIDX sidecar" }
+        }
+    }
+    parts
 }
 
 /// Load and verify a `MemIndex` from a `BIDX` v1 sidecar file.
@@ -557,19 +602,7 @@ pub fn load_btree_index_sidecar(
             cpos = cpos + 4u64
             let pbytes = bidx_read_slice(cview, mut cpos, pblen)?
             let pdoc = bloodb.doc.decode_bson(pbytes)?
-            let parts_vals = match pdoc.get("p") {
-                .Some(.Arr(xs)) => xs
-                _ => fail bloodb.doc.DbError.Corrupt { msg: "Invalid key parts in btree BIDX sidecar" }
-            }
-            if parts_vals.len() != dirs.len() {
-                fail bloodb.doc.DbError.Corrupt { msg: "Key arity mismatch in btree BIDX sidecar" }
-            }
-            let parts: Vec<KeyAtom> = []
-            let pi: u64 = 0u64
-            while pi < parts_vals.len() {
-                parts.push(KeyAtom.Val(parts_vals[pi].clone()))
-                pi = pi + 1u64
-            }
+            let parts = decode_bidx_key_parts(pdoc, dirs.len())?
             if idx.def.unique {
                 let tk = unique_tuple_key(parts)
                 if idx.unique_map.contains(tk) {

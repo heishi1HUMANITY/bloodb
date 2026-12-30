@@ -130,7 +130,7 @@ test "wire bson IEEE 754-2008 BID Decimal128 encode decode vectors and limits" {
 
     // Wire & Storage BSON roundtrip produces identical BID bytes
     let src = parse_doc(r#"{"p":{"$numberDecimal":"12.34"},"n":{"$numberDecimal":"-12.34"}}"#)?
-    let wire_b = encode_wire_bson(src.clone())?
+    let wire_b = bt_encode_wire_bson(src.clone())?
     let stor_b = encode_bson(src.clone())?
     assert wire_b.len() == stor_b.len()
     let dec_w = decode_wire_bson(wire_b.view_of())?
@@ -197,6 +197,12 @@ test "wire bson IEEE 754-2008 BID Decimal128 encode decode vectors and limits" {
     assert rl_err.code() == "RATE_LIMITED" && rl_err.http_status() == 429u16
 }
 
+priv fn bt_encode_wire_bson(doc: DocValue) -> Vec<u8> fails { DbError } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    encode_wire_bson_into(doc, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
 test "pr2-1 bson 0x05 subtypes and 0x07 objectid wire and storage roundtrip" {
     let oid = parse_object_id_hex("656565656565656565656565")?
     let doc = DocValue.Obj([
@@ -205,7 +211,7 @@ test "pr2-1 bson 0x05 subtypes and 0x07 objectid wire and storage roundtrip" {
         DocField { key: "uuid", val: DocValue.Binary { subtype: 4u8, data: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8] } },
         DocField { key: "user", val: DocValue.Binary { subtype: 0x80u8, data: [0xFEu8] } },
     ])
-    let wb = encode_wire_bson(doc)?
+    let wb = bt_encode_wire_bson(doc)?
     let sb = encode_bson(doc)?
     assert wb.len() == sb.len()
     let dw = decode_wire_bson(wb.view_of())?

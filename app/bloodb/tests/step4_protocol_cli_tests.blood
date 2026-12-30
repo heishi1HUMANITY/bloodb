@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn build_test_op_msg_kind0_and_kind1(body: bloodb.doc.DocValue, seq_ident: str, seq_docs: Vec<bloodb.doc.DocValue>, flags: u32) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let b0 = bloodb.doc.encode_wire_bson(body)?
+    let b0 = test_encode_wire_bson(body)?
     let s1 = std.bytes.Bytes.new()
     s1.push_str(seq_ident)
     s1.push_byte(0u8)
@@ -32,7 +32,7 @@ priv fn build_test_op_msg_kind0_and_kind1(body: bloodb.doc.DocValue, seq_ident: 
 }
 
 priv fn build_test_op_query(ns: str, skip_v: i32, ret_v: i32, qdoc: bloodb.doc.DocValue) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let qb = bloodb.doc.encode_wire_bson(qdoc)?
+    let qb = test_encode_wire_bson(qdoc)?
     let nsb = std.bytes.of_str(ns)
     let total_len: u32 = (16u64 + 4u64 + nsb.len() + 1u64 + 8u64 + qb.len()).to_u32()
     let out = std.bytes.Bytes.with_capacity(total_len.to_u64())

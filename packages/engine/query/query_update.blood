@@ -68,20 +68,7 @@ priv fn apply_replacement_update(
     orig_id: Option<bloodb.doc.DocValue>,
     before: str,
 ) -> bool fails { bloodb.doc.DbError } {
-    let id_count: u64 = 0u64
-    let i: u64 = 0u64
-    while i < fields.len() {
-        if fields[i].key.starts_with(r"$") {
-            fail bloodb.doc.DbError.InvalidQuery { msg: "Cannot mix update operators and replacement fields" }
-        }
-        if fields[i].key == "_id" {
-            id_count = id_count + 1u64
-            if id_count > 1u64 {
-                fail bloodb.doc.DbError.InvalidQuery { msg: "Duplicate '_id' field in replacement document" }
-            }
-        }
-        i = i + 1u64
-    }
+    validate_replacement_fields(fields)?
     let next = update.clone()
     if orig_id is .Some(id) {
         if next.get("_id") is .Some(new_id) {
@@ -235,7 +222,7 @@ priv fn apply_current_date_entries(
 
 priv fn apply_push_sort(mut arr: Vec<bloodb.doc.DocValue>, sort_spec: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
     match sort_spec {
-        .Obj(_) => sort_docs(mut arr, sort_spec)?
+        .Obj(_) => sort_docs_raw(mut arr, sort_spec)?
         _ => {
             let dir = parse_sort_dir(sort_spec)?
             arr.sort_by({ (a: bloodb.doc.DocValue, b: bloodb.doc.DocValue) -> Ordering =>
@@ -481,6 +468,139 @@ priv fn apply_update_operator(
     }
 }
 
+priv fn validate_replacement_fields(fields: Vec<bloodb.doc.DocField>) fails { bloodb.doc.DbError } {
+    let id_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key.starts_with(r"$") {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Cannot mix update operators and replacement fields" }
+        }
+        if fields[i].key == "_id" {
+            id_count = id_count + 1u64
+            if id_count > 1u64 {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Duplicate '_id' field in replacement document" }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn validate_push_spec(pval: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    if pval is .Obj(pfields) {
+        if is_operator_obj(pfields) {
+            if pval.get(r"$each") is .Some(ev) {
+                if !(ev is .Arr(_)) {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
+                }
+            }
+            if pval.get(r"$sort") is .Some(sv) {
+                match sv {
+                    .Obj(_) => { let _ = parse_sort_spec(sv)? }
+                    _ => { let _ = parse_sort_dir(sv)? }
+                }
+            }
+            if pval.get(r"$slice") is .Some(sl) {
+                let dummy: Vec<bloodb.doc.DocValue> = []
+                apply_push_slice(mut dummy, sl)?
+            }
+        }
+    }
+}
+
+priv fn validate_pop_val(v: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    match v {
+        .Int(n) => {
+            if n != 1i64 && n != -1i64 {
+                fail bloodb.doc.DbError.InvalidQuery { msg: r"$pop expects 1 or -1" }
+            }
+        }
+        .Float(f) => {
+            if f != 1.0 && f != -1.0 {
+                fail bloodb.doc.DbError.InvalidQuery { msg: r"$pop expects 1 or -1" }
+            }
+        }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: r"$pop expects 1 or -1" }
+    }
+}
+
+priv fn is_supported_update_op(op: str) -> bool {
+    op == r"$set" || op == r"$setOnInsert" || op == r"$unset"
+        || op == r"$inc" || op == r"$mul" || op == r"$min" || op == r"$max"
+        || op == r"$rename" || op == r"$currentDate" || op == r"$push"
+        || op == r"$addToSet" || op == r"$pop" || op == r"$pull" || op == r"$pullAll"
+}
+
+priv fn validate_update_entry(op: str, entry: bloodb.doc.DocField) fails { bloodb.doc.DbError } {
+    if op == r"$set" || op == r"$setOnInsert" {
+        if entry.key.starts_with("_id.") {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Cannot modify immutable _id field via ${op}" }
+        }
+        return
+    }
+    reject_id_mutation(entry.key, op)?
+    if op == r"$inc" || op == r"$mul" {
+        if !entry.val.is_number() {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "${op} operand must be numeric" }
+        }
+    } else if op == r"$rename" {
+        match entry.val {
+            .Str(nk) => reject_id_mutation(nk, op)?
+            _ => fail bloodb.doc.DbError.InvalidQuery { msg: r"$rename target must be string" }
+        }
+    } else if op == r"$pullAll" {
+        if !(entry.val is .Arr(_)) {
+            fail bloodb.doc.DbError.InvalidQuery { msg: r"$pullAll expects an array" }
+        }
+    } else if op == r"$pop" {
+        validate_pop_val(entry.val)?
+    } else if op == r"$pull" {
+        validate_pull_cond(entry.val)?
+    } else if op == r"$push" {
+        validate_push_spec(entry.val)?
+    } else if op == r"$addToSet" {
+        if entry.val is .Obj(pf) {
+            if is_operator_obj(pf) {
+                if entry.val.get(r"$each") is .Some(ev) {
+                    if !(ev is .Arr(_)) {
+                        fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Statically validate an update specification (operators or replacement document) before matching.
+pub fn validate_update_spec(update: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    match update {
+        .Obj(fields) => {
+            if fields.is_empty() { return }
+            if !fields[0].key.starts_with(r"$") {
+                validate_replacement_fields(fields)?
+                return
+            }
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let op = fields[i].key
+                if !is_supported_update_op(op) {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: "Unknown update operator '${op}'" }
+                }
+                let entries = match fields[i].val {
+                    .Obj(es) => es
+                    _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Update operator '${op}' expects an object" }
+                }
+                let j: u64 = 0u64
+                while j < entries.len() {
+                    validate_update_entry(op, entries[j])?
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+        }
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Update specification must be a JSON object" }
+    }
+}
+
 /// Apply a MongoDB update document (update operators or full replacement) to `doc`.
 ///
 /// Preserves `_id` immutability and returns `true` if `doc` was modified.
@@ -489,10 +609,7 @@ pub fn apply_update(mut doc: bloodb.doc.DocValue, update: bloodb.doc.DocValue, i
     let before = bloodb.doc.strict_doc_key(doc)
     match update {
         .Obj(fields) => {
-            if fields.is_empty() {
-                return false
-            }
-            if !fields[0].key.starts_with(r"$") {
+            if fields.is_empty() || !fields[0].key.starts_with(r"$") {
                 return apply_replacement_update(mut doc, update, fields, orig_id, before)?
             }
             let i: u64 = 0u64

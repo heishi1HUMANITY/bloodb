@@ -134,3 +134,62 @@ pub fn mvcc_min_lsn(log: Vec<MvccEntry>, current_lsn: u64) -> u64 {
     if log.is_empty() { return current_lsn }
     if log[0].lsn > 0u64 { log[0].lsn - 1u64 } else { 0u64 }
 }
+
+/// Collection-existence pre-image recorded immediately before a committed op creates or drops a collection.
+pub struct MvccColEntry {
+    pub lsn: u64,
+    pub col: str,
+    pub prev_existed: bool,
+}
+
+/// Roll back a set of existing collection storage keys back to `target_lsn` using the MVCC collection log.
+pub fn mvcc_rollback_col_set(
+    col_log: Vec<MvccColEntry>,
+    mut cols: std.Set<str>,
+    target_lsn: u64,
+) {
+    let i = col_log.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let e = col_log[i]
+        if e.lsn <= target_lsn {
+            break
+        }
+        if e.prev_existed {
+            let _ = cols.insert(e.col.clone())
+        } else {
+            let _ = cols.remove(e.col)
+        }
+    }
+}
+
+/// Prune prefix entries `<= floor_lsn` and, if still above `max_entries + 512`, drop oldest whole LSNs returning `.Some(split_lsn)`.
+pub fn mvcc_prune_col_log(
+    mut col_log: Vec<MvccColEntry>,
+    floor_lsn: u64,
+    max_entries: u64,
+) -> Option<u64> {
+    let drop_floor: u64 = 0u64
+    while drop_floor < col_log.len() && col_log[drop_floor].lsn <= floor_lsn {
+        drop_floor = drop_floor + 1u64
+    }
+    if drop_floor > 0u64 {
+        col_log = if drop_floor >= col_log.len() { [] } else { col_log.slice(drop_floor, col_log.len()) }
+    }
+    if col_log.len() <= max_entries + 512u64 {
+        return .None
+    }
+    let drop_n = col_log.len() - max_entries
+    let split_lsn = col_log[drop_n - 1u64].lsn
+    while drop_n < col_log.len() && col_log[drop_n].lsn <= split_lsn {
+        drop_n = drop_n + 1u64
+    }
+    col_log = if drop_n >= col_log.len() { [] } else { col_log.slice(drop_n, col_log.len()) }
+    .Some(split_lsn)
+}
+
+/// Earliest LSN safely readable from the MVCC collection-existence undo buffer.
+pub fn mvcc_col_min_lsn(col_log: Vec<MvccColEntry>, current_lsn: u64) -> u64 {
+    if col_log.is_empty() { return current_lsn }
+    if col_log[0].lsn > 0u64 { col_log[0].lsn - 1u64 } else { 0u64 }
+}

@@ -505,12 +505,12 @@ test "step1 sort_docs_limit selected indices are non-empty in-bounds duplicate-f
     let keys = bloodb.engine.parse_sort_spec(sort_spec)?
     assert keys.len() == 2u64
 
-    let extracted: Vec<Vec<bloodb.doc.DocValue>> = Vec.with_capacity<Vec<bloodb.doc.DocValue>>(n)
+    let extracted: Vec<Vec<bloodb.engine.SortAtom>> = Vec.with_capacity<Vec<bloodb.engine.SortAtom>>(n)
     let di: u64 = 0u64
     while di < n {
         extracted.push([
-            bloodb.doc.get_path(raw_docs[di], "g") ?? bloodb.doc.DocValue.Null,
-            bloodb.doc.get_path(raw_docs[di], "sub") ?? bloodb.doc.DocValue.Null,
+            bloodb.engine.SortAtom.Val(bloodb.doc.get_path(raw_docs[di], "g") ?? bloodb.doc.DocValue.Null),
+            bloodb.engine.SortAtom.Val(bloodb.doc.get_path(raw_docs[di], "sub") ?? bloodb.doc.DocValue.Null),
         ])
         di = di + 1u64
     }
@@ -534,7 +534,7 @@ test "step1 sort_docs_limit selected indices are non-empty in-bounds duplicate-f
     while ci < cases.len() {
         let (top_k_opt, want_len) = cases[ci]
         assert want_len > 0u64
-        let sel = bloodb.engine.select_sorted_doc_indices(extracted, keys, top_k_opt)?
+        let sel = bloodb.engine.select_sorted_atom_indices(extracted, keys, top_k_opt)?
         assert sel.len() == want_len
 
         let seen: std.Set<u64> = std.Set.new<u64>()

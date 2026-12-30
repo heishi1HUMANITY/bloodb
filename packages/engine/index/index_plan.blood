@@ -1296,8 +1296,10 @@ priv fn record_scanned_index_entry(
         let kdoc = bloodb.doc.doc_empty_obj()
         let ki: u64 = 0u64
         while ki < idx.def.keys.len() && ki < ek.parts.len() {
-            if ek.parts[ki] is .Val(kv) {
-                bloodb.doc.set_field(mut kdoc, idx.def.keys[ki].field, kv.clone())
+            match ek.parts[ki] {
+                .Val(kv) => bloodb.doc.set_field(mut kdoc, idx.def.keys[ki].field, kv.clone())
+                .EmptyArr => bloodb.doc.set_field(mut kdoc, idx.def.keys[ki].field, bloodb.doc.DocValue.Arr([]))
+                _ => {}
             }
             ki = ki + 1u64
         }
