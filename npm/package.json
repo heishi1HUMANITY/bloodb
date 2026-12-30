@@ -1,5 +1,5 @@
 {
-  "name": "bloodb",
+  "name": "@bloodb/bloodb",
   "version": "0.3.0",
   "description": "Fast ~6.7 MB standalone MongoDB-compatible database in pure safe Blood for tests & local dev",
   "license": "MIT",
@@ -35,7 +35,7 @@
   "main": "./lib/index.cjs",
   "types": "./lib/index.d.ts",
   "bin": {
-    "bloodb": "./bin/bloodb.cjs"
+    "bloodb": "bin/bloodb.cjs"
   },
   "files": [
     "bin/",
@@ -44,6 +44,9 @@
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "postinstall": "node ./scripts/postinstall.cjs",
     "test": "node --test ./test/*.test.mjs"

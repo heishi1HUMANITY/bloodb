@@ -1,21 +1,21 @@
-# bloodb
+# @bloodb/bloodb
 
 Standalone ~6.7 MB MongoDB-compatible database written in pure safe [Blood](https://github.com/anomalyco/blood) (zero `unsafe`, zero C FFI, zero runtime dependencies) — built for fast Node.js / Mongoose test suites and local development.
 
 ## Install
 
 ```bash
-npm install -D bloodb
+npm install -D @bloodb/bloodb
 ```
 
-On install, `bloodb` downloads the prebuilt standalone binary (`linux-x64`) from GitHub Releases and verifies its SHA-256 checksum against `SHA256SUMS.txt` before extracting.
+On install, `@bloodb/bloodb` downloads the prebuilt standalone binary (`linux-x64`) from GitHub Releases and verifies its SHA-256 checksum against `SHA256SUMS.txt` before extracting.
 
 ## Usage
 
 ### `start()` (recommended)
 
 ```js
-import { start } from "bloodb";
+import { start } from "@bloodb/bloodb";
 import mongoose from "mongoose";
 
 const db = await start(); // --in-memory + ephemeral ports by default
@@ -30,7 +30,7 @@ await db.stop();
 ### `BloodbMemoryServer` (`mongodb-memory-server`-style API)
 
 ```js
-import { BloodbMemoryServer } from "bloodb";
+import { BloodbMemoryServer } from "@bloodb/bloodb";
 
 const mongod = await BloodbMemoryServer.create();
 const uri = mongod.getUri("test");
@@ -88,9 +88,9 @@ Publish npm only **after** the GitHub Release assets are live and verified:
    ```
 3. Publish from `npm/`:
    ```bash
-   cd npm && npm publish
+   cd npm && npm publish --access public
    ```
-4. Verify `npm install -D bloodb` in a fresh empty directory.
+4. Verify `npm install -D @bloodb/bloodb` in a fresh empty directory.
 
 ## License
 
