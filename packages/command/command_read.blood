@@ -151,13 +151,20 @@ priv fn distinct_bucket_key(v: bloodb.doc.DocValue) -> str {
     }
 }
 
-priv fn exec_list_collections(eng: bloodb.engine.Engine, principal: bloodb.engine.Principal) -> bloodb.doc.DocValue {
+priv fn exec_list_collections(
+    eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue fails { bloodb.doc.DbError } {
+    let db = req_db(req)?
     let names = eng.state.cols.keys_view()
     let arr: Vec<bloodb.doc.DocValue> = []
     let i: u64 = 0u64
     while i < names.len() {
-        if bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, .Some(names[i].clone())) {
-            arr.push(bloodb.doc.DocValue.Str(names[i].clone()))
+        if bloodb.engine.Namespace.col_in_db(names[i], db) is .Some(col_name) {
+            if bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, .Some(names[i].clone())) {
+                arr.push(bloodb.doc.DocValue.Str(col_name))
+            }
         }
         i = i + 1u64
     }
@@ -194,17 +201,17 @@ priv fn parse_find_limits(action: str, req: bloodb.doc.DocValue) -> (u64, Option
 
 priv fn record_tx_query_reads(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
-    cname: str,
+    ckey: str,
     qstats: bloodb.engine.QueryStats,
 ) {
     if ws_opt is .Some(w) {
         let nw = w.clone()
         if qstats.did_full_scan {
-            nw.record_read_scan(cname)
+            nw.record_read_scan(ckey)
         } else {
             let k: u64 = 0u64
             while k < qstats.touched_keys.len() {
-                nw.record_read_key(cname, qstats.touched_keys[k])
+                nw.record_read_key(ckey, qstats.touched_keys[k])
                 k = k + 1u64
             }
         }
@@ -219,15 +226,15 @@ priv fn query_filter_for_read_cmd(
     read_lsn_opt: Option<u64>,
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
 ) -> (Vec<bloodb.doc.DocValue>, bloodb.engine.QueryStats) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
-    let cname = ns.col.clone()
+    let ckey = ns.storage_key()
     let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
-        bloodb.engine.query_collection_at_lsn(mut eng, cname, rl, filter, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, .None)?
+        bloodb.engine.query_collection_at_lsn(mut eng, ckey, rl, filter, bloodb.doc.DocValue.Null, bloodb.doc.DocValue.Null, 0u64, .None)?
     } else {
         let (existed, col) = match ws_opt {
-            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, ckey)?)
             .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
-                .None => (false, bloodb.engine.Collection.new(cname))
+                .None => (false, bloodb.engine.Collection.new(ckey))
             }
         }
         let res_r = try {
@@ -240,14 +247,14 @@ priv fn query_filter_for_read_cmd(
             eng.put_col(ns, move col)
         } else if res_r is .Ok(_) {
             if ws_opt is .Some(w) {
-                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                sync_tx_loaded_indexes_if_safe(mut eng, w, ckey, col)
             }
         }
         res_r?
     }
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
     eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
-    record_tx_query_reads(mut ws_opt, cname, qstats)
+    record_tx_query_reads(mut ws_opt, ckey, qstats)
     (docs, qstats)
 }
 
@@ -264,20 +271,20 @@ priv fn exec_find_like(
         fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
     }
     let ns = req_ns(req)?
-    let cname = ns.col.clone()
+    let ckey = ns.storage_key()
     let filter = req.get("filter") ?? bloodb.doc.doc_empty_obj()
     let sort_spec = req.get("sort") ?? bloodb.doc.DocValue.Null
     let proj = req.get("projection") ?? bloodb.doc.DocValue.Null
     let (skip, limit, batch_size_opt) = parse_find_limits(action, req)
     let read_lsn_opt = parse_read_lsn_opt(req)
     let (docs, qstats) = if ws_opt is .None && read_lsn_opt is .Some(rl) {
-        bloodb.engine.query_collection_at_lsn(mut eng, cname, rl, filter, sort_spec, proj, skip, limit)?
+        bloodb.engine.query_collection_at_lsn(mut eng, ckey, rl, filter, sort_spec, proj, skip, limit)?
     } else {
         let (existed, col) = match ws_opt {
-            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, ckey)?)
             .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
-                .None => (false, bloodb.engine.Collection.new(cname))
+                .None => (false, bloodb.engine.Collection.new(ckey))
             }
         }
         let res_r = try {
@@ -290,7 +297,7 @@ priv fn exec_find_like(
             eng.put_col(ns, move col)
         } else if res_r is .Ok(_) {
             if ws_opt is .Some(w) {
-                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                sync_tx_loaded_indexes_if_safe(mut eng, w, ckey, col)
             }
         }
         res_r?
@@ -298,7 +305,7 @@ priv fn exec_find_like(
     eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + qstats.index_rebuilds
     eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
     eng.state.metrics.observe_query_us(qstats.elapsed_us)
-    record_tx_query_reads(mut ws_opt, cname, qstats)
+    record_tx_query_reads(mut ws_opt, ckey, qstats)
     if action == "explain" {
         return qstats.to_doc()
     }
@@ -309,7 +316,7 @@ priv fn exec_find_like(
     } else {
         let pin_lsn = read_lsn_opt ?? eng.state.last_lsn
         let in_stateful_tx = ws_opt is .Some(_) && !defer_cursors
-        let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, "bloodb.${cname}", [cname.clone()], pin_lsn, batch_size_opt, docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
+        let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, ns.full_name(), [ckey.clone()], pin_lsn, batch_size_opt, docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
         bloodb.doc.set_field(mut r, "documents", bloodb.doc.DocValue.Arr(batch))
         bloodb.doc.set_field(mut r, "hasMore", bloodb.doc.DocValue.Bool(has_more))
         if cid_opt is .Some(cid) && !in_stateful_tx {
@@ -329,30 +336,30 @@ priv fn exec_vector_search(
     mut tx_prebuilt_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let ns = req_ns(req)?
-    let cname = ns.col.clone()
+    let ckey = ns.storage_key()
     let read_lsn_opt = parse_read_lsn_opt(req)
     let use_mvcc_snap = match read_lsn_opt {
         .Some(rl) => ws_opt is .None && rl < eng.state.last_lsn
         .None => false
     }
     let (hits, v_rebuilds) = if use_mvcc_snap && read_lsn_opt is .Some(rl) {
-        let snap_col = bloodb.engine.snapshot_collection_at_lsn(mut eng, cname, rl, true)?
-        if snap_col.vector_indexes.is_empty() && bloodb.engine.col_ddl_changed_since(eng.state, cname, rl) {
-            fail bloodb.doc.DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${rl}; retry transaction" }
+        let snap_col = bloodb.engine.snapshot_collection_at_lsn(mut eng, ckey, rl, true)?
+        if snap_col.vector_indexes.is_empty() && bloodb.engine.col_ddl_changed_since(eng.state, ckey, rl) {
+            fail bloodb.doc.DbError.TxConflict { msg: "Collection '${ns.col}' DDL changed since snapshot readLsn=${rl}; retry transaction" }
         }
         run_vector_search_on_col(mut snap_col, eng.data_dir, req)?
     } else {
         let (existed, col) = match ws_opt {
-            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, ckey)?)
             .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
-                .None => (false, bloodb.engine.Collection.new(cname))
+                .None => (false, bloodb.engine.Collection.new(ckey))
             }
         }
         let res_r = try {
             if ws_opt is .Some(w) {
-                if col.vector_indexes.is_empty() && bloodb.engine.col_ddl_changed_since(eng.state, cname, w.read_lsn) {
-                    fail bloodb.doc.DbError.TxConflict { msg: "Collection '${cname}' DDL changed since snapshot readLsn=${w.read_lsn}; retry transaction" }
+                if col.vector_indexes.is_empty() && bloodb.engine.col_ddl_changed_since(eng.state, ckey, w.read_lsn) {
+                    fail bloodb.doc.DbError.TxConflict { msg: "Collection '${ns.col}' DDL changed since snapshot readLsn=${w.read_lsn}; retry transaction" }
                 }
             }
             run_vector_search_on_col(mut col, eng.data_dir, req)?
@@ -361,9 +368,9 @@ priv fn exec_vector_search(
             eng.put_col(ns, move col)
         } else if res_r is .Ok(_) {
             if ws_opt is .Some(w) {
-                sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+                sync_tx_loaded_indexes_if_safe(mut eng, w, ckey, col)
                 if capture_tx_vecs && w.read_lsn == eng.state.last_lsn && !col.vector_indexes.is_empty() {
-                    tx_prebuilt_vecs.insert(cname.clone(), move col.vector_indexes)
+                    tx_prebuilt_vecs.insert(ckey.clone(), move col.vector_indexes)
                 }
             }
         }
@@ -373,7 +380,7 @@ priv fn exec_vector_search(
     eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_read_scan(cname)
+        nw.record_read_scan(ckey)
         ws_opt = .Some(nw)
     }
     let r = bloodb.doc.doc_empty_obj()
@@ -604,27 +611,27 @@ priv fn load_aggregate_input(
     capture_tx_vecs: bool,
     mut tx_prebuilt_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>>,
 ) -> (Vec<bloodb.doc.DocValue>, Vec<bloodb.doc.DocValue>, str) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
-    let cname = ns.col.clone()
+    let ckey = ns.storage_key()
     let agg_ran_vec = false
     let (existed, col) = if use_hist_read {
-        (false, bloodb.engine.Collection.new(cname))
+        (false, bloodb.engine.Collection.new(ckey))
     } else {
         match ws_opt {
-            .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+            .Some(w) => (false, overlay_col_for_tx(mut eng, w, ckey)?)
             .None => match eng.take_col(ns) {
                 .Some(c) => (true, c)
-                .None => (false, bloodb.engine.Collection.new(cname))
+                .None => (false, bloodb.engine.Collection.new(ckey))
             }
         }
     }
     let agg_load_res = try {
-        match try_load_aggregate_pushdown(mut eng, mut col, cname, pipeline, ws_opt, use_hist_read, read_lsn_opt)? {
+        match try_load_aggregate_pushdown(mut eng, mut col, ckey, pipeline, ws_opt, use_hist_read, read_lsn_opt)? {
             .Some((docs, rp, pl, ran_vec)) => {
                 agg_ran_vec = ran_vec
                 (docs, rp, pl)
             }
             .None => {
-                let docs = load_aggregate_full_docs(mut eng, mut col, cname, use_hist_read, read_lsn_opt)?
+                let docs = load_aggregate_full_docs(mut eng, mut col, ckey, use_hist_read, read_lsn_opt)?
                 (docs, pipeline.clone(), "COLLSCAN")
             }
         }
@@ -633,13 +640,25 @@ priv fn load_aggregate_input(
         eng.put_col(ns, move col)
     } else if !use_hist_read && agg_load_res is .Ok(_) {
         if ws_opt is .Some(w) {
-            sync_tx_loaded_indexes_if_safe(mut eng, w, cname, col)
+            sync_tx_loaded_indexes_if_safe(mut eng, w, ckey, col)
             if capture_tx_vecs && agg_ran_vec && w.read_lsn == eng.state.last_lsn && !col.vector_indexes.is_empty() {
-                tx_prebuilt_vecs.insert(cname.clone(), move col.vector_indexes)
+                tx_prebuilt_vecs.insert(ckey.clone(), move col.vector_indexes)
             }
         }
     }
     agg_load_res?
+}
+
+priv fn resolve_agg_lookup_targets(db: str, raw: Vec<str>) -> Vec<(str, str)> fails { bloodb.doc.DbError } {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let alias = raw[i]
+        let fns = bloodb.engine.Namespace.new(db, alias)?
+        out.push((alias.clone(), fns.storage_key()))
+        i = i + 1u64
+    }
+    out
 }
 
 priv fn exec_aggregate(
@@ -656,7 +675,7 @@ priv fn exec_aggregate(
         fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'collation' in aggregate request" }
     }
     let ns = req_ns(req)?
-    let cname = ns.col.clone()
+    let ckey = ns.storage_key()
     let pipeline = match req.get("pipeline") {
         .Some(.Arr(p)) => p
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "aggregate requires 'pipeline' array" }
@@ -683,7 +702,7 @@ priv fn exec_aggregate(
         capture_tx_vecs,
         mut tx_prebuilt_vecs,
     )?
-    let targets = collect_pipeline_read_cols(rem_pipe)
+    let targets = resolve_agg_lookup_targets(ns.db, collect_pipeline_read_cols(rem_pipe))?
     let lookup_tables = if use_hist_read && read_lsn_opt is .Some(rl) {
         bloodb.engine.load_lookup_tables_at_lsn(mut eng, rl, targets)?
     } else {
@@ -691,10 +710,11 @@ priv fn exec_aggregate(
     }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_read_scan(cname)
+        nw.record_read_scan(ckey)
         let t: u64 = 0u64
         while t < targets.len() {
-            nw.record_read_scan(targets[t])
+            let (_, tkey) = targets[t]
+            nw.record_read_scan(tkey)
             t = t + 1u64
         }
         ws_opt = .Some(nw)
@@ -702,15 +722,16 @@ priv fn exec_aggregate(
     let out_docs = bloodb.engine.run_pipeline(move input_docs, rem_pipe, lookup_tables)?
     eng.state.metrics.reads_total = eng.state.metrics.reads_total + 1u64
     let pin_lsn = read_lsn_opt ?? eng.state.last_lsn
-    let read_cols: Vec<str> = [cname.clone()]
+    let read_cols: Vec<str> = [ckey.clone()]
     let all_targets = collect_pipeline_read_cols(pipeline)
     let rti: u64 = 0u64
     while rti < all_targets.len() {
-        push_unique_col(mut read_cols, all_targets[rti])
+        let fns = bloodb.engine.Namespace.new(ns.db, all_targets[rti])?
+        push_unique_col(mut read_cols, fns.storage_key())
         rti = rti + 1u64
     }
     let in_stateful_tx = ws_opt is .Some(_) && !defer_cursors
-    let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, "bloodb.${cname}", read_cols, pin_lsn, batch_size_opt, out_docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
+    let (batch, cid_opt, has_more) = save_cursor_if_needed_cols(mut eng, ns.full_name(), read_cols, pin_lsn, batch_size_opt, out_docs, mut pending_cursors, defer_cursors, in_stateful_tx, tnow)?
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "documents", bloodb.doc.DocValue.Arr(batch))
     bloodb.doc.set_field(mut r, "plan", bloodb.doc.DocValue.Str(plan_label))

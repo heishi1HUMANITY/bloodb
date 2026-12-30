@@ -311,16 +311,16 @@ pub fn overlay_collection_paged_counted(
 pub fn load_lookup_tables_paged(
     mut eng: Engine,
     ws: Option<TxWorkspace>,
-    targets: Vec<str>,
+    targets: Vec<(str, str)>,
 ) -> std.Map<str, Vec<bloodb.doc.DocValue>> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let tables: std.Map<str, Vec<bloodb.doc.DocValue>> = std.Map.new<str, Vec<bloodb.doc.DocValue>>()
     let i: u64 = 0u64
     while i < targets.len() {
-        let cname = targets[i].clone()
+        let (alias_name, storage_key) = targets[i]
         let docs: Vec<bloodb.doc.DocValue> = []
         match ws {
             .Some(w) => {
-                let (col, ov_rb) = overlay_collection_paged_counted(eng.state, eng.data_dir, w, cname)?
+                let (col, ov_rb) = overlay_collection_paged_counted(eng.state, eng.data_dir, w, storage_key)?
                 eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + ov_rb
                 let all = col_all_docs_entries(mut col, eng.data_dir)?
                 let k: u64 = 0u64
@@ -331,9 +331,9 @@ pub fn load_lookup_tables_paged(
                 }
             }
             .None => {
-                if eng.state.cols.remove(cname) is .Some(col) {
+                if eng.state.cols.remove(storage_key) is .Some(col) {
                     let all_r = try { col_all_docs_entries(mut col, eng.data_dir)? }
-                    eng.state.cols.insert(cname.clone(), move col)
+                    eng.state.cols.insert(storage_key.clone(), move col)
                     let all = all_r?
                     let k: u64 = 0u64
                     while k < all.len() {
@@ -344,7 +344,7 @@ pub fn load_lookup_tables_paged(
                 }
             }
         }
-        tables.insert(cname, move docs)
+        tables.insert(alias_name.clone(), move docs)
         i = i + 1u64
     }
     tables
@@ -354,14 +354,14 @@ pub fn load_lookup_tables_paged(
 pub fn load_lookup_tables_at_lsn(
     mut eng: Engine,
     read_lsn: u64,
-    targets: Vec<str>,
+    targets: Vec<(str, str)>,
 ) -> std.Map<str, Vec<bloodb.doc.DocValue>> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let tables: std.Map<str, Vec<bloodb.doc.DocValue>> = std.Map.new<str, Vec<bloodb.doc.DocValue>>()
     let i: u64 = 0u64
     while i < targets.len() {
-        let cname = targets[i].clone()
+        let (alias_name, storage_key) = targets[i]
         let docs: Vec<bloodb.doc.DocValue> = []
-        let snap_col = snapshot_collection_at_lsn(mut eng, cname, read_lsn, false)?
+        let snap_col = snapshot_collection_at_lsn(mut eng, storage_key, read_lsn, false)?
         let all = col_all_docs_entries(mut snap_col, eng.data_dir)?
         let k: u64 = 0u64
         while k < all.len() {
@@ -369,7 +369,7 @@ pub fn load_lookup_tables_at_lsn(
             docs.push(d.clone())
             k = k + 1u64
         }
-        tables.insert(cname, move docs)
+        tables.insert(alias_name.clone(), move docs)
         i = i + 1u64
     }
     tables

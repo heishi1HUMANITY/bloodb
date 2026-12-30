@@ -276,6 +276,9 @@ priv fn deserialize_snapshot_col(
         .Some(.Str(s)) => s
         _ => fail bloodb.doc.DbError.Corrupt { msg: "Snapshot collection missing name" }
     }
+    if Namespace.parse_storage_key(cname) is .None {
+        fail bloodb.doc.DbError.Corrupt { msg: "Snapshot collection has invalid or non-canonical name '${cname}'" }
+    }
     let c = Collection.new(cname)
     c.ddl_lsn = nonneg_u64(cobj.get("ddlLsn"))
     c.max_lsn = nonneg_u64(cobj.get("maxLsn"))
@@ -328,6 +331,9 @@ pub fn deserialize_state_snapshot_full(doc: bloodb.doc.DocValue) -> (std.Map<str
     if doc.get("colDdlLsns") is .Some(.Obj(dfields)) {
         let di: u64 = 0u64
         while di < dfields.len() {
+            if Namespace.parse_storage_key(dfields[di].key) is .None {
+                fail bloodb.doc.DbError.Corrupt { msg: "Snapshot colDdlLsns has invalid or non-canonical key '${dfields[di].key}'" }
+            }
             let dl_i = dfields[di].val.as_i64() ?? 0i64
             let dl = if dl_i < 0i64 { 0u64 } else { dl_i.to_u64() }
             if dl > 0u64 {

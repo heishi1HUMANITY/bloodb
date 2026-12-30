@@ -61,9 +61,31 @@ pub fn pages_dir(data_dir: str) -> str {
     std.path.join(data_dir, "pages")
 }
 
-/// Encode a collection name (`[a-zA-Z0-9_-]{1,64}`) into a case-insensitive-safe filesystem stem.
-/// Lowercase letters, digits, `_`, and `-` stay verbatim; uppercase `A-Z` encodes as `~a`..`~z`.
-pub fn encode_col_fs_name(col_name: str) -> str {
+priv fn is_lower_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+priv fn is_lower_ident_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_lower_ident_byte(s.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn lower_hex_digit(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn parse_lower_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn encode_single_col_fs_name(col_name: str) -> str {
     let out = std.bytes.Bytes.with_capacity(col_name.len())
     let i: u64 = 0u64
     while i < col_name.len() {
@@ -79,9 +101,63 @@ pub fn encode_col_fs_name(col_name: str) -> str {
     out.to_str() ?? col_name.clone()
 }
 
-/// Decode a case-insensitive-safe filesystem stem back into its original collection name.
-/// Rejects uppercase ASCII, invalid characters, or malformed `~` escapes.
-pub fn decode_col_fs_name(fs_name: str) -> Option<str> {
+priv fn push_lower_and_mask(s: str, mut out: std.bytes.Bytes, start_idx: u64, mut nibs: Vec<u8>) -> bool {
+    let any_upper = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            let idx = start_idx + i
+            let ni = idx / 4u64
+            let bit = 1u8 << (idx % 4u64).to_u8()
+            nibs[ni] = nibs[ni] | bit
+            any_upper = true
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    any_upper
+}
+
+priv fn encode_two_seg_fs_name(db: str, col: str) -> str {
+    let total = db.len() + col.len()
+    let num_nibs = (total + 3u64) / 4u64
+    let nibs: Vec<u8> = Vec.with_capacity<u8>(num_nibs)
+    let k: u64 = 0u64
+    while k < num_nibs {
+        nibs.push(0u8)
+        k = k + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(total + 4u64 + num_nibs)
+    let u1 = push_lower_and_mask(db, mut out, 0u64, mut nibs)
+    out.push_byte(126u8)
+    out.push_byte(95u8)
+    let u2 = push_lower_and_mask(col, mut out, db.len(), mut nibs)
+    if u1 || u2 {
+        out.push_byte(126u8)
+        out.push_byte(45u8)
+        let ni: u64 = 0u64
+        while ni < num_nibs {
+            out.push_byte(lower_hex_digit(nibs[ni]))
+            ni = ni + 1u64
+        }
+    }
+    out.to_str() ?? "${db}~_${col}"
+}
+
+/// Encode a canonical storage key (`col` or `db.col`) into a dot-free, case-insensitive-safe filesystem stem.
+/// Single-segment names keep v0.2.1 `~a`..`~z` encoding; two-segment names encode as `<lower_db>~_<lower_col>[~-<hexmask>]`.
+pub fn encode_col_fs_name(col_name: str) -> str {
+    let dot_opt: Option<u64> = try col_name.find(".")
+    match dot_opt {
+        .None => encode_single_col_fs_name(col_name)
+        .Some(dot) => encode_two_seg_fs_name(col_name[0u64..dot], col_name[dot + 1u64..col_name.len()])
+    }
+}
+
+priv fn decode_single_col_fs_name(fs_name: str) -> Option<str> {
     if fs_name.is_empty() { return .None }
     let out = std.bytes.Bytes.with_capacity(fs_name.len())
     let i: u64 = 0u64
@@ -93,7 +169,7 @@ pub fn decode_col_fs_name(fs_name: str) -> Option<str> {
             if nb < 97u8 || nb > 122u8 { return .None }
             out.push_byte(nb - 32u8)
             i = i + 2u64
-        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 {
+        } else if is_lower_ident_byte(b) {
             out.push_byte(b)
             i = i + 1u64
         } else {
@@ -104,10 +180,106 @@ pub fn decode_col_fs_name(fs_name: str) -> Option<str> {
         .Ok(s) => s
         .Err(_) => return .None
     }
-    if decoded.is_empty() || decoded.len() > 64u64 || decoded.starts_with("system.") {
+    if decoded.contains(".") || Namespace.parse_storage_key(decoded).is_none() {
         return .None
     }
     .Some(decoded)
+}
+
+priv fn parse_case_mask_nibbles(mask_hex: str, total: u64) -> Option<Vec<u8>> {
+    if mask_hex.len() != (total + 3u64) / 4u64 { return .None }
+    let nibs: Vec<u8> = Vec.with_capacity<u8>(mask_hex.len())
+    let any_nz = false
+    let i: u64 = 0u64
+    while i < mask_hex.len() {
+        let nib = match parse_lower_hex_nibble(mask_hex.byte(i)) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if nib != 0u8 { any_nz = true }
+        nibs.push(nib)
+        i = i + 1u64
+    }
+    if !any_nz { return .None }
+    .Some(nibs)
+}
+
+priv fn has_nonzero_padding_bits(nibs: Vec<u8>, total: u64) -> bool {
+    let rem = total % 4u64
+    if rem == 0u64 || nibs.is_empty() { return false }
+    let last = nibs[nibs.len() - 1u64]
+    let valid_mask: u8 = (1u8 << rem.to_u8()) - 1u8
+    (last & (valid_mask ^ 0x0Fu8)) != 0u8
+}
+
+priv fn apply_case_mask_to_seg(seg_lower: str, nibs: Vec<u8>, start_idx: u64) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(seg_lower.len())
+    let i: u64 = 0u64
+    while i < seg_lower.len() {
+        let b = seg_lower.byte(i)
+        let idx = start_idx + i
+        let nib = nibs[idx / 4u64]
+        let bit_set = ((nib >> (idx % 4u64).to_u8()) & 1u8) != 0u8
+        if bit_set {
+            if b < 97u8 || b > 122u8 { return .None }
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try out.to_str()
+}
+
+priv fn decode_two_seg_fs_name(fs_name: str, sep: u64) -> Option<str> {
+    let db_lower = fs_name[0u64..sep].clone()
+    let rest = fs_name[sep + 2u64..fs_name.len()].clone()
+    if rest.contains("~_") || !is_lower_ident_str(db_lower) {
+        return .None
+    }
+    let mpos_opt: Option<u64> = try rest.find("~-")
+    let (col_lower, mask_opt) = match mpos_opt {
+        .None => (rest, Option<str>.None)
+        .Some(mpos) => {
+            let mhex = rest[mpos + 2u64..rest.len()].clone()
+            if mhex.is_empty() || mhex.contains("~-") { return .None }
+            (rest[0u64..mpos].clone(), Option<str>.Some(mhex))
+        }
+    }
+    if !is_lower_ident_str(col_lower) { return .None }
+    let (db_out, col_out) = match mask_opt {
+        .None => (db_lower, col_lower)
+        .Some(mhex) => {
+            let total = db_lower.len() + col_lower.len()
+            let nibs = match parse_case_mask_nibbles(mhex, total) {
+                .Some(ns) => ns
+                .None => return .None
+            }
+            if has_nonzero_padding_bits(nibs, total) { return .None }
+            let d1 = match apply_case_mask_to_seg(db_lower, nibs, 0u64) {
+                .Some(s) => s
+                .None => return .None
+            }
+            let c1 = match apply_case_mask_to_seg(col_lower, nibs, db_lower.len()) {
+                .Some(s) => s
+                .None => return .None
+            }
+            (d1, c1)
+        }
+    }
+    let decoded = "${db_out}.${col_out}"
+    if Namespace.parse_storage_key(decoded).is_none() { return .None }
+    .Some(decoded)
+}
+
+/// Decode a case-insensitive-safe filesystem stem back into its canonical storage key (`col` or `db.col`).
+/// Rejects uppercase ASCII, invalid characters, non-canonical bitmasks, and malformed escapes.
+pub fn decode_col_fs_name(fs_name: str) -> Option<str> {
+    let sep_opt: Option<u64> = try fs_name.find("~_")
+    match sep_opt {
+        .None => decode_single_col_fs_name(fs_name)
+        .Some(sep) => decode_two_seg_fs_name(fs_name, sep)
+    }
 }
 
 /// Canonical filename for `<fs_col>.<pad12(col_gen)>.pages` (or `<fs_col>.pages` when `col_gen == 0`).
@@ -364,6 +536,9 @@ pub fn pager_write_collection_pages_gen(
     col_gen: u64,
     docs: Vec<(str, u64, bloodb.doc.DocValue)>,
 ) -> (Vec<PageSpan>, std.Map<str, PageLoc>) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if Namespace.parse_storage_key(col_name) is .None {
+        fail bloodb.doc.DbError.Corrupt { msg: "Invalid or non-canonical collection key '${col_name}' for pages write" }
+    }
     let pdir = pages_dir(data_dir)
     let pdir_existed = path_exists(pdir)
     try { sio_make_dir_all(pdir)? } catch {

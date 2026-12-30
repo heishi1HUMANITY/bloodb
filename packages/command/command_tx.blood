@@ -237,9 +237,9 @@ priv fn group_commit_use_base_read(
             false
         }
     }
-    let read_col_clean = match sub.get("collection") {
-        .Some(.Str(rcn)) => !dirty_cols.contains(rcn)
-        _ => false
+    let read_col_clean = match try_req_storage_key(sub) {
+        .Some(rcn) => !dirty_cols.contains(rcn)
+        .None => false
     }
     (is_hist_cap && has_valid_read_lsn) || (is_pure_read && read_col_clean)
 }
@@ -270,15 +270,17 @@ priv fn gc_prepare_shadow_cols_for_op(
         && sa != "listIndexes"
         && sa != "getSchema"
         && sa != "createCollection"
-    if sub.get("collection") is .Some(.Str(scn)) {
+    if try_req_storage_key(sub) is .Some(scn) {
         gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, scn, should_warm)?
     }
     if sa == "aggregate" {
+        let sub_db = req_db(sub)?
         if sub.get("pipeline") is .Some(.Arr(pipe)) {
             let targets = collect_pipeline_read_cols(pipe)
             let ti: u64 = 0u64
             while ti < targets.len() {
-                gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, targets[ti], false)?
+                let fns = bloodb.engine.Namespace.new(sub_db, targets[ti])?
+                gc_load_col_if_needed(mut eng, mut ctx.gc_eng, mut ctx.loaded, mut ctx.warmed, ctx.dirty_cols, fns.storage_key(), false)?
                 ti = ti + 1u64
             }
         }
@@ -341,9 +343,9 @@ priv fn exec_group_commit_shadow_op(
 ) -> (bloodb.doc.DocValue, Vec<bloodb.engine.TxOp>) needs { std.sys.Fs, std.sys.Clock } fails { bloodb.doc.DbError } {
     gc_prepare_shadow_cols_for_op(mut eng, mut ctx, sa, sub)?
     let needs_vec_flush = op_needs_vec_graph_flush(sa, sub)
-    let sync_col_opt: Option<str> = match sub.get("collection") {
-        .Some(.Str(scn)) => gc_pre_sync_shadow_col(eng, mut ctx, scn, needs_vec_flush)
-        _ => .None
+    let sync_col_opt: Option<str> = match try_req_storage_key(sub) {
+        .Some(scn) => gc_pre_sync_shadow_col(eng, mut ctx, scn, needs_vec_flush)
+        .None => .None
     }
     let no_ws: Option<bloodb.engine.TxWorkspace> = .None
     let no_tx_vecs: std.Map<str, Vec<bloodb.engine.VectorIndex>> = std.Map.new<str, Vec<bloodb.engine.VectorIndex>>()

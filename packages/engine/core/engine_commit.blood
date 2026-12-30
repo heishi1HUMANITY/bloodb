@@ -70,16 +70,16 @@ pub fn load_change_events_hot(
     storage_mode: StorageMode,
     since_lsn: u64,
     since_op: Option<u64>,
-    col_filter: Option<str>,
+    filter: ChangeFilter,
     limit: u64,
 ) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if change_ring_covers(state, since_lsn, since_op) {
-        return read_change_events_from_ring(state.change_ring, since_lsn, since_op, col_filter, limit)
+        return read_change_events_from_ring(state.change_ring, since_lsn, since_op, filter, limit)
     }
     if storage_mode.is_memory() {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Change stream cursor (sinceLsn=${since_lsn}) was evicted from the in-memory change ring (earliest available LSN: ${state.change_ring_floor_lsn})" }
     }
-    load_change_events_from_wal_at(data_dir, since_lsn, since_op, col_filter, limit)?
+    load_change_events_from_wal_at(data_dir, since_lsn, since_op, filter, limit)?
 }
 
 /// Capture MVCC undo pre-images (including all docs of a `DropCol`) and change events from `cols`

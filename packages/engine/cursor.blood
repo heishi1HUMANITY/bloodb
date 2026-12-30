@@ -46,7 +46,7 @@ pub fn cursor_exists(data_dir: str, cid: str) -> bool needs { std.sys.Fs } {
 pub enum CursorPeek {
     Missing,
     Unreadable,
-    Ok { cols: Vec<str> },
+    Ok { ns: str, cols: Vec<str> },
 }
 
 priv fn dedup_nonempty_cols(primary: str, extra: Vec<str>) -> Vec<str> {
@@ -120,8 +120,12 @@ pub fn cursor_peek_cols(data_dir: str, cid: str) -> CursorPeek needs { std.sys.F
         .Ok(d) => d
         .Err(_) => return CursorPeek.Unreadable
     }
+    let ns = match o.get("ns") {
+        .Some(.Str(s)) => if s.is_empty() { return CursorPeek.Unreadable } else { s }
+        _ => return CursorPeek.Unreadable
+    }
     match extract_cursor_read_cols(o) {
-        .Some(cols) => CursorPeek.Ok { cols }
+        .Some(cols) => CursorPeek.Ok { ns, cols }
         .None => CursorPeek.Unreadable
     }
 }
