@@ -1115,7 +1115,7 @@ priv fn run_repl_sync_loop(
     host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
     move srv_handle: http.ServerHandle,
     stop_flag: view std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     defer srv_handle.release()
     let fail_streak: u64 = 0u64
     while !srv_handle.is_stopping() && !srv_handle.is_done() && !std.tasks.scope_cancelled() {
@@ -1244,7 +1244,7 @@ priv fn validate_tls_pair(opts: ServeOpts) fails { bloodb.doc.DbError } {
     }
 }
 
-priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.Server> needs { std.sys.Fs, tls.Tls } fails { bloodb.doc.DbError } {
     validate_tls_pair(opts)?
     if !(opts.tls_cert is .Some(_) && opts.tls_key is .Some(_)) {
         return .None
@@ -1265,12 +1265,14 @@ priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> need
         e => fail bloodb.doc.DbError.ValidationFailed { msg: "TLS identity error: ${std.text.show(e)}" }
     }
     let tsrv = try {
-        tls.TlsServer.from_config(tls.ServerConfig {
+        tls.Tls.open_server(tls.ServerConfig {
             identities: [ident],
             fallback: Option.Some(0u64),
             alpn: ["http/1.1"],
         })?
     } catch {
+        tls.Error.Disabled => fail bloodb.doc.DbError.ValidationFailed { msg: "TLS server config error: TLS backend disabled" }
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail bloodb.doc.DbError.ValidationFailed { msg: "TLS server config error: TLS backend error" }
         e => fail bloodb.doc.DbError.ValidationFailed { msg: "TLS server config error: ${std.text.show(e)}" }
     }
     .Some(move tsrv)
@@ -1344,12 +1346,12 @@ priv fn run_mongo_wire_task(
 
 priv fn run_bound_http_or_tls(
     move bound_srv: http.BoundServer,
-    move tls_srv_opt: Option<tls.TlsServer>,
+    move tls_srv_opt: Option<tls.Server>,
     sigs: std.sys.SignalWatcher,
     host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
     rt_shared: view std.sync.Shared<BloodbServerState>,
     pool: http.WorkerPool,
-) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random } {
+) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, tls.Tls } {
     provide {
         http.SseHub.None,
         BloodbExchange(host_shared, rt_shared),
@@ -1372,7 +1374,7 @@ priv fn run_bound_http_or_tls(
 
 priv fn run_server_task_scope(
     move bound_srv: http.BoundServer,
-    move tls_srv_opt: Option<tls.TlsServer>,
+    move tls_srv_opt: Option<tls.Server>,
     sigs: std.sys.SignalWatcher,
     host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
     rt_shared: std.sync.Shared<BloodbServerState>,
@@ -1381,7 +1383,7 @@ priv fn run_server_task_scope(
     mongo_max_conns: u64,
     has_replica: bool,
     mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
-) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls } {
     let stop_h = bound_srv.handle()
     defer stop_h.release()
     let repl_stop = std.sync.WaitFlag.new()
@@ -1449,10 +1451,10 @@ priv fn bind_optional_mongo_listener(addr: u32, mongo_port: Option<u16>) -> (Opt
 
 priv fn cleanup_bound_server_resources(
     move bound_srv: http.BoundServer,
-    move tls_srv_opt: Option<tls.TlsServer>,
+    move tls_srv_opt: Option<tls.Server>,
     move mongo_fd_opt: Option<std.os.Fd>,
-) needs { std.sys.Net } {
-    if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
+) needs { std.sys.Net, tls.Tls } {
+    if move tls_srv_opt is .Some(ts) { tls.Tls.close_server(move ts) }
     if move mongo_fd_opt is .Some(f) { std.sys.Net.close_quiet(move f) }
     bound_srv.close()
 }
@@ -1460,11 +1462,11 @@ priv fn cleanup_bound_server_resources(
 priv fn run_bound_server_inner(
     opts: ServeOpts,
     move bound_srv: http.BoundServer,
-    move tls_srv_opt: Option<tls.TlsServer>,
+    move tls_srv_opt: Option<tls.Server>,
     sigs: std.sys.SignalWatcher,
     move mongo_fd_opt: Option<std.os.Fd>,
     use_tls: bool,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { bloodb.doc.DbError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls } fails { bloodb.doc.DbError } {
     let (init_eng, has_replica) = match (try { init_server_engine(opts)? }) {
         .Ok(v) => v
         .Err(e) => {
@@ -1544,7 +1546,7 @@ priv fn resolve_serve_opts(opts: ServeOpts, actual_http_port: u16, actual_mongo_
 
 /// Start BlooDB HTTP/TLS server with bounded `WorkerPool` offload, optional `--mongo-port` TCP wire gateway,
 /// and `--replica-of` streaming sync.
-pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { bloodb.doc.DbError } {
+pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls } fails { bloodb.doc.DbError } {
     validate_tls_pair(opts)?
     if opts.in_memory {
         if opts.replica_of is .Some(purl) && !purl.trim().is_empty() {
@@ -1593,7 +1595,7 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
         bind_optional_mongo_listener(addr, opts.mongo_port)?
     } catch {
         e => {
-            if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
+            if move tls_srv_opt is .Some(ts) { tls.Tls.close_server(move ts) }
             bound_srv.close()
             fail e
         }

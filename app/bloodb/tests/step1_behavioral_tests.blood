@@ -92,7 +92,7 @@ priv fn reserve_ephemeral_port(addr: u32) -> u16 needs { std.sys.Net } fails { s
 }
 
 test "step1 server mongo set_nonblocking failure aborts startup and closes HTTP TLS and Mongo sockets" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("bloodb_s1_mfd_")?
         defer { std.r#test.TempDir.close(move tmp) ?? () }
         let addr = parse_bind_addr("127.0.0.1")?

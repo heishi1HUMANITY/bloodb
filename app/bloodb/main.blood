@@ -18,7 +18,7 @@ priv fn resolve_self_argv0() -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let argv0 = resolve_self_argv0()
         if is_cgi_invocation(argv0) {
             run_cgi_with_argv0(argv0)

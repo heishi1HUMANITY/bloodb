@@ -159,12 +159,33 @@ DECL = re.compile(
 )
 
 
-def scope_of(file):
-    if file.startswith(".blood/"):
+def _workspace_rel_path(file, root=None):
+    norm = file.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm == ".":
+        return "."
+    base = (Path(root) if root is not None else Path.cwd()).resolve()
+    p = Path(norm)
+    if p.is_absolute() or ".." in p.parts:
+        try:
+            target = (p if p.is_absolute() else base / p).resolve()
+            rel = target.relative_to(base).as_posix()
+        except ValueError:
+            return None
+        while rel.startswith("./"):
+            rel = rel[2:]
+        return rel or "."
+    return norm
+
+
+def scope_of(file, root=None):
+    rel = _workspace_rel_path(file, root=root)
+    if rel is None or rel.startswith((".blood/", ".blood-generic-db/")) or rel in (".blood", ".blood-generic-db"):
         return "dependencies"
-    if file.startswith(("scripts/", ".agents/")):
+    if rel.startswith(("scripts/", ".agents/")):
         return "other"
-    return "tests" if test_path(file) else "production"
+    return "tests" if test_path(rel) else "production"
 
 
 def scoped_lint(raw, defs, rows, root=Path(".")):
@@ -175,7 +196,7 @@ def scoped_lint(raw, defs, rows, root=Path(".")):
     # Blood map excludes test files. This fallback is a heuristic, not a full parser.
     for p in root.rglob("*.blood"):
         file = p.relative_to(root).as_posix()
-        if scope_of(file) != "tests":
+        if scope_of(file, root=root) != "tests":
             continue
         ns = "bloodb"
         saw_ns = False
@@ -196,7 +217,7 @@ def scoped_lint(raw, defs, rows, root=Path(".")):
         name = f["def_name"]
         file = (f.get("span") or {}).get("file")
         candidates = {file} if file else files[name]
-        scopes = {scope_of(t) for t in candidates}
+        scopes = {scope_of(t, root=root) for t in candidates}
         if scopes:
             scope = next(iter(scopes)) if len(scopes) == 1 else "unknown"
         elif not name.startswith("bloodb."):
@@ -234,6 +255,14 @@ ALLOWED_MANIFEST_DEPS = {
     "app/bloodb": {"bloodb.doc", "bloodb.engine", "bloodb.command", "bloodb.wire", "http", "tls"},
 }
 
+ALLOWED_MANIFEST_TEST_DEPS = {
+    "packages/doc": set(),
+    "packages/engine": set(),
+    "packages/command": set(),
+    "packages/wire": set(),
+    "app/bloodb": {"tls.io"},
+}
+
 DIRECT_FS_RE = re.compile(
     r"\bstd\s*\.\s*(?:"
     r"sys\s*\.\s*(?:Fs\s*\.|(?:AtomicFile|write_text|close_quiet|set_file_mode|set_file_nocache|advise_file|mmap_shm_rw_fd|write_at_non_append_fd|cwd|which|which_for|pal_watch_\w+)\b)"
@@ -253,20 +282,16 @@ def read_toolchain_pin(root=Path(".")):
     return pins[0]
 
 
-def package_root_of(path):
-    norm = Path(path).as_posix()
-    while norm.startswith("./"):
-        norm = norm[2:]
-    if not norm or norm == ".":
-        return "."
-    if norm.startswith((".blood/", ".blood-generic-db/", "scripts/", ".agents/")) or norm in (
+def package_root_of(path, root=None):
+    rel = _workspace_rel_path(path, root=root)
+    if rel is None or rel.startswith((".blood/", ".blood-generic-db/", "scripts/", ".agents/")) or rel in (
         ".blood",
         ".blood-generic-db",
         "scripts",
         ".agents",
     ):
         return None
-    parts = norm.split("/")
+    parts = rel.split("/")
     if len(parts) >= 2 and parts[0] in ("packages", "app"):
         return f"{parts[0]}/{parts[1]}"
     return "."
@@ -316,39 +341,153 @@ def _strip_blood_comments_keep_strings(text):
     return "".join(out)
 
 
-def _manifest_dep_names(text):
-    cleaned = _strip_blood_comments_keep_strings(text)
-    deps = []
-    pos = 0
-    n = len(cleaned)
-    for m in re.finditer(r"\bDep\s*\{", cleaned):
-        if m.start() < pos:
-            continue
-        i = m.end()
-        depth = 1
-        while i < n and depth > 0:
-            ch = cleaned[i]
-            if ch == '"':
-                i += 1
-                while i < n:
-                    c2 = cleaned[i]
-                    i += 1
-                    if c2 == "\\" and i < n:
-                        i += 1
-                    elif c2 == '"':
-                        break
-                continue
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
+def _skip_blood_string(text, i):
+    i += 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        i += 1
+        if ch == "\\":
+            if i >= n:
+                raise ValueError("Unterminated escape in string literal")
             i += 1
-        block = cleaned[m.end():i - 1 if depth == 0 else i]
-        nm = re.search(r'\bname\s*:\s*"([^"]+)"', block)
-        if nm:
-            deps.append(nm.group(1))
-        pos = i
+        elif ch == '"':
+            return i
+    raise ValueError("Unterminated string literal")
+
+
+def _find_matching_delim(text, open_idx, open_ch, close_ch):
+    depth = 1
+    i = open_idx + 1
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == '"':
+            i = _skip_blood_string(text, i)
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError(f"Unclosed '{open_ch}' delimiter")
+
+
+def _parse_dep_list(slice_text):
+    deps = []
+    i = 0
+    n = len(slice_text)
+    while i < n:
+        while i < n and slice_text[i] in " \t\r\n,":
+            i += 1
+        if i >= n:
+            break
+        m = re.match(r"Dep\s*\{", slice_text[i:])
+        if not m:
+            raise ValueError(f"Unexpected token inside dependency list near: {slice_text[i:i + 40]!r}")
+        open_brace = i + m.end() - 1
+        close_brace = _find_matching_delim(slice_text, open_brace, "{", "}")
+        block = slice_text[open_brace + 1:close_brace]
+        found_name = None
+        j = 0
+        bn = len(block)
+        bdepth = 0
+        while j < bn:
+            ch = block[j]
+            if ch == '"':
+                j = _skip_blood_string(block, j)
+                continue
+            if ch in "{[":
+                bdepth += 1
+                j += 1
+                continue
+            if ch in "}]":
+                bdepth -= 1
+                if bdepth < 0:
+                    raise ValueError("Unbalanced delimiter in Dep block")
+                j += 1
+                continue
+            if bdepth == 0 and (j == 0 or not (block[j - 1].isalnum() or block[j - 1] == "_")):
+                nm = re.match(r'name\s*:\s*"([^"]*)"', block[j:])
+                if nm:
+                    if found_name is not None:
+                        raise ValueError("Duplicate name in Dep block")
+                    found_name = nm.group(1)
+                    j += nm.end()
+                    continue
+            j += 1
+        if not found_name:
+            raise ValueError("Dep block missing non-empty name")
+        deps.append(found_name)
+        i = close_brace + 1
     return deps
+
+
+def _manifest_dep_sections(text):
+    cleaned = _strip_blood_comments_keep_strings(text)
+    pkg_match = None
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        if cleaned[i] == '"':
+            i = _skip_blood_string(cleaned, i)
+            continue
+        if i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_"):
+            m = re.match(r"Package\s*\{", cleaned[i:])
+            if m:
+                if pkg_match is not None:
+                    raise ValueError("Multiple Package blocks")
+                open_brace = i + m.end() - 1
+                close_brace = _find_matching_delim(cleaned, open_brace, "{", "}")
+                pkg_match = (open_brace + 1, close_brace)
+                i = close_brace + 1
+                continue
+            if re.match(r"Dep\s*\{", cleaned[i:]):
+                raise ValueError("Dep block outside Package")
+        i += 1
+    if pkg_match is None:
+        raise ValueError("Missing Package block")
+
+    body = cleaned[pkg_match[0]:pkg_match[1]]
+    sections = {}
+    i = 0
+    bn = len(body)
+    depth = 0
+    while i < bn:
+        ch = body[i]
+        if ch == '"':
+            i = _skip_blood_string(body, i)
+            continue
+        if ch in "{[":
+            depth += 1
+            i += 1
+            continue
+        if ch in "}]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unbalanced delimiter in Package block")
+            i += 1
+            continue
+        if i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_"):
+            if depth == 0:
+                sm = re.match(r"(deps|test_deps)\s*:\s*\[", body[i:])
+                if sm:
+                    sec = sm.group(1)
+                    if sec in sections:
+                        raise ValueError(f"Duplicate {sec} section")
+                    open_br = i + sm.end() - 1
+                    close_br = _find_matching_delim(body, open_br, "[", "]")
+                    sections[sec] = _parse_dep_list(body[open_br + 1:close_br])
+                    i = close_br + 1
+                    continue
+            if re.match(r"Dep\s*\{", body[i:]):
+                raise ValueError("Dep block outside deps or test_deps")
+        i += 1
+    if depth != 0:
+        raise ValueError("Unclosed delimiter in Package block")
+    return sections.get("deps", []), sections.get("test_deps", [])
 
 
 def check_package_dag(deps_data, root=Path(".")):
@@ -373,16 +512,25 @@ def check_package_dag(deps_data, root=Path(".")):
             if pkg_dir not in ALLOWED_PACKAGE_DEPS:
                 errors.append(f"Unexpected workspace package directory: {pkg_dir}")
             elif pkg_dir in ALLOWED_MANIFEST_DEPS:
+                try:
+                    deps, test_deps = _manifest_dep_sections(p.read_text(encoding="utf-8"))
+                except ValueError as exc:
+                    errors.append(f"Malformed manifest dependency section in {pkg_dir}/package.blood: {exc}")
+                    continue
                 allowed_manifest = ALLOWED_MANIFEST_DEPS[pkg_dir]
-                for dep in _manifest_dep_names(p.read_text(encoding="utf-8")):
+                allowed_test_manifest = ALLOWED_MANIFEST_TEST_DEPS.get(pkg_dir, set())
+                for dep in deps:
                     if dep not in allowed_manifest:
                         errors.append(f"Disallowed manifest dependency in {pkg_dir}/package.blood: {dep}")
+                for dep in test_deps:
+                    if dep not in allowed_test_manifest:
+                        errors.append(f"Disallowed manifest test dependency in {pkg_dir}/package.blood: {dep}")
 
     adj = defaultdict(set)
     seen_edges = set()
     for edge in deps_data.get("deps", []):
-        src = package_root_of(edge.get("from", ""))
-        dst = package_root_of(edge.get("to", ""))
+        src = package_root_of(edge.get("from", ""), root=root)
+        dst = package_root_of(edge.get("to", ""), root=root)
         if src is None or dst is None or src == dst:
             continue
         adj[src].add(dst)

@@ -10,7 +10,7 @@ pub fn repl_fetch_pull_doc_opts(
     db_id: Option<str>,
     last_digest: Option<str>,
     api_key: Option<str>,
-) -> bloodb.doc.DocValue needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { bloodb.doc.DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } fails { bloodb.doc.DbError } {
     let base = primary_url.trim().clone()
     while base.len() > 0u64 && base.ends_with("/") {
         base = base[0u64..base.len() - 1u64].clone()

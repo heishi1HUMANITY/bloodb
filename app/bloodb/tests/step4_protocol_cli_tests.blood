@@ -125,7 +125,7 @@ test "step4 wire_mongo decomposed command dispatch and OP_MSG / OP_QUERY framing
 }
 
 test "step4 cli option validation, import/export, backup/pitr, and repair-wal" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
     let tmp = std.r#test.TempDir.with_prefix("bloodb_step4_cli_")?
     defer tmp.close_quiet()
     let db_dir = tmp.join("db")?
@@ -160,7 +160,7 @@ test "step4 cli option validation, import/export, backup/pitr, and repair-wal" {
 }
 
 test "step4 ephemeral port 0 resolution and ready-json formatting" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         // CLI parsing allows port 0 and --mongo-port 0 and --ready-json
         let parsed = match parse_cli_options(["bloodb", "serve", "--host", "0.0.0.0", "--port", "0", "--mongo-port", "0", "--in-memory", "--ready-json"]) {
             .Ok(o) => o
@@ -286,13 +286,13 @@ test "step4 ephemeral port 0 resolution and ready-json formatting" {
             ready_json: true,
         }
         match (try { build_optional_tls_server(cert_only)? }) {
-            .Ok(.Some(ts)) => { tls.TlsServer.close(move ts); assert false }
+            .Ok(.Some(ts)) => { tls.Tls.close_server(move ts); assert false }
             .Ok(.None) => assert false
             .Err(bloodb.doc.DbError.ValidationFailed { .. }) => {}
             .Err(_) => assert false
         }
         match (try { build_optional_tls_server(key_only)? }) {
-            .Ok(.Some(ts)) => { tls.TlsServer.close(move ts); assert false }
+            .Ok(.Some(ts)) => { tls.Tls.close_server(move ts); assert false }
             .Ok(.None) => assert false
             .Err(bloodb.doc.DbError.ValidationFailed { .. }) => {}
             .Err(_) => assert false

@@ -771,7 +771,7 @@ test "pr2-2 wire reactor enforces max_conns cap with TooManyConnections and recl
 }
 
 test "pr2-2 cli --mongo-max-conns validation and clean wire reactor shutdown with idle conns" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         assert run_cli(["serve", "--mongo-max-conns", "0"]) == 2u8
         assert run_cli(["serve", "--mongo-max-conns", "abc"]) == 2u8
         assert run_cli(["serve", "--mongo-max-conns", "65536"]) == 2u8

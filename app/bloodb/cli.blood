@@ -455,7 +455,7 @@ priv fn parse_cli_options(args: Vec<str>) -> Result<CliParsedOpts, u8> needs { s
     .Ok(move opts)
 }
 
-priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls } {
     let eff_dir = if opts.in_memory { bloodb.engine.IN_MEMORY_DATA_DIR } else { opts.data_dir.clone() }
     let sopts = ServeOpts {
         data_dir: eff_dir,
@@ -635,7 +635,7 @@ priv fn validate_cli_in_memory_opts(sub: str, opts: CliParsedOpts) -> Option<u8>
     .None
 }
 
-priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls } {
     if validate_cli_in_memory_opts(sub, opts) is .Some(code) { return code }
     if opts.ready_json && sub != "serve" {
         std.sys.Stdio.eprintln("error: --ready-json is only supported for 'serve'")
@@ -661,7 +661,7 @@ priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { 
 }
 
 /// Dispatch CLI subcommands (`serve`, `query`, `import`, `export`, `checkpoint`, `backup`, `pitr`, `repair-wal`, `prune-wal`, `stats`, `shell`, `cgi`).
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls } {
     if args.is_empty() {
         print_cli_help()
         return 0u8

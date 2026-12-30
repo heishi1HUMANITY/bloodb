@@ -413,6 +413,28 @@ class QualityChecks(unittest.TestCase):
 
     def test_package_root_of_dot_prefixes_and_external_deps(self):
         self.assertIsNone(cc.package_root_of(".blood/pkgs/regex"))
+        for ext_path in (
+            "/home/runner/.cache/blood/v1/pkgs/abc123/stream.blood",
+            "/Users/dev/Library/Caches/blood/v1/pkgs/abc123/stream.blood",
+            "../.cache/blood/v1/pkgs/abc123/stream.blood",
+        ):
+            self.assertIsNone(cc.package_root_of(ext_path))
+            self.assertEqual(cc.scope_of(ext_path), "dependencies")
+            self.assertFalse(cc.local(dict(file=ext_path, name="http.x", cc=25)))
+
+        with TemporaryDirectory() as tmp:
+            repo = (Path(tmp) / "pkgs" / "bloodb").resolve()
+            (repo / "packages" / "engine" / "core").mkdir(parents=True)
+            (repo / "scripts").mkdir(parents=True)
+            prod_abs = str(repo / "packages" / "engine" / "core" / "engine.blood")
+            script_abs = str(repo / "scripts" / "verify.blood")
+            with patch("pathlib.Path.cwd", return_value=repo):
+                self.assertEqual(cc.scope_of(prod_abs), "production")
+                self.assertEqual(cc.package_root_of(prod_abs), "packages/engine")
+                self.assertTrue(cc.local(dict(file=prod_abs, name="bloodb.engine.ok", cc=1)))
+                self.assertEqual(cc.scope_of(script_abs), "other")
+                self.assertIsNone(cc.package_root_of(script_abs))
+
         self.assertIsNone(cc.package_root_of(".blood-generic-db"))
         self.assertIsNone(cc.package_root_of(".blood-generic-db/x"))
         self.assertIsNone(cc.package_root_of(".agents/foo"))
@@ -539,7 +561,9 @@ class QualityChecks(unittest.TestCase):
                     'Package {\n  name: "bloodb"\n  deps: [\n'
                     '    Dep { name: "bloodb.doc" } Dep { name: "bloodb.engine" }\n'
                     '    Dep { name: "bloodb.command" } Dep { name: "bloodb.wire" }\n'
-                    '    Dep { name: "http", source: .Blood } Dep { name: "tls", source: .Blood }\n  ]\n}\n'
+                    '    Dep { name: "http", source: .Blood } Dep { name: "tls", source: .Blood }\n  ]\n'
+                    '  test_deps: [\n'
+                    '    Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }\n  ]\n}\n'
                 ),
             }
             for rel, body in manifests.items():
@@ -547,6 +571,21 @@ class QualityChecks(unittest.TestCase):
                 d.mkdir(parents=True, exist_ok=True)
                 (d / "package.blood").write_text(body, encoding="utf-8")
             self.assertEqual(cc.check_package_dag({"deps": [], "cycles": []}, root=root), [])
+
+            # Moving `tls.io` from app/bloodb test_deps into production deps must fail
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n  name: "bloodb"\n  deps: [\n'
+                '    Dep { name: "bloodb.doc" } Dep { name: "bloodb.engine" }\n'
+                '    Dep { name: "bloodb.command" } Dep { name: "bloodb.wire" }\n'
+                '    Dep { name: "http", source: .Blood } Dep { name: "tls", source: .Blood }\n'
+                '    Dep { name: "tls.io", source: .Blood }\n  ]\n}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cc.check_package_dag({"deps": [], "cycles": []}, root=root),
+                ["Disallowed manifest dependency in app/bloodb/package.blood: tls.io"],
+            )
+            (root / "app" / "bloodb" / "package.blood").write_text(manifests["app/bloodb"], encoding="utf-8")
 
             # Inject disallowed external dep `http` in deps and `bloodb.engine` (with nested source block) in test_deps
             (root / "packages" / "wire" / "package.blood").write_text(
@@ -560,9 +599,19 @@ class QualityChecks(unittest.TestCase):
                 errs,
                 [
                     "Disallowed manifest dependency in packages/wire/package.blood: http",
-                    "Disallowed manifest dependency in packages/wire/package.blood: bloodb.engine",
+                    "Disallowed manifest test dependency in packages/wire/package.blood: bloodb.engine",
                 ],
             )
+
+            # Fail closed when a Dep block appears outside deps/test_deps or manifest is malformed
+            (root / "packages" / "wire" / "package.blood").write_text(
+                'Package {\n  name: "bloodb.wire"\n'
+                '  dev_deps: [Dep { name: "http", source: .Blood }]\n}\n',
+                encoding="utf-8",
+            )
+            stray_errs = cc.check_package_dag({"deps": [], "cycles": []}, root=root)
+            self.assertEqual(len(stray_errs), 1)
+            self.assertIn("Malformed manifest dependency section in packages/wire/package.blood", stray_errs[0])
 
 
 if __name__ == "__main__":
