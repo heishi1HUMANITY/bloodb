@@ -24,11 +24,11 @@
 ## Quickstart (Node.js / Mongoose)
 
 ```bash
-npm install -D bloodb
+npm install -D @bloodb/bloodb
 ```
 
 ```js
-import { start } from "bloodb";
+import { start } from "@bloodb/bloodb";
 import mongoose from "mongoose";
 
 const db = await start(); // --in-memory + ephemeral ports by default
@@ -43,7 +43,7 @@ await db.stop();
 Or use the `BloodbMemoryServer` drop-in API (`linux-x64` prebuilt binary verified by SHA-256 on install; zero Blood toolchain required):
 
 ```js
-import { BloodbMemoryServer } from "bloodb";
+import { BloodbMemoryServer } from "@bloodb/bloodb";
 
 const mongod = await BloodbMemoryServer.create();
 const uri = mongod.getUri("myapp_test");

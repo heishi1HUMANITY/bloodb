@@ -17,7 +17,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const NPM_DIR = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(NPM_DIR, "..");
-const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(NPM_DIR, "package.json"), "utf8")).version;
+const PKG_META = JSON.parse(fs.readFileSync(path.join(NPM_DIR, "package.json"), "utf8"));
+const PKG_NAME = PKG_META.name;
+const PKG_VERSION = PKG_META.version;
 const RELEASE_SCRIPT = path.join(REPO_ROOT, "scripts", "package_release.py");
 const CGI_BINARY = path.join(REPO_ROOT, "dist", "bloodb.cgi");
 const MONGOOSE_ENTRY = path.join(REPO_ROOT, "scripts", "mongo_compat", "node_modules", "mongoose", "index.js");
@@ -210,11 +212,46 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
     );
     assert.equal(fs.existsSync(tamperedDest), false);
 
-    // 4. Pack npm/ and install into clean project with NO Blood toolchain on PATH
-    const { stdout: packStdout } = await execFileAsync("npm", ["pack", "--pack-destination", packDir], {
-      cwd: NPM_DIR,
-      encoding: "utf8",
+    // 4. Verify npm publish --dry-run has no pkg fix warnings, then pack npm/ and install into clean project with NO Blood toolchain on PATH
+    const npmCmdEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!/^npm_config_/i.test(k) && k !== "NODE_AUTH_TOKEN") {
+        npmCmdEnv[k] = v;
+      }
+    }
+    Object.assign(npmCmdEnv, {
+      HOME: fakeHome,
+      npm_config_cache: path.join(workRoot, "npm-cache"),
+      npm_config_userconfig: "/dev/null",
+      npm_config_offline: "true",
+      npm_config_loglevel: "notice",
+      npm_config_json: "false",
+      npm_config_update_notifier: "false",
     });
+
+    const { stdout: dryRunStdout, stderr: dryRunStderr } = await execFileAsync(
+      "npm",
+      ["publish", "--dry-run", "--offline", "--loglevel=notice", "--no-json"],
+      {
+        cwd: NPM_DIR,
+        env: npmCmdEnv,
+        encoding: "utf8",
+      }
+    );
+    const dryRunCombined = `${dryRunStdout}\n${dryRunStderr}`;
+    assert.ok(dryRunCombined.includes(`${PKG_NAME}@${PKG_VERSION}`), `Missing ${PKG_NAME}@${PKG_VERSION} in dry-run output`);
+    assert.ok(dryRunCombined.includes("bin/bloodb.cjs"), "Missing bin/bloodb.cjs in dry-run tarball contents");
+    assert.equal(/auto-corrected|npm pkg fix/i.test(dryRunCombined), false, `Unexpected npm pkg fix warning:\n${dryRunCombined}`);
+
+    const { stdout: packStdout } = await execFileAsync(
+      "npm",
+      ["pack", "--pack-destination", packDir, "--no-json"],
+      {
+        cwd: NPM_DIR,
+        env: npmCmdEnv,
+        encoding: "utf8",
+      }
+    );
     const packedName = packStdout
       .trim()
       .split(/\r?\n/)
@@ -243,7 +280,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
       env: noBloodEnv,
       encoding: "utf8",
     });
-    const installedVendorBin = path.join(projDir, "node_modules", "bloodb", "vendor", "bloodb-linux-x64");
+    const installedVendorBin = path.join(projDir, "node_modules", ...PKG_NAME.split("/"), "vendor", "bloodb-linux-x64");
     assert.ok(fs.existsSync(installedVendorBin), "Expected postinstall to download vendor/bloodb-linux-x64");
 
     // 5. Verify npx bloodb --version outputs bloodb 0.3.0
@@ -257,7 +294,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
     // 6a. Verify ESM + CJS imports + parallel ephemeral instances + raw HTTP & Wire OP_MSG
     const installedEsmCheck = `
       import assert from "node:assert/strict";
-      import { start, BloodbMemoryServer } from "bloodb";
+      import { start, BloodbMemoryServer } from "${PKG_NAME}";
       const [db1, db2] = await Promise.all([
         start(),
         BloodbMemoryServer.create({ dbName: "app_test" }),
@@ -288,7 +325,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
 
     const installedCjsCheck = `
       const assert = require("node:assert/strict");
-      const { start, BloodbMemoryServer } = require("bloodb");
+      const { start, BloodbMemoryServer } = require("${PKG_NAME}");
       (async () => {
         const db = await start({ dbName: "cjs_db" });
         try {
@@ -375,7 +412,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
       const mongooseScript = `
         import assert from "node:assert/strict";
         import { createRequire } from "node:module";
-        import { start } from "bloodb";
+        import { start } from "${PKG_NAME}";
         const req = createRequire(import.meta.url);
         const mongoose = req(${JSON.stringify(MONGOOSE_ENTRY)});
         const db = await start();

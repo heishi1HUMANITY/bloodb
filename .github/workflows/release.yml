@@ -151,5 +151,5 @@ jobs:
 # Manual release publish order (never run npm publish before GitHub Release assets are live):
 #   1. Push tag vX.Y.Z so this workflow builds & publishes bloodb-vX.Y.Z-linux-x64.tar.gz and SHA256SUMS.txt on GitHub Releases.
 #   2. Verify the published GitHub Release assets download cleanly with `curl -fsSLI`.
-#   3. Publish from npm/: `cd npm && npm publish`.
-#   4. Verify `npm install -D bloodb` in a fresh empty directory.
+#   3. Publish from npm/: `cd npm && npm publish --access public`.
+#   4. Verify `npm install -D @bloodb/bloodb` in a fresh empty directory.
