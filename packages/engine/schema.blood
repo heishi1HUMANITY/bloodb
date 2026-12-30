@@ -13,10 +13,10 @@ priv fn is_valid_schema_type_name(t: str) -> bool {
         || t == "double" || t == "number"
         || t == "decimal" || t == "decimal128"
         || t == "string" || t == "array" || t == "object"
-        || t == "date" || t == "binData" || t == "binary"
+        || t == "date" || t == "binData" || t == "binary" || t == "objectId"
 }
 
-/// Check whether `val` matches a schema type string (`string`, `int`, `number`, `bool`, `array`, `object`, `null`, `date`, `binData`, `decimal`).
+/// Check whether `val` matches a schema type string (`string`, `int`, `number`, `bool`, `array`, `object`, `null`, `date`, `binData`, `objectId`, `decimal`).
 priv fn schema_matches_type(val: bloodb.doc.DocValue, t: str) -> bool {
     if t == "any" { return true }
     if t == "number" { return val.is_number() }
@@ -25,7 +25,8 @@ priv fn schema_matches_type(val: bloodb.doc.DocValue, t: str) -> bool {
     if t == "double" { return val is .Float(_) }
     if t == "decimal" || t == "decimal128" { return val is .Decimal(_) }
     if t == "date" { return val is .DateTime(_) }
-    if t == "binData" || t == "binary" { return val is .Bytes(_) }
+    if t == "binData" || t == "binary" { return val is .Binary { .. } }
+    if t == "objectId" { return val is .ObjectId(_) }
     val.type_name() == t
 }
 

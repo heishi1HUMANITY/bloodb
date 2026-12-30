@@ -25,6 +25,7 @@ pub struct Collection {
     pub max_doc_lsn: u64,
     pub snap_gen: u64,
     pub snap_last_lsn: u64,
+    pub oid_keys_exact: bool = true,
 }
 
 /// Create an empty collection.
@@ -51,6 +52,7 @@ pub fn Collection.new(name: str) -> Collection {
         max_doc_lsn: 0u64,
         snap_gen: 0u64,
         snap_last_lsn: 0u64,
+        oid_keys_exact: true,
     }
 }
 
@@ -83,7 +85,26 @@ pub fn validate_col_name(name: str) fails { bloodb.doc.DbError } {
     }
 }
 
-/// Canonical single database name served by Stage 1 BlooDB.
+/// Maximum allowed length in bytes for a database name.
+pub const MAX_DB_NAME_BYTES: u64 = 63u64
+
+/// Validate a database name (`[a-zA-Z0-9_-]{1,63}`).
+pub fn validate_db_name(db: str) fails { bloodb.doc.DbError } {
+    if db.is_empty() || db.len() > MAX_DB_NAME_BYTES {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Database name must be 1..${MAX_DB_NAME_BYTES} characters" }
+    }
+    let i: u64 = 0u64
+    while i < db.len() {
+        let b = db.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok {
+            fail bloodb.doc.DbError.ValidationFailed { msg: "Invalid character in database name '${db}'" }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Canonical default database name served by BlooDB when no `db` is specified.
 pub const DEFAULT_DB_NAME: str = "bloodb"
 
 /// Validated `(db, col)` collection namespace entry shape.
@@ -92,23 +113,60 @@ pub struct Namespace {
     pub col: str,
 }
 
-/// Construct and validate a `Namespace` (Stage 1 supports only `DEFAULT_DB_NAME`).
+/// Construct and validate a `Namespace`.
 pub fn Namespace.new(db: str, col: str) -> Namespace fails { bloodb.doc.DbError } {
-    if db.is_empty() || db != DEFAULT_DB_NAME {
-        fail bloodb.doc.DbError.ValidationFailed { msg: "Unsupported database '${db}'; expected '${DEFAULT_DB_NAME}'" }
-    }
+    validate_db_name(db)?
     validate_col_name(col)?
     Namespace { db: db.clone(), col: col.clone() }
 }
 
-/// Construct a `Namespace` in `DEFAULT_DB_NAME` for collection `col`.
-pub fn Namespace.default_db(col: str) -> Namespace fails { bloodb.doc.DbError } {
-    Namespace.new(DEFAULT_DB_NAME, col)?
+/// Storage map key for `ns` (`col` for `DEFAULT_DB_NAME`, otherwise `"${db}.${col}"`).
+pub fn Namespace.storage_key(ns: Namespace) -> str {
+    if ns.db == DEFAULT_DB_NAME { ns.col.clone() } else { "${ns.db}.${ns.col}" }
 }
 
-/// Storage map key for `ns` (Stage 1 maps `DEFAULT_DB_NAME` directly to `col`).
-pub fn Namespace.storage_key(ns: Namespace) -> str {
-    ns.col.clone()
+/// Canonical wire/cursor namespace string `"${db}.${col}"`.
+pub fn Namespace.full_name(ns: Namespace) -> str {
+    "${ns.db}.${ns.col}"
+}
+
+/// Parse and validate a canonical storage key (`"<col>"` for `DEFAULT_DB_NAME` or `"<db>.<col>"` for non-default DBs).
+pub fn Namespace.parse_storage_key(key: str) -> Option<Namespace> {
+    let dot_opt: Option<u64> = try key.find(".")
+    match dot_opt {
+        .None => if (try validate_col_name(key)) is .Ok(()) {
+            .Some(Namespace { db: DEFAULT_DB_NAME, col: key.clone() })
+        } else {
+            .None
+        }
+        .Some(dot) => {
+            let db = key[0u64..dot].clone()
+            let col = key[dot + 1u64..key.len()].clone()
+            if db == DEFAULT_DB_NAME {
+                return .None
+            }
+            if (try validate_db_name(db)) is .Ok(()) && (try validate_col_name(col)) is .Ok(()) {
+                .Some(Namespace { db, col })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Return the collection name if `storage_key` belongs to `db`, otherwise `.None`.
+pub fn Namespace.col_in_db(storage_key: str, db: str) -> Option<str> {
+    if db == DEFAULT_DB_NAME {
+        if !storage_key.contains(".") {
+            return .Some(storage_key.clone())
+        }
+        return .None
+    }
+    let prefix = "${db}."
+    if storage_key.starts_with(prefix) && storage_key.len() > prefix.len() {
+        return .Some(storage_key[prefix.len()..storage_key.len()].clone())
+    }
+    .None
 }
 
 /// Full in-memory database metadata + MVCC/metrics/auth/replication state.
@@ -120,9 +178,11 @@ pub struct DbState {
     pub wal_frames: u64,
     pub next_tx_num: u64,
     pub oid_seq: u64,
+    pub oid_seed: Option<u64> = Option<u64>.None,
     pub cursor_seq: u64,
     pub recovered_torn_bytes: u64,
     pub mvcc_log: Vec<MvccEntry>,
+    pub mvcc_col_log: Vec<MvccColEntry> = [],
     pub mvcc_bytes: u64 = 0u64,
     pub mvcc_dropped_lsn: u64,
     pub col_ddl_lsns: std.Map<str, u64>,
@@ -159,9 +219,11 @@ pub fn DbState.new() -> DbState {
         wal_frames: 0u64,
         next_tx_num: 0u64,
         oid_seq: 1u64,
+        oid_seed: .None,
         cursor_seq: 1u64,
         recovered_torn_bytes: 0u64,
         mvcc_log: [],
+        mvcc_col_log: [],
         mvcc_bytes: 0u64,
         mvcc_dropped_lsn: 0u64,
         col_ddl_lsns: std.Map.new<str, u64>(),
@@ -197,6 +259,7 @@ pub struct Engine {
     pub checkpoint_frames: u64,
     pub state: DbState,
     pub cgi_mode: bool = false,
+    pub storage_mode: StorageMode = StorageMode.Disk,
 }
 
 /// Construct a new `Engine` bound to `data_dir`.
@@ -208,6 +271,20 @@ pub fn Engine.new(data_dir: str, api_key: Option<str>) -> Engine {
         checkpoint_frames: AUTO_CHECKPOINT_FRAMES,
         state: DbState.new(),
         cgi_mode: false,
+        storage_mode: StorageMode.Disk,
+    }
+}
+
+/// Construct a new ephemeral `Engine` configured for `StorageMode.Memory` (`std.sys.MemFs`).
+pub fn Engine.new_in_memory(api_key: Option<str>) -> Engine {
+    Engine {
+        data_dir: IN_MEMORY_DATA_DIR,
+        api_key: api_key.clone(),
+        checkpoint_bytes: AUTO_CHECKPOINT_BYTES,
+        checkpoint_frames: AUTO_CHECKPOINT_FRAMES,
+        state: DbState.new(),
+        cgi_mode: false,
+        storage_mode: StorageMode.Memory,
     }
 }
 
@@ -389,6 +466,22 @@ pub fn ensure_data_dir(eng: Engine) needs { std.sys.Fs } fails { bloodb.doc.DbEr
     }
 }
 
+/// Generate the next monotonic `ObjectId`, initializing and reusing `eng.state.oid_seed` for this engine instance.
+pub fn Engine.next_object_id(mut eng: Engine) -> bloodb.doc.ObjectId needs { std.sys.Clock, std.sys.Fs } {
+    let seed = match eng.state.oid_seed {
+        .Some(s) => s
+        .None => {
+            let (pid, nonce) = sio_temp_seed("oid")
+            let s = pid.to_u64() ^ nonce
+            eng.state.oid_seed = .Some(s)
+            s
+        }
+    }
+    let seq = eng.state.oid_seq
+    eng.state.oid_seq = seq + 1u64
+    bloodb.doc.new_object_id(seq, seed)
+}
+
 /// Allocate a new `_id` for an inserted document if absent, and validate writable `_id` parity.
 pub fn ensure_doc_id(mut eng: Engine, mut doc: bloodb.doc.DocValue) -> (str, bloodb.doc.DocValue) needs { std.sys.Clock, std.sys.Fs } fails { bloodb.doc.DbError } {
     let existing_id: Option<bloodb.doc.DocValue> = match doc {
@@ -415,11 +508,8 @@ pub fn ensure_doc_id(mut eng: Engine, mut doc: bloodb.doc.DocValue) -> (str, blo
             (idk, id)
         }
         .None => {
-            let (pid, nonce) = sio_temp_seed("oid")
-            let seq = eng.state.oid_seq
-            eng.state.oid_seq = seq + 1u64
-            let oid = bloodb.doc.new_object_id(seq, pid.to_u64() ^ nonce)
-            let id_v = bloodb.doc.DocValue.Str(oid)
+            let oid = eng.next_object_id()
+            let id_v = bloodb.doc.DocValue.ObjectId(oid)
             let idk = bloodb.doc.validate_writable_id_val(id_v)?
             bloodb.doc.set_field(mut doc, "_id", id_v.clone())
             (idk, id_v)

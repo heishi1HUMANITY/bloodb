@@ -6,17 +6,39 @@ pub struct CommandReply {
     pub body_json: str,
 }
 
+/// Extract and validate optional `"db"` field from request (`.None` when absent or `.Null`).
+priv fn opt_req_db(req: bloodb.doc.DocValue) -> Option<str> fails { bloodb.doc.DbError } {
+    match req.get("db") {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(.Str(s)) => {
+            bloodb.engine.validate_db_name(s)?
+            .Some(s)
+        }
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "'db' must be a string" }
+    }
+}
+
+/// Extract validated database name from request (defaulting to `bloodb.engine.DEFAULT_DB_NAME`).
+priv fn req_db(req: bloodb.doc.DocValue) -> str fails { bloodb.doc.DbError } {
+    opt_req_db(req)? ?? bloodb.engine.DEFAULT_DB_NAME
+}
+
 /// Extract required collection namespace from request (defaulting database to `bloodb.engine.DEFAULT_DB_NAME`).
 priv fn req_ns(req: bloodb.doc.DocValue) -> bloodb.engine.Namespace fails { bloodb.doc.DbError } {
+    let db = req_db(req)?
     match req.get("collection") {
-        .Some(.Str(s)) => bloodb.engine.Namespace.default_db(s)?
+        .Some(.Str(s)) => bloodb.engine.Namespace.new(db, s)?
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Missing or invalid 'collection' string" }
     }
 }
 
-/// Extract required collection name from request.
-priv fn req_col(req: bloodb.doc.DocValue) -> str fails { bloodb.doc.DbError } {
-    req_ns(req)?.col
+/// Best-effort extraction of validated storage key for prewarm/group-commit hints.
+priv fn try_req_storage_key(req: bloodb.doc.DocValue) -> Option<str> {
+    match (try { req_ns(req)? }) {
+        .Ok(ns) => .Some(ns.storage_key())
+        .Err(_) => .None
+    }
 }
 
 /// Build an OK response envelope `{"ok":true,"result":...}`.
@@ -36,10 +58,10 @@ priv fn try_run_ddl_or_index_on_view(
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if action == "listCollections" {
-        return .Some(exec_list_collections(eng, principal))
+        return .Some(exec_list_collections(eng, principal, req, ws_opt)?)
     }
     if action == "createCollection" {
-        return .Some(exec_create_collection(action, req, mut ws_opt, mut ops_out)?)
+        return .Some(exec_create_collection(mut eng, action, req, mut ws_opt, mut ops_out)?)
     }
     if action == "setSchema" {
         return .Some(exec_set_schema(req, mut ws_opt, mut ops_out)?)
@@ -49,6 +71,9 @@ priv fn try_run_ddl_or_index_on_view(
     }
     if action == "dropCollection" {
         return .Some(exec_drop_collection(eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "dropDatabase" {
+        return .Some(exec_drop_database(eng, req, mut ws_opt, mut ops_out)?)
     }
     if action == "createTextIndex" || (action == "createIndex" && key_doc_is_text(req.get("key") ?? bloodb.doc.DocValue.Null)) {
         return .Some(exec_create_text_index(mut eng, req, mut ws_opt, mut ops_out)?)
@@ -85,7 +110,7 @@ priv fn try_run_write_on_view(
     if action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" {
         return .Some(exec_update_action(mut eng, action, req, mut ws_opt, tnow, mut ops_out)?)
     }
-    if action == "deleteOne" || action == "deleteMany" {
+    if action == "deleteOne" || action == "deleteMany" || action == "findOneAndDelete" {
         return .Some(exec_delete_action(mut eng, action, req, mut ws_opt, mut ops_out)?)
     }
     .None
@@ -206,11 +231,12 @@ priv fn dispatch_locked_command(
     exec_autocommit_action(mut eng, principal, action, req, read_only, tnow)?
 }
 
-priv fn build_ping_health_envelope(is_replica: bool) -> bloodb.doc.DocValue {
+priv fn build_ping_health_envelope(is_replica: bool, storage_mode: bloodb.engine.StorageMode) -> bloodb.doc.DocValue {
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "status", bloodb.doc.DocValue.Str("ok"))
-    bloodb.doc.set_field(mut r, "engine", bloodb.doc.DocValue.Str("BlooDB 0.2.1"))
+    bloodb.doc.set_field(mut r, "engine", bloodb.doc.DocValue.Str("BlooDB 0.3.0"))
     bloodb.doc.set_field(mut r, "role", bloodb.doc.DocValue.Str(if is_replica { "replica" } else { "primary" }))
+    bloodb.doc.set_field(mut r, "storageMode", bloodb.doc.DocValue.Str(storage_mode.as_str()))
     ok_envelope(move r)
 }
 
@@ -229,7 +255,7 @@ pub fn execute_command_result(
     }
     eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
     if action == "ping" || action == "health" {
-        return build_ping_health_envelope(eng.state.is_replica)
+        return build_ping_health_envelope(eng.state.is_replica, eng.storage_mode)
     }
     let tnow = bloodb.engine.wall_now_ms()
     let cred = extract_credential(req, supplied_key)
@@ -293,14 +319,12 @@ priv fn collect_prewarm_cols_from_ops(
     while i < ops.len() {
         let sub = ops[i]
         if sub.get("action") is .Some(.Str(sa)) {
-            if sub.get("collection") is .Some(.Str(scn)) {
-                if !scn.is_empty() {
-                    if sa == "dropCollection" || sa == "dropIndex" {
-                        let _ = exclude.insert(scn)
-                    } else if is_col_write_perm_action(sa) || is_prewarm_read_action(sa) {
-                        if !include.contains(scn) {
-                            include.push(scn)
-                        }
+            if try_req_storage_key(sub) is .Some(scn) {
+                if sa == "dropCollection" || sa == "dropIndex" {
+                    let _ = exclude.insert(scn)
+                } else if is_col_write_perm_action(sa) || is_prewarm_read_action(sa) {
+                    if !include.contains(scn) {
+                        include.push(scn)
                     }
                 }
             }
@@ -327,10 +351,8 @@ priv fn prewarm_command_sidecars(mut eng: bloodb.engine.Engine, action: str, req
             collect_prewarm_cols_from_ops(ops, mut include, mut exclude)
         }
     } else if action == "updateMany" {
-        if req.get("collection") is .Some(.Str(scn)) {
-            if !scn.is_empty() {
-                include.push(scn)
-            }
+        if try_req_storage_key(req) is .Some(scn) {
+            include.push(scn)
         }
     } else {
         return
@@ -515,8 +537,13 @@ pub fn wire_has_auth_enabled(host: CommandHost) -> bool needs { std.sys.Fs } fai
     host.eng.state.auth.initialized || has_auth_file || has_legacy
 }
 
-/// Validate a collection name for the wire protocol using `bloodb.engine.Namespace`.
+/// Validate a database name for the wire protocol using `bloodb.engine.validate_db_name`.
+pub fn wire_validate_db_name(db: str) fails { bloodb.doc.DbError } {
+    bloodb.engine.validate_db_name(db)?
+}
+
+/// Validate a collection name for the wire protocol using `bloodb.engine.validate_col_name`.
 pub fn wire_validate_col_name(col: str) fails { bloodb.doc.DbError } {
-    let _ = bloodb.engine.Namespace.default_db(col)?
+    bloodb.engine.validate_col_name(col)?
 }
 

@@ -37,7 +37,7 @@ test "step6 doc decimal division f64 iso8601 ext_json and json parser" {
     assert ext.get("lng") is .Some(.Int(9007199254740993i64))
     assert ext.get("emoji") is .Some(.Str("🚀"))
     match ext.get("bin") {
-        .Some(.Bytes(bs)) => assert bs.len() == 3u64 && bs[0] == 1u8 && bs[2] == 3u8
+        .Some(.Binary { subtype: 0u8, data: bs }) => assert bs.len() == 3u64 && bs[0] == 1u8 && bs[2] == 3u8
         _ => assert false
     }
     assert (try bloodb.doc.parse_doc(r#"{"bad":"\uD800"}"#)) is .Err(_)
@@ -109,7 +109,10 @@ test "step6 doc path mutations equality ordering and wire bson regex decoding" {
     assert (try bloodb.doc.decode_bson(vec.view_of())) is .Err(_)
     let (wdoc, wused) = bloodb.doc.decode_wire_bson_prefix(vec.view_of(), 0u64)?
     assert wused == vec.len()
-    assert wdoc.get("oid") is .Some(.Str("0102030405060708090a0b0c"))
+    match wdoc.get("oid") {
+        .Some(.ObjectId(oid)) => assert oid.to_hex() == "0102030405060708090a0b0c"
+        _ => assert false
+    }
     assert wdoc.get("undef") is .Some(.Null)
     let rx_obj = wdoc.get("rx") ?? bloodb.doc.DocValue.Null
     assert rx_obj.get(r"$regex") is .Some(.Str("^ab"))
@@ -164,7 +167,7 @@ test "step6 wal raw streaming digest pitr and archived change stream reconstruct
     assert pitr1.frames.len() == 1u64 && !pitr1.stopped_by_ts
 
     // load_change_events_from_wal_at reconstructs mid-frame resume (1:0 -> skips opIndex 0, filters ev_col)
-    let evs = bloodb.engine.load_change_events_from_wal_at(dir, 1u64, .Some(0u64), .Some("ev_col"), 10u64)?
+    let evs = bloodb.engine.load_change_events_from_wal_at(dir, 1u64, .Some(0u64), bloodb.engine.ChangeFilter.Collection { storage_key: "ev_col" }, 10u64)?
     assert evs.len() == 2u64
     assert evs[0].lsn == 1u64 && evs[0].op_index == 2u64 && evs[0].document_key == "\"b\""
     assert evs[1].lsn == 2u64 && evs[1].op_type == "delete"

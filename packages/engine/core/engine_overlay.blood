@@ -19,6 +19,7 @@ pub fn snapshot_collection_at_lsn(
     let snap_col = Collection.new(col_name)
     let ddl_tomb = eng.state.col_ddl_lsns.lookup(col_name) ?? 0u64
     let docs_map: std.Map<str, bloodb.doc.DocValue> = if eng.state.cols.remove(col_name) is .Some(live_col) {
+        snap_col.oid_keys_exact = live_col.oid_keys_exact
         if include_defs {
             let ddl_unchanged = ddl_tomb <= target_lsn && live_col.ddl_lsn <= target_lsn
             copy_snapshot_defs(mut snap_col, live_col, ddl_unchanged)
@@ -199,13 +200,86 @@ priv fn check_osi_legacy_canon_conflicts(state: DbState, ws: TxWorkspace) fails 
     }
 }
 
+priv fn check_osi_db_conflicts(
+    state: DbState,
+    dbs: Vec<str>,
+    read_lsn: u64,
+) fails { bloodb.doc.DbError } {
+    let di: u64 = 0u64
+    while di < dbs.len() {
+        let db = dbs[di]
+        let ckeys = state.cols.keys_view()
+        let ci: u64 = 0u64
+        while ci < ckeys.len() {
+            if Namespace.col_in_db(ckeys[ci], db) is .Some(_) {
+                if state.cols.get_view(ckeys[ci]) is .Some(col) {
+                    if col.max_lsn > read_lsn || col.ddl_lsn > read_lsn {
+                        fail bloodb.doc.DbError.TxConflict { msg: "Concurrent mutation in database '${db}' conflicts with dropDatabase" }
+                    }
+                }
+            }
+            ci = ci + 1u64
+        }
+        let dkeys = state.col_ddl_lsns.keys_view()
+        let ki: u64 = 0u64
+        while ki < dkeys.len() {
+            if Namespace.col_in_db(dkeys[ki], db) is .Some(_) {
+                if (state.col_ddl_lsns.lookup(dkeys[ki]) ?? 0u64) > read_lsn {
+                    fail bloodb.doc.DbError.TxConflict { msg: "Concurrent DDL in database '${db}' conflicts with dropDatabase" }
+                }
+            }
+            ki = ki + 1u64
+        }
+        di = di + 1u64
+    }
+}
+
 /// Verify Optimistic Snapshot Isolation read/write conflicts for `ws` against current `state`.
 pub fn check_osi_conflicts(state: DbState, ws: TxWorkspace) fails { bloodb.doc.DbError } {
     check_osi_key_conflicts(state, ws.read_keys, ws.read_lsn, "Read-write conflict")?
     check_osi_key_conflicts(state, ws.written_keys, ws.read_lsn, "Write-write conflict")?
     check_osi_col_conflicts(state, ws.read_scans, ws.read_lsn, "Phantom/scan conflict on collection")?
     check_osi_col_conflicts(state, ws.written_cols, ws.read_lsn, "Concurrent mutation conflicts with DDL on")?
+    check_osi_db_conflicts(state, ws.written_dbs, ws.read_lsn)?
     check_osi_legacy_canon_conflicts(state, ws)?
+}
+
+/// Reconstruct the set of existing collection storage keys as of `target_lsn`.
+pub fn snapshot_col_set_at_lsn(state: DbState, target_lsn: u64) -> std.Set<str> fails { bloodb.doc.DbError } {
+    if target_lsn < state.last_lsn {
+        let min_l = mvcc_effective_min_lsn(state)
+        if target_lsn < min_l {
+            fail bloodb.doc.DbError.TxConflict { msg: "Snapshot readLsn=${target_lsn} is no longer available (min=${min_l}); retry transaction" }
+        }
+    }
+    let out = std.Set.new<str>()
+    let keys = state.cols.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let _ = out.insert(keys[i].clone())
+        i = i + 1u64
+    }
+    if target_lsn < state.last_lsn {
+        mvcc_rollback_col_set(state.mvcc_col_log, mut out, target_lsn)
+    }
+    out
+}
+
+/// Reconstruct the set of existing collection storage keys visible to `ws` (snapshot at `read_lsn` + staged ops).
+pub fn overlay_col_set_for_tx(state: DbState, ws: TxWorkspace) -> std.Set<str> fails { bloodb.doc.DbError } {
+    let out = snapshot_col_set_at_lsn(state, ws.read_lsn)?
+    let i: u64 = 0u64
+    while i < ws.staged_ops.len() {
+        match ws.staged_ops[i] {
+            .DropCol { col } => { let _ = out.remove(col) }
+            .PutDoc { col, .. } | .SetSchema { col, .. } | .CreateIndex { col, .. } | .CreateTextIndex { col, .. } | .CreateVectorIndex { col, .. } => {
+                let _ = out.insert(col.clone())
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    out
 }
 
 priv fn copy_snapshot_defs(mut snap_col: Collection, live_col: view Collection, ddl_unchanged: bool) {
@@ -266,6 +340,7 @@ pub fn overlay_collection_paged_counted(
         let snap_col = Collection.new(col_name)
         let ddl_tomb = state.col_ddl_lsns.lookup(col_name) ?? 0u64
         let docs_map: std.Map<str, bloodb.doc.DocValue> = if state.cols.lookup(col_name) is .Some(live_col) {
+            snap_col.oid_keys_exact = live_col.oid_keys_exact
             let ddl_unchanged = ddl_tomb <= ws.read_lsn && live_col.ddl_lsn <= ws.read_lsn
             copy_snapshot_defs(mut snap_col, live_col, ddl_unchanged)
             col_all_docs_map(mut live_col, data_dir)?
@@ -309,16 +384,16 @@ pub fn overlay_collection_paged_counted(
 pub fn load_lookup_tables_paged(
     mut eng: Engine,
     ws: Option<TxWorkspace>,
-    targets: Vec<str>,
+    targets: Vec<(str, str)>,
 ) -> std.Map<str, Vec<bloodb.doc.DocValue>> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let tables: std.Map<str, Vec<bloodb.doc.DocValue>> = std.Map.new<str, Vec<bloodb.doc.DocValue>>()
     let i: u64 = 0u64
     while i < targets.len() {
-        let cname = targets[i].clone()
+        let (alias_name, storage_key) = targets[i]
         let docs: Vec<bloodb.doc.DocValue> = []
         match ws {
             .Some(w) => {
-                let (col, ov_rb) = overlay_collection_paged_counted(eng.state, eng.data_dir, w, cname)?
+                let (col, ov_rb) = overlay_collection_paged_counted(eng.state, eng.data_dir, w, storage_key)?
                 eng.state.metrics.index_rebuilds_total = eng.state.metrics.index_rebuilds_total + ov_rb
                 let all = col_all_docs_entries(mut col, eng.data_dir)?
                 let k: u64 = 0u64
@@ -329,9 +404,9 @@ pub fn load_lookup_tables_paged(
                 }
             }
             .None => {
-                if eng.state.cols.remove(cname) is .Some(col) {
+                if eng.state.cols.remove(storage_key) is .Some(col) {
                     let all_r = try { col_all_docs_entries(mut col, eng.data_dir)? }
-                    eng.state.cols.insert(cname.clone(), move col)
+                    eng.state.cols.insert(storage_key.clone(), move col)
                     let all = all_r?
                     let k: u64 = 0u64
                     while k < all.len() {
@@ -342,7 +417,7 @@ pub fn load_lookup_tables_paged(
                 }
             }
         }
-        tables.insert(cname, move docs)
+        tables.insert(alias_name.clone(), move docs)
         i = i + 1u64
     }
     tables
@@ -352,14 +427,14 @@ pub fn load_lookup_tables_paged(
 pub fn load_lookup_tables_at_lsn(
     mut eng: Engine,
     read_lsn: u64,
-    targets: Vec<str>,
+    targets: Vec<(str, str)>,
 ) -> std.Map<str, Vec<bloodb.doc.DocValue>> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let tables: std.Map<str, Vec<bloodb.doc.DocValue>> = std.Map.new<str, Vec<bloodb.doc.DocValue>>()
     let i: u64 = 0u64
     while i < targets.len() {
-        let cname = targets[i].clone()
+        let (alias_name, storage_key) = targets[i]
         let docs: Vec<bloodb.doc.DocValue> = []
-        let snap_col = snapshot_collection_at_lsn(mut eng, cname, read_lsn, false)?
+        let snap_col = snapshot_collection_at_lsn(mut eng, storage_key, read_lsn, false)?
         let all = col_all_docs_entries(mut snap_col, eng.data_dir)?
         let k: u64 = 0u64
         while k < all.len() {
@@ -367,7 +442,7 @@ pub fn load_lookup_tables_at_lsn(
             docs.push(d.clone())
             k = k + 1u64
         }
-        tables.insert(cname, move docs)
+        tables.insert(alias_name.clone(), move docs)
         i = i + 1u64
     }
     tables

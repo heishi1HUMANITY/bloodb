@@ -1,6 +1,6 @@
 namespace bloodb
 
-/// Server launch configuration for BlooDB v0.2.1.
+/// Server launch configuration for BlooDB v0.3.0.
 pub struct ServeOpts {
     pub data_dir: str,
     pub host: str,
@@ -9,7 +9,25 @@ pub struct ServeOpts {
     pub tls_cert: Option<str>,
     pub tls_key: Option<str>,
     pub mongo_port: Option<u16>,
+    pub mongo_max_conns: u64 = bloodb.wire.DEFAULT_MAX_WIRE_CONNS,
     pub replica_of: Option<str>,
+    pub in_memory: bool = false,
+    pub ready_json: bool = false,
+}
+
+/// Return true iff `raw` is a non-empty canonical ASCII decimal integer (no sign, whitespace, or leading zero when length > 1).
+priv fn is_canonical_ascii_uint(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    if raw.len() > 1u64 && raw.byte(0u64) == 48u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
 }
 
 /// Parse dotted-quad IPv4 string (or `"localhost"`) into `u32` host-order address for `http.listen_on`.
@@ -27,7 +45,11 @@ pub fn parse_bind_addr(host: str) -> u32 fails { bloodb.doc.DbError } {
     let val: u32 = 0u32
     let i: u64 = 0u64
     while i < 4u64 {
-        let octet_opt: Option<u64> = try std.num.parse_u64(parts[i])
+        let part = parts[i]
+        if !is_canonical_ascii_uint(part) {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Invalid IPv4 octet in '${host}'" }
+        }
+        let octet_opt: Option<u64> = try std.num.parse_u64(part)
         let octet = match octet_opt {
             .Some(n) => n
             .None => fail bloodb.doc.DbError.InvalidQuery { msg: "Invalid IPv4 octet in '${host}'" }
@@ -122,6 +144,7 @@ priv const MAX_LOGIN_FALLBACK_BODY_BYTES: u64 = 4_096u64
 /// bounded login rate limiter, and Argon2id concurrency permit channel).
 pub struct BloodbServerState {
     priv is_replica: std.sync.Atomic<u8>,
+    priv storage_mode: bloodb.engine.StorageMode,
     priv auth_cache: std.sync.Mutex<bloodb.engine.AuthCache>,
     priv rate_limiter: std.sync.Mutex<bloodb.engine.LoginRateLimiter>,
     priv argon2_permits: std.sync.Channel<u8>,
@@ -132,6 +155,7 @@ pub fn bloodb_server_state_new(
     data_dir: str,
     api_key: Option<str>,
     is_replica: bool,
+    storage_mode: bloodb.engine.StorageMode,
     max_argon2: u64,
 ) -> std.sync.Shared<BloodbServerState> {
     let permits = if max_argon2 == 0u64 { 1u64 } else { max_argon2 }
@@ -143,6 +167,7 @@ pub fn bloodb_server_state_new(
     }
     std.sync.Shared.new<BloodbServerState>(BloodbServerState {
         is_replica: std.sync.Atomic.new<u8>(if is_replica { 1u8 } else { 0u8 }),
+        storage_mode,
         auth_cache: std.sync.Mutex.new<bloodb.engine.AuthCache>(bloodb.engine.AuthCache.new(data_dir, api_key)),
         rate_limiter: std.sync.Mutex.new<bloodb.engine.LoginRateLimiter>(bloodb.engine.LoginRateLimiter.new()),
         argon2_permits: ch,
@@ -159,7 +184,7 @@ pub fn bloodb_server_state_close_permits(rt: view std.sync.Shared<BloodbServerSt
 /// Release a `Shared<BloodbServerState>` handle, dropping linear synchronization primitives when last.
 pub fn bloodb_server_state_release(move rt: std.sync.Shared<BloodbServerState>) {
     std.sync.Shared.release_with<BloodbServerState>(move rt, |move st: BloodbServerState| {
-        let BloodbServerState { is_replica: _, auth_cache, rate_limiter, argon2_permits } = move st
+        let BloodbServerState { is_replica: _, storage_mode: _, auth_cache, rate_limiter, argon2_permits } = move st
         let _ = std.sync.Mutex.into_inner<bloodb.engine.AuthCache>(move auth_cache)
         let _ = std.sync.Mutex.into_inner<bloodb.engine.LoginRateLimiter>(move rate_limiter)
         std.sync.Channel.release<u8>(move argon2_permits)
@@ -170,6 +195,18 @@ priv fn server_state_is_replica(rt: view std.sync.Shared<BloodbServerState>) -> 
     std.sync.Shared.with<BloodbServerState, bool>(rt, |st: BloodbServerState| -> bool {
         st.is_replica.load(std.sync.Ordering.Acquire) != 0u8
     })
+}
+
+priv fn server_state_is_memory(rt: view std.sync.Shared<BloodbServerState>) -> bool {
+    std.sync.Shared.with<BloodbServerState, bool>(rt, |st: BloodbServerState| -> bool {
+        st.storage_mode.is_memory()
+    })
+}
+
+priv fn health_json_reply(rt: view std.sync.Shared<BloodbServerState>) -> http.Response {
+    let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
+    let mode = if server_state_is_memory(rt) { "memory" } else { "disk" }
+    json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.3.0\",\"role\":\"${role}\",\"storageMode\":\"${mode}\"}}")
 }
 
 priv fn server_state_set_replica(rt: view std.sync.Shared<BloodbServerState>, val: bool) {
@@ -597,18 +634,33 @@ priv fn handle_changes_req(
         .Ok(t) => t
         .Err(e) => return json_response(e.http_status(), e.to_json())
     }
-    let col_filter = query_param(q, "collection")
+    let db_opt = query_param(q, "db")
+    let col_opt = query_param(q, "collection")
     let (st, payload) = std.sync.Shared.with_mutex<bloodb.command.CommandHost, (u16, str)>(host_shared, { mut host =>
         try {
+            if db_opt is .Some(db) {
+                bloodb.engine.validate_db_name(db)?
+            }
+            let (filter, perm_col) = match col_opt {
+                .Some(col) => {
+                    let ns = bloodb.engine.Namespace.new(db_opt ?? bloodb.engine.DEFAULT_DB_NAME, col)?
+                    let ckey = ns.storage_key()
+                    (bloodb.engine.ChangeFilter.Collection { storage_key: ckey.clone() }, Option<str>.Some(ckey))
+                }
+                .None => match db_opt {
+                    .Some(db) => (bloodb.engine.ChangeFilter.Db { db }, Option<str>.None)
+                    .None => (bloodb.engine.ChangeFilter.All, Option<str>.None)
+                }
+            }
             let lock_fd = bloodb.engine.acquire_lock(host.eng, false)?
             defer std.sys.Fs.close_quiet(move lock_fd)
             bloodb.engine.sync_state_locked(mut host.eng, false)?
             let cred = key ?? ""
             let p = bloodb.engine.authenticate_request(host.eng.api_key, host.eng.state.auth, cred, bloodb.engine.wall_now_ms())?
-            if !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.Read, col_filter) {
+            if !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.Read, perm_col) {
                 fail bloodb.doc.DbError.Forbidden { msg: "Permission denied for /changes" }
             }
-            let events = bloodb.engine.load_change_events_hot(host.eng.state, host.eng.data_dir, since_lsn, since_op, col_filter, limit)?
+            let events = bloodb.engine.load_change_events_hot(host.eng.state, host.eng.data_dir, host.eng.storage_mode, since_lsn, since_op, filter, limit)?
             let (r_lsn, r_op) = bloodb.engine.compute_change_resume(events, since_lsn, since_op, host.eng.state.last_lsn, limit)
             (200u16, format_change_stream_sse_token(events, r_lsn, r_op))
         } catch {
@@ -621,8 +673,13 @@ priv fn handle_changes_req(
 
 priv fn handle_repl_wal_req(
     host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    rt: view std.sync.Shared<BloodbServerState>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if server_state_is_memory(rt) {
+        let err = bloodb.doc.DbError.ValidationFailed { msg: "Replication WAL streaming is not supported in --in-memory mode" }
+        return json_response(err.http_status(), err.to_json())
+    }
     let q = req.query()
     let key: Option<str> = match extract_http_key(req) {
         .Some(k) => Option.Some(k)
@@ -723,8 +780,7 @@ priv fn handle_api_rpc_req(
         return handle_http_login(rt, parsed, extract_http_client_ip(req))
     }
     if !wants_ndjson && (action == "ping" || action == "health") {
-        let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
-        return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.1\",\"role\":\"${role}\"}}")
+        return health_json_reply(rt)
     }
     // Fast off-lock auth rejection for non-login/non-setup/non-health commands before touching Engine mutex
     if action != "ping" && action != "health" && action != "login" && action != "setupAuth" {
@@ -844,8 +900,7 @@ priv fn dispatch_worker_req(
         return http.Response.text(200u16, STUDIO_HTML.clone()).with_content_type("text/html; charset=utf-8")
     }
     if rid == 1u32 {
-        let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
-        return json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.1\",\"role\":\"${role}\"}}")
+        return health_json_reply(rt)
     }
     if rid == 2u32 {
         return handle_api_rpc_req(host_shared, rt, req)
@@ -863,7 +918,7 @@ priv fn dispatch_worker_req(
     }
     if rid == 6u32 {
         if precheck_get_route_auth(rt, req) is .Some(err_res) { return err_res }
-        return handle_repl_wal_req(host_shared, req)
+        return handle_repl_wal_req(host_shared, rt, req)
     }
     if rid == 7u32 {
         return handle_api_stream_req(host_shared, rt, req)
@@ -907,8 +962,7 @@ pub layer BloodbExchange(
             return http.Outcome.Reply(http.Response.text(200u16, STUDIO_HTML.clone()).with_content_type("text/html; charset=utf-8"))
         }
         if rid == 1u32 {
-            let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
-            return http.Outcome.Reply(json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.2.1\",\"role\":\"${role}\"}}"))
+            return http.Outcome.Reply(health_json_reply(rt))
         }
         http.Outcome.Reply(dispatch_worker_req(host_shared, rt, req))
     }
@@ -1100,15 +1154,26 @@ priv fn run_repl_sync_loop(
     }
 }
 
-priv fn bind_mongo_listener(addr: u32, mp: u16) -> std.os.Fd needs { std.sys.Net } fails { bloodb.doc.DbError } {
+priv fn bind_mongo_listener(addr: u32, mp: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { bloodb.doc.DbError } {
     let mfd = try { http.listen_on(addr, mp)? } catch {
         e => fail bloodb.doc.io_err("bind mongo wire port ${mp}", e)
     }
+    let actual_mp = match (try { std.sys.Net.local_port(mfd)? }) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move mfd)
+            fail bloodb.doc.io_err("query local port for mongo wire port ${mp}", e)
+        }
+    }
+    if actual_mp == 0u16 {
+        std.sys.Net.close_quiet(move mfd)
+        fail bloodb.doc.DbError.Io { msg: "Bound mongo wire listener reported port 0" }
+    }
     if (try { std.sys.Net.set_nonblocking(mfd, true)? }) is .Err(e) {
         std.sys.Net.close_quiet(move mfd)
-        fail bloodb.doc.io_err("set_nonblocking mongo wire port ${mp}", e)
+        fail bloodb.doc.io_err("set_nonblocking mongo wire port ${actual_mp}", e)
     }
-    move mfd
+    (move mfd, actual_mp)
 }
 
 priv fn server_write_banner(text: str) needs { std.sys.Stdio } {
@@ -1116,13 +1181,18 @@ priv fn server_write_banner(text: str) needs { std.sys.Stdio } {
 }
 
 priv fn init_server_engine(opts: ServeOpts) -> (bloodb.engine.Engine, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bloodb.doc.DbError } {
-    let init_eng = bloodb.engine.Engine.new(opts.data_dir, opts.api_key)
+    let init_eng = if opts.in_memory {
+        bloodb.engine.Engine.new_in_memory(opts.api_key)
+    } else {
+        bloodb.engine.Engine.new(opts.data_dir, opts.api_key)
+    }
+    let eff_dir = init_eng.data_dir
     bloodb.engine.ensure_data_dir(init_eng)?
     let has_replica = false
     if opts.replica_of is .Some(purl) {
         if !purl.trim().is_empty() {
             let trimmed_url = purl.trim().clone()
-            bloodb.engine.write_replica_marker(opts.data_dir, trimmed_url)?
+            bloodb.engine.write_replica_marker(eff_dir, trimmed_url)?
             init_eng.state.is_replica = true
             init_eng.state.primary_url = .Some(trimmed_url)
             init_eng.state.replica_lag_lsn = .None
@@ -1130,20 +1200,20 @@ priv fn init_server_engine(opts: ServeOpts) -> (bloodb.engine.Engine, bool) need
         }
     }
     if !has_replica {
-        if bloodb.engine.is_replica_marker_present(opts.data_dir)? {
+        if bloodb.engine.is_replica_marker_present(eff_dir)? {
             init_eng.state.is_replica = true
             init_eng.state.replica_lag_lsn = .None
-            if bloodb.engine.read_replica_marker(opts.data_dir)? is .Some(purl) {
+            if bloodb.engine.read_replica_marker(eff_dir)? is .Some(purl) {
                 if !purl.is_empty() {
                     init_eng.state.primary_url = .Some(purl)
                     has_replica = true
                 }
             }
         } else {
-            let _ = bloodb.engine.ensure_db_id_random(opts.data_dir)?
+            let _ = bloodb.engine.ensure_db_id_random(eff_dir)?
         }
     }
-    if (try bloodb.engine.load_auth_store(opts.data_dir)) is .Ok(init_auth) {
+    if (try bloodb.engine.load_auth_store(eff_dir)) is .Ok(init_auth) {
         let warns = bloodb.engine.auth_store_scoped_root_warnings(init_auth)
         let wi: u64 = 0u64
         while wi < warns.len() {
@@ -1166,7 +1236,16 @@ priv fn host_has_ascii_alpha(host: str) -> bool {
     false
 }
 
+priv fn validate_tls_pair(opts: ServeOpts) fails { bloodb.doc.DbError } {
+    let has_cert = opts.tls_cert is .Some(_)
+    let has_key = opts.tls_key is .Some(_)
+    if has_cert != has_key {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Both --tls-cert and --tls-key must be specified together" }
+    }
+}
+
 priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    validate_tls_pair(opts)?
     if !(opts.tls_cert is .Some(_) && opts.tls_key is .Some(_)) {
         return .None
     }
@@ -1197,9 +1276,40 @@ priv fn build_optional_tls_server(opts: ServeOpts) -> Option<tls.TlsServer> need
     .Some(move tsrv)
 }
 
-priv fn emit_server_startup_banners(opts: ServeOpts, use_tls: bool) needs { std.sys.Stdio } {
+priv fn ready_connect_host(host: str) -> str {
+    if host == "0.0.0.0" || host == "*" { "127.0.0.1" } else { host.clone() }
+}
+
+priv fn build_ready_json_line(opts: ServeOpts, use_tls: bool) -> str {
     let scheme = if use_tls { "https" } else { "http" }
-    server_write_banner("BlooDB 0.2.1 listening on ${scheme}://${opts.host}:${opts.port}/ (data: ${opts.data_dir})\n")
+    let connect_host = ready_connect_host(opts.host)
+    let smode = if opts.in_memory { "memory" } else { "disk" }
+    let doc = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut doc, "ready", bloodb.doc.DocValue.Bool(true))
+    bloodb.doc.set_field(mut doc, "version", bloodb.doc.DocValue.Str("0.3.0"))
+    bloodb.doc.set_field(mut doc, "host", bloodb.doc.DocValue.Str(opts.host.clone()))
+    bloodb.doc.set_field(mut doc, "httpPort", bloodb.doc.DocValue.Int(opts.port.to_i64()))
+    bloodb.doc.set_field(mut doc, "httpUrl", bloodb.doc.DocValue.Str("${scheme}://${connect_host}:${opts.port}"))
+    bloodb.doc.set_field(mut doc, "storageMode", bloodb.doc.DocValue.Str(smode))
+    if !opts.in_memory {
+        bloodb.doc.set_field(mut doc, "dataDir", bloodb.doc.DocValue.Str(opts.data_dir.clone()))
+    }
+    if opts.mongo_port is .Some(mp) {
+        bloodb.doc.set_field(mut doc, "mongoPort", bloodb.doc.DocValue.Int(mp.to_i64()))
+        bloodb.doc.set_field(mut doc, "mongoUri", bloodb.doc.DocValue.Str("mongodb://${connect_host}:${mp}"))
+    }
+    let line = bloodb.doc.encode_doc(doc)
+    "${line}\n"
+}
+
+priv fn emit_server_startup_banners(opts: ServeOpts, use_tls: bool) needs { std.sys.Stdio } {
+    if opts.ready_json {
+        server_write_banner(build_ready_json_line(opts, use_tls))
+        return
+    }
+    let scheme = if use_tls { "https" } else { "http" }
+    let storage_label = if opts.in_memory { "storage: in-memory" } else { "data: ${opts.data_dir}" }
+    server_write_banner("BlooDB 0.3.0 listening on ${scheme}://${opts.host}:${opts.port}/ (${storage_label})\n")
     if opts.mongo_port is .Some(mp) {
         server_write_banner("BlooDB MongoDB wire gateway listening on tcp://${opts.host}:${mp}\n")
     }
@@ -1213,7 +1323,8 @@ priv fn run_mongo_wire_task(
     mongo_h: http.ServerHandle,
     mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
     ready_flag: view std.sync.WaitFlag,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    max_conns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let host_m = std.sync.Shared.share<std.sync.Mutex<bloodb.command.CommandHost>>(host_shared)
     let mh = mongo_h.share()
     defer mh.release()
@@ -1226,7 +1337,7 @@ priv fn run_mongo_wire_task(
         if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
     })
     if move fd_opt is .Some(local_fd) {
-        bloodb.wire.run_mongo_wire_loop(move local_fd, host_m, { => mh.is_stopping() || mh.is_done() })
+        bloodb.wire.run_mongo_wire_loop(move local_fd, host_m, { => mh.is_stopping() || mh.is_done() }, max_conns)
     }
     std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_m)
 }
@@ -1267,6 +1378,7 @@ priv fn run_server_task_scope(
     rt_shared: std.sync.Shared<BloodbServerState>,
     pool: http.WorkerPool,
     has_mongo: bool,
+    mongo_max_conns: u64,
     has_replica: bool,
     mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
 ) -> Option<bloodb.doc.DbError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
@@ -1294,7 +1406,7 @@ priv fn run_server_task_scope(
             }
             let mt: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_mongo {
                 let t = fork {
-                    run_mongo_wire_task(host_shared, mongo_h, mfd_box, ready_flag)
+                    run_mongo_wire_task(host_shared, mongo_h, mfd_box, ready_flag, mongo_max_conns)
                 }
                 let _ = ready_flag.wait_timeout(5_000_000_000u64)
                 Option.Some<std.tasks.Task<(), std.tasks.NoError>>(move t)
@@ -1325,79 +1437,64 @@ priv fn run_server_task_scope(
     }
 }
 
-/// Start BlooDB HTTP/TLS server with bounded `WorkerPool` offload, optional `--mongo-port` TCP wire gateway,
-/// and `--replica-of` streaming sync.
-pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { bloodb.doc.DbError } {
-    let addr = parse_bind_addr(opts.host)?
-    let (init_eng, has_replica) = init_server_engine(opts)?
-    let srv_cfg = http.ServerConfig {
-        addr,
-        port: opts.port,
-        config: http.Config { max_body: 16_777_216u64 },
-        max_conns: 128u64,
-        tick_ms: .Some(1000u64),
-        drain_ms: 5000u64,
-    }
-    let (bound_srv, caller_handle) = try {
-        http.BoundServer.bind(srv_cfg)?
-    } catch {
-        e => fail bloodb.doc.io_err("bind HTTP on ${opts.host}:${opts.port}", e)
-    }
-    defer caller_handle.release()
-    let sigs = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
-        e => {
-            bound_srv.close()
-            fail bloodb.doc.io_err("open signal watcher", e)
+priv fn bind_optional_mongo_listener(addr: u32, mongo_port: Option<u16>) -> (Option<std.os.Fd>, Option<u16>) needs { std.sys.Net } fails { bloodb.doc.DbError } {
+    match mongo_port {
+        .Some(mp) => {
+            let (mfd, actual_mp) = bind_mongo_listener(addr, mp)?
+            (.Some(move mfd), .Some(actual_mp))
         }
+        .None => (.None, .None)
     }
-    defer { std.sys.Signals.close(move sigs) ?? () }
+}
 
-    let use_tls = opts.tls_cert is .Some(_) && opts.tls_key is .Some(_)
-    let tls_srv_opt = try {
-        build_optional_tls_server(opts)?
-    } catch {
-        e => {
-            bound_srv.close()
+priv fn cleanup_bound_server_resources(
+    move bound_srv: http.BoundServer,
+    move tls_srv_opt: Option<tls.TlsServer>,
+    move mongo_fd_opt: Option<std.os.Fd>,
+) needs { std.sys.Net } {
+    if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
+    if move mongo_fd_opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+    bound_srv.close()
+}
+
+priv fn run_bound_server_inner(
+    opts: ServeOpts,
+    move bound_srv: http.BoundServer,
+    move tls_srv_opt: Option<tls.TlsServer>,
+    sigs: std.sys.SignalWatcher,
+    move mongo_fd_opt: Option<std.os.Fd>,
+    use_tls: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { bloodb.doc.DbError } {
+    let (init_eng, has_replica) = match (try { init_server_engine(opts)? }) {
+        .Ok(v) => v
+        .Err(e) => {
+            cleanup_bound_server_resources(move bound_srv, move tls_srv_opt, move mongo_fd_opt)
             fail e
         }
     }
-
-    let mongo_fd_opt: Option<std.os.Fd> = match opts.mongo_port {
-        .Some(mp) => {
-            let mfd = try { bind_mongo_listener(addr, mp)? } catch {
-                e => {
-                    if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
-                    bound_srv.close()
-                    fail e
-                }
-            }
-            .Some(move mfd)
-        }
-        .None => .None
-    }
-
     let max_w = http.WorkerPool.max_workers()
     let n_workers = if max_w < 16u64 { max_w } else { 16u64 }
-    let pool = try {
+    let pool = match (try {
         http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 128u64, retry_after_secs: Option.Some(1u64) },
             workers: n_workers,
             max_response_bytes: bloodb.doc.MAX_RESPONSE_BYTES,
         })?
-    } catch {
-        _ => {
-            if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
-            if move mongo_fd_opt is .Some(f) { std.sys.Net.close_quiet(move f) }
-            bound_srv.close()
+    }) {
+        .Ok(p) => p
+        .Err(_) => {
+            cleanup_bound_server_resources(move bound_srv, move tls_srv_opt, move mongo_fd_opt)
             fail bloodb.doc.DbError.Io { msg: "Failed to initialize HTTP worker pool" }
         }
     }
     defer pool.release()
 
     let is_rep_init = init_eng.state.is_replica
+    let smode = init_eng.storage_mode
+    let eff_dir = init_eng.data_dir.clone()
     let width = std.tasks.Tasks.width()
     let max_argon2 = if width / 2u64 < 1u64 { 1u64 } else { width / 2u64 }
-    let rt_shared = bloodb_server_state_new(opts.data_dir, opts.api_key, is_rep_init, max_argon2)
+    let rt_shared = bloodb_server_state_new(eff_dir, opts.api_key, is_rep_init, smode, max_argon2)
     defer bloodb_server_state_release(move rt_shared)
 
     let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
@@ -1422,8 +1519,92 @@ pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, 
         rt_shared,
         pool,
         has_mongo,
+        opts.mongo_max_conns,
         has_replica,
         mfd_box,
     )
     if run_err is .Some(e) { fail e }
+}
+
+priv fn resolve_serve_opts(opts: ServeOpts, actual_http_port: u16, actual_mongo_port: Option<u16>) -> ServeOpts {
+    ServeOpts {
+        data_dir: opts.data_dir.clone(),
+        host: opts.host.clone(),
+        port: actual_http_port,
+        api_key: opts.api_key.clone(),
+        tls_cert: opts.tls_cert.clone(),
+        tls_key: opts.tls_key.clone(),
+        mongo_port: actual_mongo_port,
+        mongo_max_conns: opts.mongo_max_conns,
+        replica_of: opts.replica_of.clone(),
+        in_memory: opts.in_memory,
+        ready_json: opts.ready_json,
+    }
+}
+
+/// Start BlooDB HTTP/TLS server with bounded `WorkerPool` offload, optional `--mongo-port` TCP wire gateway,
+/// and `--replica-of` streaming sync.
+pub fn run_http_server_opts(opts: ServeOpts) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { bloodb.doc.DbError } {
+    validate_tls_pair(opts)?
+    if opts.in_memory {
+        if opts.replica_of is .Some(purl) && !purl.trim().is_empty() {
+            fail bloodb.doc.DbError.ValidationFailed { msg: "--in-memory cannot be combined with --replica-of" }
+        }
+    }
+    let addr = parse_bind_addr(opts.host)?
+    let srv_cfg = http.ServerConfig {
+        addr,
+        port: opts.port,
+        config: http.Config { max_body: 16_777_216u64 },
+        max_conns: 128u64,
+        tick_ms: .Some(1000u64),
+        drain_ms: 5000u64,
+    }
+    let (bound_srv, caller_handle) = try {
+        http.BoundServer.bind(srv_cfg)?
+    } catch {
+        e => fail bloodb.doc.io_err("bind HTTP on ${opts.host}:${opts.port}", e)
+    }
+    defer caller_handle.release()
+    let actual_http_port = bound_srv.port()
+    if actual_http_port == 0u16 {
+        bound_srv.close()
+        fail bloodb.doc.DbError.Io { msg: "Bound HTTP server reported port 0" }
+    }
+    let sigs = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
+        e => {
+            bound_srv.close()
+            fail bloodb.doc.io_err("open signal watcher", e)
+        }
+    }
+    defer { std.sys.Signals.close(move sigs) ?? () }
+
+    let use_tls = opts.tls_cert is .Some(_) && opts.tls_key is .Some(_)
+    let tls_srv_opt = try {
+        build_optional_tls_server(opts)?
+    } catch {
+        e => {
+            bound_srv.close()
+            fail e
+        }
+    }
+
+    let (mongo_fd_opt, actual_mongo_port) = try {
+        bind_optional_mongo_listener(addr, opts.mongo_port)?
+    } catch {
+        e => {
+            if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
+            bound_srv.close()
+            fail e
+        }
+    }
+
+    let eff_opts = resolve_serve_opts(opts, actual_http_port, actual_mongo_port)
+    if eff_opts.in_memory {
+        provide { std.sys.MemFs() } {
+            run_bound_server_inner(eff_opts, move bound_srv, move tls_srv_opt, sigs, move mongo_fd_opt, use_tls)?
+        }
+    } else {
+        run_bound_server_inner(eff_opts, move bound_srv, move tls_srv_opt, sigs, move mongo_fd_opt, use_tls)?
+    }
 }

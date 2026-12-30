@@ -1,0 +1,567 @@
+namespace bloodb
+
+priv const IN_MEM_TEST_CERT_PEM: str = r#"-----BEGIN CERTIFICATE-----
+MIIBvTCCAWOgAwIBAgIUCu/IAxRkkRIslQwOU/yIJ8zGRE0wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyODA0MTc1NFoXDTM2MTIyNTA0
+MTc1NFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAELZ2+065JGMODwcVHLs0MLFDQ8RpmpgjU1BoYill514VvSSzyrKcwuSYW
+aZmZ3eAHjgjKYx3+SPln6FDhVf8F8aOBkjCBjzAdBgNVHQ4EFgQUOKZgh3AEFTCO
+545OP8wSRkQH2bcwHwYDVR0jBBgwFoAUOKZgh3AEFTCO545OP8wSRkQH2bcwDAYD
+VR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEw
+GgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUCIBFs
+MhekI+Ot3ggZMrfnBL0RBARcUMVILjJYGlM8r1hbAiEAswe9r6/X1W5U839d4mqb
+41clwGDsQh3IrNXiiLVTbfc=
+-----END CERTIFICATE-----"#
+
+priv const IN_MEM_TEST_KEY_PEM: str = r#"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWmZg0LIeH9NdOcPd
+VL1dXJJRv75BzBevb//vX/5OarahRANCAAQtnb7TrkkYw4PBxUcuzQwsUNDxGmam
+CNTUGhiKWXnXhW9JLPKspzC5JhZpmZnd4AeOCMpjHf5I+WfoUOFV/wXx
+-----END PRIVATE KEY-----"#
+
+priv fn mem_test_exec(mut eng: bloodb.engine.Engine, json_req: str) -> bloodb.command.CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let doc = bloodb.doc.parse_doc(json_req)?
+    bloodb.command.execute_command(mut eng, doc, .None)
+}
+
+priv fn mem_test_wire_op_msg(port: u16, cmd_json: str) -> bloodb.doc.DocValue needs { std.sys.Net } fails { std.sys.IoError, bloodb.doc.DbError } {
+    let cmd_doc = bloodb.doc.parse_doc(cmd_json)?
+    let b0 = test_encode_wire_bson(cmd_doc)?
+    let total_len: u32 = (16u64 + 4u64 + 1u64 + b0.len()).to_u32()
+    let pkt = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    pkt.push_u32_le(total_len)
+    pkt.push_u32_le(77u32)
+    pkt.push_u32_le(0u32)
+    pkt.push_u32_le(bloodb.wire.OP_MSG.to_u32())
+    pkt.push_u32_le(0u32)
+    pkt.push_byte(0u8)
+    pkt.push_bytes(b0.view_of())
+
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, pkt.view_of())?
+    let resp = std.bytes.Bytes.new()
+    while resp.len() < 4u64 {
+        let n = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if n == 0u64 { break }
+    }
+    let msg_len = bloodb.doc.read_i32_le(resp.view_of(), 0u64)?.to_u64()
+    while resp.len() < msg_len {
+        let n = std.sys.Net.recv_upto(fd, mut resp, msg_len - resp.len())?
+        if n == 0u64 { break }
+    }
+    let (reply_doc, _) = bloodb.doc.decode_wire_bson_prefix(resp.view_of(), 21u64)?
+    reply_doc
+}
+
+priv fn mem_test_https_get_health(port: u16, cert_pem: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.Error, std.Malformed, std.os.Errno } {
+    let roots = tls.TrustStore.from_pem(std.bytes.of_str(cert_pem).view_of())?
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: "localhost" },
+        roots: move roots,
+        alpn: ["http/1.1"],
+    }
+    let seed_vec = std.sys.Random.bytes(32u64)?
+    let seed = tls.array32(seed_vec.view_of())
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), port), Option.None)?
+    if (try { std.sys.Net.set_nonblocking(fd, true)? }) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let now_ts = std.sys.Clock.wall()
+    let now_ns = std.sys.Clock.now()
+    let now_ms = now_ns / 1_000_000u64
+    let deadline_ns = now_ns + 5_000_000_000u64
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ms, 5_000u64)
+    let sock = http.Socket.handshake(move hs, deadline_ns)?
+    defer http.Socket.close(move sock)
+    let req_str = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    http.Socket.write_all(mut sock, std.bytes.of_str(req_str).view_of(), deadline_ns)?
+    http.Socket.flush(mut sock, deadline_ns)?
+    let out = std.bytes.Bytes.new()
+    while out.len() < 16_384u64 {
+        let got = http.Socket.read(mut sock, mut out, 4096u64, deadline_ns)?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(out.view_of())?
+}
+
+test "in_memory engine CRUD indexes MVCC checkpoint and stats" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let eng = bloodb.engine.Engine.new_in_memory(.None)
+            assert eng.storage_mode.is_memory()
+            assert eng.storage_mode.as_str() == "memory"
+            bloodb.engine.ensure_data_dir(eng)?
+
+            assert mem_test_exec(mut eng, r#"{"action":"createIndex","collection":"items","key":{"tag":1}}"#)?.status == 200u16
+            assert mem_test_exec(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"a","tag":"alpha","v":1}}"#)?.status == 200u16
+            assert mem_test_exec(mut eng, r#"{"action":"insertMany","collection":"items","documents":[{"_id":"b","tag":"beta","v":2}]}"#)?.status == 200u16
+
+            let r_ix = mem_test_exec(mut eng, r#"{"action":"find","collection":"items","filter":{"tag":"alpha"}}"#)?
+            assert r_ix.status == 200u16 && r_ix.body_json.contains("IXSCAN") && r_ix.body_json.contains("\"v\":1")
+
+            assert mem_test_exec(mut eng, r#"{"action":"updateOne","collection":"items","filter":{"_id":"a"},"update":{"$set":{"v":10}}}"#)?.status == 200u16
+
+            // MVCC transaction commit
+            let r_tx1 = mem_test_exec(mut eng, r#"{"action":"beginTransaction"}"#)?
+            assert r_tx1.status == 200u16
+            let tx1 = ((bloodb.doc.parse_doc(r_tx1.body_json)?.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+            assert mem_test_exec(mut eng, "{\"action\":\"insertOne\",\"collection\":\"items\",\"txId\":\"${tx1}\",\"document\":{\"_id\":\"tx_ok\",\"tag\":\"tx\",\"v\":99}}")?.status == 200u16
+            assert mem_test_exec(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx1}\"}")?.status == 200u16
+
+            // MVCC transaction abort
+            let r_tx2 = mem_test_exec(mut eng, r#"{"action":"beginTransaction"}"#)?
+            let tx2 = ((bloodb.doc.parse_doc(r_tx2.body_json)?.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+            assert mem_test_exec(mut eng, "{\"action\":\"insertOne\",\"collection\":\"items\",\"txId\":\"${tx2}\",\"document\":{\"_id\":\"tx_ab\",\"tag\":\"tx\",\"v\":77}}")?.status == 200u16
+            assert mem_test_exec(mut eng, "{\"action\":\"abortTransaction\",\"txId\":\"${tx2}\"}")?.status == 200u16
+
+            assert mem_test_exec(mut eng, r#"{"action":"deleteOne","collection":"items","filter":{"_id":"b"}}"#)?.status == 200u16
+
+            // Explicit checkpoint skips wal_archive/*.wal and preserves data
+            let r_cp = mem_test_exec(mut eng, r#"{"action":"checkpoint"}"#)?
+            assert r_cp.status == 200u16
+            let cp_res = bloodb.doc.parse_doc(r_cp.body_json)?.get("result") ?? bloodb.doc.doc_empty_obj()
+            assert cp_res.get("checkpointGen") is .Some(.Int(1i64))
+
+            let r_st = mem_test_exec(mut eng, r#"{"action":"stats"}"#)?
+            assert r_st.status == 200u16
+            let st_res = bloodb.doc.parse_doc(r_st.body_json)?.get("result") ?? bloodb.doc.doc_empty_obj()
+            assert st_res.get("storageMode") is .Some(.Str("memory"))
+            assert st_res.get("dataDir") is .Some(.Str(dd)) && dd == bloodb.engine.IN_MEMORY_DATA_DIR
+            assert st_res.get("walArchiveSegments") is .Some(.Int(0i64))
+            assert st_res.get("walArchiveBytes") is .Some(.Int(0i64))
+            assert st_res.get("totalDocuments") is .Some(.Int(2i64))
+
+            let r_find_a = mem_test_exec(mut eng, r#"{"action":"findOne","collection":"items","filter":{"_id":"a"}}"#)?
+            assert r_find_a.body_json.contains("\"v\":10")
+            let r_find_ab = mem_test_exec(mut eng, r#"{"action":"findOne","collection":"items","filter":{"_id":"tx_ab"}}"#)?
+            assert r_find_ab.body_json.contains("\"document\":null")
+        }
+        assert !std.sys.Fs.exists(bloodb.engine.IN_MEMORY_DATA_DIR)?
+    }
+}
+
+test "in_memory engine fails closed on backup restorePitr and pruneWalArchive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let eng = bloodb.engine.Engine.new_in_memory(.None)
+            bloodb.engine.ensure_data_dir(eng)?
+
+            let r_bk = mem_test_exec(mut eng, r#"{"action":"backup","destDir":"/tmp/mem_bk"}"#)?
+            assert r_bk.status == 400u16 && r_bk.body_json.contains("VALIDATION_FAILED")
+
+            let r_pitr = mem_test_exec(mut eng, r#"{"action":"restorePitr","destDir":"/tmp/mem_pitr"}"#)?
+            assert r_pitr.status == 400u16 && r_pitr.body_json.contains("VALIDATION_FAILED")
+
+            let r_prune = mem_test_exec(mut eng, r#"{"action":"pruneWalArchive","keepSegments":1}"#)?
+            assert r_prune.status == 400u16 && r_prune.body_json.contains("VALIDATION_FAILED")
+
+            let r_pull = mem_test_exec(mut eng, r#"{"action":"replPull","primaryUrl":"http://127.0.0.1:1"}"#)?
+            assert r_pull.status == 400u16 && r_pull.body_json.contains("VALIDATION_FAILED")
+
+            let r_promote = mem_test_exec(mut eng, r#"{"action":"replPromote"}"#)?
+            assert r_promote.status == 400u16 && r_promote.body_json.contains("VALIDATION_FAILED")
+        }
+    }
+}
+
+test "ping and health command envelopes include storageMode in memory and disk modes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let eng = bloodb.engine.Engine.new_in_memory(.None)
+            bloodb.engine.ensure_data_dir(eng)?
+
+            let r_ping = mem_test_exec(mut eng, r#"{"action":"ping"}"#)?
+            assert r_ping.status == 200u16 && r_ping.body_json.contains("\"storageMode\":\"memory\"")
+
+            let r_health = mem_test_exec(mut eng, r#"{"action":"health"}"#)?
+            assert r_health.status == 200u16 && r_health.body_json.contains("\"storageMode\":\"memory\"")
+
+            let disk_eng = bloodb.engine.Engine.new("/tmp/mem_disk_ping_test", .None)
+            bloodb.engine.ensure_data_dir(disk_eng)?
+
+            let r_dping = mem_test_exec(mut disk_eng, r#"{"action":"ping"}"#)?
+            assert r_dping.status == 200u16 && r_dping.body_json.contains("\"storageMode\":\"disk\"")
+
+            let r_dhealth = mem_test_exec(mut disk_eng, r#"{"action":"health"}"#)?
+            assert r_dhealth.status == 200u16 && r_dhealth.body_json.contains("\"storageMode\":\"disk\"")
+        }
+    }
+}
+
+priv fn mem_make_1mib_str() -> str {
+    let s = "aaaaaaaaaaaaaaaa"
+    for _ in 0u64..16u64 {
+        s = "${s}${s}"
+    }
+    s
+}
+
+test "in_memory watch fails closed when evicted from change ring" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let eng = bloodb.engine.Engine.new_in_memory(.None)
+            bloodb.engine.ensure_data_dir(eng)?
+
+            let r0 = mem_test_exec(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":"seed","v":1}}"#)?
+            assert r0.status == 200u16
+            let covered_evs = bloodb.engine.load_change_events_hot(
+                eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, bloodb.engine.ChangeFilter.All, 100u64,
+            )?
+            assert covered_evs.len() == 1u64
+            let r_w0 = mem_test_exec(mut eng, r#"{"action":"watch","sinceLsn":0}"#)?
+            assert r_w0.status == 200u16 && r_w0.body_json.contains("\"seed\"")
+
+            // Checkpoint 1 before overflowing the 16 MiB change ring.
+            let _ = bloodb.engine.checkpoint_locked(mut eng)?
+            let payload = mem_make_1mib_str()
+            for i in 0u64..18u64 {
+                let id_str = "big_${i}"
+                let r_big = mem_test_exec(
+                    mut eng,
+                    "{\"action\":\"insertOne\",\"collection\":\"c\",\"document\":{\"_id\":\"${id_str}\",\"p\":\"${payload}\"}}",
+                )?
+                assert r_big.status == 200u16
+            }
+            assert eng.state.change_ring_floor_lsn > 1u64
+
+            // Non-empty wal.log case: evicted sinceLsn=0 must fail with ValidationFailed, never Corrupt or silent skip.
+            let res_ev_wal = try {
+                bloodb.engine.load_change_events_hot(
+                    eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, bloodb.engine.ChangeFilter.All, 100u64,
+                )?
+            }
+            let is_val_wal = match res_ev_wal {
+                .Err(.ValidationFailed { msg: _ }) => true
+                _ => false
+            }
+            assert is_val_wal
+            let r_w_wal = mem_test_exec(mut eng, r#"{"action":"watch","sinceLsn":0}"#)?
+            assert r_w_wal.status == 400u16 && r_w_wal.body_json.contains("VALIDATION_FAILED")
+
+            // Empty wal.log case right after checkpoint: still fails closed with ValidationFailed.
+            let _ = bloodb.engine.checkpoint_locked(mut eng)?
+            let res_ev_empty = try {
+                bloodb.engine.load_change_events_hot(
+                    eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, bloodb.engine.ChangeFilter.All, 100u64,
+                )?
+            }
+            let is_val_empty = match res_ev_empty {
+                .Err(.ValidationFailed { msg: _ }) => true
+                _ => false
+            }
+            assert is_val_empty
+            let r_w_empty = mem_test_exec(mut eng, r#"{"action":"watch","sinceLsn":0}"#)?
+            assert r_w_empty.status == 400u16 && r_w_empty.body_json.contains("VALIDATION_FAILED")
+
+            // Covered floor LSN still watches cleanly.
+            let floor_lsn = eng.state.change_ring_floor_lsn
+            let r_w_floor = mem_test_exec(mut eng, "{\"action\":\"watch\",\"sinceLsn\":${floor_lsn}}")?
+            assert r_w_floor.status == 200u16
+        }
+    }
+}
+
+test "in_memory cli option validation and interactive shell" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert run_cli(["serve", "--in-memory", "--data", "/tmp/x"]) == 2u8
+        assert run_cli(["serve", "--in-memory", "--replica-of", "http://127.0.0.1:7654"]) == 2u8
+        assert run_cli(["shell", "--in-memory", "--data", "/tmp/x"]) == 2u8
+        assert run_cli(["query", "--in-memory"]) == 2u8
+        assert run_cli(["backup", "--in-memory", "--dest", "/tmp/b"]) == 2u8
+        assert run_cli(["cgi", "--in-memory"]) == 2u8
+
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"action\":\"insertOne\",\"collection\":\"c\",\"document\":{\"_id\":\"s1\",\"v\":5}}\ncheckpoint\nstats\nexit\n")
+            assert run_cli(["shell", "--in-memory"]) == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("storage: in-memory")
+            assert out.contains("\"storageMode\": \"memory\"")
+            assert out.contains("\"walArchiveSegments\": 0")
+        }
+    }
+}
+
+priv fn mem_http_post(http_port: u16, path: str, accept: str, body: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    srv_test_http_call(
+        http_port,
+        "POST ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: ${accept}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}",
+    )?
+}
+
+priv fn verify_inmem_http_adv_checks(http_port: u16) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let r_api_h = mem_http_post(http_port, "/api", "application/json", r#"{"action":"health"}"#)?
+    assert r_api_h.contains("200 OK") && r_api_h.contains("\"storageMode\":\"memory\"")
+
+    let r_ndjson_h = mem_http_post(http_port, "/api", "application/x-ndjson", r#"{"action":"health"}"#)?
+    assert r_ndjson_h.contains("200 OK") && r_ndjson_h.contains("\"storageMode\":\"memory\"")
+
+    let r_stream_p = mem_http_post(http_port, "/api/stream", "application/x-ndjson", "{\"action\":\"ping\"}\n")?
+    assert r_stream_p.contains("200 OK") && r_stream_p.contains("\"storageMode\":\"memory\"")
+
+    let r_db_pull = mem_http_post(http_port, "/db/c/replPull", "application/json", r#"{"primaryUrl":"http://127.0.0.1:1"}"#)?
+    assert r_db_pull.contains("400 Bad Request") && r_db_pull.contains("VALIDATION_FAILED")
+
+    let r_db_prom = mem_http_post(http_port, "/db/c/replPromote", "application/json", r#"{}"#)?
+    assert r_db_prom.contains("400 Bad Request") && r_db_prom.contains("VALIDATION_FAILED")
+
+    let r_chg = srv_test_http_call(http_port, "GET /changes?sinceLsn=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+    assert r_chg.contains("200 OK")
+    assert r_chg.contains("\"hw1\"")
+    true
+}
+
+priv fn run_inmem_test_servers_inner(
+    move bound_http: http.BoundServer,
+    move bound_tls: http.BoundServer,
+    move tls_srv_opt: Option<tls.TlsServer>,
+    move mongo_fd: std.os.Fd,
+    http_port: u16,
+    tls_port: u16,
+    mongo_port: u16,
+    h_http_cli: http.ServerHandle,
+    h_tls_cli: http.ServerHandle,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { bloodb.doc.DbError, std.sys.IoError } {
+    let eng = bloodb.engine.Engine.new_in_memory(.None)
+    if (try { bloodb.engine.ensure_data_dir(eng)? }) is .Err(e) {
+        cleanup_bound_server_resources(move bound_http, move tls_srv_opt, .Some(move mongo_fd))
+        bound_tls.close()
+        fail e
+    }
+    let pool = match (try {
+        http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: Option.Some(1u64) },
+            workers: 2u64,
+            max_response_bytes: bloodb.doc.MAX_RESPONSE_BYTES,
+        })?
+    }) {
+        .Ok(p) => p
+        .Err(_) => {
+            cleanup_bound_server_resources(move bound_http, move tls_srv_opt, .Some(move mongo_fd))
+            bound_tls.close()
+            fail bloodb.doc.DbError.Io { msg: "WorkerPool init failed" }
+        }
+    }
+    defer pool.release()
+
+    let rt_shared = bloodb_server_state_new(bloodb.engine.IN_MEMORY_DATA_DIR, .None, false, bloodb.engine.StorageMode.Memory, 2u64)
+    defer bloodb_server_state_release(move rt_shared)
+    let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
+        std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))
+    defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+
+    let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+        std.sync.Shared.new_mutex<Option<std.os.Fd>>(Option.Some(move mongo_fd))
+    defer {
+        std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+            if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+        })
+    }
+    let ready_flag = std.sync.WaitFlag.new()
+    defer ready_flag.close()
+    let mongo_h = bound_http.handle()
+    defer mongo_h.release()
+
+    provide { http.SseHub.None, BloodbWorkerHandler(host_shared, rt_shared) } {
+        scope {
+            let t_pool = fork {
+                let p_run = pool.share()
+                defer p_run.release()
+                p_run.run()
+            }
+            defer {
+                bloodb_server_state_close_permits(rt_shared)
+                pool.close()
+            }
+            let t_mongo = fork {
+                run_mongo_wire_task(host_shared, mongo_h, mfd_box, ready_flag, bloodb.wire.DEFAULT_MAX_WIRE_CONNS)
+            }
+            let _ = ready_flag.wait_timeout(5_000_000_000u64)
+
+            let t_cli = fork {
+                let sh_h = h_http_cli.share()
+                defer sh_h.release()
+                defer sh_h.shutdown()
+                let ok: bool = try {
+                    let r_h = srv_test_http_call(http_port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                    let ok_h = r_h.contains("200 OK") && r_h.contains("\"storageMode\":\"memory\"")
+
+                    let r_repl = srv_test_http_call(http_port, "GET /repl/wal?fromLsn=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                    let ok_repl = r_repl.contains("400 Bad Request") && r_repl.contains("VALIDATION_FAILED")
+
+                    let bk_body = r#"{"action":"backup","destDir":"/tmp/bad"}"#
+                    let r_bk = srv_test_http_call(http_port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bk_body.len()}\r\nConnection: close\r\n\r\n${bk_body}")?
+                    let ok_bk = r_bk.contains("400 Bad Request") && r_bk.contains("VALIDATION_FAILED")
+
+                    let ins_body = r#"{"action":"insertOne","collection":"items","document":{"_id":"hw1","v":123}}"#
+                    let r_ins = srv_test_http_call(http_port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${ins_body.len()}\r\nConnection: close\r\n\r\n${ins_body}")?
+                    let ok_ins = r_ins.contains("200 OK")
+
+                    // Read HTTP-inserted doc via Mongo Wire OP_MSG
+                    let w_find = mem_test_wire_op_msg(mongo_port, r#"{"find":"items","filter":{"_id":"hw1"},"$db":"bloodb"}"#)?
+                    let w_batch = (w_find.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch")
+                    let ok_wfind = match w_batch {
+                        .Some(.Arr(docs)) => docs.len() == 1u64 && (docs[0].get("v") is .Some(.Int(123i64)))
+                        _ => false
+                    }
+
+                    // Write via Mongo Wire OP_MSG and read back via HTTP /api
+                    let w_ins = mem_test_wire_op_msg(mongo_port, r#"{"insert":"items","documents":[{"_id":"wm1","v":456}],"$db":"bloodb"}"#)?
+                    let ok_wins = w_ins.get("n") is .Some(.Int(1i64))
+                    let f_body = r#"{"action":"findOne","collection":"items","filter":{"_id":"wm1"}}"#
+                    let r_f = srv_test_http_call(http_port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${f_body.len()}\r\nConnection: close\r\n\r\n${f_body}")?
+                    let ok_rf = r_f.contains("200 OK") && r_f.contains("\"v\":456")
+
+                    let ok_adv = verify_inmem_http_adv_checks(http_port)?
+
+                    ok_h && ok_repl && ok_bk && ok_ins && ok_wfind && ok_wins && ok_rf && ok_adv
+                } catch {
+                    _ => false
+                }
+                ok
+            }
+
+            let srv_res: Option<()> = provide {
+                BloodbExchange(host_shared, rt_shared),
+                BloodbTicker(host_shared),
+                http.WorkerLane.FromPool(pool),
+                http.PipeLane.None,
+            } {
+                try { http.BoundServer.run(move bound_http)? }
+            }
+            h_http_cli.shutdown()
+            let cli_ok = t_cli.join_ok()
+            t_mongo.join_ok()
+
+            let t_tls_cli = fork {
+                let sh_t = h_tls_cli.share()
+                defer sh_t.release()
+                defer sh_t.shutdown()
+                let ok: bool = try {
+                    let r_tls = mem_test_https_get_health(tls_port, IN_MEM_TEST_CERT_PEM)?
+                    r_tls.contains("200 OK") && r_tls.contains("\"storageMode\":\"memory\"")
+                } catch {
+                    _ => false
+                }
+                ok
+            }
+            let tls_res: Option<()> = provide {
+                BloodbExchange(host_shared, rt_shared),
+                BloodbTicker(host_shared),
+                http.WorkerLane.FromPool(pool),
+                http.PipeLane.None,
+            } {
+                match move tls_srv_opt {
+                    .Some(tsrv) => try { http.BoundServer.run_tls(move bound_tls, move tsrv)? }
+                    .None => { bound_tls.close(); .None }
+                }
+            }
+            h_tls_cli.shutdown()
+            let tls_cli_ok = t_tls_cli.join_ok()
+
+            bloodb_server_state_close_permits(rt_shared)
+            pool.close()
+            t_pool.join_ok()
+            assert srv_res is .Some(_)
+            assert cli_ok
+            assert tls_res is .Some(_)
+            assert tls_cli_ok
+        }
+    }
+}
+
+test "in_memory server HTTP Wire health repl rejection and TLS host PEM pre-read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if http.WorkerPool.max_workers() < 2u64 { return }
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_inmem_srv_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let cert_path = std.path.join(tmp.path(), "server.crt")
+        let key_path = std.path.join(tmp.path(), "server.key")
+        let empty_host_dir = std.path.join(tmp.path(), "empty_host_dir")
+        std.sys.Fs.make_dir_all(empty_host_dir)?
+        std.sys.Fs.write(cert_path, std.bytes.of_str(IN_MEM_TEST_CERT_PEM))?
+        std.sys.Fs.write(key_path, std.bytes.of_str(IN_MEM_TEST_KEY_PEM))?
+
+        // Host-OS bindings and TLS PEM reads happen BEFORE entering MemFs
+        let addr = parse_bind_addr("127.0.0.1")?
+        let tls_srv_opt = build_optional_tls_server(ServeOpts {
+            data_dir: bloodb.engine.IN_MEMORY_DATA_DIR,
+            host: "127.0.0.1",
+            port: 0u16,
+            api_key: .None,
+            tls_cert: .Some(cert_path),
+            tls_key: .Some(key_path),
+            mongo_port: .None,
+            replica_of: .None,
+            in_memory: true,
+        })?
+        assert tls_srv_opt is .Some(_)
+
+        let (bound_http, h_http_main) = try {
+            http.BoundServer.bind(http.ServerConfig {
+                addr,
+                port: 0u16,
+                config: http.Config { max_body: 16_777_216u64 },
+                max_conns: 16u64,
+                tick_ms: .None,
+                drain_ms: 1_000u64,
+            })?
+        } catch {
+            e => {
+                if move tls_srv_opt is .Some(ts) { tls.TlsServer.close(move ts) }
+                fail e
+            }
+        }
+        defer h_http_main.release()
+        let http_port = bound_http.port()
+        let h_http_cli = bound_http.handle()
+        defer h_http_cli.release()
+
+        let (bound_tls, h_tls_main) = try {
+            http.BoundServer.bind(http.ServerConfig {
+                addr,
+                port: 0u16,
+                config: http.Config { max_body: 16_777_216u64 },
+                max_conns: 16u64,
+                tick_ms: .None,
+                drain_ms: 1_000u64,
+            })?
+        } catch {
+            e => {
+                cleanup_bound_server_resources(move bound_http, move tls_srv_opt, .None)
+                fail e
+            }
+        }
+        defer h_tls_main.release()
+        let tls_port = bound_tls.port()
+        let h_tls_cli = bound_tls.handle()
+        defer h_tls_cli.release()
+
+        let (mongo_fd, mongo_port) = try {
+            bind_mongo_listener(addr, 0u16)?
+        } catch {
+            e => {
+                cleanup_bound_server_resources(move bound_http, move tls_srv_opt, .None)
+                bound_tls.close()
+                fail e
+            }
+        }
+
+        provide { std.sys.MemFs() } {
+            run_inmem_test_servers_inner(
+                move bound_http,
+                move bound_tls,
+                move tls_srv_opt,
+                move mongo_fd,
+                http_port,
+                tls_port,
+                mongo_port,
+                h_http_cli,
+                h_tls_cli,
+            )?
+        }
+        assert std.sys.Fs.list(empty_host_dir)?.is_empty()
+        assert !std.sys.Fs.exists(bloodb.engine.IN_MEMORY_DATA_DIR)?
+    }
+}

@@ -102,7 +102,8 @@ priv fn matches_type_alias(val: bloodb.doc.DocValue, t: str) -> bool {
         "double" => val is .Float(_)
         "decimal" | "decimal128" => val is .Decimal(_)
         "date" => val is .DateTime(_)
-        "binData" | "binary" => val is .Bytes(_)
+        "binData" | "binary" => val is .Binary { .. }
+        "objectId" => val is .ObjectId(_)
         _ => val.type_name() == t
     }
 }
@@ -113,7 +114,8 @@ priv fn matches_type_code(val: bloodb.doc.DocValue, code: i64) -> bool {
         2i64 => val is .Str(_)
         3i64 => val is .Obj(_)
         4i64 => val is .Arr(_)
-        5i64 => val is .Bytes(_)
+        5i64 => val is .Binary { .. }
+        7i64 => val is .ObjectId(_)
         8i64 => val is .Bool(_)
         9i64 => val is .DateTime(_)
         10i64 => val is .Null
@@ -613,14 +615,14 @@ pub fn matches_filter(doc: bloodb.doc.DocValue, filter: bloodb.doc.DocValue) -> 
 priv fn validate_type_alias(t: str) fails { bloodb.doc.DbError } {
     match t {
         "null" | "bool" | "int" | "long" | "double" | "number" | "decimal" | "decimal128"
-            | "string" | "array" | "object" | "date" | "binData" | "binary" => {}
+            | "string" | "array" | "object" | "date" | "binData" | "binary" | "objectId" => {}
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Unknown $$type alias '${t}'" }
     }
 }
 
 priv fn validate_type_code(code: i64) fails { bloodb.doc.DbError } {
     match code {
-        1i64 | 2i64 | 3i64 | 4i64 | 5i64 | 8i64 | 9i64 | 10i64 | 16i64 | 18i64 | 19i64 => {}
+        1i64 | 2i64 | 3i64 | 4i64 | 5i64 | 7i64 | 8i64 | 9i64 | 10i64 | 16i64 | 18i64 | 19i64 => {}
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported $$type code ${code}" }
     }
 }
@@ -866,8 +868,444 @@ pub fn parse_sort_spec(spec: bloodb.doc.DocValue) -> Vec<(str, i32)> fails { blo
     }
 }
 
+pub enum SortAtom {
+    EmptyArr,
+    Val(bloodb.doc.DocValue),
+}
+
+pub fn sort_atom_cmp(a: SortAtom, b: SortAtom) -> Ordering {
+    match (a, b) {
+        (.EmptyArr, .EmptyArr) => .Equal
+        (.EmptyArr, _) => .Less
+        (_, .EmptyArr) => .Greater
+        (.Val(x), .Val(y)) => bloodb.doc.bson_cmp(x, y)
+    }
+}
+
+priv struct ActiveKeyPath {
+    priv parts: Vec<str>,
+    priv depth: u64,
+}
+
+priv fn null_atom_row(n: u64) -> Vec<SortAtom> {
+    let row: Vec<SortAtom> = Vec.with_capacity<SortAtom>(n)
+    let i: u64 = 0u64
+    while i < n {
+        row.push(SortAtom.Val(bloodb.doc.DocValue.Null))
+        i = i + 1u64
+    }
+    row
+}
+
+priv fn filled_atom_row(n: u64, a: SortAtom) -> Vec<SortAtom> {
+    let row: Vec<SortAtom> = Vec.with_capacity<SortAtom>(n)
+    let i: u64 = 0u64
+    while i < n {
+        row.push(a.clone())
+        i = i + 1u64
+    }
+    row
+}
+
+priv fn parse_idx_seg_local(seg: str) -> Option<u64> {
+    if seg.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        i = i + 1u64
+    }
+    try {
+        .Some(std.num.parse_u64(seg)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parallel_array_err(for_sort: bool, idx_name: str) -> bloodb.doc.DbError {
+    if for_sort {
+        bloodb.doc.DbError.InvalidQuery { msg: "cannot sort with keys that are parallel arrays" }
+    } else {
+        bloodb.doc.DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${idx_name}'" }
+    }
+}
+
+priv fn combine_atom_subgroup_rows(
+    groups_pos: Vec<Vec<u64>>,
+    groups_rows: Vec<Vec<Vec<SortAtom>>>,
+    total_len: u64,
+) -> Vec<Vec<SortAtom>> {
+    let acc: Vec<Vec<SortAtom>> = [null_atom_row(total_len)]
+    let g: u64 = 0u64
+    while g < groups_rows.len() {
+        let pos_list = groups_pos[g]
+        let srows = groups_rows[g]
+        let next_acc: Vec<Vec<SortAtom>> = Vec.with_capacity<Vec<SortAtom>>(acc.len() * srows.len())
+        let ai: u64 = 0u64
+        while ai < acc.len() {
+            let si: u64 = 0u64
+            while si < srows.len() {
+                let r = acc[ai].clone()
+                let k: u64 = 0u64
+                while k < pos_list.len() {
+                    r[pos_list[k]] = srows[si][k].clone()
+                    k = k + 1u64
+                }
+                next_acc.push(move r)
+                si = si + 1u64
+            }
+            ai = ai + 1u64
+        }
+        acc = next_acc
+        g = g + 1u64
+    }
+    acc
+}
+
+priv fn partition_active_paths(active: Vec<ActiveKeyPath>) -> (Vec<u64>, Vec<u64>) {
+    let at_end: Vec<u64> = []
+    let remaining: Vec<u64> = []
+    let p: u64 = 0u64
+    while p < active.len() {
+        if active[p].depth >= active[p].parts.len() {
+            at_end.push(p)
+        } else {
+            remaining.push(p)
+        }
+        p = p + 1u64
+    }
+    (at_end, remaining)
+}
+
+priv fn extract_leaf_atom_rows(
+    cur: bloodb.doc.DocValue,
+    total: u64,
+    from_arr_idx: bool,
+) -> (Vec<Vec<SortAtom>>, bool) {
+    match cur {
+        .Arr(items) => {
+            if items.is_empty() {
+                return ([filled_atom_row(total, SortAtom.EmptyArr)], true)
+            }
+            if from_arr_idx {
+                return ([filled_atom_row(total, SortAtom.Val(cur.clone()))], false)
+            }
+            let rows: Vec<Vec<SortAtom>> = Vec.with_capacity<Vec<SortAtom>>(items.len())
+            let m: u64 = 0u64
+            while m < items.len() {
+                rows.push(filled_atom_row(total, SortAtom.Val(items[m].clone())))
+                m = m + 1u64
+            }
+            (rows, true)
+        }
+        _ => ([filled_atom_row(total, SortAtom.Val(cur.clone()))], false)
+    }
+}
+
+priv fn find_seg_group_idx(seg_names: Vec<str>, seg: str) -> Option<u64> {
+    let gi: u64 = 0u64
+    while gi < seg_names.len() {
+        if seg_names[gi] == seg { return .Some(gi) }
+        gi = gi + 1u64
+    }
+    .None
+}
+
+priv fn group_obj_active_paths(
+    active: Vec<ActiveKeyPath>,
+    remaining: Vec<u64>,
+) -> (Vec<str>, Vec<Vec<u64>>, Vec<Vec<ActiveKeyPath>>) {
+    let seg_names: Vec<str> = []
+    let seg_pos: Vec<Vec<u64>> = []
+    let seg_paths: Vec<Vec<ActiveKeyPath>> = []
+    let r: u64 = 0u64
+    while r < remaining.len() {
+        let pos = remaining[r]
+        let ap = active[pos]
+        let seg = ap.parts[ap.depth]
+        let next_ap = ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth + 1u64 }
+        match find_seg_group_idx(seg_names, seg) {
+            .Some(gi) => {
+                seg_pos[gi].push(pos)
+                seg_paths[gi].push(move next_ap)
+            }
+            .None => {
+                seg_names.push(seg.clone())
+                seg_pos.push([pos])
+                seg_paths.push([move next_ap])
+            }
+        }
+        r = r + 1u64
+    }
+    (seg_names, seg_pos, seg_paths)
+}
+
+priv fn extract_obj_atom_group(
+    cur: bloodb.doc.DocValue,
+    active: Vec<ActiveKeyPath>,
+    at_end: Vec<u64>,
+    remaining: Vec<u64>,
+    for_sort: bool,
+    idx_name: str,
+) -> (Vec<Vec<SortAtom>>, bool) fails { bloodb.doc.DbError } {
+    let total = active.len()
+    let groups_pos: Vec<Vec<u64>> = []
+    let groups_rows: Vec<Vec<Vec<SortAtom>>> = []
+    if !at_end.is_empty() {
+        groups_pos.push(at_end.clone())
+        groups_rows.push([filled_atom_row(at_end.len(), SortAtom.Val(cur.clone()))])
+    }
+    let (seg_names, seg_pos, seg_paths) = group_obj_active_paths(active, remaining)
+    let arr_subgroups: u64 = 0u64
+    let sg: u64 = 0u64
+    while sg < seg_names.len() {
+        match cur.get(seg_names[sg]) {
+            .Some(child) => {
+                let (srows, sarr) = extract_multikey_group(child, seg_paths[sg], false, for_sort, idx_name)?
+                if sarr {
+                    arr_subgroups = arr_subgroups + 1u64
+                    if arr_subgroups > 1u64 {
+                        fail parallel_array_err(for_sort, idx_name)
+                    }
+                }
+                groups_pos.push(seg_pos[sg].clone())
+                groups_rows.push(move srows)
+            }
+            .None => {
+                groups_pos.push(seg_pos[sg].clone())
+                groups_rows.push([null_atom_row(seg_pos[sg].len())])
+            }
+        }
+        sg = sg + 1u64
+    }
+    (combine_atom_subgroup_rows(groups_pos, groups_rows, total), arr_subgroups > 0u64)
+}
+
+priv fn find_u64_group_idx(nums: Vec<u64>, target: u64) -> Option<u64> {
+    let gi: u64 = 0u64
+    while gi < nums.len() {
+        if nums[gi] == target { return .Some(gi) }
+        gi = gi + 1u64
+    }
+    .None
+}
+
+priv fn partition_arr_active_paths(
+    items_len: u64,
+    active: Vec<ActiveKeyPath>,
+    remaining: Vec<u64>,
+) -> (Vec<u64>, Vec<Vec<u64>>, Vec<Vec<ActiveKeyPath>>, Vec<u64>, Vec<ActiveKeyPath>) {
+    let idx_nums: Vec<u64> = []
+    let idx_pos: Vec<Vec<u64>> = []
+    let idx_paths: Vec<Vec<ActiveKeyPath>> = []
+    let exp_pos: Vec<u64> = []
+    let exp_paths: Vec<ActiveKeyPath> = []
+    let r: u64 = 0u64
+    while r < remaining.len() {
+        let pos = remaining[r]
+        let ap = active[pos]
+        let seg = ap.parts[ap.depth]
+        let matched_explicit = false
+        if parse_idx_seg_local(seg) is .Some(ai) {
+            if ai < items_len {
+                matched_explicit = true
+                let next_ap = ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth + 1u64 }
+                match find_u64_group_idx(idx_nums, ai) {
+                    .Some(gi) => {
+                        idx_pos[gi].push(pos)
+                        idx_paths[gi].push(move next_ap)
+                    }
+                    .None => {
+                        idx_nums.push(ai)
+                        idx_pos.push([pos])
+                        idx_paths.push([move next_ap])
+                    }
+                }
+            }
+        }
+        if !matched_explicit {
+            exp_pos.push(pos)
+            exp_paths.push(ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth })
+        }
+        r = r + 1u64
+    }
+    (idx_nums, idx_pos, idx_paths, exp_pos, exp_paths)
+}
+
+priv fn append_arr_item_bundle_rows(
+    item: bloodb.doc.DocValue,
+    at_end_len: u64,
+    exp_paths: Vec<ActiveKeyPath>,
+    bundle_len: u64,
+    for_sort: bool,
+    idx_name: str,
+    mut bundle_rows: Vec<Vec<SortAtom>>,
+) fails { bloodb.doc.DbError } {
+    if at_end_len == 0u64 {
+        if item is .Obj(_) {
+            let (erows, _) = extract_multikey_group(item, exp_paths, false, for_sort, idx_name)?
+            let ei: u64 = 0u64
+            while ei < erows.len() {
+                bundle_rows.push(erows[ei].clone())
+                ei = ei + 1u64
+            }
+        } else {
+            bundle_rows.push(null_atom_row(exp_paths.len()))
+        }
+        return
+    }
+    let erows: Vec<Vec<SortAtom>> = if exp_paths.is_empty() {
+        [[]]
+    } else if item is .Obj(_) {
+        let (er, _) = extract_multikey_group(item, exp_paths, false, for_sort, idx_name)?
+        er
+    } else {
+        [null_atom_row(exp_paths.len())]
+    }
+    let ei: u64 = 0u64
+    while ei < erows.len() {
+        let brow: Vec<SortAtom> = Vec.with_capacity<SortAtom>(bundle_len)
+        let ai2: u64 = 0u64
+        while ai2 < at_end_len {
+            brow.push(SortAtom.Val(item.clone()))
+            ai2 = ai2 + 1u64
+        }
+        let ej: u64 = 0u64
+        while ej < erows[ei].len() {
+            brow.push(erows[ei][ej].clone())
+            ej = ej + 1u64
+        }
+        bundle_rows.push(move brow)
+        ei = ei + 1u64
+    }
+}
+
+priv fn build_arr_bundle_rows(
+    items: Vec<bloodb.doc.DocValue>,
+    at_end_len: u64,
+    exp_paths: Vec<ActiveKeyPath>,
+    bundle_len: u64,
+    for_sort: bool,
+    idx_name: str,
+) -> Vec<Vec<SortAtom>> fails { bloodb.doc.DbError } {
+    let bundle_rows: Vec<Vec<SortAtom>> = []
+    if items.is_empty() {
+        let empty_row: Vec<SortAtom> = Vec.with_capacity<SortAtom>(bundle_len)
+        let ai: u64 = 0u64
+        while ai < at_end_len {
+            empty_row.push(SortAtom.EmptyArr)
+            ai = ai + 1u64
+        }
+        while empty_row.len() < bundle_len {
+            empty_row.push(SortAtom.Val(bloodb.doc.DocValue.Null))
+        }
+        bundle_rows.push(move empty_row)
+        return bundle_rows
+    }
+    let m: u64 = 0u64
+    while m < items.len() {
+        append_arr_item_bundle_rows(items[m], at_end_len, exp_paths, bundle_len, for_sort, idx_name, mut bundle_rows)?
+        m = m + 1u64
+    }
+    if bundle_rows.is_empty() {
+        bundle_rows.push(null_atom_row(bundle_len))
+    }
+    bundle_rows
+}
+
+priv fn extract_arr_atom_group(
+    items: Vec<bloodb.doc.DocValue>,
+    active: Vec<ActiveKeyPath>,
+    at_end: Vec<u64>,
+    remaining: Vec<u64>,
+    for_sort: bool,
+    idx_name: str,
+) -> (Vec<Vec<SortAtom>>, bool) fails { bloodb.doc.DbError } {
+    let total = active.len()
+    let (idx_nums, idx_pos, idx_paths, exp_pos, exp_paths) = partition_arr_active_paths(items.len(), active, remaining)
+    let groups_pos: Vec<Vec<u64>> = []
+    let groups_rows: Vec<Vec<Vec<SortAtom>>> = []
+    let arr_subgroups: u64 = 0u64
+    let ig: u64 = 0u64
+    while ig < idx_nums.len() {
+        let (srows, sarr) = extract_multikey_group(items[idx_nums[ig]], idx_paths[ig], true, for_sort, idx_name)?
+        if sarr {
+            arr_subgroups = arr_subgroups + 1u64
+            if arr_subgroups > 1u64 {
+                fail parallel_array_err(for_sort, idx_name)
+            }
+        }
+        groups_pos.push(idx_pos[ig].clone())
+        groups_rows.push(move srows)
+        ig = ig + 1u64
+    }
+    if at_end.is_empty() && exp_pos.is_empty() {
+        return (combine_atom_subgroup_rows(groups_pos, groups_rows, total), arr_subgroups > 0u64)
+    }
+    if arr_subgroups >= 1u64 {
+        fail parallel_array_err(for_sort, idx_name)
+    }
+    let bundle_pos: Vec<u64> = Vec.with_capacity<u64>(at_end.len() + exp_pos.len())
+    let ae: u64 = 0u64
+    while ae < at_end.len() { bundle_pos.push(at_end[ae]); ae = ae + 1u64 }
+    let ep: u64 = 0u64
+    while ep < exp_pos.len() { bundle_pos.push(exp_pos[ep]); ep = ep + 1u64 }
+    let bundle_rows = build_arr_bundle_rows(items, at_end.len(), exp_paths, bundle_pos.len(), for_sort, idx_name)?
+    groups_pos.push(move bundle_pos)
+    groups_rows.push(move bundle_rows)
+    (combine_atom_subgroup_rows(groups_pos, groups_rows, total), true)
+}
+
+priv fn extract_multikey_group(
+    cur: bloodb.doc.DocValue,
+    active: Vec<ActiveKeyPath>,
+    from_arr_idx: bool,
+    for_sort: bool,
+    idx_name: str,
+) -> (Vec<Vec<SortAtom>>, bool) fails { bloodb.doc.DbError } {
+    let total = active.len()
+    let (at_end, remaining) = partition_active_paths(active)
+    if remaining.is_empty() {
+        return extract_leaf_atom_rows(cur, total, from_arr_idx)
+    }
+    if cur is .Obj(_) {
+        return extract_obj_atom_group(cur, active, at_end, remaining, for_sort, idx_name)?
+    }
+    if cur is .Arr(items) {
+        return extract_arr_atom_group(items, active, at_end, remaining, for_sort, idx_name)?
+    }
+    let row = null_atom_row(total)
+    let ae: u64 = 0u64
+    while ae < at_end.len() {
+        row[at_end[ae]] = SortAtom.Val(cur.clone())
+        ae = ae + 1u64
+    }
+    ([move row], false)
+}
+
+/// Prefix-grouped multikey tuple extraction shared by query sorting and secondary indexes.
+pub fn extract_multikey_atom_rows(
+    doc: bloodb.doc.DocValue,
+    fields: Vec<str>,
+    for_sort: bool,
+    idx_name: str,
+) -> Vec<Vec<SortAtom>> fails { bloodb.doc.DbError } {
+    let active: Vec<ActiveKeyPath> = Vec.with_capacity<ActiveKeyPath>(fields.len())
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let parts: Vec<str> = if fields[i].is_empty() { [] } else { fields[i].split(".") }
+        active.push(ActiveKeyPath { parts, depth: 0u64 })
+        i = i + 1u64
+    }
+    if active.is_empty() {
+        return []
+    }
+    let (rows, _) = extract_multikey_group(doc, active, false, for_sort, idx_name)?
+    rows
+}
+
 priv fn cmp_sort_indices(
-    extracted: Vec<Vec<bloodb.doc.DocValue>>,
+    extracted: Vec<Vec<SortAtom>>,
     keys: Vec<(str, i32)>,
     a_idx: u64,
     b_idx: u64,
@@ -882,7 +1320,7 @@ priv fn cmp_sort_indices(
     let i: u64 = 0u64
     while i < keys.len() {
         let (_, dir) = keys[i]
-        let c = bloodb.doc.bson_cmp(ka[i], kb[i])
+        let c = sort_atom_cmp(ka[i], kb[i])
         if !(c is .Equal) {
             return if dir < 0i32 { reverse_ord(c) } else { c }
         }
@@ -895,7 +1333,7 @@ priv fn sift_down_max_heap(
     mut heap: Vec<u64>,
     start: u64,
     heap_len: u64,
-    extracted: Vec<Vec<bloodb.doc.DocValue>>,
+    extracted: Vec<Vec<SortAtom>>,
     keys: Vec<(str, i32)>,
     mut cmp_count: u64,
 ) fails { bloodb.doc.DbError } {
@@ -927,7 +1365,7 @@ priv fn merge_sort_run(
     left: u64,
     mid: u64,
     right: u64,
-    extracted: Vec<Vec<bloodb.doc.DocValue>>,
+    extracted: Vec<Vec<SortAtom>>,
     keys: Vec<(str, i32)>,
     mut cmp_count: u64,
 ) fails { bloodb.doc.DbError } {
@@ -958,7 +1396,7 @@ priv fn merge_sort_run(
 
 priv fn merge_sort_indices(
     mut indices: Vec<u64>,
-    extracted: Vec<Vec<bloodb.doc.DocValue>>,
+    extracted: Vec<Vec<SortAtom>>,
     keys: Vec<(str, i32)>,
     mut cmp_count: u64,
 ) fails { bloodb.doc.DbError } {
@@ -989,8 +1427,8 @@ priv fn merge_sort_indices(
     }
 }
 
-pub fn select_sorted_doc_indices(
-    extracted: Vec<Vec<bloodb.doc.DocValue>>,
+pub fn select_sorted_atom_indices(
+    extracted: Vec<Vec<SortAtom>>,
     keys: Vec<(str, i32)>,
     top_k_opt: Option<u64>,
 ) -> Vec<u64> fails { bloodb.doc.DbError } {
@@ -1130,25 +1568,78 @@ pub fn sort_docs_and_keys_limit(
         }
         return
     }
-    if n <= 1u64 { return }
-    let extracted: Vec<Vec<bloodb.doc.DocValue>> = Vec.with_capacity<Vec<bloodb.doc.DocValue>>(n)
+    if n == 0u64 { return }
+    let fields: Vec<str> = Vec.with_capacity<str>(keys.len())
+    let dirs: Vec<i32> = Vec.with_capacity<i32>(keys.len())
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (f, d) = keys[ki]
+        fields.push(f.clone())
+        dirs.push(d)
+        ki = ki + 1u64
+    }
+    let extracted: Vec<Vec<SortAtom>> = Vec.with_capacity<Vec<SortAtom>>(n)
     let di: u64 = 0u64
     while di < n {
-        let kv: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(keys.len())
+        let tuples = extract_multikey_atom_rows(docs[di], fields, true, "")?
+        extracted.push(pick_winning_sort_tuple(tuples, dirs))
+        di = di + 1u64
+    }
+    if n == 1u64 { return }
+    let selected = select_sorted_atom_indices(extracted, keys, top_k_opt)?
+    docs = take_selected_docs(mut docs, selected)?
+    if doc_keys.len() == n {
+        doc_keys = take_selected_strs(mut doc_keys, selected)?
+    }
+}
+
+priv fn cmp_sort_tuple(a: Vec<SortAtom>, b: Vec<SortAtom>, dirs: Vec<i32>) -> Ordering {
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let c = sort_atom_cmp(a[i], b[i])
+        if !(c is .Equal) {
+            return if dirs[i] < 0i32 { reverse_ord(c) } else { c }
+        }
+        i = i + 1u64
+    }
+    .Equal
+}
+
+priv fn pick_winning_sort_tuple(tuples: Vec<Vec<SortAtom>>, dirs: Vec<i32>) -> Vec<SortAtom> {
+    if tuples.is_empty() {
+        return null_atom_row(dirs.len())
+    }
+    let best = tuples[0].clone()
+    let i: u64 = 1u64
+    while i < tuples.len() {
+        if (cmp_sort_tuple(tuples[i], best, dirs)) is .Less {
+            best = tuples[i].clone()
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+/// Sort `docs` by raw dotted path values without multikey unwinding (used by `$push` `$sort`).
+pub fn sort_docs_raw(mut docs: Vec<bloodb.doc.DocValue>, sort_spec: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    let keys = parse_sort_spec(sort_spec)?
+    let n = docs.len()
+    if keys.is_empty() || n <= 1u64 { return }
+    let extracted: Vec<Vec<SortAtom>> = Vec.with_capacity<Vec<SortAtom>>(n)
+    let di: u64 = 0u64
+    while di < n {
+        let kv: Vec<SortAtom> = Vec.with_capacity<SortAtom>(keys.len())
         let ki: u64 = 0u64
         while ki < keys.len() {
             let (field, _) = keys[ki]
-            kv.push(bloodb.doc.get_path(docs[di], field) ?? bloodb.doc.DocValue.Null)
+            kv.push(SortAtom.Val(bloodb.doc.get_path(docs[di], field) ?? bloodb.doc.DocValue.Null))
             ki = ki + 1u64
         }
         extracted.push(move kv)
         di = di + 1u64
     }
-    let selected = select_sorted_doc_indices(extracted, keys, top_k_opt)?
+    let selected = select_sorted_atom_indices(extracted, keys, .None)?
     docs = take_selected_docs(mut docs, selected)?
-    if doc_keys.len() == n {
-        doc_keys = take_selected_strs(mut doc_keys, selected)?
-    }
 }
 
 /// Sort `docs` in place according to `sort_spec`, keeping only the first `top_k_opt` documents when specified.
@@ -1157,9 +1648,4 @@ pub fn sort_docs_and_keys_limit(
 pub fn sort_docs_limit(mut docs: Vec<bloodb.doc.DocValue>, sort_spec: bloodb.doc.DocValue, top_k_opt: Option<u64>) fails { bloodb.doc.DbError } {
     let empty_keys: Vec<str> = []
     sort_docs_and_keys_limit(mut docs, mut empty_keys, sort_spec, top_k_opt)?
-}
-
-/// Sort `docs` in place according to a MongoDB sort object `{a: 1, b: -1}`.
-pub fn sort_docs(mut docs: Vec<bloodb.doc.DocValue>, sort_spec: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
-    sort_docs_limit(mut docs, sort_spec, .None)?
 }

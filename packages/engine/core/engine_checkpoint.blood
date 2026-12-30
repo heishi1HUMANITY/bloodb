@@ -129,6 +129,7 @@ priv fn serialize_col_meta_with(
         bloodb.doc.set_field(mut kl_obj, kk, bloodb.doc.DocValue.Int(lv.to_i64()))
     })
     bloodb.doc.set_field(mut cobj, "keyLsns", move kl_obj)
+    bloodb.doc.set_field(mut cobj, "oidKeysExact", bloodb.doc.DocValue.Bool(col.oid_keys_exact))
     cobj
 }
 
@@ -275,6 +276,9 @@ priv fn deserialize_snapshot_col(
         .Some(.Str(s)) => s
         _ => fail bloodb.doc.DbError.Corrupt { msg: "Snapshot collection missing name" }
     }
+    if Namespace.parse_storage_key(cname) is .None {
+        fail bloodb.doc.DbError.Corrupt { msg: "Snapshot collection has invalid or non-canonical name '${cname}'" }
+    }
     let c = Collection.new(cname)
     c.ddl_lsn = nonneg_u64(cobj.get("ddlLsn"))
     c.max_lsn = nonneg_u64(cobj.get("maxLsn"))
@@ -311,6 +315,10 @@ priv fn deserialize_snapshot_col(
     if cobj.get("keyLsns") is .Some(.Obj(kfields)) {
         deserialize_col_key_lsns(mut c, kfields)?
     }
+    c.oid_keys_exact = match cobj.get("oidKeysExact") {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
     deserialize_col_indexes_meta(mut c, cobj)?
     sync_col_indexes_ready(mut c)
     (cname, c)
@@ -323,6 +331,9 @@ pub fn deserialize_state_snapshot_full(doc: bloodb.doc.DocValue) -> (std.Map<str
     if doc.get("colDdlLsns") is .Some(.Obj(dfields)) {
         let di: u64 = 0u64
         while di < dfields.len() {
+            if Namespace.parse_storage_key(dfields[di].key) is .None {
+                fail bloodb.doc.DbError.Corrupt { msg: "Snapshot colDdlLsns has invalid or non-canonical key '${dfields[di].key}'" }
+            }
             let dl_i = dfields[di].val.as_i64() ?? 0i64
             let dl = if dl_i < 0i64 { 0u64 } else { dl_i.to_u64() }
             if dl > 0u64 {
@@ -746,6 +757,13 @@ priv fn reset_wal_after_checkpoint(
     }
 }
 
+priv fn archive_wal_for_checkpoint(eng: Engine) -> (u64, u64) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if eng.storage_mode.is_memory() {
+        return (eng.state.wal_valid_bytes, eng.state.wal_frames)
+    }
+    archive_wal_file(eng.data_dir, eng.wal_path())?
+}
+
 /// Stage dirty collections into flat generational `.pages` files and dirty indexes into `BIDX` v1 `.idx` sidecars
 /// without mutating live state, archive active WAL strictly after staging succeeds and before switching `snapshot.bdb`,
 /// apply staged metadata + invalidate page caches, reset `wal.log`, and GC orphans.
@@ -760,7 +778,7 @@ pub fn checkpoint_locked(mut eng: Engine) -> bloodb.doc.DocValue needs { std.sys
     // Build snapshot payload and archive active WAL AFTER page & sidecar staging succeeds,
     // yet strictly BEFORE switching snapshot.bdb and truncating WAL.
     let payload = serialize_state_snapshot_staged(eng.state, staged, staged_sidecars)
-    let (archived_valid_bytes, archived_frames) = archive_wal_file(eng.data_dir, eng.wal_path())?
+    let (archived_valid_bytes, archived_frames) = archive_wal_for_checkpoint(eng)?
     // Atomic commit point: switch snapshot.bdb BEFORE mutating in-memory collections or truncating WAL
     write_snapshot_atomic(eng.snap_path(), next_gen, eng.state.last_lsn, payload)?
 

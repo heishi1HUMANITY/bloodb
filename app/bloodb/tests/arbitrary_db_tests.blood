@@ -1,0 +1,406 @@
+namespace bloodb
+
+priv fn adb_exec(
+    mut eng: bloodb.engine.Engine,
+    json: str,
+    key: Option<str>,
+) -> bloodb.command.CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+}
+
+priv fn adb_exec_ok(
+    mut eng: bloodb.engine.Engine,
+    json: str,
+    key: Option<str>,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let rep = adb_exec(mut eng, json, key)
+    if rep.status != 200u16 {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Expected 200, got ${rep.status}: ${rep.body_json}" }
+    }
+    bloodb.doc.parse_doc(rep.body_json)?
+}
+
+priv fn adb_result(env: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
+    env.get("result") ?? bloodb.doc.doc_empty_obj()
+}
+
+test "arbitrary_db validate_db_name and Namespace helpers" {
+    assert (try { bloodb.engine.validate_db_name("bloodb")? }) is .Ok(())
+    assert (try { bloodb.engine.validate_db_name("App_DB-01")? }) is .Ok(())
+    let db63 = std.text.repeat("d", 63u64)
+    let db64 = std.text.repeat("d", 64u64)
+    assert (try { bloodb.engine.validate_db_name(db63.clone())? }) is .Ok(())
+    assert (try { bloodb.engine.validate_db_name(db64)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+    assert (try { bloodb.engine.validate_db_name("")? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+    assert (try { bloodb.engine.validate_db_name("a.b")? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+    assert (try { bloodb.engine.validate_db_name("a/b")? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+    assert (try { bloodb.engine.validate_db_name("a\\b")? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+    assert (try { bloodb.engine.validate_db_name("a b")? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+    assert (try { bloodb.engine.validate_db_name(r#"a$b"#)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+
+    let ns_def = bloodb.engine.Namespace.new("bloodb", "orders")?
+    assert ns_def.storage_key() == "orders"
+    assert ns_def.full_name() == "bloodb.orders"
+
+    let ns_other = bloodb.engine.Namespace.new(db63.clone(), "orders")?
+    assert ns_other.storage_key() == "${db63}.orders"
+    assert ns_other.full_name() == "${db63}.orders"
+
+    assert bloodb.engine.Namespace.parse_storage_key("orders") is .Some(p1) && p1.db == "bloodb" && p1.col == "orders"
+    assert bloodb.engine.Namespace.parse_storage_key("app.orders") is .Some(p2) && p2.db == "app" && p2.col == "orders"
+    assert bloodb.engine.Namespace.parse_storage_key("bloodb.orders") is .None
+    assert bloodb.engine.Namespace.parse_storage_key("app.system.users") is .None
+    assert bloodb.engine.Namespace.parse_storage_key("app.") is .None
+    assert bloodb.engine.Namespace.parse_storage_key(".orders") is .None
+
+    assert bloodb.engine.Namespace.col_in_db("orders", "bloodb") is .Some("orders")
+    assert bloodb.engine.Namespace.col_in_db("app.orders", "bloodb") is .None
+    assert bloodb.engine.Namespace.col_in_db("app.orders", "app") is .Some("orders")
+    assert bloodb.engine.Namespace.col_in_db("orders", "app") is .None
+    assert bloodb.engine.Namespace.col_in_db("app2.orders", "app") is .None
+}
+
+test "arbitrary_db pager encode_col_fs_name and decode_col_fs_name" {
+    assert bloodb.engine.encode_col_fs_name("users") == "users"
+    assert bloodb.engine.encode_col_fs_name("Users") == "~users"
+    assert bloodb.engine.encode_col_fs_name("USERS") == "~u~s~e~r~s"
+    assert bloodb.engine.encode_col_fs_name("UserEvents_2") == "~user~events_2"
+    assert bloodb.engine.decode_col_fs_name("users") is .Some("users")
+    assert bloodb.engine.decode_col_fs_name("~user~events_2") is .Some("UserEvents_2")
+
+    // Lowercase db.col omits ~-
+    let enc_low = bloodb.engine.encode_col_fs_name("db1.users")
+    assert enc_low == "db1~_users"
+    assert !enc_low.contains(".")
+    assert bloodb.engine.decode_col_fs_name(enc_low) is .Some("db1.users")
+
+    // Mixed-case db.col roundtrips with canonical bitmask
+    let enc_mix = bloodb.engine.encode_col_fs_name("MyDb.MyCol")
+    assert enc_mix == "mydb~_mycol~-550"
+    assert !enc_mix.contains(".")
+    assert bloodb.engine.decode_col_fs_name(enc_mix) is .Some("MyDb.MyCol")
+
+    // Max-length 63-byte DB + 64-byte collection stays <= 163 bytes (NAME_MAX-safe)
+    let max_key = "${std.text.repeat("A", 63u64)}.${std.text.repeat("B", 64u64)}"
+    let enc_max = bloodb.engine.encode_col_fs_name(max_key.clone())
+    assert enc_max.len() == 163u64
+    assert !enc_max.contains(".")
+    assert bloodb.engine.decode_col_fs_name(enc_max) is .Some(dec_max) && dec_max == max_key
+
+    // Reject non-canonical / corrupt stems
+    assert bloodb.engine.decode_col_fs_name("bloodb~_u") is .None
+    assert bloodb.engine.decode_col_fs_name("db1~_u~-00") is .None
+    assert bloodb.engine.decode_col_fs_name("db1~_u~-4") is .None
+    assert bloodb.engine.decode_col_fs_name("a~_b~-4") is .None
+    assert bloodb.engine.decode_col_fs_name("Db1~_u") is .None
+    assert bloodb.engine.decode_col_fs_name("db1~_u~-A") is .None
+    assert bloodb.engine.decode_col_fs_name("db1.u") is .None
+    assert bloodb.engine.decode_col_fs_name("~1") is .None
+    assert bloodb.engine.decode_col_fs_name("system.users") is .None
+}
+
+test "arbitrary_db multi_db crud indexes schema lookup cursors watch checkpoint pitr and gc" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/adb_lifecycle"
+        let eng = bloodb.engine.Engine.new(dir, .None)
+
+        // Same collection name "items" across bloodb (default), db1, and MyDb with distinct schemas, indexes, and docs
+        let _ = adb_exec_ok(mut eng, r#"{"action":"createCollection","collection":"items","validator":{"required":["kind"]},"validationLevel":"strict"}"#, .None)?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"createCollection","db":"db1","collection":"items","validator":{"required":["sku"]},"validationLevel":"strict"}"#, .None)?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"createIndex","db":"db1","collection":"items","name":"sku_uniq","key":{"sku":1},"unique":true}"#, .None)?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"1","kind":"default","v":10}}"#, .None)?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertMany","db":"db1","collection":"items","documents":[{"_id":"1","sku":"S1","qty":5},{"_id":"2","sku":"S2","qty":8},{"_id":"3","sku":"S3","qty":12}]}"#, .None)?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertOne","db":"MyDb","collection":"Users","document":{"_id":"u1","name":"Ada"}}"#, .None)?
+
+        // Strict schema on db1.items rejects missing sku, while bloodb.items is unaffected
+        assert adb_exec(mut eng, r#"{"action":"insertOne","db":"db1","collection":"items","document":{"_id":"bad","kind":"x"}}"#, .None).status == 400u16
+        // Unique index on db1.items enforces per-DB uniqueness
+        assert adb_exec(mut eng, r#"{"action":"insertOne","db":"db1","collection":"items","document":{"_id":"dup","sku":"S1"}}"#, .None).status == 409u16
+        // Updating & deleting in db1 does not touch bloodb.items
+        let _ = adb_exec_ok(mut eng, r#"{"action":"updateOne","db":"db1","collection":"items","filter":{"_id":"1"},"update":{"$inc":{"qty":1}}}"#, .None)?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"deleteOne","db":"db1","collection":"items","filter":{"_id":"3"}}"#, .None)?
+
+        // listCollections filters strictly per DB
+        let lc_def = adb_result(adb_exec_ok(mut eng, r#"{"action":"listCollections"}"#, .None)?).get("collections") ?? bloodb.doc.DocValue.Null
+        let lc_db1 = adb_result(adb_exec_ok(mut eng, r#"{"action":"listCollections","db":"db1"}"#, .None)?).get("collections") ?? bloodb.doc.DocValue.Null
+        assert lc_def == bloodb.doc.DocValue.Arr([bloodb.doc.DocValue.Str("items")])
+        assert lc_db1 == bloodb.doc.DocValue.Arr([bloodb.doc.DocValue.Str("items")])
+
+        // Same-DB $lookup works using unprefixed alias
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertOne","db":"db1","collection":"orders","document":{"_id":"o1","itemId":"1"}}"#, .None)?
+        let agg = adb_result(adb_exec_ok(mut eng, r#"{"action":"aggregate","db":"db1","collection":"orders","pipeline":[{"$lookup":{"from":"items","localField":"itemId","foreignField":"_id","as":"joined"}}]}"#, .None)?)
+        let adocs = match agg.get("documents") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert adocs.len() == 1u64
+        let joined = match adocs[0].get("joined") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert joined.len() == 1u64 && (joined[0].get("sku") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("S1")
+
+        // Cursor isolation: cursor created in db1.items cannot be fetched/killed from bloodb or db2
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertOne","db":"db1","collection":"items","document":{"_id":"4","sku":"S4","qty":1}}"#, .None)?
+        let f_cur = adb_result(adb_exec_ok(mut eng, r#"{"action":"find","db":"db1","collection":"items","filter":{},"sort":{"_id":1},"batchSize":1}"#, .None)?)
+        let cid = (f_cur.get("cursorId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        assert !cid.is_empty()
+        assert adb_exec(mut eng, "{\"action\":\"getMore\",\"db\":\"bloodb\",\"cursorId\":\"${cid}\"}", .None).status == 404u16
+        assert adb_exec(mut eng, "{\"action\":\"getMore\",\"db\":\"db1\",\"collection\":\"orders\",\"cursorId\":\"${cid}\"}", .None).status == 404u16
+        let k_wrong = adb_result(adb_exec_ok(mut eng, "{\"action\":\"killCursors\",\"db\":\"bloodb\",\"cursorIds\":[\"${cid}\"]}", .None)?)
+        assert (k_wrong.get("cursorsKilled") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
+        let gm_ok = adb_result(adb_exec_ok(mut eng, "{\"action\":\"getMore\",\"db\":\"db1\",\"collection\":\"items\",\"cursorId\":\"${cid}\",\"batchSize\":5}", .None)?)
+        assert (gm_ok.get("ns") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("db1.items")
+        let gm_docs = match gm_ok.get("documents") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert gm_docs.len() == 2u64
+
+        // watch ChangeFilter: All vs Db vs Collection
+        let w_all = match adb_result(adb_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":0,"limit":100}"#, .None)?).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        let w_db1 = match adb_result(adb_exec_ok(mut eng, r#"{"action":"watch","db":"db1","sinceLsn":0,"limit":100}"#, .None)?).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        let w_db1_items = match adb_result(adb_exec_ok(mut eng, r#"{"action":"watch","db":"db1","collection":"items","sinceLsn":0,"limit":100}"#, .None)?).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert w_all.len() > w_db1.len() && w_db1.len() > w_db1_items.len() && w_db1_items.len() == 6u64
+
+        // Checkpoint -> reopen -> PITR -> orphan GC preserve both single-segment and two-segment pages
+        let lsn_before_drop = eng.state.last_lsn
+        let _ = adb_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+        assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "items", 1u64))
+        assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "db1.items", 1u64))
+        assert bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "MyDb.Users", 1u64))
+
+        let eng2 = bloodb.engine.Engine.new(dir, .None)
+        let f_reopen = adb_result(adb_exec_ok(mut eng2, r#"{"action":"findOne","db":"MyDb","collection":"Users","filter":{"_id":"u1"}}"#, .None)?)
+        assert ((f_reopen.get("document") ?? bloodb.doc.doc_empty_obj()).get("name") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("Ada")
+
+        let _ = adb_exec_ok(mut eng2, r#"{"action":"dropCollection","db":"db1","collection":"items"}"#, .None)?
+        let _ = adb_exec_ok(mut eng2, r#"{"action":"checkpoint"}"#, .None)?
+        assert !bloodb.engine.path_exists(bloodb.engine.col_pages_path_for_gen(dir, "db1.items", 1u64))
+
+        let pitr_dir = "/adb_pitr_out"
+        let _ = bloodb.engine.restore_pitr(dir, pitr_dir, .Some(lsn_before_drop), .None)?
+        let eng_pitr = bloodb.engine.Engine.new(pitr_dir, .None)
+        let cnt_pitr = adb_result(adb_exec_ok(mut eng_pitr, r#"{"action":"count","db":"db1","collection":"items"}"#, .None)?)
+        assert (cnt_pitr.get("count") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(3i64)
+    }
+}
+
+test "arbitrary_db cross_db security lookup rbac and wire auth fail closed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/adb_sec"
+        let eng = bloodb.engine.Engine.new(dir, .None)
+        let setup = adb_result(adb_exec_ok(mut eng, r#"{"action":"setupAuth","username":"root","password":"root-password-123"}"#, .None)?)
+        let rtok = (setup.get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertOne","db":"db2","collection":"secret","document":{"_id":"s1","pin":9999}}"#, .Some(rtok.clone()))?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertOne","collection":"orders","document":{"_id":"o1"}}"#, .Some(rtok.clone()))?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertOne","db":"other","collection":"orders","document":{"_id":"o2"}}"#, .Some(rtok.clone()))?
+
+        // $lookup "from": "db2.secret" on bloodb rejected (400 VALIDATION_FAILED even for root)
+        let lk_rep = adb_exec(mut eng, r#"{"action":"aggregate","collection":"orders","pipeline":[{"$lookup":{"from":"db2.secret","localField":"_id","foreignField":"_id","as":"x"}}]}"#, .Some(rtok.clone()))
+        assert lk_rep.status == 400u16 && lk_rep.body_json.contains("VALIDATION_FAILED")
+
+        // Collection-scoped RBAC on "orders" grants bloodb.orders ONLY, denying other.orders & listCollections on other
+        let _ = adb_exec_ok(mut eng, r#"{"action":"createUser","username":"orders_rw","password":"orders-password-123","roles":[{"role":"readWrite","collection":"orders"}]}"#, .Some(rtok.clone()))?
+        let login = adb_result(adb_exec_ok(mut eng, r#"{"action":"login","username":"orders_rw","password":"orders-password-123"}"#, .None)?)
+        let utok = (login.get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        assert adb_exec(mut eng, r#"{"action":"find","collection":"orders"}"#, .Some(utok.clone())).status == 200u16
+        assert adb_exec(mut eng, r#"{"action":"find","db":"other","collection":"orders"}"#, .Some(utok.clone())).status == 403u16
+        assert adb_exec(mut eng, r#"{"action":"insertOne","db":"other","collection":"orders","document":{"_id":"x"}}"#, .Some(utok.clone())).status == 403u16
+        assert adb_exec(mut eng, r#"{"action":"watch","db":"other","collection":"orders"}"#, .Some(utok.clone())).status == 403u16
+        let lc_other = adb_result(adb_exec_ok(mut eng, r#"{"action":"listCollections","db":"other"}"#, .Some(utok))?)
+        assert (lc_other.get("collections") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Arr([])
+
+        // Mongo Wire fails closed (code 13 UNAUTHORIZED) on ALL databases when auth is enabled
+        let dbs: Vec<str> = ["bloodb", "other", "admin"]
+        let di: u64 = 0u64
+        while di < dbs.len() {
+            let wr = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc("{\"find\":\"orders\",\"$$db\":\"${dbs[di]}\",\"filter\":{}}")?)
+            assert (wr.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+            assert (wr.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(13i64)
+            di = di + 1u64
+        }
+    }
+}
+
+test "arbitrary_db wire op_msg and op_query multi_db isolation and cursor ns" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/adb_wire", .None)
+        let _ = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"items","$db":"bloodb","documents":[{"_id":1,"db":"default"}]}"#)?)
+        let _ = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"items","$db":"db1","documents":[{"_id":1,"db":"db1"},{"_id":2,"db":"db1"}]}"#)?)
+        let _ = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"insert":"items","$db":"db2","documents":[{"_id":1,"db":"db2"}]}"#)?)
+
+        // Cursor ns matches <db>.<col> on find + getMore, and cross-DB getMore fails CursorNotFound (code 43)
+        let f1 = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"find":"items","$db":"db1","filter":{},"sort":{"_id":1},"batchSize":1}"#)?)
+        let cur1 = f1.get("cursor") ?? bloodb.doc.doc_empty_obj()
+        assert (cur1.get("ns") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("db1.items")
+        let cid = (cur1.get("id") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+        assert cid > 0i64
+
+        let gm_wrong = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc("{\"getMore\":${cid},\"collection\":\"items\",\"$$db\":\"db2\"}")?)
+        assert (gm_wrong.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (gm_wrong.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(43i64)
+
+        let gm_ok = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc("{\"getMore\":${cid},\"collection\":\"items\",\"$$db\":\"db1\"}")?)
+        let cur2 = gm_ok.get("cursor") ?? bloodb.doc.doc_empty_obj()
+        assert (cur2.get("ns") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("db1.items")
+        let nb = match cur2.get("nextBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert nb.len() == 1u64 && (nb[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(2i64)
+
+        // listCollections cursor.ns reflects $<db>.$$cmd.listCollections
+        let lc1 = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"listCollections":1,"$db":"db2"}"#)?)
+        assert ((lc1.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("ns") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("db2.$$cmd.listCollections")
+
+        // OP_QUERY against db2.items reads strictly db2.items
+        let oq_pkt = reg_make_op_query(10i32, "db2.items", bloodb.doc.parse_doc(r#"{}"#)?)?
+        let oq_resp = test_handle_mongo_wire_packet(mut eng, oq_pkt.view_of(), 10i32)?
+        let (oq_doc, _) = bloodb.doc.decode_bson_prefix(oq_resp.view_of(), 36u64)?
+        assert (oq_doc.get("db") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("db2")
+    }
+}
+
+test "arbitrary_db adversarial wal snapshot pager and sidecar storage key validation" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bad_keys: Vec<str> = ["bloodb.items", "../escape", "bad/col", "a.b.c", ""]
+        let ki: u64 = 0u64
+        while ki < bad_keys.len() {
+            let bk = bad_keys[ki]
+            let op = bloodb.engine.TxOp.DropCol { col: bk.clone() }
+            assert (try { bloodb.engine.verify_tx_ops_strict_for_write([move op])? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+
+            let arr_doc = bloodb.doc.DocValue.Arr([
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "op", val: bloodb.doc.DocValue.Str("dropCol") },
+                    bloodb.doc.DocField { key: "col", val: bloodb.doc.DocValue.Str(bk.clone()) },
+                ]),
+            ])
+            assert (try { bloodb.engine.decode_tx_ops(arr_doc)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+
+            let snap_col = bloodb.doc.parse_doc(r#"{"cols":[]}"#)?
+            bloodb.doc.set_field(mut snap_col, "cols", bloodb.doc.DocValue.Arr([
+                bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "name", val: bloodb.doc.DocValue.Str(bk.clone()) }]),
+            ]))
+            assert (try { bloodb.engine.deserialize_state_snapshot_full(snap_col)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+
+            let snap_ddl = bloodb.doc.doc_empty_obj()
+            let ddl_map = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut ddl_map, bk.clone(), bloodb.doc.DocValue.Int(1i64))
+            bloodb.doc.set_field(mut snap_ddl, "colDdlLsns", move ddl_map)
+            assert (try { bloodb.engine.deserialize_state_snapshot_full(snap_ddl)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+
+            assert (try { bloodb.engine.pager_write_collection_pages_gen("/adb_sec_wr", bk, 1u64, [])? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+
+            let bidx = bloodb.engine.MemIndex.new(bloodb.engine.IndexDef {
+                name: "x_1",
+                keys: [bloodb.engine.IndexKeyField { field: "x", dir: 1i32 }],
+                unique: false,
+                sparse: false,
+                expire_after_seconds: .None,
+                partial_filter: .None,
+            })
+            assert (try { bloodb.engine.save_btree_index_sidecar("/adb_sec_wr", bk, 0u64, 1u64, 1u64, bidx)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+            let tidx = bloodb.engine.TextIndex.new("t_1", [("body", 1.0)])
+            assert (try { bloodb.engine.save_text_index_sidecar("/adb_sec_wr", bk, 1u64, 1u64, 1u64, tidx)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+            let vidx = bloodb.engine.VectorIndex.new("v_1", "vec", 2u64, "cosine")
+            assert (try { bloodb.engine.save_vector_index_sidecar("/adb_sec_wr", bk, 2u64, 1u64, 1u64, vidx)? }) is .Err(bloodb.doc.DbError.Corrupt { .. })
+            ki = ki + 1u64
+        }
+        assert !bloodb.engine.path_exists("/adb_sec_wr/pages")
+    }
+}
+
+test "arbitrary_db adversarial cursor omitted null db default and no_rbac oracle" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/adb_cur_adv", .None)
+        let setup = adb_result(adb_exec_ok(mut eng, r#"{"action":"setupAuth","username":"root","password":"root-password-123"}"#, .None)?)
+        let rtok = (setup.get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        let _ = adb_exec_ok(mut eng, r#"{"action":"insertMany","db":"db1","collection":"items","documents":[{"_id":"1"},{"_id":"2"}]}"#, .Some(rtok.clone()))?
+        let _ = adb_exec_ok(mut eng, r#"{"action":"createUser","username":"orders_rw","password":"orders-password-123","roles":[{"role":"readWrite","collection":"orders"}]}"#, .Some(rtok.clone()))?
+        let utok = (adb_result(adb_exec_ok(mut eng, r#"{"action":"login","username":"orders_rw","password":"orders-password-123"}"#, .None)?).get("token") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+
+        let f_cur = adb_result(adb_exec_ok(mut eng, r#"{"action":"find","db":"db1","collection":"items","filter":{},"sort":{"_id":1},"batchSize":1}"#, .Some(rtok.clone()))?)
+        let cid = (f_cur.get("cursorId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        assert !cid.is_empty()
+
+        // Omitted or null db defaults to "bloodb" -> 404 CURSOR_NOT_FOUND even for root AND never 403 oracle for restricted users
+        assert adb_exec(mut eng, "{\"action\":\"getMore\",\"cursorId\":\"${cid}\"}", .Some(rtok.clone())).status == 404u16
+        assert adb_exec(mut eng, "{\"action\":\"getMore\",\"db\":null,\"cursorId\":\"${cid}\"}", .Some(rtok.clone())).status == 404u16
+        let oracle_rep = adb_exec(mut eng, "{\"action\":\"getMore\",\"cursorId\":\"${cid}\"}", .Some(utok.clone()))
+        assert oracle_rep.status == 404u16
+        assert oracle_rep.body_json.contains("CURSOR_NOT_FOUND")
+        let oracle_db1 = adb_exec(mut eng, "{\"action\":\"getMore\",\"db\":\"db1\",\"cursorId\":\"${cid}\"}", .Some(utok))
+        assert oracle_db1.status == 403u16
+
+        // killCursors with omitted db does not touch db1 cursor
+        let k_def = adb_result(adb_exec_ok(mut eng, "{\"action\":\"killCursors\",\"cursorIds\":[\"${cid}\"]}", .Some(rtok.clone()))?)
+        assert (k_def.get("cursorsKilled") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
+        let gm_ok = adb_exec(mut eng, "{\"action\":\"getMore\",\"db\":\"db1\",\"cursorId\":\"${cid}\"}", .Some(rtok))
+        assert gm_ok.status == 200u16
+    }
+}
+
+test "arbitrary_db adversarial wire auth gate createIndexes allowlist and invalid_ns" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Auth-enabled Wire gate fails closed (13 UNAUTHORIZED) on all non-meta commands incl empty write arrays
+        let e_auth = bloodb.engine.Engine.new("/adb_wire_auth_all", .Some("secret"))
+        let auth_cmds: Vec<str> = [
+            r#"{"update":"items","updates":[]}"#,
+            r#"{"delete":"items","deletes":[]}"#,
+            r#"{"createIndexes":"items","indexes":[]}"#,
+            r#"{"listCollections":1}"#,
+            r#"{"dropIndexes":"items","index":"x"}"#,
+            r#"{"drop":"items"}"#,
+        ]
+        let ai: u64 = 0u64
+        while ai < auth_cmds.len() {
+            let r = test_dispatch_mongo_cmd(mut e_auth, bloodb.doc.parse_doc(auth_cmds[ai])?)
+            assert (r.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+            assert (r.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(13i64)
+            assert (r.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("UNAUTHORIZED")
+            ai = ai + 1u64
+        }
+
+        // 2. createIndexes field allowlist blocks apiKey/token/txId/action/db/collection smuggling and allows background/v
+        let eng = bloodb.engine.Engine.new("/adb_wire_cidx_ns", .None)
+        let bad_cidx: Vec<str> = [
+            r#"{"createIndexes":"items","indexes":[{"key":{"a":1},"name":"a_1","apiKey":"k"}]}"#,
+            r#"{"createIndexes":"items","indexes":[{"key":{"a":1},"name":"a_1","token":"t"}]}"#,
+            r#"{"createIndexes":"items","indexes":[{"key":{"a":1},"name":"a_1","txId":"tx1"}]}"#,
+            r#"{"createIndexes":"items","indexes":[{"key":{"a":1},"name":"a_1","action":"dropDatabase"}]}"#,
+            r#"{"createIndexes":"items","indexes":[{"key":{"a":1},"name":"a_1","db":"other"}]}"#,
+            r#"{"createIndexes":"items","indexes":[{"key":{"a":1},"name":"a_1","collection":"other"}]}"#,
+            r#"{"createIndexes":"items"}"#,
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_cidx.len() {
+            let r = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(bad_cidx[bi])?)
+            assert (r.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+            bi = bi + 1u64
+        }
+        let ok_cidx = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"createIndexes":"items","$db":"db1","indexes":[{"key":{"a":1},"name":"a_1","background":true,"v":2}]}"#)?)
+        assert (ok_cidx.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+
+        // 3. Uniform 73 InvalidNamespace on bad/empty/non-string collection names and getMore collection
+        let bad_ns_cmds: Vec<str> = [
+            r#"{"insert":"bad.col","documents":[]}"#,
+            r#"{"update":"bad.col","updates":[]}"#,
+            r#"{"delete":"bad.col","deletes":[]}"#,
+            r#"{"createIndexes":"bad.col","indexes":[]}"#,
+            r#"{"find":"","filter":{}}"#,
+            r#"{"find":1,"filter":{}}"#,
+            r#"{"aggregate":"bad/col","pipeline":[]}"#,
+            r#"{"count":"bad.col"}"#,
+            r#"{"distinct":"bad.col","key":"x"}"#,
+            r#"{"dropIndexes":"bad.col","index":"x"}"#,
+            r#"{"drop":"bad.col"}"#,
+            r#"{"killCursors":"bad.col","cursors":[]}"#,
+            r#"{"getMore":1}"#,
+            r#"{"getMore":1,"collection":null}"#,
+            r#"{"getMore":1,"collection":"bad.col"}"#,
+        ]
+        let ni: u64 = 0u64
+        while ni < bad_ns_cmds.len() {
+            let r = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(bad_ns_cmds[ni])?)
+            assert (r.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+            assert (r.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(73i64)
+            assert (r.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("InvalidNamespace")
+            ni = ni + 1u64
+        }
+
+        // 4. Unknown command still returns 59 CommandNotFound
+        let unk = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"noSuchWireCommandXYZ":"items"}"#)?)
+        assert (unk.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(59i64)
+    }
+}
+

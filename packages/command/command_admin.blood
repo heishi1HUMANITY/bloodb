@@ -20,6 +20,9 @@ priv fn exec_sweep_ttl_command(mut eng: bloodb.engine.Engine, tnow: i64) -> bloo
 }
 
 priv fn exec_backup_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue, tnow: i64) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if eng.storage_mode.is_memory() {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Command 'backup' is not supported in --in-memory mode" }
+    }
     let dest = (req.get("destDir") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     bloodb.engine.validate_fresh_dest_dir(eng.data_dir, dest, "Backup")?
     let _ = bloodb.engine.checkpoint_locked(mut eng)?
@@ -28,6 +31,9 @@ priv fn exec_backup_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocVa
 }
 
 priv fn exec_prune_wal_archive_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue, tnow: i64) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if eng.storage_mode.is_memory() {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Command 'pruneWalArchive' is not supported in --in-memory mode" }
+    }
     match req {
         .Obj(fields) => {
             let allowed: Vec<str> = ["action", "keepSegments", "apiKey", "token"]
@@ -57,6 +63,9 @@ priv fn exec_prune_wal_archive_command(mut eng: bloodb.engine.Engine, req: blood
 }
 
 priv fn exec_restore_pitr_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if eng.storage_mode.is_memory() {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Command 'restorePitr' is not supported in --in-memory mode" }
+    }
     let src = (req.get("sourceDir") ?? bloodb.doc.DocValue.Str(eng.data_dir.clone())).as_str() ?? eng.data_dir
     let dest = (req.get("destDir") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let target_lsn: Option<u64> = match req.get("targetLsn") {
@@ -152,13 +161,26 @@ priv fn parse_watch_cursor_params(req: bloodb.doc.DocValue) -> (u64, Option<u64>
 
 priv fn exec_watch_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let (since_lsn, since_op) = parse_watch_cursor_params(req)?
-    let col_filter: Option<str> = match req.get("collection") {
+    let db_opt = opt_req_db(req)?
+    let col_opt: Option<str> = match req.get("collection") {
         .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
-        _ => .None
+        .Some(.Null) => .None
+        .None => .None
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "'collection' must be a string" }
+    }
+    let filter = match col_opt {
+        .Some(c) => {
+            let ns = bloodb.engine.Namespace.new(db_opt ?? bloodb.engine.DEFAULT_DB_NAME, c)?
+            bloodb.engine.ChangeFilter.Collection { storage_key: ns.storage_key() }
+        }
+        .None => match db_opt {
+            .Some(db) => bloodb.engine.ChangeFilter.Db { db }
+            .None => bloodb.engine.ChangeFilter.All
+        }
     }
     let limit_i = (req.get("limit") ?? bloodb.doc.DocValue.Int(100i64)).as_i64() ?? 100i64
     let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
-    let events = bloodb.engine.load_change_events_hot(eng.state, eng.data_dir, since_lsn, since_op, col_filter, limit)?
+    let events = bloodb.engine.load_change_events_hot(eng.state, eng.data_dir, eng.storage_mode, since_lsn, since_op, filter, limit)?
     let arr: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(events.len())
     let i: u64 = 0u64
     while i < events.len() {
@@ -180,6 +202,9 @@ priv fn exec_watch_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) 
 }
 
 priv fn exec_repl_pull_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if eng.storage_mode.is_memory() {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Command 'replPull' is not supported in --in-memory mode" }
+    }
     let from_lsn_i = (req.get("fromLsn") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
     let from_lsn = if from_lsn_i < 0i64 { 0u64 } else { from_lsn_i.to_u64() }
     let limit_i = (req.get("limit") ?? bloodb.doc.DocValue.Int(bloodb.engine.REPL_DEFAULT_LIMIT.to_i64())).as_i64() ?? bloodb.engine.REPL_DEFAULT_LIMIT.to_i64()
@@ -195,6 +220,13 @@ priv fn exec_repl_pull_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocVal
         _ => .None
     }
     ok_envelope(bloodb.engine.repl_pull_doc_opts(eng.data_dir, from_lsn, limit, max_bytes, req_db_id, req_last_digest)?)
+}
+
+priv fn exec_repl_promote_command(mut eng: bloodb.engine.Engine) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if eng.storage_mode.is_memory() {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Command 'replPromote' is not supported in --in-memory mode" }
+    }
+    ok_envelope(bloodb.engine.repl_promote_locked(mut eng)?)
 }
 
 priv fn try_exec_admin_command(
@@ -232,7 +264,7 @@ priv fn try_exec_admin_command(
         return .Some(exec_repl_pull_command(eng, req)?)
     }
     if action == "replPromote" {
-        return .Some(ok_envelope(bloodb.engine.repl_promote_locked(mut eng)?))
+        return .Some(exec_repl_promote_command(mut eng)?)
     }
     .None
 }

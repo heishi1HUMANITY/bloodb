@@ -248,3 +248,126 @@ test "p1-13 unset_path numeric indices exclude_path and get_expr_path" {
     assert doc_eq(get_expr_path(d3, "nested.a.b") ?? DocValue.Null, parse_doc(r#"[[1,2],[3]]"#)?)
     assert doc_eq(get_expr_path(d3, "empty.q") ?? DocValue.Null, parse_doc(r#"[]"#)?)
 }
+
+test "pr2-1 objectid binary subtypes extjson v2 bson sort order and v021 id compat" {
+    provide { std.sys.Clock.Fixed } {
+        // 1. ObjectId helpers, parse/to_hex, eq/cmp, and new_object_id
+        let z = ObjectId.zero()
+        assert z.to_hex() == "000000000000000000000000"
+        let oid_a = parse_object_id_hex("507f1f77bcf86cd799439011")?
+        let oid_upper = parse_object_id_hex("507F1F77BCF86CD799439011")?
+        let oid_b = parse_object_id_hex("507f1f77bcf86cd799439012")?
+        assert oid_a == oid_upper
+        assert oid_a.to_hex() == "507f1f77bcf86cd799439011"
+        assert oid_a < oid_b
+        assert ObjectId.from_slice([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8])?.to_hex() == "0102030405060708090a0b0c"
+        assert (try { ObjectId.from_slice([1u8, 2u8])? }) is .Err(DbError.Corrupt { .. })
+        assert (try { parse_object_id_hex("short")? }) is .Err(DbError.InvalidJson { .. })
+        assert (try { parse_object_id_hex("507f1f77bcf86cd79943901z")? }) is .Err(DbError.InvalidJson { .. })
+        let gen1 = new_object_id(1u64, 0x1122334455u64)
+        let gen2 = new_object_id(2u64, 0x1122334455u64)
+        assert gen1 < gen2 && gen1.to_hex().len() == 24u64
+
+        // 2. Extended JSON $oid roundtrip + strict invalid $oid rejection
+        let odoc = parse_doc(r#"{"_id":{"$oid":"507F1F77BCF86CD799439011"}}"#)?
+        assert odoc.get("_id") == .Some(DocValue.ObjectId(oid_a))
+        assert encode_doc(odoc) == r#"{"_id":{"$oid":"507f1f77bcf86cd799439011"}}"#
+        assert !doc_eq(DocValue.ObjectId(oid_a), DocValue.Str("507f1f77bcf86cd799439011"))
+        assert (try { parse_doc(r#"{"_id":{"$oid":"bad"}}"#)? }) is .Err(DbError.InvalidJson { .. })
+        assert (try { parse_doc(r#"{"_id":{"$oid":123}}"#)? }) is .Err(DbError.InvalidJson { .. })
+        assert (try { parse_doc(r#"{"_id":{"$oid":null}}"#)? }) is .Err(DbError.InvalidJson { .. })
+
+        // 3. Extended JSON v2 $binary subtypes + legacy hex parsing + strict validation
+        let uuid_doc = parse_doc(r#"{"u":{"$binary":{"base64":"AQIDBAUGBwgJCgsMDQ4PEA==","subType":"04"}}}"#)?
+        match uuid_doc.get("u") {
+            .Some(.Binary { subtype: 4u8, data }) => assert data.len() == 16u64 && data[0] == 1u8 && data[15] == 16u8
+            _ => assert false
+        }
+        assert encode_doc(uuid_doc) == r#"{"u":{"$binary":{"base64":"AQIDBAUGBwgJCgsMDQ4PEA==","subType":"04"}}}"#
+        let user_bin = parse_doc(r#"{"b":{"$binary":{"subType":"80","base64":"AP8="}}}"#)?
+        assert encode_doc(user_bin) == r#"{"b":{"$binary":{"base64":"AP8=","subType":"80"}}}"#
+        let leg_hex = parse_doc(r#"{"b":{"$binary":"00ff"}}"#)?
+        let obj_hex = parse_doc(r#"{"b":{"$binary":{"hex":"00ff","subType":"4"}}}"#)?
+        assert leg_hex.get("b") == .Some(DocValue.Binary { subtype: 0u8, data: [0u8, 0xFFu8] })
+        assert obj_hex.get("b") == .Some(DocValue.Binary { subtype: 4u8, data: [0u8, 0xFFu8] })
+        assert !doc_eq(
+            DocValue.Binary { subtype: 0u8, data: [1u8, 2u8] },
+            DocValue.Binary { subtype: 4u8, data: [1u8, 2u8] },
+        )
+        assert strict_doc_key(DocValue.Binary { subtype: 0u8, data: [1u8] })
+            != strict_doc_key(DocValue.Binary { subtype: 4u8, data: [1u8] })
+
+        let bad_bins: Vec<str> = [
+            r#"{"b":{"$binary":123}}"#,
+            r#"{"b":{"$binary":{"base64":"AQ==","hex":"01"}}}"#,
+            r#"{"b":{"$binary":{"base64":"AQ==","extra":1}}}"#,
+            r#"{"b":{"$binary":{"base64":"AQ==","subType":"zzz"}}}"#,
+            r#"{"b":{"$binary":{"base64":"AQ==","subType":4}}}"#,
+            r#"{"b":{"$binary":{"subType":"00"}}}"#,
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_bins.len() {
+            assert (try { parse_doc(bad_bins[bi])? }) is .Err(DbError.InvalidJson { .. })
+            bi = bi + 1u64
+        }
+
+        // 4. Exact MongoDB BSON type order + BinData length -> subtype -> bytes order
+        let b_s0_lo = DocValue.Binary { subtype: 0u8, data: [0x01u8] }
+        let b_s0_hi = DocValue.Binary { subtype: 0u8, data: [0xFFu8] }
+        let b_s4_hi = DocValue.Binary { subtype: 4u8, data: [0xFFu8] }
+        let b_long = DocValue.Binary { subtype: 0u8, data: [0x00u8, 0x00u8] }
+        assert bson_cmp(b_s0_lo, b_s0_hi) is .Less
+        assert bson_cmp(b_s0_hi, b_s4_hi) is .Less
+        assert bson_cmp(b_s4_hi, b_long) is .Less
+
+        let ordered: Vec<DocValue> = [
+            DocValue.Null,
+            DocValue.Int(42i64),
+            DocValue.Str("z"),
+            DocValue.Obj([DocField { key: "a", val: DocValue.Int(1i64) }]),
+            DocValue.Arr([DocValue.Int(1i64)]),
+            b_s0_lo.clone(),
+            b_s4_hi.clone(),
+            b_long.clone(),
+            DocValue.ObjectId(oid_a),
+            DocValue.ObjectId(oid_b),
+            DocValue.Bool(false),
+            DocValue.DateTime(0i64),
+        ]
+        let oi: u64 = 0u64
+        while oi + 1u64 < ordered.len() {
+            assert bson_cmp(ordered[oi], ordered[oi + 1u64]) is .Less
+            assert bson_cmp(ordered[oi + 1u64], ordered[oi]) is .Greater
+            oi = oi + 1u64
+        }
+
+        // 5. v0.2.1 stored _id compatibility + writable wrapper rejection
+        let leg_id_key = r#"{"$binary":"0a0bff"}"#
+        let leg_val = DocValue.Binary { subtype: 0u8, data: [0x0Au8, 0x0Bu8, 0xFFu8] }
+        assert parse_stored_id_key(leg_id_key)? == leg_val
+        let leg_doc = DocValue.Obj([DocField { key: "_id", val: leg_val.clone() }])
+        verify_stored_doc_id_key(leg_id_key, leg_doc, "v021")?
+
+        let v2_id_key = validate_writable_id_val(DocValue.ObjectId(oid_a))?
+        assert v2_id_key == r#"{"$oid":"507f1f77bcf86cd799439011"}"#
+        let v2_bin_key = validate_writable_id_val(DocValue.Binary { subtype: 4u8, data: [1u8, 2u8, 3u8] })?
+        assert v2_bin_key == r#"{"$binary":{"base64":"AQID","subType":"04"}}"#
+        let raw_oid_wrap = DocValue.Obj([DocField { key: r"$oid", val: DocValue.Str("507f1f77bcf86cd799439011") }])
+        let raw_bin_v2_wrap = DocValue.Obj([DocField {
+            key: r"$binary",
+            val: DocValue.Obj([
+                DocField { key: "base64", val: DocValue.Str("AQID") },
+                DocField { key: "subType", val: DocValue.Str("00") },
+            ]),
+        }])
+        assert (try { validate_writable_id_val(raw_oid_wrap)? }) is .Err(DbError.ValidationFailed { .. })
+        assert (try { validate_writable_id_val(raw_bin_v2_wrap)? }) is .Err(DbError.ValidationFailed { .. })
+
+        assert is_canonical_oid_id_key(r#"{"$oid":"507f1f77bcf86cd799439011"}"#)
+        assert !is_canonical_oid_id_key(r#"{"$oid":"507F1F77BCF86CD799439011"}"#)
+        assert !is_canonical_oid_id_key(r#"{"$oid":"507f1f77"}"#)
+        assert !is_canonical_oid_id_key(r#"{"$binary":{"base64":"AQID","subType":"00"}}"#)
+        assert !is_canonical_oid_id_key(r#"{"$oid":"507f1f77bcf86cd799439011","x":1}"#)
+    }
+}
+

@@ -134,7 +134,7 @@ test "pr0b 2 genuine ext-json types, >10k-key object, and non-colliding $-keyed 
         }
         let ids: Vec<bloodb.doc.DocValue> = [
             bloodb.doc.DocValue.DateTime(1700000000000i64),
-            bloodb.doc.DocValue.Bytes([0x0Au8, 0x0Bu8, 0xFFu8]),
+            bloodb.doc.DocValue.Binary { subtype: 0u8, data: [0x0Au8, 0x0Bu8, 0xFFu8] },
             bloodb.doc.DocValue.Decimal(bloodb.doc.parse_decimal("1.500")?),
             bloodb.doc.DocValue.Float(0.0 / 0.0),
             bloodb.doc.DocValue.Float(1.0 / 0.0),
@@ -189,7 +189,7 @@ test "pr0b 3 multi-request staged tx v2 BSON preserves $-keyed _id and v1 staged
         let staged_doc = bloodb.doc.parse_doc(std.sys.Fs.read_text(bloodb.engine.tx_staging_path(dir, tx_id))?)?
         assert (staged_doc.get("formatVersion") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(2i64)
         assert (staged_doc.get("stagedOps") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("v2-bson-only")
-        assert staged_doc.get("stagedOpsBson") is .Some(.Bytes(_))
+        assert staged_doc.get("stagedOpsBson") is .Some(.Binary { subtype: 0u8, .. })
 
         let commit_req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut commit_req, "action", bloodb.doc.DocValue.Str("commitTransaction"))
@@ -601,3 +601,209 @@ priv fn bloodb.doc.DocValue.as_arr_len_or_zero(v: bloodb.doc.DocValue) -> u64 {
         _ => 0u64
     }
 }
+
+test "pr2-1 auto-generated _id is ObjectId and v021 legacy string and Bytes _id remain compatible" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/pr21_auto_oid_v021"
+        let e0 = bloodb.engine.Engine.new(dir, .None)
+        bloodb.engine.ensure_data_dir(e0)?
+
+        // Seed v0.2.1 WAL with legacy string _id and legacy {"$binary":"0a0bff"} id_key
+        let leg_hex = "507f1f77bcf86cd799439011"
+        let leg_bin_doc = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "_id", val: bloodb.doc.DocValue.Binary { subtype: 0u8, data: [0x0Au8, 0x0Bu8, 0xFFu8] } },
+            bloodb.doc.DocField { key: "src", val: bloodb.doc.DocValue.Str("v021-bin") },
+        ])
+        let f1 = bloodb.engine.encode_wal_frame_opts(1u64, 1u64, 1000i64, [
+            bloodb.engine.TxOp.PutDoc { col: "compat", id_key: "\"${leg_hex}\"", lsn: 1u64, doc: bloodb.doc.parse_doc("{\"_id\":\"${leg_hex}\",\"src\":\"v021-str\"}")? },
+            bloodb.engine.TxOp.PutDoc { col: "compat", id_key: r#"{"$binary":"0a0bff"}"#, lsn: 1u64, doc: leg_bin_doc },
+        ], true)?
+        std.sys.Fs.write_durable(std.path.join(dir, "wal.log"), f1.view_of(), std.os.SyncMode.Stable)?
+
+        let eng = bloodb.engine.Engine.new(dir, .None)
+        // Legacy string _id remains Str and does NOT match ObjectId with same hex
+        let f_str = pr0b_exec_json(mut eng, "{\"action\":\"findOne\",\"collection\":\"compat\",\"filter\":{\"_id\":\"${leg_hex}\"}}")?
+        let doc_str = (f_str.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null
+        assert doc_str.get("_id") == .Some(bloodb.doc.DocValue.Str(leg_hex.clone()))
+        let f_oid_miss = pr0b_exec_json(mut eng, "{\"action\":\"findOne\",\"collection\":\"compat\",\"filter\":{\"_id\":{\"$$oid\":\"${leg_hex}\"}}}")?
+        assert ((f_oid_miss.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null) is .Null
+
+        // Inserting genuine ObjectId with same hex coexists cleanly without DuplicateKey
+        let ins_same_hex = pr0b_exec_json(mut eng, "{\"action\":\"insertOne\",\"collection\":\"compat\",\"document\":{\"_id\":{\"$$oid\":\"${leg_hex}\"},\"src\":\"oid\"}}")?
+        assert (ins_same_hex.get("result") ?? bloodb.doc.doc_empty_obj()).get("insertedId") is .Some(.ObjectId(_))
+
+        // Legacy v0.2.1 Bytes _id reads, updates, and checkpoints cleanly
+        let f_bin = pr0b_exec_json(mut eng, r#"{"action":"findOne","collection":"compat","filter":{"_id":{"$binary":"0a0bff"}}}"#)?
+        let doc_bin = (f_bin.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null
+        assert doc_bin.get("_id") == .Some(bloodb.doc.DocValue.Binary { subtype: 0u8, data: [0x0Au8, 0x0Bu8, 0xFFu8] })
+        let u_bin = pr0b_exec_json(mut eng, r#"{"action":"updateOne","collection":"compat","filter":{"_id":{"$binary":{"base64":"Cgv/","subType":"00"}}},"update":{"$set":{"updated":true}}}"#)?
+        assert (u_bin.get("result") ?? bloodb.doc.doc_empty_obj()).get("modifiedCount") == .Some(bloodb.doc.DocValue.Int(1i64))
+        let _ = pr0b_exec_json(mut eng, r#"{"action":"checkpoint"}"#)?
+
+        let eng2 = bloodb.engine.Engine.new(dir, .None)
+        let f_bin2 = pr0b_exec_json(mut eng2, r#"{"action":"findOne","collection":"compat","filter":{"_id":{"$binary":"0a0bff"}}}"#)?
+        let doc_bin2 = (f_bin2.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null
+        assert doc_bin2.get("updated") == .Some(bloodb.doc.DocValue.Bool(true))
+        let f_str2 = pr0b_exec_json(mut eng2, "{\"action\":\"findOne\",\"collection\":\"compat\",\"filter\":{\"_id\":\"${leg_hex}\"}}")?
+        let doc_str2 = (f_str2.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null
+        assert doc_str2.get("_id") == .Some(bloodb.doc.DocValue.Str(leg_hex))
+
+        // Auto-generated _id on insertOne, insertMany, updateOne(upsert), findOneAndUpdate(upsert)
+        let i1 = pr0b_exec_json(mut eng2, r#"{"action":"insertOne","collection":"auto","document":{"k":1}}"#)?
+        assert (i1.get("result") ?? bloodb.doc.doc_empty_obj()).get("insertedId") is .Some(.ObjectId(_))
+        let im = pr0b_exec_json(mut eng2, r#"{"action":"insertMany","collection":"auto","documents":[{"k":2},{"k":3}]}"#)?
+        match (im.get("result") ?? bloodb.doc.doc_empty_obj()).get("insertedIds") {
+            .Some(.Arr(ids)) => assert ids.len() == 2u64 && ids[0] is .ObjectId(_) && ids[1] is .ObjectId(_) && ids[0] != ids[1]
+            _ => assert false
+        }
+        let u_up = pr0b_exec_json(mut eng2, r#"{"action":"updateOne","collection":"auto","filter":{"k":4},"update":{"$set":{"v":4}},"upsert":true}"#)?
+        assert (u_up.get("result") ?? bloodb.doc.doc_empty_obj()).get("upsertedId") is .Some(.ObjectId(_))
+        let f_up = pr0b_exec_json(mut eng2, r#"{"action":"findOneAndUpdate","collection":"auto","filter":{"k":5},"update":{"$set":{"v":5}},"upsert":true,"returnDocument":"after"}"#)?
+        let f_res = f_up.get("result") ?? bloodb.doc.doc_empty_obj()
+        assert f_res.get("upsertedId") is .Some(.ObjectId(_))
+        let f_doc = f_res.get("document") ?? bloodb.doc.doc_empty_obj()
+        assert f_doc.get("_id") == f_res.get("upsertedId")
+    }
+}
+
+priv fn pr21_page_misses(mut eng: bloodb.engine.Engine) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let st = pr0b_exec_json(mut eng, r#"{"action":"stats"}"#)?
+    match (st.get("result") ?? bloodb.doc.doc_empty_obj()).get("pageCacheMisses") {
+        .Some(.Int(n)) => n
+        _ => -1i64
+    }
+}
+
+test "pr2-1 cold auto-oid BPAG lazy paging monotonic seed and zero spurious mvcc tx_conflict" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/pr21_cold_oid_paging"
+        let e0 = bloodb.engine.Engine.new(dir, .None)
+
+        let pad_bytes = std.bytes.Bytes.new()
+        let pi: u64 = 0u64
+        while pi < 256u64 { pad_bytes.push_str("abcdefgh"); pi = pi + 1u64 }
+        let pad_s = pad_bytes.to_str() ?? ""
+
+        let batch: Vec<bloodb.doc.DocValue> = []
+        let bi: u64 = 0u64
+        while bi < 120u64 {
+            let d = bloodb.doc.doc_empty_obj()
+            bloodb.doc.set_field(mut d, "seq", bloodb.doc.DocValue.Int(bi.to_i64()))
+            bloodb.doc.set_field(mut d, "pad", bloodb.doc.DocValue.Str(pad_s.clone()))
+            batch.push(move d)
+            bi = bi + 1u64
+        }
+        let ins_req = bloodb.doc.doc_empty_obj()
+        bloodb.doc.set_field(mut ins_req, "action", bloodb.doc.DocValue.Str("insertMany"))
+        bloodb.doc.set_field(mut ins_req, "collection", bloodb.doc.DocValue.Str("ev"))
+        bloodb.doc.set_field(mut ins_req, "documents", bloodb.doc.DocValue.Arr(batch))
+        let ins_res = pr0b_exec(mut e0, ins_req)?
+        let ids = match (ins_res.get("result") ?? bloodb.doc.doc_empty_obj()).get("insertedIds") {
+            .Some(.Arr(xs)) => xs
+            _ => []
+        }
+        assert ids.len() == 120u64
+
+        // Same-second ObjectIds must share the 5-byte process/engine seed and sort strictly monotonically
+        let first_oid = match ids[0] { .ObjectId(o) => o, _ => bloodb.doc.ObjectId.zero() }
+        let k: u64 = 1u64
+        while k < ids.len() {
+            let cur_oid = match ids[k] { .ObjectId(o) => o, _ => bloodb.doc.ObjectId.zero() }
+            let prev_oid = match ids[k - 1u64] { .ObjectId(o) => o, _ => bloodb.doc.ObjectId.zero() }
+            let si: u64 = 4u64
+            while si < 9u64 {
+                assert cur_oid.bytes[si] == first_oid.bytes[si]
+                si = si + 1u64
+            }
+            assert bloodb.doc.ObjectId.cmp(cur_oid, prev_oid) is .Greater
+            k = k + 1u64
+        }
+
+        let sorted_res = pr0b_exec_json(mut e0, r#"{"action":"find","collection":"ev","filter":{},"sort":{"_id":1}}"#)?
+        let sorted_docs = match (sorted_res.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") {
+            .Some(.Arr(xs)) => xs
+            _ => []
+        }
+        assert sorted_docs.len() == 120u64
+        let si2: u64 = 0u64
+        while si2 < 120u64 {
+            assert sorted_docs[si2].get("seq") == .Some(bloodb.doc.DocValue.Int(si2.to_i64()))
+            si2 = si2 + 1u64
+        }
+        let gt_res = pr0b_exec_json(mut e0, "{\"action\":\"find\",\"collection\":\"ev\",\"filter\":{\"_id\":{\"$$gt\":{\"$$oid\":\"${first_oid.to_hex()}\"}}},\"sort\":{\"_id\":1}}")?
+        assert ((gt_res.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 119u64
+
+        let _ = pr0b_exec_json(mut e0, r#"{"action":"checkpoint"}"#)?
+
+        // Cold point findOne: at most 1 page read
+        let e_find = bloodb.engine.Engine.new(dir, .None)
+        let f1 = pr0b_exec_json(mut e_find, "{\"action\":\"findOne\",\"collection\":\"ev\",\"filter\":{\"_id\":{\"$$oid\":\"${first_oid.to_hex()}\"}}}")?
+        assert ((f1.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null).get("seq") == .Some(bloodb.doc.DocValue.Int(0i64))
+        assert pr21_page_misses(mut e_find)? <= 1i64
+
+        // Cold insertOne: 0 page reads
+        let e_ins = bloodb.engine.Engine.new(dir, .None)
+        e_ins.state.oid_seq = 500u64
+        let _ = pr0b_exec_json(mut e_ins, r#"{"action":"insertOne","collection":"ev","document":{"seq":999}}"#)?
+        assert pr21_page_misses(mut e_ins)? == 0i64
+
+        // Cold empty _id > ffff... range scan: 0 page reads
+        let e_rng = bloodb.engine.Engine.new(dir, .None)
+        let empty_r = pr0b_exec_json(mut e_rng, r#"{"action":"find","collection":"ev","filter":{"_id":{"$gt":{"$oid":"ffffffffffffffffffffffff"}}}}"#)?
+        assert ((empty_r.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 0u64
+        assert pr21_page_misses(mut e_rng)? == 0i64
+
+        // MVCC tx: missed _id:$in + concurrent unrelated updateOne must commit without TX_CONFLICT
+        let e_tx = bloodb.engine.Engine.new(dir, .None)
+        let beg = pr0b_exec_json(mut e_tx, r#"{"action":"beginTransaction"}"#)?
+        let tx_id = match (beg.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") { .Some(.Str(s)) => s, _ => "" }
+        let miss_in = pr0b_exec_json(mut e_tx, "{\"action\":\"find\",\"collection\":\"ev\",\"filter\":{\"_id\":{\"$$in\":[{\"$$oid\":\"00000000ffffffffffffffff\"}]}},\"txId\":\"${tx_id}\"}")?
+        assert ((miss_in.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 0u64
+        let _ = pr0b_exec_json(mut e_tx, "{\"action\":\"updateOne\",\"collection\":\"ev\",\"filter\":{\"_id\":{\"$$oid\":\"${first_oid.to_hex()}\"}},\"update\":{\"$$set\":{\"conc\":1}}}")?
+        let _ = pr0b_exec_json(mut e_tx, "{\"action\":\"insertOne\",\"collection\":\"ev\",\"document\":{\"_id\":\"tx_ok\",\"seq\":1000},\"txId\":\"${tx_id}\"}")?
+        let cmt = pr0b_exec_json(mut e_tx, "{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}")?
+        assert cmt.get("ok") == .Some(bloodb.doc.DocValue.Bool(true))
+    }
+}
+
+test "pr2-1 v021 snapshot without oidKeysExact disambiguates literal $oid Obj across ID_LOOKUP range and COLLSCAN" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Snapshot metadata missing "oidKeysExact" defaults to false for v0.2.1 safety
+        let snap_doc = bloodb.doc.parse_doc(r#"{"cols":[{"name":"leg","ddlLsn":0,"maxLsn":1,"pagesGen":0,"indexes":[],"textIndexes":[],"vectorIndexes":[],"pageSpans":[],"docLocs":[],"keyLsns":{}}],"colDdlLsns":{}}"#)?
+        let (cols_map, _) = bloodb.engine.deserialize_state_snapshot_full(snap_doc)?
+        assert !(cols_map.lookup("leg") ?? bloodb.engine.Collection.new("leg")).oid_keys_exact
+
+        // 2. Legacy v0.2.1 WAL with literal Obj({"$oid":"6565..."}) _id clears oid_keys_exact & keeps ID_LOOKUP + range == COLLSCAN
+        let dir = "/pr21_v021_lit_oid"
+        let e0 = bloodb.engine.Engine.new(dir, .None)
+        bloodb.engine.ensure_data_dir(e0)?
+        let lit_oid_id = bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$oid", val: bloodb.doc.DocValue.Str("656565656565656565656565") }])
+        let lit_doc = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "_id", val: lit_oid_id },
+            bloodb.doc.DocField { key: "kind", val: bloodb.doc.DocValue.Str("lit") },
+        ])
+        let f1 = bloodb.engine.encode_wal_frame_opts(1u64, 1u64, 1000i64, [
+            bloodb.engine.TxOp.PutDoc { col: "leg", id_key: r#"{"$oid":"656565656565656565656565"}"#, lsn: 1u64, doc: lit_doc },
+            bloodb.engine.TxOp.PutDoc { col: "leg", id_key: "\"s1\"", lsn: 1u64, doc: bloodb.doc.parse_doc(r#"{"_id":"s1","kind":"str"}"#)? },
+        ], true)?
+        std.sys.Fs.write_durable(std.path.join(dir, "wal.log"), f1.view_of(), std.os.SyncMode.Stable)?
+
+        let e1 = bloodb.engine.Engine.new(dir, .None)
+        let _ = pr0b_exec_json(mut e1, r#"{"action":"checkpoint"}"#)?
+        let e2 = bloodb.engine.Engine.new(dir, .None)
+        let q_init = pr0b_exec_json(mut e2, r#"{"action":"findOne","collection":"leg","filter":{"_id":"s1"}}"#)?
+        assert ((q_init.get("result") ?? bloodb.doc.doc_empty_obj()).get("document") ?? bloodb.doc.DocValue.Null).get("kind") == .Some(bloodb.doc.DocValue.Str("str"))
+        assert !(e2.state.cols.lookup("leg") ?? bloodb.engine.Collection.new("leg")).oid_keys_exact
+
+        // Real ObjectId(6565...) does NOT match literal Obj({"$oid":"6565..."}) on ID_LOOKUP or _id range scan
+        let q_miss = pr0b_exec_json(mut e2, r#"{"action":"find","collection":"leg","filter":{"_id":{"$oid":"656565656565656565656565"}}}"#)?
+        assert ((q_miss.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 0u64
+        let q_oid_rng = pr0b_exec_json(mut e2, r#"{"action":"find","collection":"leg","filter":{"_id":{"$gte":{"$oid":"000000000000000000000000"}}}}"#)?
+        assert ((q_oid_rng.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 0u64
+        let q_obj_rng = pr0b_exec_json(mut e2, r#"{"action":"find","collection":"leg","filter":{"_id":{"$gte":{"$a":0}}}}"#)?
+        assert ((q_obj_rng.get("result") ?? bloodb.doc.doc_empty_obj()).get("documents") ?? bloodb.doc.DocValue.Arr([])).as_arr_len_or_zero() == 1u64
+        let dup_ins = try { pr0b_exec_json(mut e2, r#"{"action":"insertOne","collection":"leg","document":{"_id":{"$oid":"656565656565656565656565"}}}"#)? }
+        assert dup_ins is .Err(bloodb.doc.DbError.DuplicateKey { .. })
+    }
+}
+

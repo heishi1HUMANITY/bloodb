@@ -274,6 +274,7 @@ priv fn repl_clone_shadow_state(
 
 priv struct ReplStagedBatch {
     pending_mvcc_frames: Vec<(u64, Vec<MvccEntry>)>,
+    pending_col_mvcc_frames: Vec<(u64, Vec<MvccColEntry>)>,
     pending_change_frames: Vec<Vec<ChangeEvent>>,
     raw_batch: std.bytes.Bytes,
     batch_rebuilds: u64,
@@ -289,6 +290,7 @@ priv fn repl_stage_frames_on_shadow(
     mut shadow_ddl: std.Map<str, u64>,
 ) -> ReplStagedBatch needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let pending_mvcc_frames: Vec<(u64, Vec<MvccEntry>)> = Vec.with_capacity<(u64, Vec<MvccEntry>)>(to_apply.len())
+    let pending_col_mvcc_frames: Vec<(u64, Vec<MvccColEntry>)> = Vec.with_capacity<(u64, Vec<MvccColEntry>)>(to_apply.len())
     let pending_change_frames: Vec<Vec<ChangeEvent>> = Vec.with_capacity<Vec<ChangeEvent>>(to_apply.len())
     let raw_batch = std.bytes.Bytes.new()
     let batch_rebuilds: u64 = 0u64
@@ -300,9 +302,11 @@ priv fn repl_stage_frames_on_shadow(
     while k < to_apply.len() {
         let (f, rbytes) = to_apply[k]
         let frame_mvcc: Vec<MvccEntry> = []
+        let frame_col_mvcc: Vec<MvccColEntry> = []
         let frame_changes: Vec<ChangeEvent> = []
         let j: u64 = 0u64
         while j < f.ops.len() {
+            capture_op_col_mvcc(shadow, f.lsn, f.ops[j], mut frame_col_mvcc)
             let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, f.lsn, f.timestamp_ms, f.ops[j], mut frame_mvcc, mut frame_changes)?
             let (_, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, f.ops[j], Option.Some(f.lsn), prev_opt, defer_vec, mut dirty_vec)?
             batch_rebuilds = batch_rebuilds + rb
@@ -310,6 +314,7 @@ priv fn repl_stage_frames_on_shadow(
         }
         raw_batch.push_bytes(rbytes.view_of())
         pending_mvcc_frames.push((f.lsn, move frame_mvcc))
+        pending_col_mvcc_frames.push((f.lsn, move frame_col_mvcc))
         pending_change_frames.push(move frame_changes)
         final_lsn = f.lsn
         if f.tx_id > final_tx { final_tx = f.tx_id }
@@ -320,6 +325,7 @@ priv fn repl_stage_frames_on_shadow(
     }
     ReplStagedBatch {
         pending_mvcc_frames: move pending_mvcc_frames,
+        pending_col_mvcc_frames: move pending_col_mvcc_frames,
         pending_change_frames: move pending_change_frames,
         raw_batch: move raw_batch,
         batch_rebuilds,
@@ -337,6 +343,7 @@ priv fn repl_commit_verified_batch(
     let staged = repl_stage_frames_on_shadow(eng, to_apply, total_ops, mut shadow, mut shadow_ddl)?
     let ReplStagedBatch {
         pending_mvcc_frames,
+        pending_col_mvcc_frames,
         pending_change_frames,
         raw_batch,
         batch_rebuilds,
@@ -351,6 +358,9 @@ priv fn repl_commit_verified_batch(
     }
     for (flsn, f_mvcc) in move pending_mvcc_frames {
         flush_mvcc_frame(mut eng.state, flsn, move f_mvcc)
+    }
+    for (flsn, f_col_mvcc) in move pending_col_mvcc_frames {
+        flush_mvcc_col_frame(mut eng.state, flsn, move f_col_mvcc)
     }
     for f_changes in move pending_change_frames {
         flush_change_events(mut eng.state, move f_changes)

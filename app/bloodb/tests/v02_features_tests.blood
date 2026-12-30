@@ -38,7 +38,7 @@ test "bson zstd roundtrip decimal128 datetime and bytes ext json" {
     assert bloodb.doc.doc_eq(src, decoded)
     assert (decoded.get("price") ?? bloodb.doc.DocValue.Null) is .Decimal(_)
     assert (decoded.get("at") ?? bloodb.doc.DocValue.Null) is .DateTime(_)
-    assert (decoded.get("raw") ?? bloodb.doc.DocValue.Null) is .Bytes(_)
+    assert (decoded.get("raw") ?? bloodb.doc.DocValue.Null) is .Binary { subtype: 0u8, .. }
 }
 
 test "paged storage lazy cold start and bounded lru eviction" {
@@ -228,7 +228,7 @@ test "schema rbac cursors changes backup pitr and mongo wire packet" {
         let w = v02_exec_ok(mut eng, r#"{"action":"watch","sinceLsn":0,"collection":"profiles"}"#, .None)?
         let evs = match (w.get("result") ?? bloodb.doc.doc_empty_obj()).get("events") { .Some(.Arr(xs)) => xs, _ => [] }
         assert !evs.is_empty()
-        let sse_txt = format_change_stream_sse_token(bloodb.engine.load_change_events_from_wal_at(dir, 0u64, .None, .Some("profiles"), 10u64)?, 0u64, .None)
+        let sse_txt = format_change_stream_sse_token(bloodb.engine.load_change_events_from_wal_at(dir, 0u64, .None, bloodb.engine.ChangeFilter.Collection { storage_key: "profiles" }, 10u64)?, 0u64, .None)
         assert sse_txt.contains("event: upsert")
 
         // MongoDB Wire Protocol OP_MSG packet roundtrip
@@ -336,7 +336,7 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         assert e_cold.len() == 50u64
 
         // SSE token formatting
-        let evs_wal = bloodb.engine.load_change_events_from_wal_at(dir, 1u64, .Some(148u64), .None, 10u64)?
+        let evs_wal = bloodb.engine.load_change_events_from_wal_at(dir, 1u64, .Some(148u64), bloodb.engine.ChangeFilter.All, 10u64)?
         let sse = format_change_stream_sse_token(evs_wal, 1u64, .Some(149u64))
         assert sse.contains("id: 1:149")
         let hb = format_change_stream_sse_token([], 1u64, .Some(149u64))
@@ -397,7 +397,7 @@ test "m3 change stream op_index resumeToken change_ring sse and wire update upse
         assert (gc_evs[1].get("opIndex") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
         assert (gc_evs[2].get("lsn") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int((gc_base_lsn + 2u64).to_i64())
         assert (gc_evs[2].get("opIndex") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(0i64)
-        let gc_wal = bloodb.engine.load_change_events_from_wal_at(dir, gc_base_lsn, .None, .None, 10u64)?
+        let gc_wal = bloodb.engine.load_change_events_from_wal_at(dir, gc_base_lsn, .None, bloodb.engine.ChangeFilter.All, 10u64)?
         assert gc_wal.len() == 3u64
         assert gc_wal[2].lsn == gc_base_lsn + 2u64 && gc_wal[2].op_index == 0u64
 

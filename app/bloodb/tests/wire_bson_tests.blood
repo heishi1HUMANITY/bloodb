@@ -172,7 +172,7 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
         assert (d2.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
 
         // Verify OP_MSG find returns exact BID Decimal128("12.34")
-        let find_pkt = wbt_wrap_op_msg_flags(3i32, 0u32, bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"find":"prices","$db":"bloodb","filter":{"_id":"p1"}}"#)?)?.view_of())
+        let find_pkt = wbt_wrap_op_msg_flags(3i32, 0u32, test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"find":"prices","$db":"bloodb","filter":{"_id":"p1"}}"#)?)?.view_of())
         let rf = test_handle_mongo_wire_packet(mut eng, find_pkt.view_of(), 3i32)?
         let (df, _) = bloodb.doc.decode_wire_bson_prefix(rf.view_of(), 21u64)?
         let fbatch = match (df.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
@@ -218,7 +218,7 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
         let cp_rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
         assert cp_rep.status == 200u16
         let eng2 = bloodb.engine.Engine.new(dir, .None)
-        let oq_pkt = wbt_wrap_op_query_raw(20i32, "bloodb.prices", bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"_id":"p2"}"#)?)?.view_of())
+        let oq_pkt = wbt_wrap_op_query_raw(20i32, "bloodb.prices", test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"_id":"p2"}"#)?)?.view_of())
         let oq_r = test_handle_mongo_wire_packet(mut eng2, oq_pkt.view_of(), 20i32)?
         let (oq_d, _) = bloodb.doc.decode_wire_bson_prefix(oq_r.view_of(), 36u64)?
         match oq_d.get("amount") {
@@ -259,13 +259,13 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         assert (lsid_ok.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(3i64)
 
         // --- #17b: OP_MSG moreToCome (0x02) executes write and returns empty bytes ---
-        let mtc_cmd = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u4","name":"Grace"}]}"#)?)?
+        let mtc_cmd = test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u4","name":"Grace"}]}"#)?)?
         let mtc_pkt = wbt_wrap_op_msg_flags(10i32, 2u32, mtc_cmd.view_of())
         let mtc_resp = test_handle_mongo_wire_packet(mut eng, mtc_pkt.view_of(), 10i32)?
         assert mtc_resp.is_empty()
 
         // Follow-up find sees u4 and gets its own reply
-        let cnt_cmd = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb"}"#)?)?
+        let cnt_cmd = test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb"}"#)?)?
         let cnt_pkt = wbt_wrap_op_msg_flags(11i32, 0u32, cnt_cmd.view_of())
         let cnt_resp = test_handle_mongo_wire_packet(mut eng, cnt_pkt.view_of(), 11i32)?
         let (cnt_doc, _) = bloodb.doc.decode_wire_bson_prefix(cnt_resp.view_of(), 21u64)?
@@ -397,3 +397,581 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         assert (unauth_ins.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("UNAUTHORIZED")
     }
 }
+
+test "pr2-1 wire bson auto objectid 0x07 and binary 0x05 subtypes roundtrip and sort" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wbt_pr21_oid_bin", .None)
+
+        // Wire insert without _id generates ObjectId and preserves Binary subtypes 0x00, 0x04, 0x80
+        let ins_cmd = bloodb.doc.DocValue.Obj([
+            bloodb.doc.DocField { key: "insert", val: bloodb.doc.DocValue.Str("items") },
+            bloodb.doc.DocField { key: r"$db", val: bloodb.doc.DocValue.Str("bloodb") },
+            bloodb.doc.DocField { key: "documents", val: bloodb.doc.DocValue.Arr([
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Str("uuid") },
+                    bloodb.doc.DocField { key: "bin", val: bloodb.doc.DocValue.Binary { subtype: 4u8, data: [0xFFu8] } },
+                ]),
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Str("gen") },
+                    bloodb.doc.DocField { key: "bin", val: bloodb.doc.DocValue.Binary { subtype: 0u8, data: [0xFFu8] } },
+                ]),
+                bloodb.doc.DocValue.Obj([
+                    bloodb.doc.DocField { key: "tag", val: bloodb.doc.DocValue.Str("user") },
+                    bloodb.doc.DocField { key: "bin", val: bloodb.doc.DocValue.Binary { subtype: 0x80u8, data: [0x01u8] } },
+                ]),
+            ]) },
+        ])
+        let ins_raw = test_encode_wire_bson(ins_cmd)?
+        let (ins_dec, _) = bloodb.doc.decode_wire_bson_prefix(ins_raw.view_of(), 0u64)?
+        let ins_rep = test_dispatch_mongo_cmd(mut eng, ins_dec)
+        assert (ins_rep.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (ins_rep.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(3i64)
+
+        // Wire upsert without _id returns ObjectId in upserted[0]._id
+        let up_rep = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"update":"items","$db":"bloodb","updates":[{"q":{"tag":"up"},"u":{"$set":{"bin":{"$binary":{"base64":"AAA=","subType":"00"}}}},"upsert":true}]}"#)?)
+        assert (up_rep.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        match up_rep.get("upserted") {
+            .Some(.Arr(ups)) => assert ups.len() == 1u64 && (ups[0].get("_id") ?? bloodb.doc.DocValue.Null) is .ObjectId(_)
+            _ => assert false
+        }
+
+        // Wire find sorted by bin ascending yields gen (len 1, sub 0) < uuid (len 1, sub 4) < user (len 1, sub 0x80) < up (len 2, sub 0)
+        let f_rep = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"find":"items","$db":"bloodb","filter":{},"sort":{"bin":1}}"#)?)
+        let f_wire = test_encode_wire_bson(f_rep)?
+        let (f_dec, _) = bloodb.doc.decode_wire_bson_prefix(f_wire.view_of(), 0u64)?
+        let batch = match (f_dec.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") {
+            .Some(.Arr(a)) => a
+            _ => []
+        }
+        assert batch.len() == 4u64
+        assert (batch[0].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("gen")
+        assert (batch[1].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("uuid")
+        assert (batch[2].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("user")
+        assert (batch[3].get("tag") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("up")
+        assert (batch[0].get("_id") ?? bloodb.doc.DocValue.Null) is .ObjectId(_)
+        assert (batch[1].get("bin") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Binary { subtype: 4u8, data: [0xFFu8] }
+        assert (batch[2].get("bin") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Binary { subtype: 0x80u8, data: [0x01u8] }
+    }
+}
+
+priv fn wbt_build_op_msg_json(req_id: i32, cmd_json: str) -> Vec<u8> fails { bloodb.doc.DbError } {
+    let body = test_encode_wire_bson(bloodb.doc.parse_doc(cmd_json)?)?
+    wbt_wrap_op_msg_flags(req_id, 0u32, body.view_of())
+}
+
+priv fn wbt_build_op_query_json(req_id: i32, ns: str, q_json: str) -> Vec<u8> fails { bloodb.doc.DbError } {
+    let qb = test_encode_wire_bson(bloodb.doc.parse_doc(q_json)?)?
+    wbt_wrap_op_query_raw(req_id, ns, qb.view_of())
+}
+
+priv fn wbt_connect_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), port), Option.None)?
+}
+
+priv fn wbt_read_one_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, bloodb.doc.DbError } {
+    while buf.len() < 16u64 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if got == 0u64 {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Unexpected EOF reading wire header" }
+        }
+    }
+    let msg_len_i = bloodb.doc.read_i32_le(buf.view_of(), 0u64)?
+    if msg_len_i < 16i32 {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Invalid reply frame length" }
+    }
+    let msg_len = msg_len_i.to_u64()
+    while buf.len() < msg_len {
+        let got = std.sys.Net.recv_upto(fd, mut buf, msg_len - buf.len())?
+        if got == 0u64 {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Unexpected EOF reading wire body" }
+        }
+    }
+    let frame = buf.view_range(0u64, msg_len).to_vec()
+    buf.consume(msg_len)
+    frame
+}
+
+priv fn wbt_decode_reply_doc(frame: [u8]) -> (i32, i32, bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    let resp_to = bloodb.doc.read_i32_le(frame, 8u64)?
+    let op = bloodb.doc.read_i32_le(frame, 12u64)?
+    let off = if op == bloodb.wire.OP_MSG { 21u64 } else { 36u64 }
+    let (doc, _) = bloodb.doc.decode_wire_bson_prefix(frame, off)?
+    (resp_to, op, move doc)
+}
+
+priv fn wbt_rpc_op_msg(fd: std.os.Fd, mut rx: std.bytes.Bytes, req_id: i32, cmd_json: str) -> (i32, bloodb.doc.DocValue) needs { std.sys.Net } fails { std.sys.IoError, bloodb.doc.DbError } {
+    let pkt = wbt_build_op_msg_json(req_id, cmd_json)?
+    std.sys.Net.send(fd, pkt.view_of())?
+    let frame = wbt_read_one_frame(fd, mut rx)?
+    let (resp_to, _, doc) = wbt_decode_reply_doc(frame.view_of())?
+    (resp_to, move doc)
+}
+
+priv fn wbt_ok_is(doc: bloodb.doc.DocValue, want: f64) -> bool {
+    match doc.get("ok") {
+        .Some(.Float(f)) => f == want
+        _ => false
+    }
+}
+
+priv fn wbt_start_loop_host() -> (std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>, std.os.Fd, u16) needs { std.sys.Fs, std.sys.Net } fails { bloodb.doc.DbError, std.sys.IoError } {
+    let (listener, port) = bind_mongo_listener(parse_bind_addr("127.0.0.1")?, 0u16)?
+    let eng = bloodb.engine.Engine.new_in_memory(.None)
+    if (try { bloodb.engine.ensure_data_dir(eng)? }) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail e
+    }
+    let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
+        std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))
+    (move host_shared, move listener, port)
+}
+
+priv fn wbt_run_wire_from_box(
+    mfd_box: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    stop_flag: std.sync.Atomic<bool>,
+    ready_flag: view std.sync.WaitFlag,
+    max_conns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let host_m = std.sync.Shared.share<std.sync.Mutex<bloodb.command.CommandHost>>(host_shared)
+    defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_m)
+    let mb = std.sync.Shared.share<std.sync.Mutex<Option<std.os.Fd>>>(mfd_box)
+    let fd_opt = std.sync.Shared.with_mutex<Option<std.os.Fd>, Option<std.os.Fd>>(mb, { mut slot =>
+        std.mem.replace<Option<std.os.Fd>>(mut slot, Option.None)
+    })
+    ready_flag.notify_all()
+    std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mb, { move opt =>
+        if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+    })
+    if move fd_opt is .Some(local_fd) {
+        bloodb.wire.run_mongo_wire_loop(move local_fd, host_m, { => stop_flag.load(std.sync.Ordering.Acquire) }, max_conns)
+    }
+}
+
+test "pr2-2 wire reactor concurrent idle and active connections do not block each other" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let (host_shared, listener, port) = wbt_start_loop_host()?
+            defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+            let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+                std.sync.Shared.new_mutex<Option<std.os.Fd>>(Option.Some(move listener))
+            defer {
+                std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+                    if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+                })
+            }
+            let ready_flag = std.sync.WaitFlag.new()
+            defer ready_flag.close()
+            let stop_flag = std.sync.Atomic.new<bool>(false)
+            scope {
+                let t_srv = fork {
+                    wbt_run_wire_from_box(mfd_box, host_shared, stop_flag, ready_flag, 16u64)
+                }
+                let _ = ready_flag.wait_timeout(5_000_000_000u64)
+
+                let cli_ok: bool = try {
+                    // Conn 1 sends hello and stays open idle
+                    let fd1 = wbt_connect_local(port)?
+                    defer std.sys.Net.close_quiet(move fd1)
+                    let rx1 = std.bytes.Bytes.new()
+                    let (rt1, h1) = wbt_rpc_op_msg(fd1, mut rx1, 101i32, r#"{"hello":1,"$db":"admin"}"#)?
+                    assert rt1 == 101i32 && wbt_ok_is(h1, 1.0)
+
+                    // While Conn 1 sits idle, Conn 2 & Conn 3 run interleaved operations concurrently
+                    let fd2 = wbt_connect_local(port)?
+                    defer std.sys.Net.close_quiet(move fd2)
+                    let fd3 = wbt_connect_local(port)?
+                    defer std.sys.Net.close_quiet(move fd3)
+                    let rx2 = std.bytes.Bytes.new()
+                    let rx3 = std.bytes.Bytes.new()
+
+                    let (rt2a, r2a) = wbt_rpc_op_msg(fd2, mut rx2, 201i32, r#"{"insert":"c","documents":[{"_id":"k1","v":1}],"$db":"bloodb"}"#)?
+                    assert rt2a == 201i32 && (r2a.get("n") is .Some(.Int(1i64)))
+
+                    let (rt3a, r3a) = wbt_rpc_op_msg(fd3, mut rx3, 301i32, r#"{"insert":"c","documents":[{"_id":"k2","v":2}],"$db":"bloodb"}"#)?
+                    assert rt3a == 301i32 && (r3a.get("n") is .Some(.Int(1i64)))
+
+                    let (rt2b, r2b) = wbt_rpc_op_msg(fd2, mut rx2, 202i32, r#"{"find":"c","filter":{"_id":"k2"},"$db":"bloodb"}"#)?
+                    assert rt2b == 202i32
+                    let b2 = match (r2b.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
+                    assert b2.len() == 1u64 && (b2[0].get("v") is .Some(.Int(2i64)))
+
+                    let (rt3b, r3b) = wbt_rpc_op_msg(fd3, mut rx3, 302i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    assert rt3b == 302i32 && wbt_ok_is(r3b, 1.0)
+
+                    // Conn 1 still works after being idle
+                    let (rt1b, r1b) = wbt_rpc_op_msg(fd1, mut rx1, 102i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    assert rt1b == 102i32 && wbt_ok_is(r1b, 1.0)
+                    true
+                } catch {
+                    _ => false
+                }
+
+                stop_flag.store(true, std.sync.Ordering.Release)
+                t_srv.join_ok()
+                assert cli_ok
+            }
+        }
+    }
+}
+
+test "pr2-2 wire reactor partial TCP frames do not block other connections and pipelined frames reply in order" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let (host_shared, listener, port) = wbt_start_loop_host()?
+            defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+            let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+                std.sync.Shared.new_mutex<Option<std.os.Fd>>(Option.Some(move listener))
+            defer {
+                std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+                    if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+                })
+            }
+            let ready_flag = std.sync.WaitFlag.new()
+            defer ready_flag.close()
+            let stop_flag = std.sync.Atomic.new<bool>(false)
+            scope {
+                let t_srv = fork {
+                    wbt_run_wire_from_box(mfd_box, host_shared, stop_flag, ready_flag, 16u64)
+                }
+                let _ = ready_flag.wait_timeout(5_000_000_000u64)
+
+                let cli_ok: bool = try {
+                    // Partial frame slowloris on Conn 1: send first 8 bytes and pause
+                    let fd1 = wbt_connect_local(port)?
+                    defer std.sys.Net.close_quiet(move fd1)
+                    let pkt1 = wbt_build_op_msg_json(501i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    std.sys.Net.send(fd1, pkt1.view_of()[0u64..8u64])?
+
+                    // Conn 2 completes ping + insert + find immediately while Conn 1 has a partial frame buffered
+                    let fd2 = wbt_connect_local(port)?
+                    defer std.sys.Net.close_quiet(move fd2)
+                    let rx2 = std.bytes.Bytes.new()
+                    let (_, p2) = wbt_rpc_op_msg(fd2, mut rx2, 601i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    assert wbt_ok_is(p2, 1.0)
+
+                    // Pipelined 2 frames back-to-back in a single write on Conn 2
+                    let pipe_a = wbt_build_op_msg_json(602i32, r#"{"insert":"pipe","documents":[{"_id":"p1","x":42}],"$db":"bloodb"}"#)?
+                    let pipe_b = wbt_build_op_msg_json(603i32, r#"{"find":"pipe","filter":{"_id":"p1"},"$db":"bloodb"}"#)?
+                    let combined = std.bytes.Bytes.with_capacity(pipe_a.len() + pipe_b.len())
+                    combined.push_bytes(pipe_a.view_of())
+                    combined.push_bytes(pipe_b.view_of())
+                    std.sys.Net.send(fd2, combined.view_of())?
+
+                    let f_a = wbt_read_one_frame(fd2, mut rx2)?
+                    let (ra_id, _, ra_doc) = wbt_decode_reply_doc(f_a.view_of())?
+                    assert ra_id == 602i32 && (ra_doc.get("n") is .Some(.Int(1i64)))
+
+                    let f_b = wbt_read_one_frame(fd2, mut rx2)?
+                    let (rb_id, _, rb_doc) = wbt_decode_reply_doc(f_b.view_of())?
+                    assert rb_id == 603i32
+                    let pb = match (rb_doc.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
+                    assert pb.len() == 1u64 && (pb[0].get("x") is .Some(.Int(42i64)))
+
+                    // Finish Conn 1's remaining bytes and verify reply
+                    std.sys.Net.send(fd1, pkt1.view_of()[8u64..pkt1.len()])?
+                    let rx1 = std.bytes.Bytes.new()
+                    let f1 = wbt_read_one_frame(fd1, mut rx1)?
+                    let (r1_id, _, r1_doc) = wbt_decode_reply_doc(f1.view_of())?
+                    assert r1_id == 501i32 && wbt_ok_is(r1_doc, 1.0)
+                    true
+                } catch {
+                    _ => false
+                }
+
+                stop_flag.store(true, std.sync.Ordering.Release)
+                t_srv.join_ok()
+                assert cli_ok
+            }
+        }
+    }
+}
+
+test "pr2-2 wire reactor enforces max_conns cap with TooManyConnections and reclaims closed slots" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let (host_shared, listener, port) = wbt_start_loop_host()?
+            defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+            let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+                std.sync.Shared.new_mutex<Option<std.os.Fd>>(Option.Some(move listener))
+            defer {
+                std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+                    if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+                })
+            }
+            let ready_flag = std.sync.WaitFlag.new()
+            defer ready_flag.close()
+            let stop_flag = std.sync.Atomic.new<bool>(false)
+            scope {
+                let t_srv = fork {
+                    wbt_run_wire_from_box(mfd_box, host_shared, stop_flag, ready_flag, 2u64)
+                }
+                let _ = ready_flag.wait_timeout(5_000_000_000u64)
+
+                let cli_ok: bool = try {
+                    // Fill both active slots (max_conns = 2)
+                    let fd2 = wbt_connect_local(port)?
+                    defer std.sys.Net.close_quiet(move fd2)
+                    let rx2 = std.bytes.Bytes.new()
+                    let (_, d2) = wbt_rpc_op_msg(fd2, mut rx2, 2i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    assert wbt_ok_is(d2, 1.0)
+
+                    {
+                        let fd1 = wbt_connect_local(port)?
+                        defer std.sys.Net.close_quiet(move fd1)
+                        let rx1 = std.bytes.Bytes.new()
+                        let (_, d1) = wbt_rpc_op_msg(fd1, mut rx1, 1i32, r#"{"ping":1,"$db":"admin"}"#)?
+                        assert wbt_ok_is(d1, 1.0)
+
+                        // 3rd connection receives explicit OP_MSG TooManyConnections (code 50) and server closes it
+                        let fd3 = wbt_connect_local(port)?
+                        defer std.sys.Net.close_quiet(move fd3)
+                        let rx3 = std.bytes.Bytes.new()
+                        let (r3_id, d3) = wbt_rpc_op_msg(fd3, mut rx3, 33i32, r#"{"ping":1,"$db":"admin"}"#)?
+                        assert r3_id == 33i32
+                        assert wbt_ok_is(d3, 0.0)
+                        assert d3.get("code") is .Some(.Int(50i64))
+                        assert d3.get("codeName") is .Some(.Str("TooManyConnections"))
+                        let eof3 = std.sys.Net.recv_upto(fd3, mut rx3, 64u64)?
+                        assert eof3 == 0u64
+
+                        // 3rd connection with legacy OP_QUERY also receives TooManyConnections OP_REPLY and closes
+                        let fd3q = wbt_connect_local(port)?
+                        defer std.sys.Net.close_quiet(move fd3q)
+                        let oq_pkt = wbt_build_op_query_json(44i32, r"admin.$cmd", r#"{"isMaster":1}"#)?
+                        std.sys.Net.send(fd3q, oq_pkt.view_of())?
+                        let rx3q = std.bytes.Bytes.new()
+                        let fq = wbt_read_one_frame(fd3q, mut rx3q)?
+                        let (rq_id, rq_op, dq) = wbt_decode_reply_doc(fq.view_of())?
+                        assert rq_id == 44i32 && rq_op == bloodb.wire.OP_REPLY
+                        assert wbt_ok_is(dq, 0.0) && (dq.get("code") is .Some(.Int(50i64)))
+                        assert dq.get("codeName") is .Some(.Str("TooManyConnections"))
+                        let eof3q = std.sys.Net.recv_upto(fd3q, mut rx3q, 64u64)?
+                        assert eof3q == 0u64
+                    }
+
+                    // Wait briefly for reactor to reclaim fd1's slot, then Conn 4 succeeds
+                    std.tasks.sleep(std.time.millis(30i64))?
+                    let fd4 = wbt_connect_local(port)?
+                    defer std.sys.Net.close_quiet(move fd4)
+                    let rx4 = std.bytes.Bytes.new()
+                    let (r4_id, d4) = wbt_rpc_op_msg(fd4, mut rx4, 4i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    assert r4_id == 4i32 && wbt_ok_is(d4, 1.0)
+                    true
+                } catch {
+                    _ => false
+                }
+
+                stop_flag.store(true, std.sync.Ordering.Release)
+                t_srv.join_ok()
+                assert cli_ok
+            }
+        }
+    }
+}
+
+test "pr2-2 cli --mongo-max-conns validation and clean wire reactor shutdown with idle conns" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert run_cli(["serve", "--mongo-max-conns", "0"]) == 2u8
+        assert run_cli(["serve", "--mongo-max-conns", "abc"]) == 2u8
+        assert run_cli(["serve", "--mongo-max-conns", "65536"]) == 2u8
+        assert run_cli(["serve", "--mongo-max-conns"]) == 2u8
+
+        provide { std.sys.MemFs() } {
+            let (host_shared, listener, port) = wbt_start_loop_host()?
+            defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+            let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+                std.sync.Shared.new_mutex<Option<std.os.Fd>>(Option.Some(move listener))
+            defer {
+                std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+                    if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+                })
+            }
+            let ready_flag = std.sync.WaitFlag.new()
+            defer ready_flag.close()
+            let stop_flag = std.sync.Atomic.new<bool>(false)
+            scope {
+                let t_srv = fork {
+                    wbt_run_wire_from_box(mfd_box, host_shared, stop_flag, ready_flag, 16u64)
+                }
+                let _ = ready_flag.wait_timeout(5_000_000_000u64)
+
+                let fd_a = match (try { wbt_connect_local(port)? }) {
+                    .Ok(f) => f
+                    .Err(e) => {
+                        stop_flag.store(true, std.sync.Ordering.Release)
+                        t_srv.join_ok()
+                        fail e
+                    }
+                }
+                defer std.sys.Net.close_quiet(move fd_a)
+                let fd_b = match (try { wbt_connect_local(port)? }) {
+                    .Ok(f) => f
+                    .Err(e) => {
+                        stop_flag.store(true, std.sync.Ordering.Release)
+                        t_srv.join_ok()
+                        fail e
+                    }
+                }
+                defer std.sys.Net.close_quiet(move fd_b)
+
+                let cli_ok: bool = try {
+                    let rx_a = std.bytes.Bytes.new()
+                    let rx_b = std.bytes.Bytes.new()
+                    let (_, da) = wbt_rpc_op_msg(fd_a, mut rx_a, 11i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    let (_, db) = wbt_rpc_op_msg(fd_b, mut rx_b, 12i32, r#"{"ping":1,"$db":"admin"}"#)?
+                    assert wbt_ok_is(da, 1.0) && wbt_ok_is(db, 1.0)
+                    true
+                } catch {
+                    _ => false
+                }
+
+                let t0 = std.sys.Clock.now()
+                stop_flag.store(true, std.sync.Ordering.Release)
+                t_srv.join_ok()
+                let elapsed_ns = std.sys.Clock.now() - t0
+                assert cli_ok
+                assert elapsed_ns < 1_000_000_000u64
+            }
+        }
+    }
+}
+
+priv fn wbt_push_bad_header(mut out: std.bytes.Bytes, msg_len_bits: u32, req_id: i32) {
+    out.push_u32_le(msg_len_bits)
+    out.push_u32_le(req_id.to_u64().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(bloodb.wire.OP_MSG.to_u64().to_u32())
+}
+
+priv fn wbt_verify_16_plus_bad_header(port: u16, bad_len_bits: u32) -> bool needs { std.sys.Net } fails { std.sys.IoError, bloodb.doc.DbError } {
+    let fd = wbt_connect_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let burst = std.bytes.Bytes.new()
+    let i: i32 = 1i32
+    while i <= 16i32 {
+        let pkt = wbt_build_op_msg_json(i, r#"{"ping":1,"$db":"admin"}"#)?
+        burst.push_bytes(pkt.view_of())
+        i += 1i32
+    }
+    wbt_push_bad_header(mut burst, bad_len_bits, 17i32)
+    std.sys.Net.send(fd, burst.view_of())?
+    let rx = std.bytes.Bytes.new()
+    let j: i32 = 1i32
+    while j <= 16i32 {
+        let frame = wbt_read_one_frame(fd, mut rx)?
+        let (resp_to, _, doc) = wbt_decode_reply_doc(frame.view_of())?
+        if resp_to != j || !wbt_ok_is(doc, 1.0) {
+            return false
+        }
+        j += 1i32
+    }
+    let eof_bytes = std.sys.Net.recv_upto(fd, mut rx, 64u64)?
+    eof_bytes == 0u64 && rx.is_empty()
+}
+
+priv fn wbt_make_pad_str(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        b.push_byte(97u8)
+        k += 1u64
+    }
+    b.to_str() catch { _ => "" }
+}
+
+priv fn wbt_verify_pipeline_and_large_burst(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError, bloodb.doc.DbError } {
+    let fd = wbt_connect_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let burst = std.bytes.Bytes.new()
+    let pad = wbt_make_pad_str(70_000u64)
+    let big_cmd = "{\"insert\":\"burst_col\",\"documents\":[{\"_id\":\"big1\",\"p\":\"${pad}\"}],\"$$db\":\"bloodb\"}"
+    let i: i32 = 1i32
+    while i <= 24i32 {
+        let cmd = if i == 1i32 {
+            big_cmd.clone()
+        } else if i == 18i32 {
+            r#"{"find":"burst_col","filter":{"_id":"big1"},"$db":"bloodb"}"#
+        } else {
+            r#"{"ping":1,"$db":"admin"}"#
+        }
+        let pkt = wbt_build_op_msg_json(i, cmd)?
+        burst.push_bytes(pkt.view_of())
+        i += 1i32
+    }
+    std.sys.Net.send(fd, burst.view_of())?
+    let rx = std.bytes.Bytes.new()
+    let j: i32 = 1i32
+    while j <= 24i32 {
+        let frame = wbt_read_one_frame(fd, mut rx)?
+        let (resp_to, _, doc) = wbt_decode_reply_doc(frame.view_of())?
+        if resp_to != j || !wbt_ok_is(doc, 1.0) {
+            return false
+        }
+        j += 1i32
+    }
+    true
+}
+
+test "pr2-2 invalid header after 16 pipelined frames closes immediately" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let (host_shared, listener, port) = wbt_start_loop_host()?
+            defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+            let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+                std.sync.Shared.new_mutex<Option<std.os.Fd>>(Option.Some(move listener))
+            defer {
+                std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+                    if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+                })
+            }
+            let ready_flag = std.sync.WaitFlag.new()
+            defer ready_flag.close()
+            let stop_flag = std.sync.Atomic.new<bool>(false)
+            scope {
+                let t_srv = fork {
+                    wbt_run_wire_from_box(mfd_box, host_shared, stop_flag, ready_flag, 16u64)
+                }
+                let _ = ready_flag.wait_timeout(5_000_000_000u64)
+                let ok_neg = try { wbt_verify_16_plus_bad_header(port, 0xffff_ffffu32)? } catch { _ => false }
+                let ok_over = try { wbt_verify_16_plus_bad_header(port, 33_554_433u32)? } catch { _ => false }
+                stop_flag.store(true, std.sync.Ordering.Release)
+                t_srv.join_ok()
+                assert ok_neg
+                assert ok_over
+            }
+        }
+    }
+}
+
+test "pr2-2 pending_rx continuation >16 frames and large payload burst" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let (host_shared, listener, port) = wbt_start_loop_host()?
+            defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+            let mfd_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+                std.sync.Shared.new_mutex<Option<std.os.Fd>>(Option.Some(move listener))
+            defer {
+                std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move mfd_box, { move opt =>
+                    if move opt is .Some(f) { std.sys.Net.close_quiet(move f) }
+                })
+            }
+            let ready_flag = std.sync.WaitFlag.new()
+            defer ready_flag.close()
+            let stop_flag = std.sync.Atomic.new<bool>(false)
+            scope {
+                let t_srv = fork {
+                    wbt_run_wire_from_box(mfd_box, host_shared, stop_flag, ready_flag, 16u64)
+                }
+                let _ = ready_flag.wait_timeout(5_000_000_000u64)
+                let ok_burst = try { wbt_verify_pipeline_and_large_burst(port)? } catch { _ => false }
+                stop_flag.store(true, std.sync.Ordering.Release)
+                t_srv.join_ok()
+                assert ok_burst
+            }
+        }
+    }
+}
+
+
+

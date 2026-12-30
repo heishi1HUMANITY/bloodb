@@ -156,7 +156,8 @@ pub fn doc_exact_eq(a: bloodb.doc.DocValue, b: bloodb.doc.DocValue) -> bool {
         (.Decimal(x), .Decimal(y)) => x.unscaled == y.unscaled && x.scale == y.scale
         (.Str(x), .Str(y)) => x == y
         (.DateTime(x), .DateTime(y)) => x == y
-        (.Bytes(x), .Bytes(y)) => bloodb.doc.bytes_equal(x.view_of(), y.view_of())
+        (.Binary { subtype: sa, data: da }, .Binary { subtype: sb, data: db }) => sa == sb && bloodb.doc.bytes_equal(da.view_of(), db.view_of())
+        (.ObjectId(xa), .ObjectId(xb)) => bloodb.doc.ObjectId.eq(xa, xb)
         (.Arr(xs), .Arr(ys)) => doc_exact_eq_arr(xs, ys)
         (.Obj(xs), .Obj(ys)) => doc_exact_eq_obj(xs, ys)
         _ => false
@@ -197,6 +198,27 @@ priv fn text_fields_unchanged(old_doc: bloodb.doc.DocValue, new_doc: bloodb.doc.
         fi = fi + 1u64
     }
     true
+}
+
+priv fn col_finish_put_doc(
+    mut col: Collection,
+    id_key: str,
+    lsn: u64,
+    old_opt: Option<bloodb.doc.DocValue>,
+    move doc: bloodb.doc.DocValue,
+) {
+    let doc_id_v = doc.get("_id") ?? bloodb.doc.DocValue.Null
+    if doc_id_v is .Obj(_) && bloodb.doc.is_canonical_oid_id_key(id_key) {
+        col.oid_keys_exact = false
+    }
+    id_tree_put_doc(mut col, id_key, old_opt, doc)
+    col.docs.insert(id_key.clone(), doc)
+    let _ = col.doc_locs.remove(id_key)
+    col.doc_lsns.insert(id_key.clone(), lsn)
+    col.key_lsns.insert(id_key.clone(), lsn)
+    col.pages_dirty = true
+    if lsn > col.max_doc_lsn { col.max_doc_lsn = lsn }
+    if lsn > col.max_lsn { col.max_lsn = lsn }
 }
 
 /// Paged `PutDoc` reusing caller-fetched `known_old`, optionally deferring NSW graph edge maintenance
@@ -260,14 +282,7 @@ priv fn col_put_doc_paged_counted_known_defer(
             vk = vk + 1u64
         }
     }
-    id_tree_put_doc(mut col, id_key, old_opt, doc)
-    col.docs.insert(id_key.clone(), doc)
-    let _ = col.doc_locs.remove(id_key)
-    col.doc_lsns.insert(id_key.clone(), lsn)
-    col.key_lsns.insert(id_key.clone(), lsn)
-    col.pages_dirty = true
-    if lsn > col.max_doc_lsn { col.max_doc_lsn = lsn }
-    if lsn > col.max_lsn { col.max_lsn = lsn }
+    col_finish_put_doc(mut col, id_key, lsn, old_opt, move doc)
     rebuilds
 }
 
@@ -501,7 +516,7 @@ pub fn col_check_schema(col: Collection, old_doc: Option<bloodb.doc.DocValue>, n
         .Some(c) => c
         .None => return false
     }
-    if cfg.schema is .Null { return false }
+    if cfg.schema is .Null || cfg.level == "off" { return false }
     match validate_against_schema(new_doc, cfg.schema, "$") {
         .None => false
         .Some(err_msg) => {

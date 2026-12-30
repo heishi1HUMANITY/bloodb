@@ -8,7 +8,7 @@ test "http exchange serves studio health api and rest routes" {
         let dir = tmp.path()
         let eng = bloodb.engine.Engine.new(dir, .None)
         bloodb.engine.ensure_data_dir(eng)?
-        let rt_shared = bloodb_server_state_new(dir, .None, false, 2u64)
+        let rt_shared = bloodb_server_state_new(dir, .None, false, bloodb.engine.StorageMode.Disk, 2u64)
         defer bloodb_server_state_release(move rt_shared)
         let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
             std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))
@@ -239,7 +239,7 @@ test "p1_9 BloodbExchange + WorkerPool serves lock-free health pre-auth fast rej
         let eng = bloodb.engine.Engine.new(dir, .Some("rootkey"))
         bloodb.engine.ensure_data_dir(eng)?
         let _ = bloodb.engine.auth_setup_root(dir, "admin", "strongpass", bloodb.engine.wall_now_ms())?
-        let rt_shared = bloodb_server_state_new(dir, .Some("rootkey"), false, 2u64)
+        let rt_shared = bloodb_server_state_new(dir, .Some("rootkey"), false, bloodb.engine.StorageMode.Disk, 2u64)
         defer bloodb_server_state_release(move rt_shared)
         let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
             std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))

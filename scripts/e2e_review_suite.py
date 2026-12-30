@@ -3858,7 +3858,7 @@ def t2_p0_2a_filter_edge_cases(ctx: TestContext) -> None:
         ctx.assert_eq((st, rb["result"]["documents"]), (200, []))
 
 
-@register(2, "p0_2b_wire_db", [12, 15], "P0-2B: Mongo Wire rejects non-bloodb databases across OP_MSG and OP_QUERY")
+@register(2, "p0_2b_wire_db", [12, 15], "P0-2B: Mongo Wire isolates arbitrary DBs and rejects invalid DB/namespaces across OP_MSG and OP_QUERY")
 def t2_p0_2b_wire_db_isolation(ctx: TestContext) -> None:
     db = ctx.root / "p02b_db"
     with _MongoServerHandle(ctx, db) as srv:
@@ -3870,15 +3870,40 @@ def t2_p0_2b_wire_db_isolation(ctx: TestContext) -> None:
             }))
             ctx.assert_eq((ri.get("ok"), ri.get("n")), (1.0, 2))
 
-            # Cross-DB OP_MSG commands fail with InvalidNamespace (code 73)
+            # Cross-DB OP_MSG commands are isolated from bloodb.items
             for req_id, cmd in enumerate((
                 {"delete": "items", "$db": "other", "deletes": [{"q": {"_id": 2}, "limit": 1}]},
                 {"delete": "items", "$db": "admin", "deletes": [{"q": {"_id": 2}, "limit": 1}]},
-                {"find": "items", "$db": "other", "filter": {}},
                 {"update": "items", "$db": "other", "updates": [{"q": {"_id": 2}, "u": {"$set": {"v": "x"}}}]},
+                {"find": "items", "$db": "other", "filter": {}},
                 {"drop": "items", "$db": "other"},
                 {"listCollections": 1, "$db": "other"},
             ), start=2):
+                resp = _e2e_op_msg_send(sock, req_id, _e2e_bson_encode(cmd))
+                ctx.assert_eq(resp.get("ok"), 1.0, f"cmd={cmd}")
+
+            # Insert into other.items and verify isolation via listCollections & find
+            ro_ins = _e2e_op_msg_send(sock, 10, _e2e_bson_encode({
+                "insert": "items",
+                "$db": "other",
+                "documents": [{"_id": 99, "v": "other_only"}],
+            }))
+            ctx.assert_eq((ro_ins.get("ok"), ro_ins.get("n")), (1.0, 1))
+            ro_find = _e2e_op_msg_send(sock, 11, _e2e_bson_encode({"find": "items", "$db": "other", "filter": {}}))
+            ctx.assert_eq(ro_find["cursor"]["ns"], "other.items")
+            ctx.assert_eq([d["_id"] for d in ro_find["cursor"]["firstBatch"]], [99])
+
+            # Invalid DB names fail closed with InvalidNamespace (code 73)
+            for req_id, cmd in enumerate((
+                {"delete": "items", "$db": "", "deletes": [{"q": {"_id": 2}, "limit": 1}]},
+                {"find": "items", "$db": "a" * 64, "filter": {}},
+                {"find": "items", "$db": "a.b", "filter": {}},
+                {"find": "items", "$db": "a/b", "filter": {}},
+                {"find": "items", "$db": "a\\b", "filter": {}},
+                {"find": "items", "$db": "a b", "filter": {}},
+                {"find": "items", "$db": "a$b", "filter": {}},
+                {"delete": "items", "$db": 123, "deletes": [{"q": {"_id": 2}, "limit": 1}]},
+            ), start=12):
                 resp = _e2e_op_msg_send(sock, req_id, _e2e_bson_encode(cmd))
                 ctx.assert_eq((resp.get("ok"), resp.get("code"), resp.get("codeName")), (0.0, 73, "InvalidNamespace"), f"cmd={cmd}")
 
@@ -3894,11 +3919,18 @@ def t2_p0_2b_wire_db_isolation(ctx: TestContext) -> None:
             rdup = _e2e_op_msg_send(sock, 20, dup_bson)
             ctx.assert_eq((rdup.get("ok"), rdup.get("codeName")), (0.0, "InvalidNamespace"))
 
-            # OP_QUERY cross-DB rejected
+            # OP_QUERY cross-DB isolation (other.items sees only _id=99, never bloodb.items)
+            roq_other = _e2e_op_query_send(sock, 29, "other.items", {})
+            ctx.assert_eq(roq_other.get("_id"), 99)
+
+            # OP_QUERY invalid DB/namespaces and $db mismatch rejected with 73 InvalidNamespace
             for req_id, (ns, qdoc) in enumerate((
-                ("other.$cmd", {"delete": "items", "deletes": [{"q": {"_id": 2}, "limit": 1}]}),
-                ("admin.$cmd", {"delete": "items", "deletes": [{"q": {"_id": 2}, "limit": 1}]}),
-                ("other.items", {}),
+                ("other.$cmd", {"find": "items", "$db": "bloodb", "filter": {}}),
+                ("a.b.$cmd", {"find": "items", "filter": {}}),
+                ("a$b.$cmd", {"find": "items", "filter": {}}),
+                ("items", {}),
+                (".items", {}),
+                ("a$b.items", {}),
             ), start=30):
                 roq = _e2e_op_query_send(sock, req_id, ns, qdoc)
                 ctx.assert_eq((roq.get("ok"), roq.get("code"), roq.get("codeName")), (0.0, 73, "InvalidNamespace"), f"ns={ns}")

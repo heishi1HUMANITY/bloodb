@@ -1,7 +1,7 @@
 namespace bloodb
 
 priv fn build_test_op_msg_kind0_and_kind1(body: bloodb.doc.DocValue, seq_ident: str, seq_docs: Vec<bloodb.doc.DocValue>, flags: u32) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let b0 = bloodb.doc.encode_wire_bson(body)?
+    let b0 = test_encode_wire_bson(body)?
     let s1 = std.bytes.Bytes.new()
     s1.push_str(seq_ident)
     s1.push_byte(0u8)
@@ -32,7 +32,7 @@ priv fn build_test_op_msg_kind0_and_kind1(body: bloodb.doc.DocValue, seq_ident: 
 }
 
 priv fn build_test_op_query(ns: str, skip_v: i32, ret_v: i32, qdoc: bloodb.doc.DocValue) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let qb = bloodb.doc.encode_wire_bson(qdoc)?
+    let qb = test_encode_wire_bson(qdoc)?
     let nsb = std.bytes.of_str(ns)
     let total_len: u32 = (16u64 + 4u64 + nsb.len() + 1u64 + 8u64 + qb.len()).to_u32()
     let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
@@ -67,7 +67,7 @@ test "step4 wire_mongo decomposed command dispatch and OP_MSG / OP_QUERY framing
     eng.state.is_replica = false
 
     let binfo = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"buildInfo":1,"$db":"admin"}"#)?)
-    assert binfo.get("bloodbVersion") is .Some(.Str("0.2.1"))
+    assert binfo.get("bloodbVersion") is .Some(.Str("0.3.0"))
     let wuri = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"whatsmyuri":1,"$db":"admin"}"#)?)
     assert wuri.get("you") is .Some(.Str("127.0.0.1:0"))
 
@@ -136,9 +136,11 @@ test "step4 cli option validation, import/export, backup/pitr, and repair-wal" {
     assert run_cli(["--version"]) == 0u8
     assert run_cli(["--help"]) == 0u8
     assert run_cli(["unknown-cmd"]) == 2u8
-    assert run_cli(["serve", "--port", "0"]) == 2u8
+    assert run_cli(["serve", "--mongo-max-conns", "0"]) == 2u8
     assert run_cli(["serve", "--port", "70000"]) == 2u8
+    assert run_cli(["serve", "--mongo-port", "70000"]) == 2u8
     assert run_cli(["serve", "--mongo-port", "notanumber"]) == 2u8
+    assert run_cli(["stats", "--ready-json"]) == 2u8
     assert run_cli(["pitr", "--data", db_dir.clone(), "--dest", pitr_dir.clone(), "--lsn", "bad"]) == 2u8
     assert run_cli(["prune-wal", "--data", db_dir.clone(), "--keep-segments", "bad"]) == 2u8
     assert run_cli(["import", "--data", db_dir.clone()]) == 2u8
@@ -154,6 +156,151 @@ test "step4 cli option validation, import/export, backup/pitr, and repair-wal" {
     assert run_cli(["pitr", "--data", db_dir.clone(), "--dest", pitr_dir.clone(), "--lsn", "2"]) == 0u8
     assert run_cli(["repair-wal", "--data", pitr_dir, "--dry-run"]) == 0u8
     assert run_cli(["prune-wal", "--data", db_dir, "--keep-segments", "1"]) == 0u8
+    }
+}
+
+test "step4 ephemeral port 0 resolution and ready-json formatting" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // CLI parsing allows port 0 and --mongo-port 0 and --ready-json
+        let parsed = match parse_cli_options(["bloodb", "serve", "--host", "0.0.0.0", "--port", "0", "--mongo-port", "0", "--in-memory", "--ready-json"]) {
+            .Ok(o) => o
+            .Err(_) => {
+                assert false
+                default_cli_opts()
+            }
+        }
+        assert parsed.port == 0u16
+        assert parsed.mongo_port is .Some(0u16)
+        assert parsed.in_memory
+        assert parsed.ready_json
+
+        // Ephemeral HTTP + Mongo listener port resolution
+        let addr = parse_bind_addr("127.0.0.1")?
+        let (bound_srv, caller_h) = http.BoundServer.bind(http.ServerConfig {
+            addr,
+            port: 0u16,
+            config: http.Config { max_body: 1024u64 },
+            max_conns: 4u64,
+            tick_ms: .None,
+            drain_ms: 100u64,
+        })?
+        let http_p = bound_srv.port()
+        assert http_p > 0u16
+        caller_h.release()
+        bound_srv.close()
+
+        let (mfd_opt, mongo_p_opt) = bind_optional_mongo_listener(addr, .Some(0u16))?
+        let actual_mp = match mongo_p_opt {
+            .Some(mp) => mp
+            .None => { assert false; 0u16 }
+        }
+        assert actual_mp > 0u16
+        if move mfd_opt is .Some(mfd) {
+            std.sys.Net.close_quiet(move mfd)
+        }
+
+        // --ready-json formatting for in-memory wildcard host vs disk+TLS
+        let mem_line = build_ready_json_line(ServeOpts {
+            data_dir: bloodb.engine.IN_MEMORY_DATA_DIR,
+            host: "0.0.0.0",
+            port: http_p,
+            api_key: .None,
+            tls_cert: .None,
+            tls_key: .None,
+            mongo_port: .Some(actual_mp),
+            mongo_max_conns: bloodb.wire.DEFAULT_MAX_WIRE_CONNS,
+            replica_of: .None,
+            in_memory: true,
+            ready_json: true,
+        }, false)
+        assert mem_line.ends_with("\n")
+        let mem_doc = bloodb.doc.parse_doc(mem_line.trim())?
+        assert mem_doc.get("ready") is .Some(.Bool(true))
+        assert mem_doc.get("version") is .Some(.Str("0.3.0"))
+        assert mem_doc.get("host") is .Some(.Str("0.0.0.0"))
+        assert mem_doc.get("httpPort") is .Some(.Int(hp)) && hp == http_p.to_i64()
+        assert mem_doc.get("httpUrl") is .Some(.Str(hu)) && hu == "http://127.0.0.1:${http_p}"
+        assert mem_doc.get("storageMode") is .Some(.Str("memory"))
+        assert !mem_doc.has_field("dataDir")
+        assert mem_doc.get("mongoPort") is .Some(.Int(mp)) && mp == actual_mp.to_i64()
+        assert mem_doc.get("mongoUri") is .Some(.Str(mu)) && mu == "mongodb://127.0.0.1:${actual_mp}"
+
+        let disk_line = build_ready_json_line(ServeOpts {
+            data_dir: "/tmp/db\"test",
+            host: "127.0.0.1",
+            port: 8443u16,
+            api_key: .None,
+            tls_cert: .None,
+            tls_key: .None,
+            mongo_port: .None,
+            mongo_max_conns: bloodb.wire.DEFAULT_MAX_WIRE_CONNS,
+            replica_of: .None,
+            in_memory: false,
+            ready_json: true,
+        }, true)
+        let disk_doc = bloodb.doc.parse_doc(disk_line.trim())?
+        assert disk_doc.get("httpUrl") is .Some(.Str("https://127.0.0.1:8443"))
+        assert disk_doc.get("storageMode") is .Some(.Str("disk"))
+        assert disk_doc.get("dataDir") is .Some(.Str("/tmp/db\"test"))
+        assert !disk_doc.has_field("mongoPort")
+        assert !disk_doc.has_field("mongoUri")
+
+        // Reject non-canonical IPv4 octets and non-canonical port strings
+        assert (try { parse_bind_addr("0127.0.0.1")? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
+        assert (try { parse_bind_addr("+127.+0.+0.+1")? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
+        assert (try { parse_bind_addr("00.0.0.0")? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
+        assert (try { parse_bind_addr("127.0.0.-1")? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
+        assert (try { parse_bind_addr("127. 0.0.1")? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
+        assert run_cli(["serve", "--port", "+0"]) == 2u8
+        assert run_cli(["serve", "--port", "00"]) == 2u8
+        assert run_cli(["serve", "--port", "080"]) == 2u8
+        assert run_cli(["serve", "--mongo-port", "00"]) == 2u8
+        assert run_cli(["serve", "--mongo-port", "+0"]) == 2u8
+        assert run_cli(["serve", "--mongo-max-conns", "01"]) == 2u8
+
+        // Fail closed on partial TLS configuration (--tls-cert alone or --tls-key alone)
+        let cert_only = ServeOpts {
+            data_dir: bloodb.engine.IN_MEMORY_DATA_DIR,
+            host: "127.0.0.1",
+            port: 0u16,
+            api_key: .None,
+            tls_cert: .Some("only.crt"),
+            tls_key: .None,
+            mongo_port: .None,
+            mongo_max_conns: bloodb.wire.DEFAULT_MAX_WIRE_CONNS,
+            replica_of: .None,
+            in_memory: true,
+            ready_json: true,
+        }
+        let key_only = ServeOpts {
+            data_dir: bloodb.engine.IN_MEMORY_DATA_DIR,
+            host: "127.0.0.1",
+            port: 0u16,
+            api_key: .None,
+            tls_cert: .None,
+            tls_key: .Some("only.key"),
+            mongo_port: .None,
+            mongo_max_conns: bloodb.wire.DEFAULT_MAX_WIRE_CONNS,
+            replica_of: .None,
+            in_memory: true,
+            ready_json: true,
+        }
+        match (try { build_optional_tls_server(cert_only)? }) {
+            .Ok(.Some(ts)) => { tls.TlsServer.close(move ts); assert false }
+            .Ok(.None) => assert false
+            .Err(bloodb.doc.DbError.ValidationFailed { .. }) => {}
+            .Err(_) => assert false
+        }
+        match (try { build_optional_tls_server(key_only)? }) {
+            .Ok(.Some(ts)) => { tls.TlsServer.close(move ts); assert false }
+            .Ok(.None) => assert false
+            .Err(bloodb.doc.DbError.ValidationFailed { .. }) => {}
+            .Err(_) => assert false
+        }
+        assert (try { run_http_server_opts(cert_only)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert (try { run_http_server_opts(key_only)? }) is .Err(bloodb.doc.DbError.ValidationFailed { .. })
+        assert run_cli(["serve", "--tls-cert", "only.crt", "--ready-json"]) == 1u8
+        assert run_cli(["serve", "--tls-key", "only.key", "--ready-json"]) == 1u8
     }
 }
 

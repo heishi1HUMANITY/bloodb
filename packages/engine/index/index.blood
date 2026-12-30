@@ -42,9 +42,10 @@ pub fn index_key_dirs(def: IndexDef) -> Vec<i32> {
 }
 
 /// Ordered atom used inside B-Tree composite keys.
-/// `Min` always sorts before every `Val`; `Max` always sorts after every `Val`.
+/// `Min` always sorts before every atom; `EmptyArr` sorts before `Val(_)`; `Max` always sorts after every atom.
 pub enum KeyAtom {
     Min,
+    EmptyArr,
     Val(bloodb.doc.DocValue),
     Max,
 }
@@ -57,6 +58,9 @@ priv fn cmp_key_atom(a: KeyAtom, b: KeyAtom, dir: i32) -> Ordering {
         (.Max, .Max) => .Equal
         (.Max, _) => .Greater
         (_, .Max) => .Less
+        (.EmptyArr, .EmptyArr) => .Equal
+        (.EmptyArr, _) => if dir < 0i32 { .Greater } else { .Less }
+        (_, .EmptyArr) => if dir < 0i32 { .Less } else { .Greater }
         (.Val(x), .Val(y)) => {
             let c = bloodb.doc.bson_cmp(x, y)
             if dir < 0i32 {
@@ -132,399 +136,33 @@ impl std.Ord for IdIndexKey {
     fn unordered(a: IdIndexKey) -> bool { false }
 }
 
-priv struct ActiveKeyPath {
-    priv parts: Vec<str>,
-    priv depth: u64,
-}
-
-priv fn null_doc_row(n: u64) -> Vec<bloodb.doc.DocValue> {
-    let row: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(n)
-    let i: u64 = 0u64
-    while i < n {
-        row.push(bloodb.doc.DocValue.Null)
-        i = i + 1u64
+priv fn sort_atom_to_key_atom(a: SortAtom) -> KeyAtom {
+    match a {
+        .EmptyArr => KeyAtom.EmptyArr
+        .Val(v) => KeyAtom.Val(v.clone())
     }
-    row
-}
-
-priv fn filled_doc_row(n: u64, v: bloodb.doc.DocValue) -> Vec<bloodb.doc.DocValue> {
-    let row: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(n)
-    let i: u64 = 0u64
-    while i < n {
-        row.push(v.clone())
-        i = i + 1u64
-    }
-    row
-}
-
-priv fn parse_idx_seg_local(seg: str) -> Option<u64> {
-    if seg.is_empty() { return .None }
-    let i: u64 = 0u64
-    while i < seg.len() {
-        let b = seg.byte(i)
-        if b < 48u8 || b > 57u8 { return .None }
-        i = i + 1u64
-    }
-    try {
-        .Some(std.num.parse_u64(seg)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => .None
-    }
-}
-
-priv fn combine_subgroup_rows(
-    groups_pos: Vec<Vec<u64>>,
-    groups_rows: Vec<Vec<Vec<bloodb.doc.DocValue>>>,
-    total_len: u64,
-) -> Vec<Vec<bloodb.doc.DocValue>> {
-    let acc: Vec<Vec<bloodb.doc.DocValue>> = [null_doc_row(total_len)]
-    let g: u64 = 0u64
-    while g < groups_rows.len() {
-        let pos_list = groups_pos[g]
-        let srows = groups_rows[g]
-        let next_acc: Vec<Vec<bloodb.doc.DocValue>> = Vec.with_capacity<Vec<bloodb.doc.DocValue>>(acc.len() * srows.len())
-        let ai: u64 = 0u64
-        while ai < acc.len() {
-            let si: u64 = 0u64
-            while si < srows.len() {
-                let r = acc[ai].clone()
-                let k: u64 = 0u64
-                while k < pos_list.len() {
-                    r[pos_list[k]] = srows[si][k].clone()
-                    k = k + 1u64
-                }
-                next_acc.push(move r)
-                si = si + 1u64
-            }
-            ai = ai + 1u64
-        }
-        acc = next_acc
-        g = g + 1u64
-    }
-    acc
-}
-
-priv fn partition_active_paths(active: Vec<ActiveKeyPath>) -> (Vec<u64>, Vec<u64>) {
-    let at_end: Vec<u64> = []
-    let remaining: Vec<u64> = []
-    let p: u64 = 0u64
-    while p < active.len() {
-        if active[p].depth >= active[p].parts.len() {
-            at_end.push(p)
-        } else {
-            remaining.push(p)
-        }
-        p = p + 1u64
-    }
-    (at_end, remaining)
-}
-
-priv fn extract_leaf_key_rows(cur: bloodb.doc.DocValue, total: u64) -> (Vec<Vec<bloodb.doc.DocValue>>, bool) {
-    match cur {
-        .Arr(items) => {
-            if items.is_empty() {
-                return ([null_doc_row(total)], true)
-            }
-            let rows: Vec<Vec<bloodb.doc.DocValue>> = Vec.with_capacity<Vec<bloodb.doc.DocValue>>(items.len())
-            let m: u64 = 0u64
-            while m < items.len() {
-                rows.push(filled_doc_row(total, items[m]))
-                m = m + 1u64
-            }
-            (rows, true)
-        }
-        _ => ([filled_doc_row(total, cur)], false)
-    }
-}
-
-priv fn find_seg_group_idx(seg_names: Vec<str>, seg: str) -> Option<u64> {
-    let gi: u64 = 0u64
-    while gi < seg_names.len() {
-        if seg_names[gi] == seg { return .Some(gi) }
-        gi = gi + 1u64
-    }
-    .None
-}
-
-priv fn group_obj_active_paths(
-    active: Vec<ActiveKeyPath>,
-    remaining: Vec<u64>,
-) -> (Vec<str>, Vec<Vec<u64>>, Vec<Vec<ActiveKeyPath>>) {
-    let seg_names: Vec<str> = []
-    let seg_pos: Vec<Vec<u64>> = []
-    let seg_paths: Vec<Vec<ActiveKeyPath>> = []
-    let r: u64 = 0u64
-    while r < remaining.len() {
-        let pos = remaining[r]
-        let ap = active[pos]
-        let seg = ap.parts[ap.depth]
-        let next_ap = ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth + 1u64 }
-        match find_seg_group_idx(seg_names, seg) {
-            .Some(gi) => {
-                seg_pos[gi].push(pos)
-                seg_paths[gi].push(move next_ap)
-            }
-            .None => {
-                seg_names.push(seg.clone())
-                seg_pos.push([pos])
-                seg_paths.push([move next_ap])
-            }
-        }
-        r = r + 1u64
-    }
-    (seg_names, seg_pos, seg_paths)
-}
-
-priv fn extract_obj_key_group(
-    cur: bloodb.doc.DocValue,
-    active: Vec<ActiveKeyPath>,
-    at_end: Vec<u64>,
-    remaining: Vec<u64>,
-    idx_name: str,
-) -> (Vec<Vec<bloodb.doc.DocValue>>, bool) fails { bloodb.doc.DbError } {
-    let total = active.len()
-    let groups_pos: Vec<Vec<u64>> = []
-    let groups_rows: Vec<Vec<Vec<bloodb.doc.DocValue>>> = []
-    if !at_end.is_empty() {
-        groups_pos.push(at_end.clone())
-        groups_rows.push([filled_doc_row(at_end.len(), cur)])
-    }
-    let (seg_names, seg_pos, seg_paths) = group_obj_active_paths(active, remaining)
-    let arr_subgroups: u64 = 0u64
-    let sg: u64 = 0u64
-    while sg < seg_names.len() {
-        match cur.get(seg_names[sg]) {
-            .Some(child) => {
-                let (srows, sarr) = extract_key_group(child, seg_paths[sg], idx_name)?
-                if sarr {
-                    arr_subgroups = arr_subgroups + 1u64
-                    if arr_subgroups > 1u64 {
-                        fail bloodb.doc.DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${idx_name}'" }
-                    }
-                }
-                groups_pos.push(seg_pos[sg].clone())
-                groups_rows.push(move srows)
-            }
-            .None => {
-                groups_pos.push(seg_pos[sg].clone())
-                groups_rows.push([null_doc_row(seg_pos[sg].len())])
-            }
-        }
-        sg = sg + 1u64
-    }
-    (combine_subgroup_rows(groups_pos, groups_rows, total), arr_subgroups > 0u64)
-}
-
-priv fn find_u64_group_idx(nums: Vec<u64>, target: u64) -> Option<u64> {
-    let gi: u64 = 0u64
-    while gi < nums.len() {
-        if nums[gi] == target { return .Some(gi) }
-        gi = gi + 1u64
-    }
-    .None
-}
-
-priv fn partition_arr_active_paths(
-    items_len: u64,
-    active: Vec<ActiveKeyPath>,
-    remaining: Vec<u64>,
-) -> (Vec<u64>, Vec<Vec<u64>>, Vec<Vec<ActiveKeyPath>>, Vec<u64>, Vec<ActiveKeyPath>) {
-    let idx_nums: Vec<u64> = []
-    let idx_pos: Vec<Vec<u64>> = []
-    let idx_paths: Vec<Vec<ActiveKeyPath>> = []
-    let exp_pos: Vec<u64> = []
-    let exp_paths: Vec<ActiveKeyPath> = []
-    let r: u64 = 0u64
-    while r < remaining.len() {
-        let pos = remaining[r]
-        let ap = active[pos]
-        let seg = ap.parts[ap.depth]
-        let matched_explicit = false
-        if parse_idx_seg_local(seg) is .Some(ai) {
-            if ai < items_len {
-                matched_explicit = true
-                let next_ap = ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth + 1u64 }
-                match find_u64_group_idx(idx_nums, ai) {
-                    .Some(gi) => {
-                        idx_pos[gi].push(pos)
-                        idx_paths[gi].push(move next_ap)
-                    }
-                    .None => {
-                        idx_nums.push(ai)
-                        idx_pos.push([pos])
-                        idx_paths.push([move next_ap])
-                    }
-                }
-            }
-        }
-        if !matched_explicit {
-            exp_pos.push(pos)
-            exp_paths.push(ActiveKeyPath { parts: ap.parts.clone(), depth: ap.depth })
-        }
-        r = r + 1u64
-    }
-    (idx_nums, idx_pos, idx_paths, exp_pos, exp_paths)
-}
-
-priv fn append_arr_item_bundle_rows(
-    item: bloodb.doc.DocValue,
-    at_end_len: u64,
-    exp_paths: Vec<ActiveKeyPath>,
-    bundle_len: u64,
-    idx_name: str,
-    mut bundle_rows: Vec<Vec<bloodb.doc.DocValue>>,
-) fails { bloodb.doc.DbError } {
-    if at_end_len == 0u64 {
-        if item is .Obj(_) {
-            let (erows, _) = extract_key_group(item, exp_paths, idx_name)?
-            let ei: u64 = 0u64
-            while ei < erows.len() {
-                bundle_rows.push(erows[ei].clone())
-                ei = ei + 1u64
-            }
-        }
-        return
-    }
-    let erows: Vec<Vec<bloodb.doc.DocValue>> = if exp_paths.is_empty() {
-        [[]]
-    } else if item is .Obj(_) {
-        let (er, _) = extract_key_group(item, exp_paths, idx_name)?
-        er
-    } else {
-        [null_doc_row(exp_paths.len())]
-    }
-    let ei: u64 = 0u64
-    while ei < erows.len() {
-        let brow: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(bundle_len)
-        let ai2: u64 = 0u64
-        while ai2 < at_end_len {
-            brow.push(item.clone())
-            ai2 = ai2 + 1u64
-        }
-        let ej: u64 = 0u64
-        while ej < erows[ei].len() {
-            brow.push(erows[ei][ej].clone())
-            ej = ej + 1u64
-        }
-        bundle_rows.push(move brow)
-        ei = ei + 1u64
-    }
-}
-
-priv fn build_arr_bundle_rows(
-    items: Vec<bloodb.doc.DocValue>,
-    at_end_len: u64,
-    exp_paths: Vec<ActiveKeyPath>,
-    bundle_len: u64,
-    idx_name: str,
-) -> Vec<Vec<bloodb.doc.DocValue>> fails { bloodb.doc.DbError } {
-    let bundle_rows: Vec<Vec<bloodb.doc.DocValue>> = []
-    if items.is_empty() {
-        bundle_rows.push(null_doc_row(bundle_len))
-        return bundle_rows
-    }
-    let m: u64 = 0u64
-    while m < items.len() {
-        append_arr_item_bundle_rows(items[m], at_end_len, exp_paths, bundle_len, idx_name, mut bundle_rows)?
-        m = m + 1u64
-    }
-    if bundle_rows.is_empty() {
-        bundle_rows.push(null_doc_row(bundle_len))
-    }
-    bundle_rows
-}
-
-priv fn extract_arr_key_group(
-    items: Vec<bloodb.doc.DocValue>,
-    active: Vec<ActiveKeyPath>,
-    at_end: Vec<u64>,
-    remaining: Vec<u64>,
-    idx_name: str,
-) -> (Vec<Vec<bloodb.doc.DocValue>>, bool) fails { bloodb.doc.DbError } {
-    let total = active.len()
-    let (idx_nums, idx_pos, idx_paths, exp_pos, exp_paths) = partition_arr_active_paths(items.len(), active, remaining)
-    let groups_pos: Vec<Vec<u64>> = []
-    let groups_rows: Vec<Vec<Vec<bloodb.doc.DocValue>>> = []
-    let arr_subgroups: u64 = 0u64
-    let ig: u64 = 0u64
-    while ig < idx_nums.len() {
-        let (srows, sarr) = extract_key_group(items[idx_nums[ig]], idx_paths[ig], idx_name)?
-        if sarr {
-            arr_subgroups = arr_subgroups + 1u64
-            if arr_subgroups > 1u64 {
-                fail bloodb.doc.DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${idx_name}'" }
-            }
-        }
-        groups_pos.push(idx_pos[ig].clone())
-        groups_rows.push(move srows)
-        ig = ig + 1u64
-    }
-    if at_end.is_empty() && exp_pos.is_empty() {
-        return (combine_subgroup_rows(groups_pos, groups_rows, total), arr_subgroups > 0u64)
-    }
-    if arr_subgroups >= 1u64 {
-        fail bloodb.doc.DbError.ValidationFailed { msg: "Cannot index parallel arrays in index '${idx_name}'" }
-    }
-    let bundle_pos: Vec<u64> = Vec.with_capacity<u64>(at_end.len() + exp_pos.len())
-    let ae: u64 = 0u64
-    while ae < at_end.len() { bundle_pos.push(at_end[ae]); ae = ae + 1u64 }
-    let ep: u64 = 0u64
-    while ep < exp_pos.len() { bundle_pos.push(exp_pos[ep]); ep = ep + 1u64 }
-    let bundle_rows = build_arr_bundle_rows(items, at_end.len(), exp_paths, bundle_pos.len(), idx_name)?
-    groups_pos.push(move bundle_pos)
-    groups_rows.push(move bundle_rows)
-    (combine_subgroup_rows(groups_pos, groups_rows, total), true)
-}
-
-/// Prefix-grouped recursive extractor matching MongoDB compound multikey semantics:
-/// fields sharing the same array traversal (`items.a`, `items.b`) yield paired per-element tuples,
-/// while independent sibling arrays (at top level or nested inside an element) fail as parallel arrays.
-priv fn extract_key_group(
-    cur: bloodb.doc.DocValue,
-    active: Vec<ActiveKeyPath>,
-    idx_name: str,
-) -> (Vec<Vec<bloodb.doc.DocValue>>, bool) fails { bloodb.doc.DbError } {
-    let total = active.len()
-    let (at_end, remaining) = partition_active_paths(active)
-    if remaining.is_empty() {
-        return extract_leaf_key_rows(cur, total)
-    }
-    if cur is .Obj(_) {
-        return extract_obj_key_group(cur, active, at_end, remaining, idx_name)?
-    }
-    if cur is .Arr(items) {
-        return extract_arr_key_group(items, active, at_end, remaining, idx_name)?
-    }
-    let row = null_doc_row(total)
-    let ae: u64 = 0u64
-    while ae < at_end.len() {
-        row[at_end[ae]] = cur.clone()
-        ae = ae + 1u64
-    }
-    ([move row], false)
 }
 
 /// Extract index key tuples for `doc` according to `def` (handling multikey arrays).
 /// Allows compound indexes across fields of the same array while rejecting independent parallel arrays.
 pub fn extract_index_keys(def: IndexDef, doc: bloodb.doc.DocValue, doc_id_key: str) -> Vec<IndexKey> fails { bloodb.doc.DbError } {
     let dirs: Vec<i32> = []
-    let active: Vec<ActiveKeyPath> = []
+    let fields: Vec<str> = []
     let all_missing = true
     let i: u64 = 0u64
     while i < def.keys.len() {
         let kf = def.keys[i]
         dirs.push(kf.dir)
+        fields.push(kf.field.clone())
         if !bloodb.doc.get_path_values(doc, kf.field).is_empty() {
             all_missing = false
         }
-        let parts: Vec<str> = if kf.field.is_empty() { [] } else { kf.field.split(".") }
-        active.push(ActiveKeyPath { parts, depth: 0u64 })
         i = i + 1u64
     }
-    if active.is_empty() {
+    if fields.is_empty() {
         return []
     }
-    let (rows, _) = extract_key_group(doc, active, def.name)?
+    let rows = extract_multikey_atom_rows(doc, fields, false, def.name)?
     if def.sparse && all_missing {
         return []
     }
@@ -536,7 +174,7 @@ pub fn extract_index_keys(def: IndexDef, doc: bloodb.doc.DocValue, doc_id_key: s
         let parts: Vec<KeyAtom> = Vec.with_capacity<KeyAtom>(row.len())
         let ci: u64 = 0u64
         while ci < row.len() {
-            parts.push(KeyAtom.Val(row[ci].clone()))
+            parts.push(sort_atom_to_key_atom(row[ci].clone()))
             ci = ci + 1u64
         }
         let tk = unique_tuple_key(parts)
@@ -602,7 +240,11 @@ pub fn canonical_scalar_key(v: bloodb.doc.DocValue) -> str {
             out.push_byte(125u8)
             out.to_str() ?? "{}"
         }
-        .Bytes(bs) => "bin:${bloodb.doc.hex_encode(bs.view_of())}"
+        .Binary { subtype, data } => {
+            let sub_arr = [subtype]
+            "bin:${bloodb.doc.hex_encode(sub_arr)}:${bloodb.doc.hex_encode(data.view_of())}"
+        }
+        .ObjectId(oid) => "oid:${oid.to_hex()}"
         _ => bloodb.doc.encode_doc(v)
     }
 }
@@ -616,6 +258,7 @@ pub fn unique_tuple_key(parts: Vec<KeyAtom>) -> str {
         if i > 0u64 { out.push_byte(44u8) }
         match parts[i] {
             .Val(v) => out.push_str(canonical_scalar_key(v))
+            .EmptyArr => out.push_str("empty_arr")
             _ => out.push_str("null")
         }
         i = i + 1u64

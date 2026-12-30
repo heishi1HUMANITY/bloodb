@@ -13,37 +13,77 @@ priv fn key_doc_is_text(key_doc: bloodb.doc.DocValue) -> bool {
     false
 }
 
+priv fn existing_schema_for_create(
+    mut eng: bloodb.engine.Engine,
+    ws_opt: Option<bloodb.engine.TxWorkspace>,
+    ckey: str,
+) -> Option<bloodb.engine.SchemaConfig> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    match ws_opt {
+        .Some(w) => {
+            let col = overlay_col_for_tx(mut eng, w, ckey)?
+            col.schema
+        }
+        .None => match eng.state.cols.get_view(ckey) {
+            .Some(c) => c.schema.clone()
+            .None => .None
+        }
+    }
+}
+
+priv fn parse_schema_level(req: bloodb.doc.DocValue, primary_key: str, fallback_key: str) -> str fails { bloodb.doc.DbError } {
+    let (key_used, raw_opt) = match req.get(primary_key) {
+        .Some(v) => (primary_key.clone(), Option.Some(v))
+        .None => (fallback_key.clone(), req.get(fallback_key))
+    }
+    match raw_opt {
+        .None | .Some(.Null) => "strict"
+        .Some(.Str(s)) => {
+            if s != "strict" && s != "moderate" && s != "warn" && s != "off" {
+                fail bloodb.doc.DbError.ValidationFailed { msg: "'${key_used}' must be strict, moderate, warn, or off" }
+            }
+            s
+        }
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "'${key_used}' must be a string" }
+    }
+}
+
 priv fn exec_create_collection(
+    mut eng: bloodb.engine.Engine,
     action: str,
     req: bloodb.doc.DocValue,
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
-) -> bloodb.doc.DocValue fails { bloodb.doc.DbError } {
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if req.get("collation") is .Some(_) {
         fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'collation' in ${action} request" }
     }
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
     let schema_opt: Option<bloodb.doc.DocValue> = match req.get("validator") {
         .Some(v) => Option.Some(v)
         .None => req.get("schema")
     }
-    let level = (req.get("validationLevel") ?? (req.get("level") ?? bloodb.doc.DocValue.Str("strict"))).as_str() ?? "strict"
-    if level != "strict" && level != "moderate" && level != "warn" {
-        fail bloodb.doc.DbError.ValidationFailed { msg: "validationLevel must be strict, moderate, or warn" }
+    let level = parse_schema_level(req, "validationLevel", "level")?
+    let (schema_val, eff_level) = match schema_opt {
+        .Some(raw_schema) => {
+            bloodb.doc.validate_storable_schema(raw_schema)?
+            (bloodb.engine.normalize_and_validate_schema(raw_schema)?, level)
+        }
+        .None => match existing_schema_for_create(mut eng, ws_opt, ckey)? {
+            .Some(sc) => (sc.schema, sc.level)
+            .None => (bloodb.doc.DocValue.Null, level)
+        }
     }
-    let raw_schema = schema_opt ?? bloodb.doc.DocValue.Null
-    bloodb.doc.validate_storable_schema(raw_schema)?
-    let schema_val = bloodb.engine.normalize_and_validate_schema(raw_schema)?
-    let op = bloodb.engine.TxOp.SetSchema { col: cname.clone(), schema: schema_val, level }
+    let op = bloodb.engine.TxOp.SetSchema { col: ckey.clone(), schema: schema_val, level: eff_level }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_write_col(cname)
+        nw.record_write_col(ckey)
         nw.staged_ops.push(op.clone())
         ws_opt = .Some(nw)
     }
     ops_out.push(move op)
     let r = bloodb.doc.doc_empty_obj()
-    bloodb.doc.set_field(mut r, "created", bloodb.doc.DocValue.Str(cname))
+    bloodb.doc.set_field(mut r, "created", bloodb.doc.DocValue.Str(ns.col))
     r
 }
 
@@ -52,24 +92,22 @@ priv fn exec_set_schema(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
     let raw_schema = req.get("schema") ?? (req.get("validator") ?? bloodb.doc.DocValue.Null)
-    let level = (req.get("level") ?? (req.get("validationLevel") ?? bloodb.doc.DocValue.Str("strict"))).as_str() ?? "strict"
-    if level != "strict" && level != "moderate" && level != "warn" {
-        fail bloodb.doc.DbError.ValidationFailed { msg: "Schema level must be strict, moderate, or warn" }
-    }
+    let level = parse_schema_level(req, "level", "validationLevel")?
     bloodb.doc.validate_storable_schema(raw_schema)?
     let schema_val = bloodb.engine.normalize_and_validate_schema(raw_schema)?
-    let op = bloodb.engine.TxOp.SetSchema { col: cname.clone(), schema: schema_val, level: level.clone() }
+    let op = bloodb.engine.TxOp.SetSchema { col: ckey.clone(), schema: schema_val, level: level.clone() }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_write_col(cname)
+        nw.record_write_col(ckey)
         nw.staged_ops.push(op.clone())
         ws_opt = .Some(nw)
     }
     ops_out.push(move op)
     let r = bloodb.doc.doc_empty_obj()
-    bloodb.doc.set_field(mut r, "collection", bloodb.doc.DocValue.Str(cname))
+    bloodb.doc.set_field(mut r, "collection", bloodb.doc.DocValue.Str(ns.col))
     bloodb.doc.set_field(mut r, "level", bloodb.doc.DocValue.Str(level))
     r
 }
@@ -79,15 +117,16 @@ priv fn exec_get_schema(
     req: bloodb.doc.DocValue,
     ws_opt: Option<bloodb.engine.TxWorkspace>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
     let r = bloodb.doc.doc_empty_obj()
-    bloodb.doc.set_field(mut r, "collection", bloodb.doc.DocValue.Str(cname.clone()))
+    bloodb.doc.set_field(mut r, "collection", bloodb.doc.DocValue.Str(ns.col))
     let sc_opt: Option<bloodb.engine.SchemaConfig> = match ws_opt {
         .Some(w) => {
-            let col = overlay_col_for_tx(mut eng, w, cname)?
+            let col = overlay_col_for_tx(mut eng, w, ckey)?
             col.schema
         }
-        .None => match eng.state.cols.get_view(cname) {
+        .None => match eng.state.cols.get_view(ckey) {
             .Some(col) => col.schema.clone()
             .None => .None
         }
@@ -111,17 +150,103 @@ priv fn exec_drop_collection(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
-    let existed = eng.state.cols.contains(cname)
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
+    let existed = match ws_opt {
+        .Some(w) => bloodb.engine.overlay_col_set_for_tx(eng.state, w)?.contains(ckey)
+        .None => eng.state.cols.contains(ckey)
+    }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_write_col(cname)
-        nw.staged_ops.push(bloodb.engine.TxOp.DropCol { col: cname.clone() })
+        nw.record_write_col(ckey)
+        nw.staged_ops.push(bloodb.engine.TxOp.DropCol { col: ckey.clone() })
         ws_opt = .Some(nw)
     }
-    ops_out.push(bloodb.engine.TxOp.DropCol { col: cname })
+    ops_out.push(bloodb.engine.TxOp.DropCol { col: ckey })
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "dropped", bloodb.doc.DocValue.Bool(existed))
+    r
+}
+
+priv fn collect_drop_db_targets(
+    eng: bloodb.engine.Engine,
+    ws_opt: Option<bloodb.engine.TxWorkspace>,
+    db: str,
+) -> Vec<(str, str)> fails { bloodb.doc.DbError } {
+    let active: std.Map<str, str> = std.Map.new<str, str>()
+    match ws_opt {
+        .Some(w) => {
+            let cset = bloodb.engine.overlay_col_set_for_tx(eng.state, w)?
+            let items = cset.items_view()
+            let ki: u64 = 0u64
+            while ki < items.len {
+                if bloodb.engine.Namespace.col_in_db(items[ki], db) is .Some(col_name) {
+                    active.insert(items[ki].clone(), col_name)
+                }
+                ki = ki + 1u64
+            }
+        }
+        .None => {
+            let keys = eng.state.cols.keys_view()
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                if bloodb.engine.Namespace.col_in_db(keys[ki], db) is .Some(col_name) {
+                    active.insert(keys[ki].clone(), col_name)
+                }
+                ki = ki + 1u64
+            }
+        }
+    }
+    let out_keys: Vec<str> = []
+    let ak = active.keys_view()
+    let ai: u64 = 0u64
+    while ai < ak.len() {
+        out_keys.push(ak[ai].clone())
+        ai = ai + 1u64
+    }
+    out_keys.sort_by({ (a: str, b: str) -> Ordering => a.cmp(b) })
+    let pairs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(out_keys.len())
+    let pi: u64 = 0u64
+    while pi < out_keys.len() {
+        let k = out_keys[pi].clone()
+        let cname = active.lookup(k) ?? k.clone()
+        pairs.push((k, cname))
+        pi = pi + 1u64
+    }
+    pairs
+}
+
+priv fn exec_drop_database(
+    eng: bloodb.engine.Engine,
+    req: bloodb.doc.DocValue,
+    mut ws_opt: Option<bloodb.engine.TxWorkspace>,
+    mut ops_out: Vec<bloodb.engine.TxOp>,
+) -> bloodb.doc.DocValue fails { bloodb.doc.DbError } {
+    let db = req_db(req)?
+    let targets = collect_drop_db_targets(eng, ws_opt, db)?
+    if ws_opt is .Some(w) {
+        let nw = w.clone()
+        nw.record_write_db(db)
+        ws_opt = .Some(nw)
+    }
+    let dropped_names: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let (ckey, cname) = targets[i]
+        let op = bloodb.engine.TxOp.DropCol { col: ckey.clone() }
+        if ws_opt is .Some(w) {
+            let nw = w.clone()
+            nw.record_write_col(ckey)
+            nw.staged_ops.push(op.clone())
+            ws_opt = .Some(nw)
+        }
+        ops_out.push(move op)
+        dropped_names.push(bloodb.doc.DocValue.Str(cname.clone()))
+        i = i + 1u64
+    }
+    let r = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut r, "dropped", bloodb.doc.DocValue.Str(db))
+    bloodb.doc.set_field(mut r, "droppedCollections", bloodb.doc.DocValue.Arr(dropped_names))
     r
 }
 
@@ -131,20 +256,21 @@ priv fn exec_create_text_index(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
     let tidx = bloodb.engine.text_index_from_def_doc(req)?
     let tname = tidx.name.clone()
     let def_doc = tidx.to_def_doc()
     bloodb.doc.validate_storable_index_def(def_doc)?
     let col = match ws_opt {
-        .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
-        .None => eng.state.cols.lookup(cname) ?? bloodb.engine.Collection.new(cname)
+        .Some(w) => overlay_col_for_tx(mut eng, w, ckey)?
+        .None => eng.state.cols.lookup(ckey) ?? bloodb.engine.Collection.new(ckey)
     }
     bloodb.engine.col_create_text_index_paged(mut col, eng.data_dir, move tidx, eng.state.last_lsn)?
-    let op = bloodb.engine.TxOp.CreateTextIndex { col: cname.clone(), def: def_doc }
+    let op = bloodb.engine.TxOp.CreateTextIndex { col: ckey.clone(), def: def_doc }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_write_col(cname)
+        nw.record_write_col(ckey)
         nw.staged_ops.push(op.clone())
         ws_opt = .Some(nw)
     }
@@ -162,16 +288,16 @@ priv fn exec_create_vector_index(
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let ns = req_ns(req)?
-    let cname = ns.col.clone()
+    let ckey = ns.storage_key()
     let vidx = bloodb.engine.vector_index_from_def_doc(req)?
     let vname = vidx.name.clone()
     let def_doc = vidx.to_def_doc()
     bloodb.doc.validate_storable_index_def(def_doc)?
     let (existed, col) = match ws_opt {
-        .Some(w) => (false, overlay_col_for_tx(mut eng, w, cname)?)
+        .Some(w) => (false, overlay_col_for_tx(mut eng, w, ckey)?)
         .None => match eng.take_col(ns) {
             .Some(c) => (true, c)
-            .None => (false, bloodb.engine.Collection.new(cname))
+            .None => (false, bloodb.engine.Collection.new(ckey))
         }
     }
     let val_res = try {
@@ -181,10 +307,10 @@ priv fn exec_create_vector_index(
         eng.put_col(ns, move col)
     }
     if val_res is .Err(e) { fail e }
-    let op = bloodb.engine.TxOp.CreateVectorIndex { col: cname.clone(), def: def_doc }
+    let op = bloodb.engine.TxOp.CreateVectorIndex { col: ckey.clone(), def: def_doc }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_write_col(cname)
+        nw.record_write_col(ckey)
         nw.staged_ops.push(op.clone())
         ws_opt = .Some(nw)
     }
@@ -201,18 +327,19 @@ priv fn exec_create_index(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
     let def = bloodb.engine.index_def_from_doc(req)?
     bloodb.doc.validate_storable_index_def(def.to_doc())?
     let col = match ws_opt {
-        .Some(w) => overlay_col_for_tx(mut eng, w, cname)?
-        .None => eng.state.cols.lookup(cname) ?? bloodb.engine.Collection.new(cname)
+        .Some(w) => overlay_col_for_tx(mut eng, w, ckey)?
+        .None => eng.state.cols.lookup(ckey) ?? bloodb.engine.Collection.new(ckey)
     }
     bloodb.engine.col_create_index_paged(mut col, eng.data_dir, def.clone(), eng.state.last_lsn)?
-    let op = bloodb.engine.TxOp.CreateIndex { col: cname.clone(), def: def.clone() }
+    let op = bloodb.engine.TxOp.CreateIndex { col: ckey.clone(), def: def.clone() }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_write_col(cname)
+        nw.record_write_col(ckey)
         nw.staged_ops.push(op.clone())
         ws_opt = .Some(nw)
     }
@@ -251,7 +378,8 @@ priv fn exec_list_indexes(
     req: bloodb.doc.DocValue,
     ws_opt: Option<bloodb.engine.TxWorkspace>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
     let arr: Vec<bloodb.doc.DocValue> = []
     let id_idx = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut id_idx, "name", bloodb.doc.DocValue.Str("_id_"))
@@ -262,19 +390,23 @@ priv fn exec_list_indexes(
     bloodb.doc.set_field(mut id_idx, "sparse", bloodb.doc.DocValue.Bool(false))
     bloodb.doc.set_field(mut id_idx, "type", bloodb.doc.DocValue.Str("btree"))
     arr.push(move id_idx)
+    let col_exists = false
     match ws_opt {
         .Some(w) => {
-            let col = overlay_col_for_tx(mut eng, w, cname)?
+            col_exists = bloodb.engine.overlay_col_set_for_tx(eng.state, w)?.contains(ckey)
+            let col = overlay_col_for_tx(mut eng, w, ckey)?
             append_col_index_docs(col, mut arr)
         }
         .None => {
-            if eng.state.cols.get_view(cname) is .Some(col) {
+            if eng.state.cols.get_view(ckey) is .Some(col) {
+                col_exists = true
                 append_col_index_docs(col, mut arr)
             }
         }
     }
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "indexes", bloodb.doc.DocValue.Arr(arr))
+    bloodb.doc.set_field(mut r, "collectionExists", bloodb.doc.DocValue.Bool(col_exists))
     r
 }
 
@@ -284,7 +416,8 @@ priv fn exec_drop_index(
     mut ws_opt: Option<bloodb.engine.TxWorkspace>,
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    let cname = req_col(req)?
+    let ns = req_ns(req)?
+    let ckey = ns.storage_key()
     let iname = match req.get("name") {
         .Some(.Str(s)) => s
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "dropIndex requires string 'name'" }
@@ -294,21 +427,21 @@ priv fn exec_drop_index(
     }
     let idx_exists = match ws_opt {
         .Some(w) => {
-            let col = overlay_col_for_tx(mut eng, w, cname)?
+            let col = overlay_col_for_tx(mut eng, w, ckey)?
             bloodb.engine.col_has_index_name(col, iname)
         }
-        .None => match eng.state.cols.get_view(cname) {
+        .None => match eng.state.cols.get_view(ckey) {
             .Some(col) => bloodb.engine.col_has_index_name(col, iname)
             .None => false
         }
     }
     if !idx_exists {
-        fail bloodb.doc.DbError.NotFound { msg: "Index '${iname}' not found on collection '${cname}'" }
+        fail bloodb.doc.DbError.NotFound { msg: "Index '${iname}' not found on collection '${ns.col}'" }
     }
-    let op = bloodb.engine.TxOp.DropIndex { col: cname.clone(), name: iname.clone() }
+    let op = bloodb.engine.TxOp.DropIndex { col: ckey.clone(), name: iname.clone() }
     if ws_opt is .Some(w) {
         let nw = w.clone()
-        nw.record_write_col(cname)
+        nw.record_write_col(ckey)
         nw.staged_ops.push(op.clone())
         ws_opt = .Some(nw)
     }

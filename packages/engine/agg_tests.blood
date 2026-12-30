@@ -68,7 +68,7 @@ test "m3 iter5 group separates non-finite floats null Bytes and $binary" {
         bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Float(-1.0 / 0.0) }]),
         bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Float(0.0 / 0.0) }]),
         bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Null }]),
-        bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Bytes(raw) }]),
+        bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Binary { subtype: 0u8, data: raw } }]),
         bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: r"$binary", val: bloodb.doc.DocValue.Str("ab") }]) }]),
         bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Int(1i64) }]),
         bloodb.doc.DocValue.Obj([bloodb.doc.DocField { key: "v", val: bloodb.doc.DocValue.Float(1.0) }]),

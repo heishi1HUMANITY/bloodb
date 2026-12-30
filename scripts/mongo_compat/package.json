@@ -1,0 +1,12 @@
+{
+  "name": "bloodb-mongo-compat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MongoDB Wire compatibility test harness and benchmark suite for BlooDB",
+  "dependencies": {
+    "mongodb": "^7.9.0",
+    "mongodb-memory-server": "^12.1.0",
+    "mongoose": "^9.13.0"
+  }
+}

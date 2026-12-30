@@ -15,12 +15,8 @@ priv fn extract_credential(req: bloodb.doc.DocValue, supplied: Option<str>) -> s
 }
 
 priv fn is_write_or_ddl_action(action: str) -> bool {
-    action == "insertOne" || action == "insertMany"
-        || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
-        || action == "deleteOne" || action == "deleteMany"
-        || action == "createCollection" || action == "dropCollection"
-        || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
-        || action == "setSchema" || action == "sweepTtl"
+    is_col_write_perm_action(action) || is_col_ddl_perm_action(action)
+        || action == "dropDatabase" || action == "sweepTtl"
         || action == "transaction" || action == "beginTransaction" || action == "commitTransaction"
         || action == "groupCommit"
 }
@@ -65,9 +61,17 @@ priv fn parse_self_or_target_username(req: bloodb.doc.DocValue, fallback: str) -
     }
 }
 
-priv fn opt_req_col_name(req: bloodb.doc.DocValue) -> Option<str> {
+priv fn opt_req_storage_key(req: bloodb.doc.DocValue) -> Option<str> fails { bloodb.doc.DbError } {
+    let db = req_db(req)?
     match req.get("collection") {
-        .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
+        .Some(.Str(s)) => {
+            if s.is_empty() {
+                .None
+            } else {
+                let ns = bloodb.engine.Namespace.new(db, s)?
+                .Some(ns.storage_key())
+            }
+        }
         _ => .None
     }
 }
@@ -96,7 +100,7 @@ priv fn is_col_ddl_perm_action(action: str) -> bool {
 priv fn is_col_write_perm_action(action: str) -> bool {
     action == "insertOne" || action == "insertMany"
         || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
-        || action == "deleteOne" || action == "deleteMany"
+        || action == "deleteOne" || action == "deleteMany" || action == "findOneAndDelete"
 }
 
 priv fn check_key_rotation_perm(principal: bloodb.engine.Principal, action: str, req: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
@@ -120,11 +124,13 @@ priv fn check_server_admin_perm(principal: bloodb.engine.Principal, action: str)
 }
 
 priv fn check_aggregate_foreign_cols_perm(principal: bloodb.engine.Principal, req: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    let db = req_db(req)?
     if req.get("pipeline") is .Some(.Arr(pipe)) {
         let targets = collect_pipeline_read_cols(pipe)
         let ti: u64 = 0u64
         while ti < targets.len() {
-            if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, .Some(targets[ti].clone())) {
+            let fns = bloodb.engine.Namespace.new(db, targets[ti])?
+            if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, .Some(fns.storage_key())) {
                 fail bloodb.doc.DbError.Forbidden { msg: "Read permission denied on aggregation target '${targets[ti]}'" }
             }
             ti = ti + 1u64
@@ -133,7 +139,7 @@ priv fn check_aggregate_foreign_cols_perm(principal: bloodb.engine.Principal, re
 }
 
 priv fn check_collection_action_perm(principal: bloodb.engine.Principal, action: str, req: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
-    let cname_opt = opt_req_col_name(req)
+    let cname_opt = opt_req_storage_key(req)?
     if is_col_ddl_perm_action(action) {
         if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.DbAdmin, cname_opt) {
             fail bloodb.doc.DbError.Forbidden { msg: "Action '${action}' requires dbAdmin or root on collection" }
@@ -174,12 +180,21 @@ priv fn check_perm_for_action(principal: bloodb.engine.Principal, action: str, r
         return
     }
     if action == "watch" {
-        if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, opt_req_col_name(req)) {
+        let ckey_opt = opt_req_storage_key(req)?
+        if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, ckey_opt) {
             fail bloodb.doc.DbError.Forbidden { msg: "Permission denied for 'watch'" }
         }
         return
     }
+    if action == "dropDatabase" {
+        let _ = req_db(req)?
+        if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.DbAdmin, .None) {
+            fail bloodb.doc.DbError.Forbidden { msg: "Action 'dropDatabase' requires global dbAdmin or root role" }
+        }
+        return
+    }
     if action == "listCollections" {
+        let _ = req_db(req)?
         if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, .None) {
             // Allow if principal has any collection-scoped grant
             if principal.roles.is_empty() {
@@ -262,7 +277,7 @@ priv fn check_cursor_peek_auth(principal: bloodb.engine.Principal, peek: bloodb.
                 fail bloodb.doc.DbError.Forbidden { msg: "Cursor metadata unreadable; requires dbAdmin or root role" }
             }
         }
-        .Ok { cols } => {
+        .Ok { cols, .. } => {
             let i: u64 = 0u64
             while i < cols.len() {
                 if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, .Some(cols[i].clone())) {
@@ -305,12 +320,8 @@ priv fn principal_has_any_write(p: bloodb.engine.Principal) -> bool {
 }
 
 priv fn is_wal_writer_op_action(action: str) -> bool {
-    action == "insertOne" || action == "insertMany"
-        || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
-        || action == "deleteOne" || action == "deleteMany"
-        || action == "createCollection" || action == "dropCollection"
-        || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
-        || action == "setSchema"
+    is_col_write_perm_action(action) || is_col_ddl_perm_action(action)
+        || action == "dropDatabase"
         || action == "checkpoint" || action == "pruneWalArchive" || action == "sweepTtl" || action == "replPromote"
         || action == "backup" || action == "restorePitr"
 }

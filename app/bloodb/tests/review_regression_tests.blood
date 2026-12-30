@@ -749,14 +749,21 @@ test "regression crash durability BW4L bit-flips torn tails and security LOCK_SH
         assert (sasl_resp.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (sasl_resp.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("MechanismUnavailable")
         let upd_resp = test_dispatch_mongo_cmd(mut e_chk, bloodb.doc.parse_doc(r#"{"update":"pub","updates":[{"q":{"_id":"seed"},"u":{"$set":{"v":99}}}]}"#)?)
-        assert (upd_resp.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
-        assert (upd_resp.get("n") ?? bloodb.doc.DocValue.Int(1i64)) == bloodb.doc.DocValue.Int(0i64)
-        let werrs = match upd_resp.get("writeErrors") {
+        assert (upd_resp.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (upd_resp.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(13i64)
+        assert (upd_resp.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("UNAUTHORIZED")
+
+        // Unauthenticated engine still reports per-item update errors in writeErrors
+        let e_bulk = bloodb.engine.Engine.new("/reg_wire_bulk_upd", .None)
+        let _ = test_dispatch_mongo_cmd(mut e_bulk, bloodb.doc.parse_doc(r#"{"insert":"pub","documents":[{"_id":"seed","v":1}]}"#)?)
+        let bulk_upd = test_dispatch_mongo_cmd(mut e_bulk, bloodb.doc.parse_doc(r#"{"update":"pub","ordered":false,"updates":[{"q":{"_id":"seed"},"u":{"$bogus":1}},{"q":{"_id":"seed"},"u":{"$set":{"v":2}}}]}"#)?)
+        assert (bulk_upd.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (bulk_upd.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
+        let werrs = match bulk_upd.get("writeErrors") {
             .Some(.Arr(a)) => a
             _ => []
         }
-        assert werrs.len() == 1u64
-        assert (werrs[0].get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("UNAUTHORIZED")
+        assert werrs.len() == 1u64 && (werrs[0].get("index") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
     }
 }
 
@@ -1077,9 +1084,9 @@ test "regression v0.1.2 additional review P0-1 P0-2 P0-3 P0-4" {
             ci = ci + 1u64
         }
         let _ = reg_exec_ok(mut e3, r#"{"action":"checkpoint"}"#, .None)?
-        let ev1 = bloodb.engine.load_change_events_from_wal_at(d3, 0u64, .None, .None, 1u64)?
+        let ev1 = bloodb.engine.load_change_events_from_wal_at(d3, 0u64, .None, bloodb.engine.ChangeFilter.All, 1u64)?
         assert ev1.len() == 1u64 && ev1[0].lsn == 1u64
-        let ev_future = bloodb.engine.load_change_events_from_wal_at(d3, 999u64, .None, .None, 10u64)?
+        let ev_future = bloodb.engine.load_change_events_from_wal_at(d3, 999u64, .None, bloodb.engine.ChangeFilter.All, 10u64)?
         assert ev_future.is_empty()
 
         // --- P0-4: First checkpoint crash recovery, temp files, multiple gen=1 archives ---
@@ -1251,28 +1258,46 @@ test "regression review P0-2A P0-2B P1-1" {
         assert (ins_ok.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
         assert (ins_ok.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
 
-        let bad_wire_cmds: Vec<str> = [
+        // Cross-DB isolation: other/admin commands succeed in their own DBs without mutating bloodb.items
+        let iso_cmds: Vec<str> = [
             r#"{"delete":"items","$db":"other","deletes":[{"q":{"_id":2},"limit":1}]}"#,
             r#"{"delete":"items","$db":"admin","deletes":[{"q":{"_id":2},"limit":1}]}"#,
-            r#"{"delete":"items","$db":"","deletes":[{"q":{"_id":2},"limit":1}]}"#,
-            r#"{"delete":"items","$db":123,"deletes":[{"q":{"_id":2},"limit":1}]}"#,
-            r#"{"find":"items","$db":"other","filter":{}}"#,
             r#"{"update":"items","$db":"other","updates":[{"q":{"_id":2},"u":{"$set":{"v":"x"}}}]}"#,
-            r#"{"insert":"items","$db":"other","documents":[{"_id":3}]}"#,
-            r#"{"drop":"items","$db":"other"}"#,
+            r#"{"insert":"items","$db":"other","documents":[{"_id":3,"v":"other"}]}"#,
+            r#"{"find":"items","$db":"other","filter":{}}"#,
             r#"{"listCollections":1,"$db":"other"}"#,
-            r#"{"getMore":1,"collection":"items","$db":"other"}"#,
-            r#"{"killCursors":"items","cursors":[1],"$db":"other"}"#,
             r#"{"aggregate":"items","$db":"other","pipeline":[]}"#,
             r#"{"count":"items","$db":"other"}"#,
             r#"{"distinct":"items","key":"v","$db":"other"}"#,
             r#"{"createIndexes":"items","$db":"other","indexes":[{"name":"v_1","key":{"v":1}}]}"#,
             r#"{"dropIndexes":"items","$db":"other","index":"v_1"}"#,
+            r#"{"drop":"items","$db":"other"}"#,
+        ]
+        let ici: u64 = 0u64
+        while ici < iso_cmds.len() {
+            let pkt = reg_wrap_op_msg_bson((ici + 1u64).to_i32(), bloodb.doc.encode_bson(bloodb.doc.parse_doc(iso_cmds[ici])?)?.view_of())
+            let resp_bytes = test_handle_mongo_wire_packet(mut eb, pkt.view_of(), (ici + 1u64).to_i32())?
+            let (rdoc, _) = bloodb.doc.decode_bson_prefix(resp_bytes.view_of(), 21u64)?
+            assert (rdoc.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+            ici = ici + 1u64
+        }
+
+        // Invalid DB names fail closed with 73 InvalidNamespace via OP_MSG
+        let db_64 = std.text.repeat("a", 64u64)
+        let bad_wire_cmds: Vec<str> = [
+            r#"{"delete":"items","$db":"","deletes":[{"q":{"_id":2},"limit":1}]}"#,
+            "{\"find\":\"items\",\"$$db\":\"${db_64}\",\"filter\":{}}",
+            r#"{"find":"items","$db":"a.b","filter":{}}"#,
+            r#"{"find":"items","$db":"a/b","filter":{}}"#,
+            r#"{"find":"items","$db":"a\\b","filter":{}}"#,
+            r#"{"find":"items","$db":"a b","filter":{}}"#,
+            r#"{"find":"items","$db":"a$b","filter":{}}"#,
+            r#"{"delete":"items","$db":123,"deletes":[{"q":{"_id":2},"limit":1}]}"#,
         ]
         let wi: u64 = 0u64
         while wi < bad_wire_cmds.len() {
-            let pkt = reg_wrap_op_msg_bson((wi + 1u64).to_i32(), bloodb.doc.encode_bson(bloodb.doc.parse_doc(bad_wire_cmds[wi])?)?.view_of())
-            let resp_bytes = test_handle_mongo_wire_packet(mut eb, pkt.view_of(), (wi + 1u64).to_i32())?
+            let pkt = reg_wrap_op_msg_bson((wi + 50u64).to_i32(), bloodb.doc.encode_bson(bloodb.doc.parse_doc(bad_wire_cmds[wi])?)?.view_of())
+            let resp_bytes = test_handle_mongo_wire_packet(mut eb, pkt.view_of(), (wi + 50u64).to_i32())?
             let (rdoc, _) = bloodb.doc.decode_bson_prefix(resp_bytes.view_of(), 21u64)?
             assert (rdoc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
             assert (rdoc.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(73i64)
@@ -1293,15 +1318,27 @@ test "regression review P0-2A P0-2B P1-1" {
         assert (dup_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
         assert (dup_doc.get("codeName") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("InvalidNamespace")
 
-        // OP_QUERY namespace isolation (.$cmd and direct collection query)
+        // OP_QUERY cross-DB isolation (other.$$cmd & other.items never mutate/see bloodb.items)
+        let oq_del_pkt = reg_make_op_query(190i32, "other.$$cmd", bloodb.doc.parse_doc(r#"{"delete":"items","deletes":[{"q":{"_id":2},"limit":1}]}"#)?)?
+        let oq_del_resp = test_handle_mongo_wire_packet(mut eb, oq_del_pkt.view_of(), 190i32)?
+        let (oq_del_doc, _) = bloodb.doc.decode_bson_prefix(oq_del_resp.view_of(), 36u64)?
+        assert (oq_del_doc.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (oq_del_doc.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
+        let oq_find_pkt = reg_make_op_query(191i32, "other.items", bloodb.doc.parse_doc(r#"{}"#)?)?
+        let oq_find_resp = test_handle_mongo_wire_packet(mut eb, oq_find_pkt.view_of(), 191i32)?
+        assert oq_find_resp.len() == 36u64
+
+        // OP_QUERY invalid DB/namespaces & $db mismatch rejected with 73 InvalidNamespace
         let bad_oq: Vec<(str, str)> = [
-            ("other.$$cmd", r#"{"delete":"items","deletes":[{"q":{"_id":2},"limit":1}]}"#),
-            ("admin.$$cmd", r#"{"delete":"items","deletes":[{"q":{"_id":2},"limit":1}]}"#),
+            (".$$cmd", r#"{"find":"items","filter":{}}"#),
             ("a.b.$$cmd", r#"{"find":"items","filter":{}}"#),
+            ("a$$b.$$cmd", r#"{"find":"items","filter":{}}"#),
             ("other.$$cmd", r#"{"find":"items","$db":"bloodb","filter":{}}"#),
-            ("other.items", r#"{}"#),
             ("items", r#"{}"#),
             (".items", r#"{}"#),
+            ("other.", r#"{}"#),
+            ("a$$b.items", r#"{}"#),
+            ("other.a$$b", r#"{}"#),
         ]
         let oqi: u64 = 0u64
         while oqi < bad_oq.len() {

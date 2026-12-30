@@ -16,7 +16,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 3. **Fail-Closed Security & Isolation**:
    - **CGI (`bloodb.cgi` / `GATEWAY_INTERFACE`)**: Refuse missing, webroot-overlapping, or symlinked `BLOODB_DATA_DIR`, refuse unauthenticated writes, and refuse `setupAuth` over CGI (auth bootstrap is CLI-only). Coordinate multi-process access via POSIX `flock`.
    - **RBAC**: Collection-scoped roles must enforce permissions uniformly across `/api`, `/api/stream`, `/changes`, `/db/{col}/{op}`, `getMore`, `killCursors`, `listCollections`, and `$lookup` foreign collections.
-   - **Mongo Wire (`--mongo-port`)**: Reject databases other than `bloodb` and fail closed when auth is enabled.
+   - **Mongo Wire (`--mongo-port`)**: Accept arbitrary validated database names (`[a-zA-Z0-9_-]{1,63}`), isolate namespaces (`<db>.<col>`), reject invalid/malformed `$db` or namespaces (`73 InvalidNamespace`), and fail closed when auth is enabled.
 4. **Index Equivalence**: Secondary indexes (B-tree, unique, compound, sparse, partial, TTL, covered, BM25 text, NSW vector) must return results and ordering identical to `COLLSCAN` across mixed BSON types, missing vs `null` fields, and multikey arrays.
 
 ## Module Map

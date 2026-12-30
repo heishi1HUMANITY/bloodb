@@ -495,13 +495,106 @@ pub fn decimal_div(a: Decimal128, b: Decimal128) -> Decimal128 fails { DbError }
     finalize_bigint_decimal(signed_q, final_scale, "division")?
 }
 
+/// MongoDB 12-byte BSON ObjectId (`4-byte timestamp || 5-byte seed || 3-byte counter`).
+@derive(Copy)
+pub struct ObjectId {
+    pub bytes: [u8; 12],
+}
+
+impl std.Default for ObjectId {
+    fn default() -> ObjectId { ObjectId.zero() }
+}
+
+/// Return the all-zero 12-byte `ObjectId`.
+pub fn ObjectId.zero() -> ObjectId {
+    ObjectId { bytes: [0u8; 12] }
+}
+
+/// Construct an `ObjectId` from a 12-byte slice, failing `DbError.Corrupt` if length != 12.
+pub fn ObjectId.from_slice(bs: [u8]) -> ObjectId fails { DbError } {
+    if bs.len != 12u64 {
+        fail DbError.Corrupt { msg: "Invalid ObjectId byte length ${bs.len}" }
+    }
+    let arr = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        arr[i] = bs[i]
+        i = i + 1u64
+    }
+    ObjectId { bytes: arr }
+}
+
+/// Format `ObjectId` as 24 lowercase hex characters.
+pub fn ObjectId.to_hex(oid: ObjectId) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let b = oid.bytes[i]
+        out.push_byte(HEX_DIGITS[((b >> 4u8) & 0x0Fu8).to_u64()])
+        out.push_byte(HEX_DIGITS[(b & 0x0Fu8).to_u64()])
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse a 24-character ASCII hex string into an `ObjectId`, failing `DbError.InvalidJson` on invalid input.
+pub fn parse_object_id_hex(s: str) -> ObjectId fails { DbError } {
+    if s.len() != 24u64 {
+        fail DbError.InvalidJson { msg: "Invalid ObjectId hex length ${s.len()} (expected 24)" }
+    }
+    let arr = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let hi = match hex_val(s.byte(i * 2u64)) {
+            .Some(v) => v
+            .None => fail DbError.InvalidJson { msg: "Invalid hex character in ObjectId" }
+        }
+        let lo = match hex_val(s.byte(i * 2u64 + 1u64)) {
+            .Some(v) => v
+            .None => fail DbError.InvalidJson { msg: "Invalid hex character in ObjectId" }
+        }
+        arr[i] = ((hi << 4u32) | lo).to_u8()
+        i = i + 1u64
+    }
+    ObjectId { bytes: arr }
+}
+
+/// Compare two `ObjectId`s for byte-wise equality.
+pub fn ObjectId.eq(a: ObjectId, b: ObjectId) -> bool {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if a.bytes[i] != b.bytes[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Compare two `ObjectId`s unsigned byte-by-byte lexicographically.
+pub fn ObjectId.cmp(a: ObjectId, b: ObjectId) -> Ordering {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if a.bytes[i] != b.bytes[i] { return a.bytes[i].cmp(b.bytes[i]) }
+        i = i + 1u64
+    }
+    .Equal
+}
+
+impl std.Eq for ObjectId {
+    fn eq(a: ObjectId, b: ObjectId) -> bool { ObjectId.eq(a, b) }
+}
+
+impl std.Ord for ObjectId {
+    fn cmp(a: ObjectId, b: ObjectId) -> Ordering { ObjectId.cmp(a, b) }
+    fn unordered(a: ObjectId) -> bool { false }
+}
+
 /// One key/value field inside a `DocValue.Obj`.
 pub struct DocField {
     pub key: str,
     pub val: DocValue,
 }
 
-/// Core MongoDB-like dynamic document AST with native `DateTime`, `Bytes`, and `Decimal128`.
+/// Core MongoDB-like dynamic document AST with native `DateTime`, `Binary`, `ObjectId`, and `Decimal128`.
 pub enum DocValue {
     Null,
     Bool(bool),
@@ -511,7 +604,8 @@ pub enum DocValue {
     Arr(Vec<DocValue>),
     Obj(Vec<DocField>),
     DateTime(i64),
-    Bytes(Vec<u8>),
+    Binary { subtype: u8, data: Vec<u8> },
+    ObjectId(ObjectId),
     Decimal(Decimal128),
 }
 
@@ -539,7 +633,8 @@ pub fn DocValue.type_name(v: DocValue) -> str {
         .Arr(_) => "array"
         .Obj(_) => "object"
         .DateTime(_) => "date"
-        .Bytes(_) => "binData"
+        .Binary { .. } => "binData"
+        .ObjectId(_) => "objectId"
         .Decimal(_) => "decimal"
     }
 }
@@ -554,9 +649,10 @@ pub fn DocValue.type_rank(v: DocValue) -> u8 {
         .Str(_) => 3u8
         .Obj(_) => 4u8
         .Arr(_) => 5u8
-        .Bytes(_) => 6u8
-        .Bool(_) => 7u8
-        .DateTime(_) => 8u8
+        .Binary { .. } => 6u8
+        .ObjectId(_) => 7u8
+        .Bool(_) => 8u8
+        .DateTime(_) => 9u8
     }
 }
 
@@ -572,7 +668,8 @@ pub fn DocValue.is_truthy(v: DocValue) -> bool {
         .Arr(_) => true
         .Obj(_) => true
         .DateTime(_) => true
-        .Bytes(_) => true
+        .Binary { .. } => true
+        .ObjectId(_) => true
     }
 }
 
@@ -687,6 +784,14 @@ priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
     a.len.cmp(b.len)
 }
 
+priv fn cmp_binary(sa: u8, da: [u8], sb: u8, db: [u8]) -> Ordering {
+    let lc = da.len.cmp(db.len)
+    if !(lc is .Equal) { return lc }
+    let sc = sa.cmp(sb)
+    if !(sc is .Equal) { return sc }
+    cmp_bytes(da, db)
+}
+
 priv fn bson_cmp_arrays(xs: Vec<DocValue>, ys: Vec<DocValue>) -> Ordering {
     let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
     let i: u64 = 0u64
@@ -728,7 +833,8 @@ pub fn bson_cmp(a: DocValue, b: DocValue) -> Ordering {
         (.Decimal(_), _) => cmp_numbers(a, b)
         (.Str(x), .Str(y)) => x.cmp(y)
         (.DateTime(x), .DateTime(y)) => x.cmp(y)
-        (.Bytes(x), .Bytes(y)) => cmp_bytes(x.view_of(), y.view_of())
+        (.Binary { subtype: sa, data: da }, .Binary { subtype: sb, data: db }) => cmp_binary(sa, da.view_of(), sb, db.view_of())
+        (.ObjectId(xa), .ObjectId(xb)) => ObjectId.cmp(xa, xb)
         (.Arr(xs), .Arr(ys)) => bson_cmp_arrays(xs, ys)
         (.Obj(xs), .Obj(ys)) => bson_cmp_objects(xs, ys)
         _ => .Equal
@@ -794,7 +900,8 @@ pub fn doc_eq(a: DocValue, b: DocValue) -> bool {
         (.Bool(x), .Bool(y)) => x == y
         (.Str(x), .Str(y)) => x == y
         (.DateTime(x), .DateTime(y)) => x == y
-        (.Bytes(x), .Bytes(y)) => bytes_equal(x.view_of(), y.view_of())
+        (.Binary { subtype: sa, data: da }, .Binary { subtype: sb, data: db }) => sa == sb && bytes_equal(da.view_of(), db.view_of())
+        (.ObjectId(xa), .ObjectId(xb)) => ObjectId.eq(xa, xb)
         (.Arr(xs), .Arr(ys)) => doc_eq_arrays(xs, ys)
         (.Obj(xs), .Obj(ys)) => doc_eq_objects(xs, b, ys.len())
         _ => false
@@ -1506,22 +1613,80 @@ priv fn decode_ext_number_double_str(ds: str) -> DocValue fails { DbError } {
     DocValue.Float(parsed)
 }
 
-priv fn decode_ext_binary_val(v: DocValue) -> Option<DocValue> fails { DbError } {
-    match v {
-        .Str(hx) => .Some(DocValue.Bytes(hex_decode(hx)?))
-        .Obj(_) => {
-            if v.get("hex") is .Some(.Str(hx)) {
-                return .Some(DocValue.Bytes(hex_decode(hx)?))
-            }
-            if v.get("base64") is .Some(.Str(b64)) {
-                let decoded = try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? } catch {
-                    _ => fail DbError.InvalidJson { msg: "Invalid base64 in $$binary" }
-                }
-                return .Some(DocValue.Bytes(decoded))
-            }
-            .None
+priv fn hex_decode_json(s: str) -> Vec<u8> fails { DbError } {
+    try { hex_decode(s)? } catch {
+        DbError.Corrupt { msg } => fail DbError.InvalidJson { msg: msg.clone() }
+        _ => ?
+    }
+}
+
+priv fn parse_binary_subtype(s: str) -> u8 fails { DbError } {
+    if s.len() == 1u64 {
+        match hex_val(s.byte(0u64)) {
+            .Some(v) => return v.to_u8()
+            .None => fail DbError.InvalidJson { msg: r"Invalid 'subType' hex in '$binary'" }
         }
-        _ => .None
+    }
+    if s.len() == 2u64 {
+        let hi = match hex_val(s.byte(0u64)) {
+            .Some(v) => v
+            .None => fail DbError.InvalidJson { msg: r"Invalid 'subType' hex in '$binary'" }
+        }
+        let lo = match hex_val(s.byte(1u64)) {
+            .Some(v) => v
+            .None => fail DbError.InvalidJson { msg: r"Invalid 'subType' hex in '$binary'" }
+        }
+        return ((hi << 4u32) | lo).to_u8()
+    }
+    fail DbError.InvalidJson { msg: r"'subType' in '$binary' must be 1 or 2 hex characters" }
+}
+
+priv fn decode_ext_binary_obj(bfields: Vec<DocField>) -> DocValue fails { DbError } {
+    let b64_opt: Option<str> = .None
+    let hex_opt: Option<str> = .None
+    let sub_opt: Option<u8> = .None
+    let i: u64 = 0u64
+    while i < bfields.len() {
+        let fk = bfields[i].key
+        let fv = bfields[i].val
+        match fk {
+            "base64" => match fv {
+                .Str(s) => b64_opt = .Some(s.clone())
+                _ => fail DbError.InvalidJson { msg: r"'base64' in '$binary' must be a string" }
+            }
+            "hex" => match fv {
+                .Str(s) => hex_opt = .Some(s.clone())
+                _ => fail DbError.InvalidJson { msg: r"'hex' in '$binary' must be a string" }
+            }
+            "subType" => match fv {
+                .Str(s) => sub_opt = .Some(parse_binary_subtype(s)?)
+                _ => fail DbError.InvalidJson { msg: r"'subType' in '$binary' must be a hex string" }
+            }
+            _ => fail DbError.InvalidJson { msg: "Unknown field '${fk}' in '$$binary'" }
+        }
+        i = i + 1u64
+    }
+    let subtype = sub_opt ?? 0u8
+    if b64_opt is .Some(_) && hex_opt is .Some(_) {
+        fail DbError.InvalidJson { msg: r"'$binary' cannot specify both 'base64' and 'hex'" }
+    }
+    if b64_opt is .Some(b64) {
+        let decoded = try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? } catch {
+            _ => fail DbError.InvalidJson { msg: r"Invalid base64 in '$binary'" }
+        }
+        return DocValue.Binary { subtype, data: decoded }
+    }
+    if hex_opt is .Some(hx) {
+        return DocValue.Binary { subtype, data: hex_decode_json(hx)? }
+    }
+    fail DbError.InvalidJson { msg: r"'$binary' object requires 'base64' or 'hex'" }
+}
+
+priv fn decode_ext_binary_val(v: DocValue) -> DocValue fails { DbError } {
+    match v {
+        .Str(hx) => DocValue.Binary { subtype: 0u8, data: hex_decode_json(hx)? }
+        .Obj(bfields) => decode_ext_binary_obj(bfields)?
+        _ => fail DbError.InvalidJson { msg: r"'$binary' value must be an object or hex string" }
     }
 }
 
@@ -1530,23 +1695,34 @@ priv fn maybe_decode_ext_json(fields: Vec<DocField>) -> DocValue fails { DbError
     if fields.len() == 1u64 {
         let k = fields[0].key
         let v = fields[0].val
-        if k == r"$date" {
-            if decode_ext_date_val(v)? is .Some(dt) { return dt }
-        } else if k == r"$numberDecimal" {
-            if v is .Str(ds) {
-                return DocValue.Decimal(parse_decimal(ds)?)
+        match k {
+            r"$date" => {
+                if decode_ext_date_val(v)? is .Some(dt) { return dt }
             }
-        } else if k == r"$numberLong" {
-            if v is .Str(ls) {
-                let parsed: Option<i64> = try std.num.parse_i64(ls)
-                if parsed is .Some(n) { return DocValue.Int(n) }
+            r"$numberDecimal" => {
+                if v is .Str(ds) {
+                    return DocValue.Decimal(parse_decimal(ds)?)
+                }
             }
-        } else if k == r"$numberDouble" {
-            if v is .Str(ds) {
-                return decode_ext_number_double_str(ds)?
+            r"$numberLong" => {
+                if v is .Str(ls) {
+                    let parsed: Option<i64> = try std.num.parse_i64(ls)
+                    if parsed is .Some(n) { return DocValue.Int(n) }
+                }
             }
-        } else if k == r"$binary" {
-            if decode_ext_binary_val(v)? is .Some(bv) { return bv }
+            r"$numberDouble" => {
+                if v is .Str(ds) {
+                    return decode_ext_number_double_str(ds)?
+                }
+            }
+            r"$binary" => return decode_ext_binary_val(v)?
+            r"$oid" => {
+                if v is .Str(hx) {
+                    return DocValue.ObjectId(parse_object_id_hex(hx)?)
+                }
+                fail DbError.InvalidJson { msg: r"'$oid' value must be a 24-character hex string" }
+            }
+            _ => {}
         }
     }
     DocValue.Obj(fields.clone())
@@ -1936,7 +2112,22 @@ priv fn encode_float_into(f: f64, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Encode `DocValue` compactly into `out` (emitting Extended JSON for `DateTime`, `Bytes`, `Decimal`, and non-finite `Float`).
+priv fn encode_binary_ext_into(subtype: u8, data: Vec<u8>, mut out: std.bytes.Bytes) {
+    out.push_str(r#"{"$binary":{"base64":""#)
+    out.push_str(std.enc.base64_str(data.view_of(), std.enc.Base64.Standard))
+    out.push_str(r#"","subType":""#)
+    out.push_byte(HEX_DIGITS[((subtype >> 4u8) & 0x0Fu8).to_u64()])
+    out.push_byte(HEX_DIGITS[(subtype & 0x0Fu8).to_u64()])
+    out.push_str(r#""}}"#)
+}
+
+priv fn encode_oid_ext_into(oid: ObjectId, mut out: std.bytes.Bytes) {
+    out.push_str(r#"{"$oid":""#)
+    out.push_str(oid.to_hex())
+    out.push_str("\"}")
+}
+
+/// Encode `DocValue` compactly into `out` (emitting Extended JSON for `DateTime`, `Binary`, `ObjectId`, `Decimal`, and non-finite `Float`).
 pub fn encode_doc_into(v: DocValue, mut out: std.bytes.Bytes) {
     match v {
         .Null => out.push_str("null")
@@ -1949,11 +2140,8 @@ pub fn encode_doc_into(v: DocValue, mut out: std.bytes.Bytes) {
             out.push_i64(ms)
             out.push_byte(125u8)
         }
-        .Bytes(bs) => {
-            out.push_str(r#"{"$binary":""#)
-            out.push_str(hex_encode(bs.view_of()))
-            out.push_str("\"}")
-        }
+        .Binary { subtype, data } => encode_binary_ext_into(subtype, data, mut out)
+        .ObjectId(oid) => encode_oid_ext_into(oid, mut out)
         .Decimal(d) => {
             out.push_str(r#"{"$numberDecimal":""#)
             out.push_str(d.to_str())
@@ -2105,11 +2293,8 @@ pub fn encode_doc_into_checked_opts(v: DocValue, mut out: std.bytes.Bytes, max_b
             out.push_i64(ms)
             out.push_byte(125u8)
         }
-        .Bytes(bs) => {
-            out.push_str(r#"{"$binary":""#)
-            out.push_str(hex_encode(bs.view_of()))
-            out.push_str("\"}")
-        }
+        .Binary { subtype, data } => encode_binary_ext_into(subtype, data, mut out)
+        .ObjectId(oid) => encode_oid_ext_into(oid, mut out)
         .Decimal(d) => {
             out.push_str(r#"{"$numberDecimal":""#)
             out.push_str(d.to_str())
@@ -2148,6 +2333,30 @@ pub fn encode_doc_pretty(v: DocValue) -> str {
     std.json.format_pretty(raw) ?? raw
 }
 
+priv fn strict_doc_key_float_into(f: f64, mut out: std.bytes.Bytes) {
+    if f != f {
+        out.push_str("f:nan")
+    } else if f == (1.0 / 0.0) {
+        out.push_str("f:inf")
+    } else if f == (-1.0 / 0.0) {
+        out.push_str("f:-inf")
+    } else {
+        out.push_str("f:")
+        out.push_str(std.text.show<f64>(f))
+    }
+}
+
+priv fn strict_doc_key_arr_into(items: Vec<DocValue>, mut out: std.bytes.Bytes) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        strict_doc_key_into(items[i], mut out)
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+}
+
 /// Encode `DocValue` into a collision-free structural key preserving variant types,
 /// object field order, and distinct non-finite float tags (`f:nan`, `f:inf`, `f:-inf`).
 priv fn strict_doc_key_into(v: DocValue, mut out: std.bytes.Bytes) {
@@ -2158,18 +2367,7 @@ priv fn strict_doc_key_into(v: DocValue, mut out: std.bytes.Bytes) {
             out.push_str("i:")
             out.push_i64(n)
         }
-        .Float(f) => {
-            if f != f {
-                out.push_str("f:nan")
-            } else if f == (1.0 / 0.0) {
-                out.push_str("f:inf")
-            } else if f == (-1.0 / 0.0) {
-                out.push_str("f:-inf")
-            } else {
-                out.push_str("f:")
-                out.push_str(std.text.show<f64>(f))
-            }
-        }
+        .Float(f) => strict_doc_key_float_into(f, mut out)
         .Str(s) => {
             out.push_str("s:")
             push_json_str(mut out, s)
@@ -2178,9 +2376,16 @@ priv fn strict_doc_key_into(v: DocValue, mut out: std.bytes.Bytes) {
             out.push_str("dt:")
             out.push_i64(ms)
         }
-        .Bytes(bs) => {
+        .Binary { subtype, data } => {
             out.push_str("bin:")
-            out.push_str(hex_encode(bs.view_of()))
+            out.push_byte(HEX_DIGITS[((subtype >> 4u8) & 0x0Fu8).to_u64()])
+            out.push_byte(HEX_DIGITS[(subtype & 0x0Fu8).to_u64()])
+            out.push_byte(58u8)
+            out.push_str(hex_encode(data.view_of()))
+        }
+        .ObjectId(oid) => {
+            out.push_str("oid:")
+            out.push_str(oid.to_hex())
         }
         .Decimal(d) => {
             out.push_str("dec:")
@@ -2188,16 +2393,7 @@ priv fn strict_doc_key_into(v: DocValue, mut out: std.bytes.Bytes) {
             out.push_byte(58u8)
             out.push_i64(d.scale.to_i64())
         }
-        .Arr(items) => {
-            out.push_byte(91u8)
-            let i: u64 = 0u64
-            while i < items.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                strict_doc_key_into(items[i], mut out)
-                i = i + 1u64
-            }
-            out.push_byte(93u8)
-        }
+        .Arr(items) => strict_doc_key_arr_into(items, mut out)
         .Obj(fields) => {
             out.push_byte(123u8)
             let i: u64 = 0u64
@@ -2220,10 +2416,60 @@ pub fn strict_doc_key(v: DocValue) -> str {
     out.to_str() ?? "null"
 }
 
+priv fn decode_stored_id_binary_obj(bfields: Vec<DocField>) -> Option<DocValue> {
+    if bfields.len() != 2u64 || bfields[0].key != "base64" || bfields[1].key != "subType" {
+        return .None
+    }
+    let b64 = match bfields[0].val {
+        .Str(s) => s
+        _ => return .None
+    }
+    let st = match bfields[1].val {
+        .Str(s) => s
+        _ => return .None
+    }
+    if st.len() != 2u64 { return .None }
+    let sub = match (try { parse_binary_subtype(st)? }) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let data = match (try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? }) {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    let sub_arr = [sub]
+    if hex_encode(sub_arr) != st || std.enc.base64_str(data.view_of(), std.enc.Base64.Standard) != b64 {
+        return .None
+    }
+    .Some(DocValue.Binary { subtype: sub, data })
+}
+
+/// Return true iff `id_key` is the exact canonical 35-byte Extended JSON ObjectId key `{"$oid":"<24-lower-hex>"}`.
+pub fn is_canonical_oid_id_key(id_key: str) -> bool {
+    if id_key.len() != 35u64 || !id_key.starts_with(r#"{"$oid":""#) || !id_key.ends_with("\"}") {
+        return false
+    }
+    let i: u64 = 9u64
+    while i < 33u64 {
+        let b = id_key.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 priv fn decode_stored_id_ext_str(k: str, s: str) -> Option<DocValue> {
+    if k == r"$oid" {
+        if (try parse_object_id_hex(s)) is .Ok(oid) {
+            if oid.to_hex() == s { return .Some(DocValue.ObjectId(oid)) }
+        }
+        return .None
+    }
     if k == r"$binary" {
         if (try hex_decode(s)) is .Ok(bs) {
-            if hex_encode(bs.view_of()) == s { return .Some(DocValue.Bytes(bs)) }
+            if hex_encode(bs.view_of()) == s { return .Some(DocValue.Binary { subtype: 0u8, data: bs }) }
         }
         return .None
     }
@@ -2249,6 +2495,10 @@ priv fn maybe_decode_stored_id_ext(move fields: Vec<DocField>) -> DocValue {
         let v = fields[0].val
         if k == r"$date" {
             if v is .Int(ms) { return DocValue.DateTime(ms) }
+        } else if k == r"$binary" && v is .Obj(bfields) {
+            if decode_stored_id_binary_obj(bfields) is .Some(decoded) {
+                return decoded
+            }
         } else if v is .Str(s) {
             if decode_stored_id_ext_str(k, s) is .Some(decoded) {
                 return decoded
@@ -2256,6 +2506,68 @@ priv fn maybe_decode_stored_id_ext(move fields: Vec<DocField>) -> DocValue {
         }
     }
     DocValue.Obj(fields)
+}
+
+priv fn encode_doc_v021_compat_into(v: DocValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .Float(f) => encode_float_into(f, mut out)
+        .Str(s) => push_json_str(mut out, s)
+        .DateTime(ms) => {
+            out.push_str(r#"{"$date":"#)
+            out.push_i64(ms)
+            out.push_byte(125u8)
+        }
+        .Binary { subtype, data } => {
+            if subtype == 0u8 {
+                out.push_str(r#"{"$binary":""#)
+                out.push_str(hex_encode(data.view_of()))
+                out.push_str("\"}")
+            } else {
+                encode_binary_ext_into(subtype, data, mut out)
+            }
+        }
+        .ObjectId(oid) => encode_oid_ext_into(oid, mut out)
+        .Decimal(d) => {
+            out.push_str(r#"{"$numberDecimal":""#)
+            out.push_str(d.to_str())
+            out.push_str("\"}")
+        }
+        .Arr(items) => {
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                encode_doc_v021_compat_into(items[i], mut out)
+                i = i + 1u64
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(fields) => {
+            out.push_byte(123u8)
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_str(mut out, fields[i].key)
+                out.push_byte(58u8)
+                encode_doc_v021_compat_into(fields[i].val, mut out)
+                i = i + 1u64
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+priv fn encode_doc_v021_compat(v: DocValue) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    encode_doc_v021_compat_into(v, mut out)
+    out.to_str() ?? "null"
+}
+
+priv fn is_legacy_v021_binary_id_key(parsed: DocValue, id_key: str) -> bool {
+    encode_doc_v021_compat(parsed) == id_key
 }
 
 priv fn parse_stored_key_arr(data: [u8], mut pos: u64, depth: u64) -> DocValue fails { DbError } {
@@ -2344,7 +2656,7 @@ pub fn parse_stored_id_key(id_key: str) -> DocValue fails { DbError } {
     let parsed = try { parse_stored_key_val(data, mut pos, 0u64)? } catch {
         _ => fail DbError.Corrupt { msg: "Corrupt stored document id key" }
     }
-    if pos != data.len || encode_doc(parsed) != id_key {
+    if pos != data.len || (encode_doc(parsed) != id_key && !is_legacy_v021_binary_id_key(parsed, id_key)) {
         fail DbError.Corrupt { msg: "Non-canonical stored document id key" }
     }
     parsed
@@ -2378,12 +2690,13 @@ priv fn id_val_has_dup_obj_keys(v: DocValue) -> bool {
 }
 
 /// Return true if `v` parsed from a stored `id_key` could represent an ambiguous
-/// `v0.2.1` type/wrapper mismatch (`DateTime`, `Bytes`, `Decimal`, non-finite `Float`,
+/// `v0.2.1` type/wrapper mismatch (`DateTime`, `Binary`, `ObjectId`, `Decimal`, non-finite `Float`,
 /// or a container holding one or any `$`-prefixed key).
 pub fn stored_id_val_is_ambiguous(v: DocValue) -> bool {
     match v {
         .DateTime(_) => true
-        .Bytes(_) => true
+        .Binary { .. } => true
+        .ObjectId(_) => true
         .Decimal(_) => true
         .Float(f) => !std.f64.is_finite(f)
         .Arr(items) => {
@@ -2474,14 +2787,14 @@ pub fn validate_writable_id_val(id_val: DocValue) -> str fails { DbError } {
 }
 
 /// Storage/WAL/tx_staging integrity check verifying `id_key` is canonical with no duplicate object
-/// keys and `doc` has a single non-duplicate-key `_id` matching `id_key` (or `v0.2.1` tx coercion).
+/// keys and `doc` has a single non-duplicate-key `_id` matching `id_key` (or `v0.2.1` compat).
 pub fn verify_stored_doc_id_key(id_key: str, doc: DocValue, ctx: str) fails { DbError } {
     let _ = parse_stored_id_key(id_key)?
     let doc_id = extract_single_stored_doc_id(id_key, doc, ctx)?
     if id_val_has_dup_obj_keys(doc_id) {
         fail DbError.Corrupt { msg: "${ctx} document '_id' contains duplicate field names" }
     }
-    if encode_doc(doc_id) == id_key {
+    if encode_doc(doc_id) == id_key || encode_doc_v021_compat(doc_id) == id_key {
         return
     }
     if is_legacy_tx_coerced_id_mismatch(id_key, doc_id) {
@@ -2575,19 +2888,23 @@ pub fn bytes_equal(a: [u8], b: [u8]) -> bool {
     true
 }
 
-/// Generate a sortable 24-hex-char ObjectId from wall clock + seed + monotonic counter.
-pub fn new_object_id(seq: u64, seed: u64) -> str needs { std.sys.Clock } {
+/// Generate a sortable 12-byte BSON ObjectId from wall clock + seed + monotonic counter.
+pub fn new_object_id(seq: u64, seed: u64) -> ObjectId needs { std.sys.Clock } {
     let wall_ns = std.sys.Clock.wall().ns
     let secs = (wall_ns / 1_000_000_000i64).to_u64()
-    let raw = std.bytes.Bytes.with_capacity(12u64)
-    raw.push_u32_be((secs & 0xFFFF_FFFFu64).to_u32())
-    raw.push_byte(((seed >> 32u64) & 0xFFu64).to_u8())
-    raw.push_byte(((seed >> 24u64) & 0xFFu64).to_u8())
-    raw.push_byte(((seed >> 16u64) & 0xFFu64).to_u8())
-    raw.push_byte(((seed >> 8u64) & 0xFFu64).to_u8())
-    raw.push_byte((seed & 0xFFu64).to_u8())
-    raw.push_byte(((seq >> 16u64) & 0xFFu64).to_u8())
-    raw.push_byte(((seq >> 8u64) & 0xFFu64).to_u8())
-    raw.push_byte((seq & 0xFFu64).to_u8())
-    hex_encode(raw.view_of())
+    let arr = [
+        ((secs >> 24u64) & 0xFFu64).to_u8(),
+        ((secs >> 16u64) & 0xFFu64).to_u8(),
+        ((secs >> 8u64) & 0xFFu64).to_u8(),
+        (secs & 0xFFu64).to_u8(),
+        ((seed >> 32u64) & 0xFFu64).to_u8(),
+        ((seed >> 24u64) & 0xFFu64).to_u8(),
+        ((seed >> 16u64) & 0xFFu64).to_u8(),
+        ((seed >> 8u64) & 0xFFu64).to_u8(),
+        (seed & 0xFFu64).to_u8(),
+        ((seq >> 16u64) & 0xFFu64).to_u8(),
+        ((seq >> 8u64) & 0xFFu64).to_u8(),
+        (seq & 0xFFu64).to_u8(),
+    ]
+    ObjectId { bytes: arr }
 }

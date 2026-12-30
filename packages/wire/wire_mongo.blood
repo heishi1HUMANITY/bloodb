@@ -6,7 +6,7 @@ pub const OP_QUERY: i32 = 2004i32
 pub const OP_MSG: i32 = 2013i32
 /// Maximum accepted wire message length (32 MiB).
 pub const MAX_WIRE_MSG_BYTES: u64 = 33_554_432u64
-/// Canonical single database name served by BlooDB's MongoDB Wire gateway.
+/// Default database name served by BlooDB's MongoDB Wire gateway when `$db` is omitted.
 pub const WIRE_DEFAULT_DB: str = "bloodb"
 /// OP_MSG flagBits masks (MongoDB Wire Protocol specification).
 priv const OP_MSG_FLAG_CHECKSUM: u32 = 1u32
@@ -53,43 +53,32 @@ priv fn wire_err_doc_code(code: i64, code_name: str, msg: str) -> bloodb.doc.Doc
     o
 }
 
-priv fn wire_is_admin_cmd(cname: str) -> bool {
-    cname == "hello" || cname == "ismaster" || cname == "isMaster"
-        || cname == "ping" || cname == "endSessions"
-        || cname == "saslStart" || cname == "saslContinue"
-        || cname == "buildInfo" || cname == "buildinfo"
-        || cname == "whatsmyuri"
-        || cname == "abortTransaction" || cname == "commitTransaction" || cname == "prepareTransaction"
-}
-
-priv fn wire_validate_cmd_db(fields: Vec<bloodb.doc.DocField>, allow_admin: bool) -> Option<bloodb.doc.DocValue> {
+priv fn wire_extract_cmd_db(fields: Vec<bloodb.doc.DocField>) -> (str, Option<bloodb.doc.DocValue>) {
     let seen_db = false
     let db_name = ""
     let i: u64 = 0u64
     while i < fields.len() {
         if fields[i].key == r"$db" {
             if seen_db {
-                return .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Duplicate '$db' field in Mongo wire command"))
+                return ("", .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Duplicate '$db' field in Mongo wire command")))
             }
             match fields[i].val {
                 .Str(s) => {
                     seen_db = true
                     db_name = s.clone()
                 }
-                _ => return .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Mongo wire '$db' field must be a string")),
+                _ => return ("", .Some(wire_err_doc_code(73i64, "InvalidNamespace", r"Mongo wire '$db' field must be a string"))),
             }
         }
         i = i + 1u64
     }
-    if seen_db {
-        if db_name.is_empty() {
-            return .Some(wire_err_doc_code(73i64, "InvalidNamespace", "Empty database name in Mongo wire command"))
-        }
-        if db_name != WIRE_DEFAULT_DB && !(allow_admin && db_name == "admin") {
-            return .Some(wire_err_doc_code(73i64, "InvalidNamespace", "Unsupported database '${db_name}'; BlooDB only supports database '${WIRE_DEFAULT_DB}'"))
-        }
+    if !seen_db {
+        return (WIRE_DEFAULT_DB, .None)
     }
-    .None
+    match (try { bloodb.command.wire_validate_db_name(db_name)? }) {
+        .Ok(()) => (db_name, .None)
+        .Err(e) => ("", .Some(wire_err_doc_code(73i64, "InvalidNamespace", e.message())))
+    }
 }
 
 priv fn wire_reject_unsupported_tx_opts(fields: Vec<bloodb.doc.DocField>, cname: str) -> Option<bloodb.doc.DocValue> {
@@ -198,8 +187,8 @@ priv fn wire_try_fast_meta_cmd(host: bloodb.command.CommandHost, cname: str) -> 
     }
     if cname == "buildInfo" || cname == "buildinfo" {
         let o = wire_ok_doc()
-        bloodb.doc.set_field(mut o, "version", bloodb.doc.DocValue.Str("7.0.0-bloodb-0.2.1"))
-        bloodb.doc.set_field(mut o, "bloodbVersion", bloodb.doc.DocValue.Str("0.2.1"))
+        bloodb.doc.set_field(mut o, "version", bloodb.doc.DocValue.Str("7.0.0-bloodb-0.3.0"))
+        bloodb.doc.set_field(mut o, "bloodbVersion", bloodb.doc.DocValue.Str("0.3.0"))
         return .Some(o)
     }
     if cname == "whatsmyuri" {
@@ -221,6 +210,7 @@ priv fn wire_write_error_doc(idx: u64, code: i64, code_name: str, msg: str) -> b
 
 priv fn wire_insert_each_fallback(
     mut host: bloodb.command.CommandHost,
+    db: str,
     col: str,
     docs: Vec<bloodb.doc.DocValue>,
     ordered: bool,
@@ -237,6 +227,7 @@ priv fn wire_insert_each_fallback(
         }
         let one_req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut one_req, "action", bloodb.doc.DocValue.Str("insertOne"))
+        bloodb.doc.set_field(mut one_req, "db", bloodb.doc.DocValue.Str(db.clone()))
         bloodb.doc.set_field(mut one_req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         bloodb.doc.set_field(mut one_req, "document", docs[i].clone())
         match (try wire_exec_rpc(mut host, one_req)) {
@@ -263,14 +254,10 @@ priv fn wire_insert_each_fallback(
 
 priv fn wire_cmd_insert(
     mut host: bloodb.command.CommandHost,
-    cval: bloodb.doc.DocValue,
+    db: str,
+    col: str,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    let col = match cval {
-        .Str(s) => s.clone()
-        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire insert requires string collection name" }
-    }
-    bloodb.command.wire_validate_col_name(col)?
     let docs = match cmd.get("documents") {
         .Some(.Arr(arr)) => arr
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire insert requires 'documents' array" }
@@ -283,7 +270,8 @@ priv fn wire_cmd_insert(
     if docs.is_empty() {
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("insertMany"))
-        bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col))
+        bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+        bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         bloodb.doc.set_field(mut req, "documents", bloodb.doc.DocValue.Arr([]))
         let _ = wire_exec_rpc(mut host, req)?
         let o = wire_ok_doc()
@@ -292,6 +280,7 @@ priv fn wire_cmd_insert(
     }
     let batch_req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut batch_req, "action", bloodb.doc.DocValue.Str("insertMany"))
+    bloodb.doc.set_field(mut batch_req, "db", bloodb.doc.DocValue.Str(db.clone()))
     bloodb.doc.set_field(mut batch_req, "collection", bloodb.doc.DocValue.Str(col.clone()))
     bloodb.doc.set_field(mut batch_req, "documents", bloodb.doc.DocValue.Arr(docs.clone()))
     match (try wire_exec_rpc(mut host, batch_req)) {
@@ -304,18 +293,20 @@ priv fn wire_cmd_insert(
             if wire_is_cmd_level_err(e) {
                 fail e
             }
-            wire_insert_each_fallback(mut host, col, docs, ordered)?
+            wire_insert_each_fallback(mut host, db, col, docs, ordered)?
         }
     }
 }
 
 priv fn wire_cmd_find(
     mut host: bloodb.command.CommandHost,
+    db: str,
     col: str,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("find"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
     bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
     bloodb.doc.set_field(mut req, "filter", cmd.get("filter") ?? bloodb.doc.doc_empty_obj())
     if cmd.get("sort") is .Some(s) { bloodb.doc.set_field(mut req, "sort", s) }
@@ -331,7 +322,7 @@ priv fn wire_cmd_find(
     }
     let cur = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut cur, "id", bloodb.doc.DocValue.Int(cid_i64))
-    bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("bloodb.${col}"))
+    bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("${db}.${col}"))
     bloodb.doc.set_field(mut cur, "firstBatch", move docs)
     let o = wire_ok_doc()
     bloodb.doc.set_field(mut o, "cursor", move cur)
@@ -340,18 +331,22 @@ priv fn wire_cmd_find(
 
 priv fn wire_cmd_get_more(
     mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
     cval: bloodb.doc.DocValue,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let raw_cid = cval.as_i64() ?? 0i64
     let req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("getMore"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
     bloodb.doc.set_field(mut req, "cursorId", bloodb.doc.DocValue.Str("cur_${raw_cid}"))
     if cmd.get("batchSize") is .Some(bs) { bloodb.doc.set_field(mut req, "batchSize", bs) }
     let r = wire_exec_rpc(mut host, req)?
     let docs = r.get("documents") ?? bloodb.doc.DocValue.Arr([])
     let has_more = r.get("hasMore") is .Some(.Bool(true))
-    let ns = (r.get("ns") ?? bloodb.doc.DocValue.Str("bloodb")).as_str() ?? "bloodb"
+    let ns = (r.get("ns") ?? bloodb.doc.DocValue.Str(db.clone())).as_str() ?? db.clone()
     let cur = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut cur, "id", bloodb.doc.DocValue.Int(if has_more { raw_cid } else { 0i64 }))
     bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str(ns))
@@ -363,6 +358,8 @@ priv fn wire_cmd_get_more(
 
 priv fn wire_cmd_kill_cursors(
     mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let cids: Vec<bloodb.doc.DocValue> = []
@@ -379,6 +376,10 @@ priv fn wire_cmd_kill_cursors(
     }
     let req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("killCursors"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    if !col.is_empty() {
+        bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    }
     bloodb.doc.set_field(mut req, "cursorIds", bloodb.doc.DocValue.Arr(cids))
     let r = wire_exec_rpc(mut host, req)?
     let o = wire_ok_doc()
@@ -406,6 +407,7 @@ priv fn wire_validate_update_spec(uval: bloodb.doc.DocValue) fails { bloodb.doc.
 
 priv fn wire_cmd_update(
     mut host: bloodb.command.CommandHost,
+    db: str,
     col: str,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
@@ -429,6 +431,7 @@ priv fn wire_cmd_update(
         let multi = uobj.get("multi") is .Some(.Bool(true))
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str(if multi { "updateMany" } else { "updateOne" }))
+        bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
         bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         if uobj.get("q") is .Some(q) { bloodb.doc.set_field(mut req, "filter", q) }
         if uobj.get("u") is .Some(u) { bloodb.doc.set_field(mut req, "update", u) }
@@ -445,6 +448,9 @@ priv fn wire_cmd_update(
                 }
             }
             .Err(e) => {
+                if wire_is_cmd_level_err(e) {
+                    fail e
+                }
                 write_errors.push(wire_write_error_doc(i, wire_error_code(e), e.code(), e.message()))
                 if ordered { break }
             }
@@ -492,6 +498,7 @@ priv fn wire_validate_delete_spec(dobj: bloodb.doc.DocValue) fails { bloodb.doc.
 
 priv fn wire_cmd_delete(
     mut host: bloodb.command.CommandHost,
+    db: str,
     col: str,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
@@ -514,6 +521,7 @@ priv fn wire_cmd_delete(
         }
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str(if lim == 0i64 { "deleteMany" } else { "deleteOne" }))
+        bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
         bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         if dobj.get("q") is .Some(q) { bloodb.doc.set_field(mut req, "filter", q) }
         let r = wire_exec_rpc(mut host, req)?
@@ -525,22 +533,58 @@ priv fn wire_cmd_delete(
     o
 }
 
+priv fn wire_is_allowed_index_field(fk: str) -> bool {
+    fk == "key" || fk == "name" || fk == "unique" || fk == "sparse"
+        || fk == "expireAfterSeconds" || fk == "partialFilterExpression" || fk == "weights"
+}
+
+priv fn wire_build_create_index_req(db: str, col: str, spec: bloodb.doc.DocValue) -> bloodb.doc.DocValue fails { bloodb.doc.DbError } {
+    let ifields = match spec {
+        .Obj(fs) => fs
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire createIndexes entry must be an object" }
+    }
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("createIndex"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    let fi: u64 = 0u64
+    while fi < ifields.len() {
+        let fk = ifields[fi].key
+        if wire_is_allowed_index_field(fk) {
+            bloodb.doc.set_field(mut req, fk, ifields[fi].val.clone())
+        } else if fk == "background" {
+            if !(ifields[fi].val is .Bool(_)) {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Wire createIndexes 'background' must be a boolean" }
+            }
+        } else if fk == "v" {
+            if !(ifields[fi].val is .Int(_)) {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Wire createIndexes 'v' must be an integer" }
+            }
+        } else {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported field '${fk}' in wire createIndexes spec" }
+        }
+        fi = fi + 1u64
+    }
+    req
+}
+
 priv fn wire_cmd_create_indexes(
     mut host: bloodb.command.CommandHost,
+    db: str,
     col: str,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let idxs = match cmd.get("indexes") {
+        .Some(.Arr(arr)) => arr
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire createIndexes requires 'indexes' array" }
+    }
     let created: i64 = 0i64
-    if cmd.get("indexes") is .Some(.Arr(idxs)) {
-        let i: u64 = 0u64
-        while i < idxs.len() {
-            let req = idxs[i].clone()
-            bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("createIndex"))
-            bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
-            let _ = wire_exec_rpc(mut host, req)?
-            created = created + 1i64
-            i = i + 1u64
-        }
+    let i: u64 = 0u64
+    while i < idxs.len() {
+        let req = wire_build_create_index_req(db, col, idxs[i])?
+        let _ = wire_exec_rpc(mut host, req)?
+        created = created + 1i64
+        i = i + 1u64
     }
     let o = wire_ok_doc()
     bloodb.doc.set_field(mut o, "numIndexesAfter", bloodb.doc.DocValue.Int(created + 1i64))
@@ -549,9 +593,17 @@ priv fn wire_cmd_create_indexes(
 
 priv fn wire_cmd_list_collections(
     mut host: bloodb.command.CommandHost,
+    db: str,
+    cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("listCollections"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    if cmd.get("filter") is .Some(f) {
+        if !(f is .Null) {
+            bloodb.doc.set_field(mut req, "filter", f)
+        }
+    }
     let r = wire_exec_rpc(mut host, req)?
     let batch: Vec<bloodb.doc.DocValue> = match r.get("collections") {
         .Some(.Arr(names)) => {
@@ -570,8 +622,317 @@ priv fn wire_cmd_list_collections(
     }
     let cur = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut cur, "id", bloodb.doc.DocValue.Int(0i64))
-    bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("bloodb.$$cmd.listCollections"))
+    bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("${db}.$$cmd.listCollections"))
     bloodb.doc.set_field(mut cur, "firstBatch", bloodb.doc.DocValue.Arr(batch))
+    let o = wire_ok_doc()
+    bloodb.doc.set_field(mut o, "cursor", move cur)
+    o
+}
+
+priv fn wire_opt_bool(cmd: bloodb.doc.DocValue, key: str, default_val: bool, cname: str) -> bool fails { bloodb.doc.DbError } {
+    match cmd.get(key) {
+        .None => default_val
+        .Some(.Null) => default_val
+        .Some(.Bool(b)) => b
+        .Some(_) => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire '${cname}' '${key}' must be a boolean" }
+    }
+}
+
+priv fn wire_opt_obj(cmd: bloodb.doc.DocValue, key: str, cname: str) -> Option<bloodb.doc.DocValue> fails { bloodb.doc.DbError } {
+    match cmd.get(key) {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(v) => {
+            if !(v is .Obj(_)) {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Wire '${cname}' '${key}' must be an object" }
+            }
+            .Some(v)
+        }
+    }
+}
+
+priv fn wire_validate_fam_update(cmd: bloodb.doc.DocValue) -> (bool, Option<bloodb.doc.DocValue>) fails { bloodb.doc.DbError } {
+    match cmd.get("bypassDocumentValidation") {
+        .None => {}
+        .Some(.Null) => {}
+        .Some(.Bool(false)) => {}
+        .Some(.Bool(true)) => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'bypassDocumentValidation' in Mongo wire 'findAndModify'" }
+        .Some(_) => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire 'findAndModify' 'bypassDocumentValidation' must be a boolean" }
+    }
+    match cmd.get("update") {
+        .None => (false, .None)
+        .Some(.Null) => (false, .None)
+        .Some(.Arr(_)) => fail bloodb.doc.DbError.InvalidQuery { msg: "Aggregation pipeline updates are not supported in Mongo wire 'findAndModify'" }
+        .Some(u) => {
+            if !(u is .Obj(_)) {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Wire 'findAndModify' 'update' must be an object" }
+            }
+            (true, .Some(u))
+        }
+    }
+}
+
+priv fn wire_fam_exec_remove(
+    mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
+    query: bloodb.doc.DocValue,
+    sort_opt: Option<bloodb.doc.DocValue>,
+    fields_opt: Option<bloodb.doc.DocValue>,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("findOneAndDelete"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    bloodb.doc.set_field(mut req, "filter", query.clone())
+    if sort_opt is .Some(s) { bloodb.doc.set_field(mut req, "sort", s.clone()) }
+    if fields_opt is .Some(f) { bloodb.doc.set_field(mut req, "projection", f.clone()) }
+    let r = wire_exec_rpc(mut host, req)?
+    let leo = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut leo, "n", r.get("deletedCount") ?? bloodb.doc.DocValue.Int(0i64))
+    let o = wire_ok_doc()
+    bloodb.doc.set_field(mut o, "value", r.get("document") ?? bloodb.doc.DocValue.Null)
+    bloodb.doc.set_field(mut o, "lastErrorObject", move leo)
+    o
+}
+
+priv fn wire_fam_exec_update(
+    mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
+    query: bloodb.doc.DocValue,
+    update_doc: bloodb.doc.DocValue,
+    is_new: bool,
+    is_upsert: bool,
+    sort_opt: Option<bloodb.doc.DocValue>,
+    fields_opt: Option<bloodb.doc.DocValue>,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("findOneAndUpdate"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    bloodb.doc.set_field(mut req, "filter", query.clone())
+    bloodb.doc.set_field(mut req, "update", update_doc.clone())
+    bloodb.doc.set_field(mut req, "upsert", bloodb.doc.DocValue.Bool(is_upsert))
+    bloodb.doc.set_field(mut req, "returnDocument", bloodb.doc.DocValue.Str(if is_new { "after" } else { "before" }))
+    if sort_opt is .Some(s) { bloodb.doc.set_field(mut req, "sort", s.clone()) }
+    if fields_opt is .Some(f) { bloodb.doc.set_field(mut req, "projection", f.clone()) }
+    let r = wire_exec_rpc(mut host, req)?
+    let matched = (r.get("matchedCount") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+    let upserted_id = r.get("upsertedId")
+    let n_val = if upserted_id is .Some(_) { 1i64 } else { matched }
+    let leo = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut leo, "n", bloodb.doc.DocValue.Int(n_val))
+    bloodb.doc.set_field(mut leo, "updatedExisting", bloodb.doc.DocValue.Bool(matched > 0i64))
+    if upserted_id is .Some(uid) {
+        bloodb.doc.set_field(mut leo, "upserted", move uid)
+    }
+    let o = wire_ok_doc()
+    bloodb.doc.set_field(mut o, "value", r.get("document") ?? bloodb.doc.DocValue.Null)
+    bloodb.doc.set_field(mut o, "lastErrorObject", move leo)
+    o
+}
+
+priv fn wire_cmd_find_and_modify(
+    mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
+    cmd: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let query = wire_opt_obj(cmd, "query", "findAndModify")? ?? bloodb.doc.doc_empty_obj()
+    let remove = wire_opt_bool(cmd, "remove", false, "findAndModify")?
+    let is_new = wire_opt_bool(cmd, "new", false, "findAndModify")?
+    let is_upsert = wire_opt_bool(cmd, "upsert", false, "findAndModify")?
+    let sort_opt = wire_opt_obj(cmd, "sort", "findAndModify")?
+    let fields_opt = wire_opt_obj(cmd, "fields", "findAndModify")?
+    let (has_update, update_opt) = wire_validate_fam_update(cmd)?
+    if remove && has_update {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Cannot specify both 'remove' and 'update' in findAndModify" }
+    }
+    if remove && (is_new || is_upsert) {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Cannot specify 'new' or 'upsert' with 'remove' in findAndModify" }
+    }
+    if !remove && !has_update {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "findAndModify requires either 'update' or 'remove: true'" }
+    }
+    if remove {
+        return wire_fam_exec_remove(mut host, db, col, query, sort_opt, fields_opt)?
+    }
+    let update_doc = update_opt ?? bloodb.doc.doc_empty_obj()
+    wire_fam_exec_update(mut host, db, col, query, update_doc, is_new, is_upsert, sort_opt, fields_opt)?
+}
+
+priv fn wire_reject_create_unsupported(cmd: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    match cmd.get("capped") {
+        .None | .Some(.Null) | .Some(.Bool(false)) => {}
+        .Some(.Bool(true)) => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option 'capped' in Mongo wire 'create' command" }
+        .Some(_) => fail bloodb.doc.DbError.InvalidQuery { msg: "Wire 'create' 'capped' must be a boolean" }
+    }
+    let unsup: Vec<str> = [
+        "size", "max", "timeseries", "expireAfterSeconds",
+        "clusteredIndex", "changeStreamPreAndPostImages", "encryptedFields",
+        "storageEngine", "indexOptionDefaults", "viewOn", "pipeline",
+        "collation", "autoIndexId",
+    ]
+    let i: u64 = 0u64
+    while i < unsup.len() {
+        if cmd.get(unsup[i]) is .Some(v) {
+            if !(v is .Null) {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option '${unsup[i]}' in Mongo wire 'create' command" }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn wire_create_effective_level(cmd: bloodb.doc.DocValue) -> str fails { bloodb.doc.DbError } {
+    let vlevel = match cmd.get("validationLevel") {
+        .None | .Some(.Null) => "strict"
+        .Some(.Str(s)) => {
+            if s != "strict" && s != "moderate" && s != "off" {
+                fail bloodb.doc.DbError.ValidationFailed { msg: "validationLevel must be strict, moderate, or off" }
+            }
+            s
+        }
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "validationLevel must be a string" }
+    }
+    match cmd.get("validationAction") {
+        .None | .Some(.Null) | .Some(.Str("error")) => vlevel
+        .Some(.Str("warn")) => if vlevel == "off" { "off" } else { "warn" }
+        .Some(_) => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported 'validationAction' in Mongo wire 'create' command" }
+    }
+}
+
+priv fn wire_cmd_create(
+    mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
+    cmd: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    wire_reject_create_unsupported(cmd)?
+    let eff_level = wire_create_effective_level(cmd)?
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("createCollection"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    if cmd.get("validator") is .Some(v) {
+        if !(v is .Null) {
+            bloodb.doc.set_field(mut req, "validator", v)
+        }
+    }
+    bloodb.doc.set_field(mut req, "validationLevel", bloodb.doc.DocValue.Str(eff_level))
+    let _ = wire_exec_rpc(mut host, req)?
+    wire_ok_doc()
+}
+
+priv fn wire_format_index_entry(idx: bloodb.doc.DocValue) -> bloodb.doc.DocValue {
+    let entry = bloodb.doc.doc_empty_obj()
+    let name_val = idx.get("name") ?? bloodb.doc.DocValue.Str("")
+    let is_id = (name_val.as_str() ?? "") == "_id_"
+    bloodb.doc.set_field(mut entry, "v", bloodb.doc.DocValue.Int(2i64))
+    if idx.get("key") is .Some(k) {
+        bloodb.doc.set_field(mut entry, "key", k)
+    }
+    bloodb.doc.set_field(mut entry, "name", name_val)
+    if !is_id {
+        if idx.get("unique") is .Some(.Bool(true)) {
+            bloodb.doc.set_field(mut entry, "unique", bloodb.doc.DocValue.Bool(true))
+        }
+        if idx.get("sparse") is .Some(.Bool(true)) {
+            bloodb.doc.set_field(mut entry, "sparse", bloodb.doc.DocValue.Bool(true))
+        }
+        if idx.get("expireAfterSeconds") is .Some(eas) {
+            bloodb.doc.set_field(mut entry, "expireAfterSeconds", eas)
+        }
+        if idx.get("partialFilterExpression") is .Some(pfe) {
+            bloodb.doc.set_field(mut entry, "partialFilterExpression", pfe)
+        }
+        if idx.get("weights") is .Some(w) {
+            bloodb.doc.set_field(mut entry, "weights", w)
+        }
+    }
+    entry
+}
+
+priv fn wire_cmd_list_indexes(
+    mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("listIndexes"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    let r = wire_exec_rpc(mut host, req)?
+    if r.get("collectionExists") is .Some(.Bool(false)) {
+        return wire_err_doc_code(26i64, "NamespaceNotFound", "ns does not exist: ${db}.${col}")
+    }
+    let batch: Vec<bloodb.doc.DocValue> = []
+    if r.get("indexes") is .Some(.Arr(idxs)) {
+        let i: u64 = 0u64
+        while i < idxs.len() {
+            let is_vec = idxs[i].get("type") is .Some(.Str("vector"))
+            if !is_vec && (idxs[i].get("key") is .Some(.Obj(_))) {
+                batch.push(wire_format_index_entry(idxs[i]))
+            }
+            i = i + 1u64
+        }
+    }
+    let cur = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut cur, "id", bloodb.doc.DocValue.Int(0i64))
+    bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("${db}.${col}"))
+    bloodb.doc.set_field(mut cur, "firstBatch", bloodb.doc.DocValue.Arr(batch))
+    let o = wire_ok_doc()
+    bloodb.doc.set_field(mut o, "cursor", move cur)
+    o
+}
+
+priv fn wire_cmd_drop_database(
+    mut host: bloodb.command.CommandHost,
+    db: str,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("dropDatabase"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    let _ = wire_exec_rpc(mut host, req)?
+    let o = wire_ok_doc()
+    bloodb.doc.set_field(mut o, "dropped", bloodb.doc.DocValue.Str(db.clone()))
+    o
+}
+
+priv fn wire_cmd_aggregate(
+    mut host: bloodb.command.CommandHost,
+    db: str,
+    col: str,
+    cmd: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let req = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("aggregate"))
+    bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
+    bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
+    if cmd.get("pipeline") is .Some(p) {
+        bloodb.doc.set_field(mut req, "pipeline", p)
+    }
+    if cmd.get("cursor") is .Some(cur_spec) {
+        if cur_spec is .Obj(_) {
+            if cur_spec.get("batchSize") is .Some(bs) {
+                if !(bs is .Null) {
+                    bloodb.doc.set_field(mut req, "batchSize", bs)
+                }
+            }
+        } else if !(cur_spec is .Null) {
+            fail bloodb.doc.DbError.InvalidQuery { msg: "Wire 'aggregate' 'cursor' must be an object" }
+        }
+    }
+    let r = wire_exec_rpc(mut host, req)?
+    let cid_i64: i64 = match r.get("cursorId") {
+        .Some(.Str(cs)) => wire_cursor_id_to_i64(cs)
+        _ => 0i64
+    }
+    let cur = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut cur, "id", bloodb.doc.DocValue.Int(cid_i64))
+    bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("${db}.${col}"))
+    bloodb.doc.set_field(mut cur, "firstBatch", r.get("documents") ?? bloodb.doc.DocValue.Arr([]))
     let o = wire_ok_doc()
     bloodb.doc.set_field(mut o, "cursor", move cur)
     o
@@ -579,27 +940,18 @@ priv fn wire_cmd_list_collections(
 
 priv fn wire_cmd_read_or_ddl(
     mut host: bloodb.command.CommandHost,
+    db: str,
     cname: str,
     col: str,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     if cname == "aggregate" {
-        let req = bloodb.doc.doc_empty_obj()
-        bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("aggregate"))
-        bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
-        bloodb.doc.set_field(mut req, "pipeline", cmd.get("pipeline") ?? bloodb.doc.DocValue.Arr([]))
-        let r = wire_exec_rpc(mut host, req)?
-        let cur = bloodb.doc.doc_empty_obj()
-        bloodb.doc.set_field(mut cur, "id", bloodb.doc.DocValue.Int(0i64))
-        bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("bloodb.${col}"))
-        bloodb.doc.set_field(mut cur, "firstBatch", r.get("documents") ?? bloodb.doc.DocValue.Arr([]))
-        let o = wire_ok_doc()
-        bloodb.doc.set_field(mut o, "cursor", move cur)
-        return o
+        return wire_cmd_aggregate(mut host, db, col, cmd)?
     }
     if cname == "count" || cname == "countDocuments" {
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("count"))
+        bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
         bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         bloodb.doc.set_field(mut req, "filter", cmd.get("query") ?? (cmd.get("filter") ?? bloodb.doc.doc_empty_obj()))
         let r = wire_exec_rpc(mut host, req)?
@@ -610,6 +962,7 @@ priv fn wire_cmd_read_or_ddl(
     if cname == "distinct" {
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("distinct"))
+        bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
         bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         bloodb.doc.set_field(mut req, "field", cmd.get("key") ?? bloodb.doc.DocValue.Str(""))
         bloodb.doc.set_field(mut req, "filter", cmd.get("query") ?? bloodb.doc.doc_empty_obj())
@@ -619,11 +972,12 @@ priv fn wire_cmd_read_or_ddl(
         return o
     }
     if cname == "createIndexes" {
-        return wire_cmd_create_indexes(mut host, col, cmd)?
+        return wire_cmd_create_indexes(mut host, db, col, cmd)?
     }
     if cname == "dropIndexes" {
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("dropIndex"))
+        bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
         bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         bloodb.doc.set_field(mut req, "name", cmd.get("index") ?? bloodb.doc.DocValue.Str(""))
         let _ = wire_exec_rpc(mut host, req)?
@@ -632,42 +986,83 @@ priv fn wire_cmd_read_or_ddl(
     if cname == "drop" {
         let req = bloodb.doc.doc_empty_obj()
         bloodb.doc.set_field(mut req, "action", bloodb.doc.DocValue.Str("dropCollection"))
+        bloodb.doc.set_field(mut req, "db", bloodb.doc.DocValue.Str(db.clone()))
         bloodb.doc.set_field(mut req, "collection", bloodb.doc.DocValue.Str(col.clone()))
         let _ = wire_exec_rpc(mut host, req)?
         return wire_ok_doc()
     }
-    if cname == "listCollections" {
-        return wire_cmd_list_collections(mut host)?
+    if cname == "create" {
+        return wire_cmd_create(mut host, db, col, cmd)?
+    }
+    if cname == "listIndexes" {
+        return wire_cmd_list_indexes(mut host, db, col)?
     }
     wire_err_doc_code(59i64, "CommandNotFound", "Unsupported Mongo wire command '${cname}'")
 }
 
+priv fn wire_require_col_name(val_opt: Option<bloodb.doc.DocValue>, cmd_name: str) -> (str, Option<bloodb.doc.DocValue>) {
+    match val_opt {
+        .Some(.Str(col)) => {
+            if (try { bloodb.command.wire_validate_col_name(col)? }) is .Ok(()) {
+                (col.clone(), .None)
+            } else {
+                ("", .Some(wire_err_doc_code(73i64, "InvalidNamespace", "Invalid collection name '${col}' in wire '${cmd_name}' command")))
+            }
+        }
+        _ => ("", .Some(wire_err_doc_code(73i64, "InvalidNamespace", "Mongo wire '${cmd_name}' requires a valid string collection name")))
+    }
+}
+
+priv fn wire_is_collection_cmd(cname: str) -> bool {
+    cname == "insert" || cname == "find" || cname == "update" || cname == "delete"
+        || cname == "aggregate" || cname == "count" || cname == "countDocuments"
+        || cname == "distinct" || cname == "createIndexes" || cname == "dropIndexes"
+        || cname == "drop" || cname == "killCursors"
+        || cname == "findAndModify" || cname == "create" || cname == "listIndexes"
+}
+
 priv fn wire_dispatch_rpc_cmd(
     mut host: bloodb.command.CommandHost,
+    db: str,
     cname: str,
     cval: bloodb.doc.DocValue,
     cmd: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
-    if cname == "insert" {
-        return wire_cmd_insert(mut host, cval, cmd)?
+    if cname == "listCollections" {
+        return wire_cmd_list_collections(mut host, db, cmd)?
     }
-    let col = cval.as_str() ?? ""
-    if cname == "find" {
-        return wire_cmd_find(mut host, col, cmd)?
+    if cname == "dropDatabase" {
+        return wire_cmd_drop_database(mut host, db)?
     }
     if cname == "getMore" {
-        return wire_cmd_get_more(mut host, cval, cmd)?
+        let (col, col_err) = wire_require_col_name(cmd.get("collection"), cname)
+        if col_err is .Some(err_doc) { return err_doc }
+        return wire_cmd_get_more(mut host, db, col, cval, cmd)?
+    }
+    if !wire_is_collection_cmd(cname) {
+        return wire_err_doc_code(59i64, "CommandNotFound", "Unsupported Mongo wire command '${cname}'")
+    }
+    let (col, col_err) = wire_require_col_name(.Some(cval.clone()), cname)
+    if col_err is .Some(err_doc) { return err_doc }
+    if cname == "insert" {
+        return wire_cmd_insert(mut host, db, col, cmd)?
+    }
+    if cname == "find" {
+        return wire_cmd_find(mut host, db, col, cmd)?
     }
     if cname == "killCursors" {
-        return wire_cmd_kill_cursors(mut host, cmd)?
+        return wire_cmd_kill_cursors(mut host, db, col, cmd)?
     }
     if cname == "update" {
-        return wire_cmd_update(mut host, col, cmd)?
+        return wire_cmd_update(mut host, db, col, cmd)?
     }
     if cname == "delete" {
-        return wire_cmd_delete(mut host, col, cmd)?
+        return wire_cmd_delete(mut host, db, col, cmd)?
     }
-    wire_cmd_read_or_ddl(mut host, cname, col, cmd)?
+    if cname == "findAndModify" {
+        return wire_cmd_find_and_modify(mut host, db, col, cmd)?
+    }
+    wire_cmd_read_or_ddl(mut host, db, cname, col, cmd)?
 }
 
 /// Dispatch one MongoDB command BSON document against `host`.
@@ -681,7 +1076,8 @@ pub fn dispatch_mongo_cmd(mut host: bloodb.command.CommandHost, cmd: bloodb.doc.
     }
     let cname = fields[0].key
     let cval = fields[0].val
-    if wire_validate_cmd_db(fields, wire_is_admin_cmd(cname)) is .Some(err_doc) {
+    let (db_name, db_err) = wire_extract_cmd_db(fields)
+    if db_err is .Some(err_doc) {
         return err_doc
     }
     if wire_reject_unsupported_tx_opts(fields, cname) is .Some(tx_err) {
@@ -690,16 +1086,23 @@ pub fn dispatch_mongo_cmd(mut host: bloodb.command.CommandHost, cmd: bloodb.doc.
     if wire_try_fast_meta_cmd(host, cname) is .Some(meta_doc) {
         return meta_doc
     }
+    let auth_enabled = match (try { bloodb.command.wire_has_auth_enabled(host)? }) {
+        .Ok(b) => b
+        .Err(e) => return wire_err_doc_code(wire_error_code(e), e.code(), e.message())
+    }
+    if auth_enabled {
+        return wire_err_doc_code(13i64, "UNAUTHORIZED", "Missing authentication credential")
+    }
     try {
         wire_reject_unsupported_cmd_opts(fields, cname)?
-        wire_dispatch_rpc_cmd(mut host, cname, cval, cmd)?
+        wire_dispatch_rpc_cmd(mut host, db_name, cname, cval, cmd)?
     } catch {
         e => wire_err_doc_code(wire_error_code(e), e.code(), e.message())
     }
 }
 
 priv fn encode_op_msg_reply(resp_id: i32, req_id: i32, body_doc: bloodb.doc.DocValue) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let bson_body = bloodb.doc.encode_wire_bson(body_doc)?
+    let bson_body = bloodb.doc.encode_wire_cmd_reply(body_doc)?
     let total_len: u32 = (16u64 + 4u64 + 1u64 + bson_body.len()).to_u32()
     let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
     out.push_u32_le(total_len)
@@ -712,13 +1115,7 @@ priv fn encode_op_msg_reply(resp_id: i32, req_id: i32, body_doc: bloodb.doc.DocV
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn encode_op_reply(resp_id: i32, req_id: i32, docs: Vec<bloodb.doc.DocValue>) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let body = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < docs.len() {
-        bloodb.doc.encode_wire_bson_into(docs[i], mut body)?
-        i = i + 1u64
-    }
+priv fn wrap_op_reply_body(resp_id: i32, req_id: i32, doc_count: u32, body: std.bytes.Bytes) -> Vec<u8> {
     let total_len: u32 = (36u64 + body.len()).to_u32()
     let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
     out.push_u32_le(total_len)
@@ -728,9 +1125,25 @@ priv fn encode_op_reply(resp_id: i32, req_id: i32, docs: Vec<bloodb.doc.DocValue
     out.push_u32_le(0u32) // responseFlags
     out.push_u64_le(0u64) // cursorID
     out.push_u32_le(0u32) // startingFrom
-    out.push_u32_le(docs.len().to_u32())
+    out.push_u32_le(doc_count)
     out.push_bytes(body.view_of())
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_op_reply_cmd(resp_id: i32, req_id: i32, reply_doc: bloodb.doc.DocValue) -> Vec<u8> fails { bloodb.doc.DbError } {
+    let body = std.bytes.Bytes.new()
+    bloodb.doc.encode_wire_cmd_reply_into(reply_doc, mut body)?
+    wrap_op_reply_body(resp_id, req_id, 1u32, body)
+}
+
+priv fn encode_op_reply(resp_id: i32, req_id: i32, docs: Vec<bloodb.doc.DocValue>) -> Vec<u8> fails { bloodb.doc.DbError } {
+    let body = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < docs.len() {
+        bloodb.doc.encode_wire_bson_into(docs[i], mut body)?
+        i = i + 1u64
+    }
+    wrap_op_reply_body(resp_id, req_id, docs.len().to_u32(), body)
 }
 
 priv fn decode_op_msg_kind1_section(
@@ -889,18 +1302,18 @@ priv fn handle_op_query_cmd_ns(
     next_resp_id: i32,
 ) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
     let ns_db = ns[0u64..ns.len() - 5u64].clone()
-    if ns_db.is_empty() || ns_db.contains(".") {
-        return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Invalid Mongo wire command namespace '${ns}'")])?
+    if (try { bloodb.command.wire_validate_db_name(ns_db)? }) is .Err(_) {
+        return encode_op_reply_cmd(next_resp_id, req_id, wire_err_doc_code(73i64, "InvalidNamespace", "Invalid Mongo wire command namespace '${ns}'"))?
     }
     let (has_qdb, qdb_err) = check_op_query_cmd_db_fields(ns_db, qdoc)
     if qdb_err is .Some(err_doc) {
-        return encode_op_reply(next_resp_id, req_id, [err_doc])?
+        return encode_op_reply_cmd(next_resp_id, req_id, err_doc)?
     }
     if !has_qdb && (qdoc is .Obj(_)) {
         bloodb.doc.set_field(mut qdoc, r"$db", bloodb.doc.DocValue.Str(ns_db))
     }
     let reply_doc = dispatch_mongo_cmd(mut host, qdoc)
-    encode_op_reply(next_resp_id, req_id, [reply_doc])?
+    encode_op_reply_cmd(next_resp_id, req_id, reply_doc)?
 }
 
 priv fn handle_op_query_find_ns(
@@ -917,15 +1330,16 @@ priv fn handle_op_query_find_ns(
         dot_pos = dot_pos + 1u64
     }
     if dot_pos == 0u64 || dot_pos >= ns.len() || dot_pos + 1u64 >= ns.len() {
-        return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Invalid Mongo wire namespace '${ns}'; expected '${WIRE_DEFAULT_DB}.<collection>'")])?
+        return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Invalid Mongo wire namespace '${ns}'; expected '<db>.<collection>'")])?
     }
     let db_name = ns[0u64..dot_pos].clone()
     let col_name = ns[dot_pos + 1u64..ns.len()].clone()
-    if db_name != WIRE_DEFAULT_DB {
-        return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Unsupported database '${db_name}'; BlooDB only supports database '${WIRE_DEFAULT_DB}'")])?
+    if (try { bloodb.command.wire_validate_db_name(db_name)? }) is .Err(_) || (try { bloodb.command.wire_validate_col_name(col_name)? }) is .Err(_) {
+        return encode_op_reply(next_resp_id, req_id, [wire_err_doc_code(73i64, "InvalidNamespace", "Invalid Mongo wire namespace '${ns}'")])?
     }
     let find_req = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut find_req, "action", bloodb.doc.DocValue.Str("find"))
+    bloodb.doc.set_field(mut find_req, "db", bloodb.doc.DocValue.Str(db_name))
     bloodb.doc.set_field(mut find_req, "collection", bloodb.doc.DocValue.Str(col_name))
     bloodb.doc.set_field(mut find_req, "filter", qdoc.clone())
     if n_skip > 0i32 { bloodb.doc.set_field(mut find_req, "skip", bloodb.doc.DocValue.Int(n_skip.to_i64())) }
@@ -986,77 +1400,4 @@ pub fn handle_mongo_wire_packet(
         return handle_op_query_packet(mut host, packet, msg_len, req_id, next_resp_id)?
     }
     fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported Mongo wire opcode ${op_code}" }
-}
-
-priv fn wire_recv_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, target: u64) -> bool needs { std.sys.Net } {
-    while buf.len() < target {
-        let need = target - buf.len()
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, need)? } catch {
-            std.sys.IoError { .. } => return false
-        }
-        if got == 0u64 { return false }
-    }
-    true
-}
-
-priv fn handle_mongo_client(
-    move client_fd: std.os.Fd,
-    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
-    is_stopped: () -> bool,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    defer { std.sys.Net.close(move client_fd) ?? () }
-    let next_resp_id: i32 = 1i32
-    let hdr = std.bytes.Bytes.with_capacity(16u64)
-    let pkt = std.bytes.Bytes.new()
-    while !is_stopped() && !std.tasks.scope_cancelled() {
-        hdr.clear()
-        if !wire_recv_exact(client_fd, mut hdr, 16u64) { break }
-        let msg_len_opt = try bloodb.doc.read_i32_le(hdr.view_of(), 0u64)
-        let msg_len = match msg_len_opt {
-            .Ok(n) => if n < 16i32 { break } else { n.to_u64() }
-            .Err(_) => break
-        }
-        if msg_len > MAX_WIRE_MSG_BYTES { break }
-        pkt.clear()
-        pkt.push_bytes(hdr.view_of())
-        if msg_len > 16u64 {
-            if !wire_recv_exact(client_fd, mut pkt, msg_len) { break }
-        }
-        let resp_id = next_resp_id
-        next_resp_id = if next_resp_id == 2147483647i32 { 1i32 } else { next_resp_id + 1i32 }
-        let reply_res = std.sync.Shared.with_mutex<bloodb.command.CommandHost, std.Result<Vec<u8>, bloodb.doc.DbError>>(host_shared, { mut host =>
-            try handle_mongo_wire_packet(mut host, pkt.view_of(), resp_id)
-        })
-        match reply_res {
-            .Ok(bytes) => {
-                if !bytes.is_empty() {
-                    if (try std.sys.Net.send(client_fd, bytes.view_of())) is .Err(_) {
-                        break
-                    }
-                }
-            }
-            .Err(_) => break
-        }
-    }
-}
-
-/// Non-blocking TCP accept loop serving MongoDB Wire Protocol (`OP_MSG`/`OP_QUERY`) alongside HTTP.
-pub fn run_mongo_wire_loop(
-    move listener: std.os.Fd,
-    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
-    is_stopped: () -> bool,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    defer { std.sys.Net.close(move listener) ?? () }
-    while !is_stopped() && !std.tasks.scope_cancelled() {
-        match (try std.sys.Net.accept(listener)) {
-            .Ok(client_fd) => {
-                handle_mongo_client(move client_fd, host_shared, is_stopped)
-            }
-            .Err(_) => {
-                if (try std.tasks.sleep(std.time.millis(10i64))) is .Err(_) {
-                    break
-                }
-            }
-        }
-    }
 }

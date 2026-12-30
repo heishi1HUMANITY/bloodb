@@ -135,7 +135,7 @@ priv fn save_cursor_if_needed_cols(
     tnow: i64,
 ) -> (Vec<bloodb.doc.DocValue>, Option<str>, bool) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if batch_size_opt is .Some(bs) {
-        if bs > 0u64 && bs < docs.len() {
+        if bs < docs.len() {
             if in_stateful_tx {
                 fail bloodb.doc.DbError.InvalidQuery { msg: "Cursor pagination with batchSize is not supported inside an active txId session; omit batchSize or increase it" }
             }
@@ -159,16 +159,51 @@ priv fn save_cursor_if_needed_cols(
     (docs.clone(), .None, false)
 }
 
+priv enum CursorNsFilter {
+    Db { db: str },
+    Full { ns: str },
+}
+
+priv fn parse_cursor_ns_filter(req: bloodb.doc.DocValue) -> CursorNsFilter fails { bloodb.doc.DbError } {
+    let db = req_db(req)?
+    match req.get("collection") {
+        .Some(.Str(c)) => {
+            if !c.is_empty() {
+                let ns = bloodb.engine.Namespace.new(db, c)?
+                return CursorNsFilter.Full { ns: ns.full_name() }
+            }
+        }
+        .Some(.Null) => {}
+        .None => {}
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "'collection' must be a string" }
+    }
+    CursorNsFilter.Db { db }
+}
+
+priv fn cursor_matches_ns_filter(filter: CursorNsFilter, cur_ns: str) -> bool {
+    match filter {
+        .Db { db } => cur_ns.starts_with("${db}.")
+        .Full { ns } => cur_ns == ns
+    }
+}
+
 priv fn exec_get_more_command(
     eng: bloodb.engine.Engine,
     principal: bloodb.engine.Principal,
     req: bloodb.doc.DocValue,
     tnow: i64,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let ns_filter = parse_cursor_ns_filter(req)?
     let cid = (req.get("cursorId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let bs_i = (req.get("batchSize") ?? bloodb.doc.DocValue.Int(100i64)).as_i64() ?? 100i64
     let bs = if bs_i < 0i64 { 0u64 } else { bs_i.to_u64() }
-    check_cursor_peek_auth(principal, bloodb.engine.cursor_peek_cols(eng.data_dir, cid))?
+    let peek = bloodb.engine.cursor_peek_cols(eng.data_dir, cid)
+    if peek is .Ok { ns: cur_ns, .. } {
+        if !cursor_matches_ns_filter(ns_filter, cur_ns) {
+            fail bloodb.doc.DbError.CursorNotFound { msg: "Cursor '${cid}' not found" }
+        }
+    }
+    check_cursor_peek_auth(principal, peek)?
     let (ns, batch, has_more, rem, read_lsn) = bloodb.engine.cursor_get_more(eng.data_dir, cid, bs, tnow)?
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "ns", bloodb.doc.DocValue.Str(ns))
@@ -185,6 +220,7 @@ priv fn exec_kill_cursors_command(
     principal: bloodb.engine.Principal,
     req: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let ns_filter = parse_cursor_ns_filter(req)?
     let ids: Vec<str> = []
     if req.get("cursorIds") is .Some(.Arr(arr)) {
         let i: u64 = 0u64
@@ -193,13 +229,29 @@ priv fn exec_kill_cursors_command(
             i = i + 1u64
         }
     }
-    // Check authorization for ALL target cursors (including unreadable files) before killing any.
+    // Check authorization and namespace filter for ALL target cursors before killing any.
+    let kill_ids: Vec<str> = []
     let ki: u64 = 0u64
     while ki < ids.len() {
-        check_cursor_peek_auth(principal, bloodb.engine.cursor_peek_cols(eng.data_dir, ids[ki]))?
+        let peek = bloodb.engine.cursor_peek_cols(eng.data_dir, ids[ki])
+        match peek {
+            .Missing => {}
+            .Unreadable => {
+                check_cursor_peek_auth(principal, peek)?
+                if ns_filter is .Db { .. } {
+                    kill_ids.push(ids[ki].clone())
+                }
+            }
+            .Ok { ns: cur_ns, .. } => {
+                if cursor_matches_ns_filter(ns_filter, cur_ns) {
+                    check_cursor_peek_auth(principal, peek)?
+                    kill_ids.push(ids[ki].clone())
+                }
+            }
+        }
         ki = ki + 1u64
     }
-    let killed = bloodb.engine.cursor_kill(eng.data_dir, ids)
+    let killed = bloodb.engine.cursor_kill(eng.data_dir, kill_ids)
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "cursorsKilled", bloodb.doc.DocValue.Int(killed.to_i64()))
     ok_envelope(move r)

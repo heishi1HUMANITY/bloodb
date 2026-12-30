@@ -1,0 +1,649 @@
+namespace bloodb.wire
+
+/// Default maximum simultaneous active MongoDB Wire connections.
+pub const DEFAULT_MAX_WIRE_CONNS: u64 = 128u64
+
+priv const MAX_REJECTING_CONNS: u64 = 16u64
+priv const MAX_REJECT_FRAME_BYTES: u64 = 65_536u64
+priv const MAX_WIRE_TX_BYTES: u64 = 67_108_864u64
+priv const MAX_FRAMES_PER_TICK: u64 = 16u64
+priv const MAX_RX_BYTES_PER_TICK: u64 = 1_048_576u64
+priv const RX_CHUNK_BYTES: u64 = 65_536u64
+priv const COMPACT_THRESHOLD_BYTES: u64 = 4_096u64
+priv const REJECT_DEADLINE_NS: u64 = 200_000_000u64
+priv const WIRE_POLL_TIMEOUT_NS: u64 = 25_000_000u64
+priv const LISTENER_TOKEN_RAW: u64 = 1u64
+
+@derive(Copy, Eq)
+priv enum WireConnMode {
+    Active,
+    Rejecting,
+}
+
+priv struct WireConn {
+    tok: u64,
+    fd: std.os.Fd,
+    mode: WireConnMode,
+    rx_buf: std.bytes.Bytes,
+    rx_off: u64,
+    tx_buf: std.bytes.Bytes,
+    tx_off: u64,
+    next_resp_id: i32,
+    want_readable: bool,
+    want_writable: bool,
+    in_pending_rx: bool,
+    close_after_tx: bool,
+    peer_eof: bool,
+    deadline_ns: u64,
+}
+
+priv struct WireReactor {
+    conns: std.SlotMap<WireConn>,
+    tokens: std.Map<u64, u64>,
+    next_token: u64,
+    active_count: u64,
+    rejecting_count: u64,
+    max_conns: u64,
+    pending_rx: Vec<u64>,
+}
+
+priv fn wire_conn_new(tok: u64, move fd: std.os.Fd, mode: WireConnMode, deadline_ns: u64) -> WireConn {
+    WireConn {
+        tok,
+        fd: move fd,
+        mode,
+        rx_buf: std.bytes.Bytes.with_capacity(COMPACT_THRESHOLD_BYTES),
+        rx_off: 0u64,
+        tx_buf: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        next_resp_id: 1i32,
+        want_readable: true,
+        want_writable: false,
+        in_pending_rx: false,
+        close_after_tx: false,
+        peer_eof: false,
+        deadline_ns,
+    }
+}
+
+priv fn wire_conn_close(move conn: WireConn, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow()) ?? ()
+    let WireConn { tok: _, fd, mode: _, rx_buf: _, rx_off: _, tx_buf: _, tx_off: _, next_resp_id: _, want_readable: _, want_writable: _, in_pending_rx: _, close_after_tx: _, peer_eof: _, deadline_ns: _ } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn wire_reactor_close_conn(mut reactor: WireReactor, mut poller: std.sys.Poller, tok: u64) needs { std.sys.Poll, std.sys.Net } {
+    if reactor.tokens.remove(tok) is .Some(raw_k) {
+        if std.SlotMap.Key.from_raw<WireConn>(raw_k) is .Some(key) {
+            if reactor.conns.remove(key) is .Some(conn) {
+                match conn.mode {
+                    .Active => {
+                        if reactor.active_count > 0u64 {
+                            reactor.active_count = reactor.active_count - 1u64
+                        }
+                    }
+                    .Rejecting => {
+                        if reactor.rejecting_count > 0u64 {
+                            reactor.rejecting_count = reactor.rejecting_count - 1u64
+                        }
+                    }
+                }
+                wire_conn_close(move conn, mut poller)
+            }
+        }
+    }
+}
+
+priv fn wire_reactor_close_all(move reactor: WireReactor, mut poller: std.sys.Poller, listener: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Net } {
+    let WireReactor { conns, tokens: _, next_token: _, active_count: _, rejecting_count: _, max_conns: _, pending_rx: _ } = move reactor
+    std.sys.Poll.deregister_fd(mut poller, listener) ?? ()
+    let vals = std.SlotMap.into_values<WireConn>(move conns)
+    std.Vec.drain_with<WireConn>(move vals, |move conn| {
+        wire_conn_close(move conn, mut poller)
+    })
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn wire_reactor_register_conn(
+    mut reactor: WireReactor,
+    mut poller: std.sys.Poller,
+    move client_fd: std.os.Fd,
+    mode: WireConnMode,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    let tok = reactor.next_token
+    let reg_res = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            client_fd.borrow(),
+            std.sys.Token { raw: tok },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    }
+    if reg_res is .Err(_) {
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    reactor.next_token = reactor.next_token + 1u64
+    match mode {
+        .Active => reactor.active_count = reactor.active_count + 1u64
+        .Rejecting => reactor.rejecting_count = reactor.rejecting_count + 1u64
+    }
+    let key = reactor.conns.insert(wire_conn_new(tok, move client_fd, mode, deadline_ns))
+    reactor.tokens.insert(tok, key.raw())
+}
+
+priv fn wire_reactor_accept_ready(mut reactor: WireReactor, mut poller: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match (try { std.sys.Net.accept_nonblocking(listener)? }) {
+            .Ok(client_fd) => {
+                if (try { std.sys.Net.set_nonblocking(client_fd, true)? }) is .Err(_) {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                if reactor.active_count < reactor.max_conns {
+                    wire_reactor_register_conn(mut reactor, mut poller, move client_fd, WireConnMode.Active, 0u64)
+                } else if reactor.rejecting_count < MAX_REJECTING_CONNS {
+                    let dl = std.sys.Clock.now() + REJECT_DEADLINE_NS
+                    wire_reactor_register_conn(mut reactor, mut poller, move client_fd, WireConnMode.Rejecting, dl)
+                } else {
+                    std.sys.Net.close_quiet(move client_fd)
+                }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                if e.kind.is_interrupted() { continue }
+                break
+            }
+        }
+    }
+}
+
+priv fn wire_reject_reply_for_frame(frame: [u8], max_conns: u64) -> Vec<u8> {
+    if frame.len < 16u64 { return [] }
+    let req_id = match (try { bloodb.doc.read_i32_le(frame, 4u64)? }) {
+        .Ok(v) => v
+        .Err(_) => return []
+    }
+    let op_code = match (try { bloodb.doc.read_i32_le(frame, 12u64)? }) {
+        .Ok(v) => v
+        .Err(_) => return []
+    }
+    let err_doc = wire_err_doc_code(
+        50i64,
+        "TooManyConnections",
+        "Maximum Mongo wire connections (${max_conns}) exceeded",
+    )
+    if op_code == OP_MSG {
+        if frame.len < 20u64 { return [] }
+        let flags = match (try { bloodb.doc.read_u32_le(frame, 16u64)? }) {
+            .Ok(f) => f
+            .Err(_) => return []
+        }
+        if (flags & OP_MSG_FLAG_MORE_TO_COME) != 0u32 {
+            return []
+        }
+        return match (try { encode_op_msg_reply(1i32, req_id, err_doc)? }) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    }
+    if op_code == OP_QUERY {
+        return match (try { encode_op_reply(1i32, req_id, [err_doc])? }) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    }
+    []
+}
+
+priv fn wire_compact_buf(mut buf: std.bytes.Bytes, mut off: u64) {
+    if off >= buf.len() {
+        buf.clear()
+        off = 0u64
+    } else if off >= COMPACT_THRESHOLD_BYTES && off * 2u64 >= buf.len() {
+        buf.consume(off)
+        off = 0u64
+    }
+}
+
+priv fn wire_conn_append_tx(mut conn: WireConn, bytes: [u8]) -> bool {
+    if bytes.len == 0u64 {
+        return true
+    }
+    let pending = conn.tx_buf.len() - conn.tx_off
+    if pending + bytes.len > MAX_WIRE_TX_BYTES {
+        return false
+    }
+    conn.tx_buf.push_bytes(bytes)
+    true
+}
+
+priv fn wire_conn_has_ready_frame(conn: WireConn) -> bool {
+    let avail = conn.rx_buf.len() - conn.rx_off
+    if avail < 16u64 { return false }
+    let max_allowed = match conn.mode {
+        .Active => MAX_WIRE_MSG_BYTES
+        .Rejecting => MAX_REJECT_FRAME_BYTES
+    }
+    match (try { bloodb.doc.read_i32_le(conn.rx_buf.view_of(), conn.rx_off)? }) {
+        .Ok(n) => n < 16i32 || n.to_u64() > max_allowed || avail >= n.to_u64()
+        .Err(_) => true
+    }
+}
+
+priv fn wire_conn_mark_pending_rx(mut conn: WireConn, has_ready: bool) -> bool {
+    if has_ready && !conn.in_pending_rx {
+        conn.in_pending_rx = true
+        return true
+    }
+    false
+}
+
+priv fn wire_reactor_enqueue_pending_rx(mut reactor: WireReactor, tok: u64, should_push: bool) {
+    if should_push {
+        reactor.pending_rx.push(tok)
+    }
+}
+
+priv fn wire_conn_process_active_frame(
+    mut conn: WireConn,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    msg_len: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let resp_id = conn.next_resp_id
+    conn.next_resp_id = if resp_id == 2147483647i32 { 1i32 } else { resp_id + 1i32 }
+    let frame_end = conn.rx_off + msg_len
+    let frame = conn.rx_buf.view_range(conn.rx_off, frame_end)
+    let reply_res = std.sync.Shared.with_mutex<bloodb.command.CommandHost, std.Result<Vec<u8>, bloodb.doc.DbError>>(host_shared, { mut host =>
+        try handle_mongo_wire_packet(mut host, frame, resp_id)
+    })
+    conn.rx_off = frame_end
+    match reply_res {
+        .Ok(bytes) => wire_conn_append_tx(mut conn, bytes.view_of())
+        .Err(_) => false
+    }
+}
+
+priv fn wire_conn_drain_frames(
+    mut conn: WireConn,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    max_conns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let max_allowed = match conn.mode {
+        .Active => MAX_WIRE_MSG_BYTES
+        .Rejecting => MAX_REJECT_FRAME_BYTES
+    }
+    let frames_done: u64 = 0u64
+    let keep_open = true
+    while frames_done < MAX_FRAMES_PER_TICK && !conn.close_after_tx {
+        let avail = conn.rx_buf.len() - conn.rx_off
+        if avail < 16u64 { break }
+        let msg_len_i = match (try { bloodb.doc.read_i32_le(conn.rx_buf.view_of(), conn.rx_off)? }) {
+            .Ok(v) => v
+            .Err(_) => { keep_open = false; break }
+        }
+        if msg_len_i < 16i32 {
+            keep_open = false
+            break
+        }
+        let msg_len = msg_len_i.to_u64()
+        if msg_len > max_allowed {
+            keep_open = false
+            break
+        }
+        if avail < msg_len { break }
+        match conn.mode {
+            .Rejecting => {
+                let frame_end = conn.rx_off + msg_len
+                let reply = wire_reject_reply_for_frame(conn.rx_buf.view_range(conn.rx_off, frame_end), max_conns)
+                conn.rx_off = frame_end
+                if !wire_conn_append_tx(mut conn, reply.view_of()) {
+                    keep_open = false
+                    break
+                }
+                conn.close_after_tx = true
+                break
+            }
+            .Active => {
+                if !wire_conn_process_active_frame(mut conn, host_shared, msg_len) {
+                    keep_open = false
+                    break
+                }
+            }
+        }
+        frames_done = frames_done + 1u64
+    }
+    wire_compact_buf(mut conn.rx_buf, mut conn.rx_off)
+    keep_open
+}
+
+priv fn wire_conn_recv_tick(mut conn: WireConn) -> (bool, bool) needs { std.sys.Net } {
+    let max_allowed = match conn.mode {
+        .Active => MAX_WIRE_MSG_BYTES
+        .Rejecting => MAX_REJECT_FRAME_BYTES
+    }
+    let rx_cap = max_allowed + RX_CHUNK_BYTES
+    let read_total: u64 = 0u64
+    let peer_eof = false
+    while read_total < MAX_RX_BYTES_PER_TICK && !conn.close_after_tx {
+        let unread = conn.rx_buf.len() - conn.rx_off
+        if unread >= rx_cap { break }
+        let spare = rx_cap - unread
+        let want = if spare < RX_CHUNK_BYTES { spare } else { RX_CHUNK_BYTES }
+        if conn.rx_off > 0u64 && conn.rx_buf.len() + want > rx_cap {
+            conn.rx_buf.consume(conn.rx_off)
+            conn.rx_off = 0u64
+        }
+        match (try { std.sys.Net.recv_upto(conn.fd, mut conn.rx_buf, want)? }) {
+            .Ok(0u64) => {
+                peer_eof = true
+                break
+            }
+            .Ok(n) => read_total = read_total + n
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                if e.kind.is_interrupted() { continue }
+                return (false, true)
+            }
+        }
+    }
+    (true, peer_eof)
+}
+
+priv fn wire_conn_flush_tx(mut conn: WireConn) -> bool needs { std.sys.Net } {
+    while conn.tx_off < conn.tx_buf.len() {
+        match (try { std.sys.Net.send_from(conn.fd, conn.tx_buf, conn.tx_off)? }) {
+            .Ok(0u64) => return false
+            .Ok(sent) => conn.tx_off = conn.tx_off + sent
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                if e.kind.is_interrupted() { continue }
+                return false
+            }
+        }
+    }
+    wire_compact_buf(mut conn.tx_buf, mut conn.tx_off)
+    if conn.close_after_tx && conn.tx_off >= conn.tx_buf.len() {
+        return false
+    }
+    true
+}
+
+priv fn wire_conn_sync_interest(
+    mut poller: std.sys.Poller,
+    tok: u64,
+    mut conn: WireConn,
+) -> bool needs { std.sys.Poll } {
+    let need_writable = conn.tx_off < conn.tx_buf.len()
+    let need_readable = !conn.close_after_tx
+    if need_writable == conn.want_writable && need_readable == conn.want_readable {
+        return true
+    }
+    if !need_readable && !need_writable {
+        return false
+    }
+    let interest = if need_readable && need_writable {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+    } else if need_writable {
+        std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    if (try { std.sys.Poll.modify_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: tok }, interest)? }) is .Err(_) {
+        return false
+    }
+    conn.want_writable = need_writable
+    conn.want_readable = need_readable
+    true
+}
+
+priv fn wire_reactor_lookup_key(reactor: WireReactor, tok: u64) -> Option<std.SlotMap.Key<WireConn>> {
+    match reactor.tokens.get_view(tok) {
+        .Some(raw_k) => std.SlotMap.Key.from_raw<WireConn>(raw_k)
+        .None => .None
+    }
+}
+
+priv fn wire_conn_finish_rx_step(
+    mut conn: WireConn,
+    mut poller: std.sys.Poller,
+    tok: u64,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    max_conns: u64,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !wire_conn_drain_frames(mut conn, host_shared, max_conns) {
+        return (true, false)
+    }
+    let has_ready = !conn.close_after_tx && wire_conn_has_ready_frame(conn)
+    if conn.peer_eof && !has_ready {
+        conn.close_after_tx = true
+    }
+    if !wire_conn_flush_tx(mut conn) {
+        return (true, false)
+    }
+    if !wire_conn_sync_interest(mut poller, tok, mut conn) {
+        return (true, false)
+    }
+    (false, wire_conn_mark_pending_rx(mut conn, has_ready))
+}
+
+priv fn wire_reactor_handle_readable(
+    mut reactor: WireReactor,
+    mut poller: std.sys.Poller,
+    tok: u64,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    hangup: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = match wire_reactor_lookup_key(reactor, tok) {
+        .Some(k) => k
+        .None => return
+    }
+    let should_close = false
+    let push_pending = false
+    let max_conns = reactor.max_conns
+    let upd_res = try {
+        reactor.conns.update(key, |mut conn| {
+            let (recv_ok, saw_eof) = wire_conn_recv_tick(mut conn)
+            if !recv_ok {
+                should_close = true
+                return
+            }
+            if saw_eof || hangup {
+                conn.peer_eof = true
+            }
+            let (close_now, enq) = wire_conn_finish_rx_step(mut conn, mut poller, tok, host_shared, max_conns)
+            should_close = close_now
+            push_pending = enq
+        })?
+    }
+    if upd_res is .Err(_) { return }
+    if should_close {
+        wire_reactor_close_conn(mut reactor, mut poller, tok)
+    } else {
+        wire_reactor_enqueue_pending_rx(mut reactor, tok, push_pending)
+    }
+}
+
+priv fn wire_reactor_handle_writable(mut reactor: WireReactor, mut poller: std.sys.Poller, tok: u64, hangup: bool) needs { std.sys.Net, std.sys.Poll } {
+    let key = match wire_reactor_lookup_key(reactor, tok) {
+        .Some(k) => k
+        .None => return
+    }
+    let should_close = false
+    let upd_res = try {
+        reactor.conns.update(key, |mut conn| {
+            if !wire_conn_flush_tx(mut conn) {
+                should_close = true
+                return
+            }
+            if hangup && conn.tx_off >= conn.tx_buf.len() {
+                should_close = true
+                return
+            }
+            if !wire_conn_sync_interest(mut poller, tok, mut conn) {
+                should_close = true
+                return
+            }
+        })?
+    }
+    if upd_res is .Ok(_) && should_close {
+        wire_reactor_close_conn(mut reactor, mut poller, tok)
+    }
+}
+
+priv fn wire_reactor_drain_pending_rx(
+    mut reactor: WireReactor,
+    mut poller: std.sys.Poller,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    is_stopped: () -> bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if reactor.pending_rx.is_empty() { return }
+    let batch = std.mem.take<Vec<u64>>(mut reactor.pending_rx)
+    let max_conns = reactor.max_conns
+    let i: u64 = 0u64
+    while i < batch.len() {
+        if is_stopped() || std.tasks.scope_cancelled() { break }
+        let tok = batch[i]
+        if wire_reactor_lookup_key(reactor, tok) is .Some(key) {
+            let should_close = false
+            let push_pending = false
+            let upd_res = try {
+                reactor.conns.update(key, |mut conn| {
+                    conn.in_pending_rx = false
+                    let (close_now, enq) = wire_conn_finish_rx_step(mut conn, mut poller, tok, host_shared, max_conns)
+                    should_close = close_now
+                    push_pending = enq
+                })?
+            }
+            if upd_res is .Ok(_) {
+                if should_close {
+                    wire_reactor_close_conn(mut reactor, mut poller, tok)
+                } else {
+                    wire_reactor_enqueue_pending_rx(mut reactor, tok, push_pending)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn wire_reactor_sweep_deadlines(mut reactor: WireReactor, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if reactor.rejecting_count == 0u64 { return }
+    let now_ns = std.sys.Clock.now()
+    let expired: Vec<u64> = []
+    let conns_v = reactor.conns.values_view()
+    let ci: u64 = 0u64
+    while ci < conns_v.len {
+        if conns_v[ci].mode is .Rejecting && now_ns >= conns_v[ci].deadline_ns {
+            expired.push(conns_v[ci].tok)
+        }
+        ci = ci + 1u64
+    }
+    let i: u64 = 0u64
+    while i < expired.len() {
+        wire_reactor_close_conn(mut reactor, mut poller, expired[i])
+        i = i + 1u64
+    }
+}
+
+priv fn wire_reactor_dispatch_event(
+    mut reactor: WireReactor,
+    mut poller: std.sys.Poller,
+    ev: std.sys.PollEvent,
+    listener: std.os.Fd,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tok = ev.token.raw
+    if tok == LISTENER_TOKEN_RAW {
+        wire_reactor_accept_ready(mut reactor, mut poller, listener)
+        return
+    }
+    if ev.error {
+        wire_reactor_close_conn(mut reactor, mut poller, tok)
+        return
+    }
+    if ev.readable || ev.hangup {
+        wire_reactor_handle_readable(mut reactor, mut poller, tok, host_shared, ev.hangup)
+    }
+    if ev.writable {
+        wire_reactor_handle_writable(mut reactor, mut poller, tok, ev.hangup)
+    }
+}
+
+priv fn wire_reactor_step(
+    mut reactor: WireReactor,
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    mut events: Vec<std.sys.PollEvent>,
+    is_stopped: () -> bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    wire_reactor_drain_pending_rx(mut reactor, mut poller, host_shared, is_stopped)
+    if is_stopped() || std.tasks.scope_cancelled() {
+        return false
+    }
+    let timeout_ns = if reactor.pending_rx.is_empty() {
+        Option.Some<u64>(WIRE_POLL_TIMEOUT_NS)
+    } else {
+        Option.Some<u64>(0u64)
+    }
+    events.clear()
+    match (try { std.sys.Poll.wait(mut poller, mut events, timeout_ns)? }) {
+        .Ok(_) => {
+            let ei: u64 = 0u64
+            while ei < events.len() && !is_stopped() && !std.tasks.scope_cancelled() {
+                wire_reactor_dispatch_event(mut reactor, mut poller, events[ei], listener, host_shared)
+                ei = ei + 1u64
+            }
+        }
+        .Err(e) => {
+            if !e.kind.is_interrupted() { return false }
+        }
+    }
+    wire_reactor_sweep_deadlines(mut reactor, mut poller)
+    true
+}
+
+/// Non-blocking `std.sys.Poll` reactor loop serving concurrent MongoDB Wire Protocol connections.
+pub fn run_mongo_wire_loop(
+    move listener: std.os.Fd,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    is_stopped: () -> bool,
+    max_conns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    defer { std.sys.Net.close_quiet(move listener) }
+    if (try { std.sys.Net.set_nonblocking(listener, true)? }) is .Err(_) {
+        return
+    }
+    let poller = match (try { std.sys.Poll.open()? }) {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    let eff_max = if max_conns == 0u64 { 1u64 } else { max_conns }
+    let reactor = WireReactor {
+        conns: std.SlotMap.new<WireConn>(),
+        tokens: std.Map.new<u64, u64>(),
+        next_token: 2u64,
+        active_count: 0u64,
+        rejecting_count: 0u64,
+        max_conns: eff_max,
+        pending_rx: [],
+    }
+    defer { wire_reactor_close_all(move reactor, mut poller, listener.borrow()) }
+    let reg_res = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: LISTENER_TOKEN_RAW },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+    }
+    if reg_res is .Err(_) { return }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    while !is_stopped() && !std.tasks.scope_cancelled() {
+        if !wire_reactor_step(mut reactor, mut poller, listener, host_shared, mut events, is_stopped) {
+            break
+        }
+    }
+}
