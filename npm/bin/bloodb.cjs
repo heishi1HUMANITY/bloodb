@@ -13,13 +13,16 @@ async function main() {
     process.exit(1);
   }
 
-  const child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
-
   const sigHandlers = [];
-  for (const sig of ["SIGINT", "SIGTERM"]) {
+  let child = null;
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     const handler = () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill(sig);
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore if already exited
+        }
       }
     };
     sigHandlers.push([sig, handler]);
@@ -31,6 +34,14 @@ async function main() {
       process.removeListener(sig, handler);
     }
   };
+
+  try {
+    child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
+  } catch (err) {
+    cleanupSignalHandlers();
+    process.stderr.write(`[bloodb] Failed to spawn ${binPath}: ${err.message}\n`);
+    process.exit(1);
+  }
 
   child.on("error", (err) => {
     cleanupSignalHandlers();
