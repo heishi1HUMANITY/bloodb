@@ -172,7 +172,7 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
         assert (d2.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
 
         // Verify OP_MSG find returns exact BID Decimal128("12.34")
-        let find_pkt = wbt_wrap_op_msg_flags(3i32, 0u32, bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"find":"prices","$db":"bloodb","filter":{"_id":"p1"}}"#)?)?.view_of())
+        let find_pkt = wbt_wrap_op_msg_flags(3i32, 0u32, test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"find":"prices","$db":"bloodb","filter":{"_id":"p1"}}"#)?)?.view_of())
         let rf = test_handle_mongo_wire_packet(mut eng, find_pkt.view_of(), 3i32)?
         let (df, _) = bloodb.doc.decode_wire_bson_prefix(rf.view_of(), 21u64)?
         let fbatch = match (df.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(a)) => a, _ => [] }
@@ -218,7 +218,7 @@ test "wire mongo Decimal128 OP_MSG roundtrip persistence and rejection before sa
         let cp_rep = bloodb.command.execute_json_command(mut eng, std.bytes.of_str(r#"{"action":"checkpoint"}"#).view_of(), .None)
         assert cp_rep.status == 200u16
         let eng2 = bloodb.engine.Engine.new(dir, .None)
-        let oq_pkt = wbt_wrap_op_query_raw(20i32, "bloodb.prices", bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"_id":"p2"}"#)?)?.view_of())
+        let oq_pkt = wbt_wrap_op_query_raw(20i32, "bloodb.prices", test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"_id":"p2"}"#)?)?.view_of())
         let oq_r = test_handle_mongo_wire_packet(mut eng2, oq_pkt.view_of(), 20i32)?
         let (oq_d, _) = bloodb.doc.decode_wire_bson_prefix(oq_r.view_of(), 36u64)?
         match oq_d.get("amount") {
@@ -259,13 +259,13 @@ test "wire mongo P1-17 transactions moreToCome regex error framing and ordered i
         assert (lsid_ok.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(3i64)
 
         // --- #17b: OP_MSG moreToCome (0x02) executes write and returns empty bytes ---
-        let mtc_cmd = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u4","name":"Grace"}]}"#)?)?
+        let mtc_cmd = test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u4","name":"Grace"}]}"#)?)?
         let mtc_pkt = wbt_wrap_op_msg_flags(10i32, 2u32, mtc_cmd.view_of())
         let mtc_resp = test_handle_mongo_wire_packet(mut eng, mtc_pkt.view_of(), 10i32)?
         assert mtc_resp.is_empty()
 
         // Follow-up find sees u4 and gets its own reply
-        let cnt_cmd = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb"}"#)?)?
+        let cnt_cmd = test_encode_wire_bson(bloodb.doc.parse_doc(r#"{"count":"users","$db":"bloodb"}"#)?)?
         let cnt_pkt = wbt_wrap_op_msg_flags(11i32, 0u32, cnt_cmd.view_of())
         let cnt_resp = test_handle_mongo_wire_packet(mut eng, cnt_pkt.view_of(), 11i32)?
         let (cnt_doc, _) = bloodb.doc.decode_wire_bson_prefix(cnt_resp.view_of(), 21u64)?
@@ -421,7 +421,7 @@ test "pr2-1 wire bson auto objectid 0x07 and binary 0x05 subtypes roundtrip and 
                 ]),
             ]) },
         ])
-        let ins_raw = bloodb.doc.encode_wire_bson(ins_cmd)?
+        let ins_raw = test_encode_wire_bson(ins_cmd)?
         let (ins_dec, _) = bloodb.doc.decode_wire_bson_prefix(ins_raw.view_of(), 0u64)?
         let ins_rep = test_dispatch_mongo_cmd(mut eng, ins_dec)
         assert (ins_rep.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
@@ -437,7 +437,7 @@ test "pr2-1 wire bson auto objectid 0x07 and binary 0x05 subtypes roundtrip and 
 
         // Wire find sorted by bin ascending yields gen (len 1, sub 0) < uuid (len 1, sub 4) < user (len 1, sub 0x80) < up (len 2, sub 0)
         let f_rep = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"find":"items","$db":"bloodb","filter":{},"sort":{"bin":1}}"#)?)
-        let f_wire = bloodb.doc.encode_wire_bson(f_rep)?
+        let f_wire = test_encode_wire_bson(f_rep)?
         let (f_dec, _) = bloodb.doc.decode_wire_bson_prefix(f_wire.view_of(), 0u64)?
         let batch = match (f_dec.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") {
             .Some(.Arr(a)) => a
@@ -455,12 +455,12 @@ test "pr2-1 wire bson auto objectid 0x07 and binary 0x05 subtypes roundtrip and 
 }
 
 priv fn wbt_build_op_msg_json(req_id: i32, cmd_json: str) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let body = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(cmd_json)?)?
+    let body = test_encode_wire_bson(bloodb.doc.parse_doc(cmd_json)?)?
     wbt_wrap_op_msg_flags(req_id, 0u32, body.view_of())
 }
 
 priv fn wbt_build_op_query_json(req_id: i32, ns: str, q_json: str) -> Vec<u8> fails { bloodb.doc.DbError } {
-    let qb = bloodb.doc.encode_wire_bson(bloodb.doc.parse_doc(q_json)?)?
+    let qb = test_encode_wire_bson(bloodb.doc.parse_doc(q_json)?)?
     wbt_wrap_op_query_raw(req_id, ns, qb.view_of())
 }
 

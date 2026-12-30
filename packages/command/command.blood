@@ -58,10 +58,10 @@ priv fn try_run_ddl_or_index_on_view(
     mut ops_out: Vec<bloodb.engine.TxOp>,
 ) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if action == "listCollections" {
-        return .Some(exec_list_collections(eng, principal, req)?)
+        return .Some(exec_list_collections(eng, principal, req, ws_opt)?)
     }
     if action == "createCollection" {
-        return .Some(exec_create_collection(action, req, mut ws_opt, mut ops_out)?)
+        return .Some(exec_create_collection(mut eng, action, req, mut ws_opt, mut ops_out)?)
     }
     if action == "setSchema" {
         return .Some(exec_set_schema(req, mut ws_opt, mut ops_out)?)
@@ -71,6 +71,9 @@ priv fn try_run_ddl_or_index_on_view(
     }
     if action == "dropCollection" {
         return .Some(exec_drop_collection(eng, req, mut ws_opt, mut ops_out)?)
+    }
+    if action == "dropDatabase" {
+        return .Some(exec_drop_database(eng, req, mut ws_opt, mut ops_out)?)
     }
     if action == "createTextIndex" || (action == "createIndex" && key_doc_is_text(req.get("key") ?? bloodb.doc.DocValue.Null)) {
         return .Some(exec_create_text_index(mut eng, req, mut ws_opt, mut ops_out)?)
@@ -107,7 +110,7 @@ priv fn try_run_write_on_view(
     if action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate" {
         return .Some(exec_update_action(mut eng, action, req, mut ws_opt, tnow, mut ops_out)?)
     }
-    if action == "deleteOne" || action == "deleteMany" {
+    if action == "deleteOne" || action == "deleteMany" || action == "findOneAndDelete" {
         return .Some(exec_delete_action(mut eng, action, req, mut ws_opt, mut ops_out)?)
     }
     .None

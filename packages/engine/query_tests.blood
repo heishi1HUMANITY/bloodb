@@ -56,7 +56,7 @@ test "projection and multi-key sort" {
         bloodb.doc.parse_doc(r#"{"_id":2,"team":"B","score":50}"#)?,
         bloodb.doc.parse_doc(r#"{"_id":3,"team":"A","score":40}"#)?,
     ]
-    sort_docs(mut docs, bloodb.doc.parse_doc(r#"{"team":1,"score":-1}"#)?)?
+    sort_docs_limit(mut docs, bloodb.doc.parse_doc(r#"{"team":1,"score":-1}"#)?, .None)?
     assert (docs[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(3i64)
     assert (docs[1].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
     assert (docs[2].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(2i64)
@@ -549,12 +549,12 @@ test "p1-16 strict sort direction parsing and $push $sort" {
     }
 
     let docs: Vec<bloodb.doc.DocValue> = [bloodb.doc.parse_doc(r#"{"v":1}"#)?, bloodb.doc.parse_doc(r#"{"v":3}"#)?, bloodb.doc.parse_doc(r#"{"v":2}"#)?]
-    sort_docs(mut docs, bloodb.doc.parse_doc(r#"{"v":-1.0}"#)?)?
+    sort_docs_limit(mut docs, bloodb.doc.parse_doc(r#"{"v":-1.0}"#)?, .None)?
     assert (docs[0].get("v") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(3i64)
     assert (docs[2].get("v") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(1i64)
 
     let empty_docs: Vec<bloodb.doc.DocValue> = []
-    assert (try { sort_docs(mut empty_docs, bloodb.doc.parse_doc(r#"{"v":"desc"}"#)?)? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
+    assert (try { sort_docs_limit(mut empty_docs, bloodb.doc.parse_doc(r#"{"v":"desc"}"#)?, .None)? }) is .Err(bloodb.doc.DbError.InvalidQuery { .. })
 
     let pdoc = bloodb.doc.parse_doc(r#"{"_id":1,"nums":[2]}"#)?
     assert apply_update(mut pdoc, bloodb.doc.parse_doc(r#"{"$push":{"nums":{"$each":[1,3],"$sort":-1.0}}}"#)?, false, 0i64)?

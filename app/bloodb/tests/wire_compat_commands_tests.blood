@@ -1,0 +1,474 @@
+namespace bloodb
+
+priv fn wcc_dispatch(mut eng: bloodb.engine.Engine, cmd_json: str) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let saved = std.mem.replace<bloodb.engine.Engine>(mut eng, bloodb.engine.Engine.new("", .None))
+    let host = bloodb.command.CommandHost.new(move saved)
+    let res = bloodb.wire.dispatch_mongo_cmd(mut host, bloodb.doc.parse_doc(cmd_json)?)
+    let _ = std.mem.replace<bloodb.engine.Engine>(mut eng, move host.eng)
+    res
+}
+
+priv fn wcc_wrap_op_msg(req_id: i32, bson_body: [u8]) -> Vec<u8> {
+    let total_len: u32 = (21u64 + bson_body.len).to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(total_len)
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(bloodb.wire.OP_MSG.to_u32())
+    out.push_u32_le(0u32)
+    out.push_byte(0u8)
+    out.push_bytes(bson_body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_encode_wire_bson(doc: bloodb.doc.DocValue) -> Vec<u8> fails { bloodb.doc.DbError } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    bloodb.doc.encode_wire_bson_into(doc, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wcc_op_msg_raw(mut eng: bloodb.engine.Engine, cmd_json: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let body = test_encode_wire_bson(bloodb.doc.parse_doc(cmd_json)?)?
+    let pkt = wcc_wrap_op_msg(1i32, body.view_of())
+    let saved = std.mem.replace<bloodb.engine.Engine>(mut eng, bloodb.engine.Engine.new("", .None))
+    let host = bloodb.command.CommandHost.new(move saved)
+    let res = try { bloodb.wire.handle_mongo_wire_packet(mut host, pkt.view_of(), 1i32)? }
+    let _ = std.mem.replace<bloodb.engine.Engine>(mut eng, move host.eng)
+    res?
+}
+
+priv fn wcc_skip_bson_val(data: [u8], etype: u8, pos: u64) -> u64 fails { bloodb.doc.DbError } {
+    match etype {
+        0x01u8 | 0x09u8 | 0x11u8 | 0x12u8 => pos + 8u64
+        0x02u8 => pos + 4u64 + bloodb.doc.read_i32_le(data, pos)?.to_u64()
+        0x03u8 | 0x04u8 => pos + bloodb.doc.read_i32_le(data, pos)?.to_u64()
+        0x05u8 => pos + 5u64 + bloodb.doc.read_i32_le(data, pos)?.to_u64()
+        0x07u8 => pos + 12u64
+        0x08u8 => pos + 1u64
+        0x0Au8 | 0x06u8 => pos
+        0x10u8 => pos + 4u64
+        0x13u8 => pos + 16u64
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Unexpected BSON element type ${etype}" }
+    }
+}
+
+priv fn wcc_bson_elem_type_and_off(doc_bytes: [u8], want_key: str) -> Option<(u8, u64)> fails { bloodb.doc.DbError } {
+    let total = bloodb.doc.read_i32_le(doc_bytes, 0u64)?.to_u64()
+    let end_off = total - 1u64
+    let pos: u64 = 4u64
+    while pos < end_off {
+        let etype = doc_bytes[pos]
+        pos = pos + 1u64
+        let kstart = pos
+        while pos < end_off && doc_bytes[pos] != 0u8 {
+            pos = pos + 1u64
+        }
+        let key = try { std.text.from_utf8_slice(doc_bytes[kstart..pos])? } catch {
+            _ => fail bloodb.doc.DbError.Corrupt { msg: "Invalid UTF-8 key" }
+        }
+        pos = pos + 1u64
+        if key == want_key {
+            return .Some((etype, pos))
+        }
+        pos = wcc_skip_bson_val(doc_bytes, etype, pos)?
+    }
+    .None
+}
+
+priv fn wcc_exec(
+    mut eng: bloodb.engine.Engine,
+    json: str,
+    key: Option<str>,
+) -> bloodb.command.CommandReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    bloodb.command.execute_json_command(mut eng, std.bytes.of_str(json).view_of(), key)
+}
+
+priv fn wcc_exec_ok(
+    mut eng: bloodb.engine.Engine,
+    json: str,
+    key: Option<str>,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodb.doc.DbError } {
+    let rep = wcc_exec(mut eng, json, key)
+    if rep.status != 200u16 {
+        fail bloodb.doc.DbError.InvalidQuery { msg: "Expected 200, got ${rep.status}: ${rep.body_json}" }
+    }
+    bloodb.doc.parse_doc(rep.body_json)?
+}
+
+test "pr2-4 encode_wire_cmd_reply encodes top-level cursor.id as Int64 0x12 while preserving Int32 in user docs" {
+    let user_doc = bloodb.doc.parse_doc(r#"{"_id":"u1","id":42,"cursor":{"id":7}}"#)?
+    let cur = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut cur, "id", bloodb.doc.DocValue.Int(0i64))
+    bloodb.doc.set_field(mut cur, "ns", bloodb.doc.DocValue.Str("bloodb.items"))
+    bloodb.doc.set_field(mut cur, "firstBatch", bloodb.doc.DocValue.Arr([user_doc]))
+    let reply = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut reply, "ok", bloodb.doc.DocValue.Float(1.0))
+    bloodb.doc.set_field(mut reply, "id", bloodb.doc.DocValue.Int(99i64))
+    bloodb.doc.set_field(mut reply, "cursor", move cur)
+
+    let raw = bloodb.doc.encode_wire_cmd_reply(reply)?
+    // Top-level non-cursor "id" remains Int32 (0x10)
+    assert wcc_bson_elem_type_and_off(raw.view_of(), "id")? is .Some((0x10u8, _))
+    // Top-level "cursor" is Document (0x03) and its "id": 0 is Int64 (0x12)
+    let (cur_t, cur_off) = wcc_bson_elem_type_and_off(raw.view_of(), "cursor")? ?? (0u8, 0u64)
+    assert cur_t == 0x03u8
+    let cur_len = bloodb.doc.read_i32_le(raw.view_of(), cur_off)?.to_u64()
+    let cur_slice = raw.view_of()[cur_off..cur_off + cur_len]
+    assert wcc_bson_elem_type_and_off(cur_slice, "id")? is .Some((0x12u8, _))
+
+    // User doc inside firstBatch keeps both "id": 42 and nested "cursor.id": 7 as Int32 (0x10)
+    let (fb_t, fb_off) = wcc_bson_elem_type_and_off(cur_slice, "firstBatch")? ?? (0u8, 0u64)
+    assert fb_t == 0x04u8
+    let fb_len = bloodb.doc.read_i32_le(cur_slice, fb_off)?.to_u64()
+    let fb_slice = cur_slice[fb_off..fb_off + fb_len]
+    let (u0_t, u0_off) = wcc_bson_elem_type_and_off(fb_slice, "0")? ?? (0u8, 0u64)
+    assert u0_t == 0x03u8
+    let u0_len = bloodb.doc.read_i32_le(fb_slice, u0_off)?.to_u64()
+    let u0_slice = fb_slice[u0_off..u0_off + u0_len]
+    assert wcc_bson_elem_type_and_off(u0_slice, "id")? is .Some((0x10u8, _))
+    let (uc_t, uc_off) = wcc_bson_elem_type_and_off(u0_slice, "cursor")? ?? (0u8, 0u64)
+    assert uc_t == 0x03u8
+    let uc_len = bloodb.doc.read_i32_le(u0_slice, uc_off)?.to_u64()
+    assert wcc_bson_elem_type_and_off(u0_slice[uc_off..uc_off + uc_len], "id")? is .Some((0x10u8, _))
+
+    // OP_MSG reply over wire also encodes cursor.id == 0 as Int64 (0x12)
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wcc_cursor_id64", .None)
+        let _ = wcc_dispatch(mut eng, r#"{"insert":"items","$db":"bloodb","documents":[{"_id":"a","id":12}]}"#)?
+        let frame = wcc_op_msg_raw(mut eng, r#"{"find":"items","$db":"bloodb","filter":{}}"#)?
+        let body = frame.view_of()[21u64..frame.len()]
+        let (_, co) = wcc_bson_elem_type_and_off(body, "cursor")? ?? (0u8, 0u64)
+        let cl = bloodb.doc.read_i32_le(body, co)?.to_u64()
+        assert wcc_bson_elem_type_and_off(body[co..co + cl], "id")? is .Some((0x12u8, _))
+    }
+}
+
+test "pr2-4 wire multikey array sort collscan equals ixscan asc and desc" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wcc_mk_sort", .None)
+        let ins = wcc_dispatch(mut eng, r#"{"insert":"mk","$db":"bloodb","documents":[{"_id":"empty_arr","v":[]},{"_id":"arr_null","v":[null]},{"_id":"miss"},{"_id":"null","v":null},{"_id":"arr_1_10","v":[1,10]},{"_id":"arr_obj_num","v":[{},2]},{"_id":"num_5","v":5},{"_id":"str_a","v":"a"},{"_id":"obj","v":{}},{"_id":"nested_arr","v":[[1]]},{"_id":"bool_t","v":true}]}"#)?
+        assert (ins.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(11i64)
+
+        let cs_asc_r = wcc_dispatch(mut eng, r#"{"find":"mk","$db":"bloodb","filter":{},"sort":{"v":1},"projection":{"_id":1}}"#)?
+        let cs_desc_r = wcc_dispatch(mut eng, r#"{"find":"mk","$db":"bloodb","filter":{},"sort":{"v":-1},"projection":{"_id":1}}"#)?
+        let _ = wcc_dispatch(mut eng, r#"{"createIndexes":"mk","$db":"bloodb","indexes":[{"key":{"v":1},"name":"v_1"}]}"#)?
+        let ix_asc_r = wcc_dispatch(mut eng, r#"{"find":"mk","$db":"bloodb","filter":{},"sort":{"v":1},"projection":{"_id":1}}"#)?
+        let ix_desc_r = wcc_dispatch(mut eng, r#"{"find":"mk","$db":"bloodb","filter":{},"sort":{"v":-1},"projection":{"_id":1}}"#)?
+
+        let cs_asc = (cs_asc_r.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") ?? bloodb.doc.DocValue.Null
+        let ix_asc = (ix_asc_r.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") ?? bloodb.doc.DocValue.Null
+        let cs_desc = (cs_desc_r.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") ?? bloodb.doc.DocValue.Null
+        let ix_desc = (ix_desc_r.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") ?? bloodb.doc.DocValue.Null
+        assert cs_asc == ix_asc
+        assert cs_desc == ix_desc
+        let want_asc = bloodb.doc.parse_doc(r#"[{"_id":"empty_arr"},{"_id":"arr_null"},{"_id":"miss"},{"_id":"null"},{"_id":"arr_1_10"},{"_id":"arr_obj_num"},{"_id":"num_5"},{"_id":"str_a"},{"_id":"obj"},{"_id":"nested_arr"},{"_id":"bool_t"}]"#)?
+        let want_desc = bloodb.doc.parse_doc(r#"[{"_id":"bool_t"},{"_id":"nested_arr"},{"_id":"arr_obj_num"},{"_id":"obj"},{"_id":"str_a"},{"_id":"arr_1_10"},{"_id":"num_5"},{"_id":"arr_null"},{"_id":"miss"},{"_id":"null"},{"_id":"empty_arr"}]"#)?
+        assert cs_asc == want_asc
+        assert cs_desc == want_desc
+    }
+}
+
+test "pr2-4 wire findAndModify update replace delete upsert sort fields and invalid combos" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wcc_fam", .None)
+        let _ = wcc_dispatch(mut eng, r#"{"insert":"items","$db":"bloodb","documents":[{"_id":"a","g":1,"v":10,"secret":"x"},{"_id":"b","g":1,"v":20,"secret":"y"}]}"#)?
+
+        // Update returning before with sort + fields projection
+        let r_before = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"g":1},"sort":{"v":-1},"update":{"$inc":{"v":5}},"fields":{"v":1},"new":false}"#)?
+        assert (r_before.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (r_before.get("value") ?? bloodb.doc.DocValue.Null) == bloodb.doc.parse_doc(r#"{"_id":"b","v":20}"#)?
+        let leo_b = r_before.get("lastErrorObject") ?? bloodb.doc.doc_empty_obj()
+        assert (leo_b.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
+        assert (leo_b.get("updatedExisting") ?? bloodb.doc.DocValue.Bool(false)) == bloodb.doc.DocValue.Bool(true)
+
+        // Update returning after
+        let r_after = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"b"},"update":{"$inc":{"v":2}},"new":true,"fields":{"v":1}}"#)?
+        assert (r_after.get("value") ?? bloodb.doc.DocValue.Null) == bloodb.doc.parse_doc(r#"{"_id":"b","v":27}"#)?
+
+        // Upsert new document (new: false -> value: null, lastErrorObject.upserted set)
+        let r_up0 = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"c"},"update":{"$set":{"g":2,"v":30}},"upsert":true,"new":false}"#)?
+        assert (r_up0.get("value") ?? bloodb.doc.DocValue.Int(1i64)) is .Null
+        let leo_up0 = r_up0.get("lastErrorObject") ?? bloodb.doc.doc_empty_obj()
+        assert (leo_up0.get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
+        assert (leo_up0.get("updatedExisting") ?? bloodb.doc.DocValue.Bool(true)) == bloodb.doc.DocValue.Bool(false)
+        assert (leo_up0.get("upserted") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("c")
+
+        // Replacement update (findOneAndReplace)
+        let r_rep = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"c"},"update":{"_id":"c","fresh":true},"new":true}"#)?
+        assert (r_rep.get("value") ?? bloodb.doc.DocValue.Null) == bloodb.doc.parse_doc(r#"{"_id":"c","fresh":true}"#)?
+
+        // Remove with sort + fields projection
+        let r_del = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"g":1},"sort":{"v":1},"remove":true,"fields":{"v":1}}"#)?
+        assert (r_del.get("value") ?? bloodb.doc.DocValue.Null) == bloodb.doc.parse_doc(r#"{"_id":"a","v":10}"#)?
+        assert ((r_del.get("lastErrorObject") ?? bloodb.doc.doc_empty_obj()).get("n") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
+
+        // Remove missing doc -> value null, n 0
+        let r_del_miss = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"missing"},"remove":true}"#)?
+        assert (r_del_miss.get("value") ?? bloodb.doc.DocValue.Int(1i64)) is .Null
+        assert ((r_del_miss.get("lastErrorObject") ?? bloodb.doc.doc_empty_obj()).get("n") ?? bloodb.doc.DocValue.Int(1i64)) == bloodb.doc.DocValue.Int(0i64)
+
+        // Invalid combos and unsupported options fail explicitly
+        let bad_cmds: Vec<str> = [
+            r#"{"findAndModify":"items","$db":"bloodb","query":{},"remove":true,"update":{"$set":{"x":1}}}"#,
+            r#"{"findAndModify":"items","$db":"bloodb","query":{},"remove":true,"new":true}"#,
+            r#"{"findAndModify":"items","$db":"bloodb","query":{},"remove":true,"upsert":true}"#,
+            r#"{"findAndModify":"items","$db":"bloodb","query":{}}"#,
+            r#"{"findAndModify":"items","$db":"bloodb","query":{},"update":[{"$set":{"x":1}}]}"#,
+            r#"{"findAndModify":"items","$db":"bloodb","query":{},"update":{"$set":{"x":1}},"bypassDocumentValidation":true}"#,
+            r#"{"findAndModify":"","$db":"bloodb","query":{},"remove":true}"#,
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_cmds.len() {
+            let err_r = wcc_dispatch(mut eng, bad_cmds[bi])?
+            assert (err_r.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+            bi = bi + 1u64
+        }
+    }
+}
+
+test "pr2-4 wire create listIndexes listCollections filter and aggregate cursor batchSize" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/wcc_ddl_cur", .None)
+
+        // listIndexes on missing collection -> 26 NamespaceNotFound
+        let li_miss = wcc_dispatch(mut eng, r#"{"listIndexes":"no_such","$db":"bloodb"}"#)?
+        assert (li_miss.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (li_miss.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(26i64)
+
+        // create with validator, then idempotent repeat without validator preserves schema
+        let cr1 = wcc_dispatch(mut eng, r#"{"create":"users","$db":"bloodb","validator":{"required":["email"]},"validationLevel":"strict"}"#)?
+        assert (cr1.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        let cr2 = wcc_dispatch(mut eng, r#"{"create":"users","$db":"bloodb"}"#)?
+        assert (cr2.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        // Strict schema still enforced after idempotent create
+        let bad_ins = wcc_dispatch(mut eng, r#"{"insert":"users","$db":"bloodb","documents":[{"_id":"u0","name":"no_email"}]}"#)?
+        assert (bad_ins.get("n") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
+        let werrs = match bad_ins.get("writeErrors") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert werrs.len() == 1u64 && (werrs[0].get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(121i64)
+
+        // Unsupported options in create rejected
+        let cr_bad = wcc_dispatch(mut eng, r#"{"create":"capped_col","$db":"bloodb","capped":true,"size":1024}"#)?
+        assert (cr_bad.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+
+        // listIndexes returns clean Mongo v:2 format without internal 'type'
+        let _ = wcc_dispatch(mut eng, r#"{"createIndexes":"users","$db":"bloodb","indexes":[{"key":{"email":1},"name":"email_1","unique":true}]}"#)?
+        let li_ok = wcc_dispatch(mut eng, r#"{"listIndexes":"users","$db":"bloodb"}"#)?
+        let idxs = match (li_ok.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert idxs.len() == 2u64
+        assert (idxs[0].get("v") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        assert (idxs[0].get("name") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("_id_")
+        assert !idxs[0].has_field("type") && !idxs[1].has_field("type")
+        assert (idxs[1].get("unique") ?? bloodb.doc.DocValue.Bool(false)) == bloodb.doc.DocValue.Bool(true)
+
+        // listCollections with filter
+        let _ = wcc_dispatch(mut eng, r#"{"create":"orders","$db":"bloodb"}"#)?
+        let lc_f = wcc_dispatch(mut eng, r#"{"listCollections":1,"$db":"bloodb","filter":{"name":"users"}}"#)?
+        let lc_batch = match (lc_f.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert lc_batch.len() == 1u64
+        assert (lc_batch[0].get("name") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("users")
+
+        // aggregate cursor.batchSize + getMore
+        let _ = wcc_dispatch(mut eng, r#"{"insert":"orders","$db":"bloodb","documents":[{"_id":1,"x":10},{"_id":2,"x":20},{"_id":3,"x":30}]}"#)?
+        let ag1 = wcc_dispatch(mut eng, r#"{"aggregate":"orders","$db":"bloodb","pipeline":[{"$sort":{"_id":1}}],"cursor":{"batchSize":2}}"#)?
+        let acur = ag1.get("cursor") ?? bloodb.doc.doc_empty_obj()
+        let cid = (acur.get("id") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+        assert cid > 0i64
+        let fb = match acur.get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert fb.len() == 2u64
+        let gm = wcc_dispatch(mut eng, "{\"getMore\":${cid},\"collection\":\"orders\",\"$$db\":\"bloodb\",\"batchSize\":2}")?
+        let gcur = gm.get("cursor") ?? bloodb.doc.doc_empty_obj()
+        assert (gcur.get("id") ?? bloodb.doc.DocValue.Int(-1i64)) == bloodb.doc.DocValue.Int(0i64)
+        let nb = match gcur.get("nextBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert nb.len() == 1u64 && (nb[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(3i64)
+    }
+}
+
+test "pr2-4 dropDatabase multi-db isolation idempotency rbac replica tx groupCommit and checkpoint pitr" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/wcc_dropdb"
+        let eng = bloodb.engine.Engine.new(dir, .None)
+
+        // Idempotent on empty DB
+        let empty_r = wcc_dispatch(mut eng, r#"{"dropDatabase":1,"$db":"empty_db"}"#)?
+        assert (empty_r.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (empty_r.get("dropped") ?? bloodb.doc.DocValue.Str("")) == bloodb.doc.DocValue.Str("empty_db")
+
+        // Multi-DB isolation: drop db1 leaves bloodb and db2 untouched
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","collection":"keep","document":{"_id":"k1","v":1}}"#, .None)?
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"db1","collection":"c1","document":{"_id":"1","v":10}}"#, .None)?
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"db1","collection":"c2","document":{"_id":"2","v":20}}"#, .None)?
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"db2","collection":"c1","document":{"_id":"3","v":30}}"#, .None)?
+        let lsn_before_drop = eng.state.last_lsn
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+
+        let dr = wcc_dispatch(mut eng, r#"{"dropDatabase":1,"$db":"db1"}"#)?
+        assert (dr.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        let lc1 = wcc_dispatch(mut eng, r#"{"listCollections":1,"$db":"db1"}"#)?
+        let b1 = match (lc1.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert b1.is_empty()
+        let lc_def = wcc_dispatch(mut eng, r#"{"listCollections":1,"$db":"bloodb"}"#)?
+        let b_def = match (lc_def.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert b_def.len() == 1u64
+        let lc2 = wcc_dispatch(mut eng, r#"{"listCollections":1,"$db":"db2"}"#)?
+        let b2 = match (lc2.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert b2.len() == 1u64
+
+        // Reopen preserves dropped state; PITR restores pre-drop db1 data
+        let reopened = bloodb.engine.Engine.new(dir, .None)
+        let lc1_re = wcc_dispatch(mut reopened, r#"{"listCollections":1,"$db":"db1"}"#)?
+        let b1_re = match (lc1_re.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert b1_re.is_empty()
+
+        let bkp_dir = "/wcc_dropdb_bkp"
+        let _ = wcc_exec_ok(mut reopened, "{\"action\":\"backup\",\"destDir\":\"${bkp_dir}\"}", .None)?
+        let pitr_dir = "/wcc_dropdb_pitr"
+        let _ = wcc_exec_ok(mut reopened, "{\"action\":\"restorePitr\",\"sourceDir\":\"${bkp_dir}\",\"destDir\":\"${pitr_dir}\",\"targetLsn\":${lsn_before_drop}}", .None)?
+        let restored = bloodb.engine.Engine.new(pitr_dir, .None)
+        let lc1_pitr = wcc_dispatch(mut restored, r#"{"listCollections":1,"$db":"db1"}"#)?
+        let b1_pitr = match (lc1_pitr.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert b1_pitr.len() == 2u64
+
+        // Transaction and groupCommit support dropDatabase
+        let _ = wcc_exec_ok(mut reopened, r#"{"action":"transaction","ops":[{"action":"insertOne","db":"db_tx","collection":"t1","document":{"_id":"x"}},{"action":"dropDatabase","db":"db_tx"}]}"#, .None)?
+        let lc_tx = wcc_exec_ok(mut reopened, r#"{"action":"listCollections","db":"db_tx"}"#, .None)?
+        assert ((lc_tx.get("result") ?? bloodb.doc.doc_empty_obj()).get("collections") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Arr([])
+        let _ = wcc_exec_ok(mut reopened, r#"{"action":"insertOne","db":"db_gc","collection":"g1","document":{"_id":"y"}}"#, .None)?
+        let _ = wcc_exec_ok(mut reopened, r#"{"action":"groupCommit","batches":[{"ops":[{"action":"dropDatabase","db":"db_gc"}]}]}"#, .None)?
+        let lc_gc = wcc_exec_ok(mut reopened, r#"{"action":"listCollections","db":"db_gc"}"#, .None)?
+        assert ((lc_gc.get("result") ?? bloodb.doc.doc_empty_obj()).get("collections") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Arr([])
+
+        // Replica read-only rejects dropDatabase
+        reopened.state.is_replica = true
+        let rep_ro = wcc_exec(mut reopened, r#"{"action":"dropDatabase","db":"db2"}"#, .None)
+        assert rep_ro.status == 403u16 && rep_ro.body_json.contains("REPLICA_READ_ONLY")
+        let wire_ro = wcc_dispatch(mut reopened, r#"{"dropDatabase":1,"$db":"db2"}"#)?
+        assert (wire_ro.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(10107i64)
+
+    }
+}
+
+test "pr2-4 dropDatabase rbac requires global dbAdmin and rejects collection-scoped dbAdmin and readWrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_wcc_rbac_")?
+        defer tmp.close_quiet()
+        let dir = tmp.join("db")?
+        let auth_eng = bloodb.engine.Engine.new(dir, .None)
+        let setup_r = wcc_exec_ok(mut auth_eng, r#"{"action":"setupAuth","username":"root","password":"secret-pw-123"}"#, .None)?
+        let root_key = ((setup_r.get("result") ?? bloodb.doc.doc_empty_obj()).get("apiKey") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        let scoped_r = wcc_exec_ok(mut auth_eng, "{\"action\":\"createUser\",\"username\":\"scoped_adm\",\"password\":\"pw123456\",\"roles\":[{\"role\":\"dbAdmin\",\"collection\":\"db2.c1\"}],\"apiKey\":\"${root_key}\"}", .None)?
+        let scoped_key = ((scoped_r.get("result") ?? bloodb.doc.doc_empty_obj()).get("apiKey") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        let rw_r = wcc_exec_ok(mut auth_eng, "{\"action\":\"createUser\",\"username\":\"rw_user\",\"password\":\"pw123456\",\"roles\":[\"readWrite\"],\"apiKey\":\"${root_key}\"}", .None)?
+        let rw_key = ((rw_r.get("result") ?? bloodb.doc.doc_empty_obj()).get("apiKey") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        let global_r = wcc_exec_ok(mut auth_eng, "{\"action\":\"createUser\",\"username\":\"global_adm\",\"password\":\"pw123456\",\"roles\":[\"dbAdmin\"],\"apiKey\":\"${root_key}\"}", .None)?
+        let global_key = ((global_r.get("result") ?? bloodb.doc.doc_empty_obj()).get("apiKey") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        assert scoped_key != root_key && rw_key != root_key && global_key != root_key
+        assert wcc_exec(mut auth_eng, r#"{"action":"dropDatabase","db":"db2"}"#, .Some(scoped_key)).status == 403u16
+        assert wcc_exec(mut auth_eng, r#"{"action":"dropDatabase","db":"db2"}"#, .Some(rw_key)).status == 403u16
+        assert wcc_exec(mut auth_eng, r#"{"action":"dropDatabase","db":"db2"}"#, .Some(global_key)).status == 200u16
+    }
+}
+
+test "pr2-4 adv1 push sort raw preserves nested arrays and parallel array objects" {
+    let doc = bloodb.doc.parse_doc(r#"{"_id":"p1","arr":[]}"#)?
+    let upd = bloodb.doc.parse_doc(r#"{"$push":{"arr":{"$each":[{"k":1,"v":[1,10]},{"k":2,"v":[]},{"k":3,"v":[[1]]},{"k":4,"v":5}],"$sort":{"v":1,"k":1}}}}"#)?
+    assert bloodb.engine.apply_update(mut doc, upd, false, 1i64)?
+    let arr = match doc.get("arr") { .Some(.Arr(xs)) => xs, _ => [] }
+    assert arr.len() == 4u64
+    assert (arr[0].get("k") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(4i64)
+    assert (arr[1].get("k") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+    assert (arr[2].get("k") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(1i64)
+    assert (arr[3].get("k") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(3i64)
+}
+
+test "pr2-4 adv2 wire listIndexes skips vector, fam empty replacement and nomatch validation" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/wcc_adv2_part2a"
+        std.sys.Fs.make_dir_all(dir)?
+        let eng = bloodb.engine.Engine.new(dir, .None)
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"bloodb","collection":"items","document":{"_id":"d1","g":1,"extra":"drop","vec":[1.0,0.0]}}"#, .None)?
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"createVectorIndex","db":"bloodb","collection":"items","name":"v_idx","path":"vec","dimensions":2,"metric":"cosine"}"#, .None)?
+
+        let li = wcc_dispatch(mut eng, r#"{"listIndexes":"items","$db":"bloodb"}"#)?
+        let batch = match (li.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("firstBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert batch.len() == 1u64 && (batch[0].get("name") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("_id_")
+
+        // Empty replacement {} replaces existing doc to {_id} and upserts {_id:"u",g:9} to {_id:"u"}
+        let rep1 = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"d1"},"update":{},"new":true}"#)?
+        assert (rep1.get("value") ?? bloodb.doc.DocValue.Null) == bloodb.doc.parse_doc(r#"{"_id":"d1"}"#)?
+        let rep2 = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"u","g":9},"update":{},"upsert":true,"new":true}"#)?
+        assert (rep2.get("value") ?? bloodb.doc.DocValue.Null) == bloodb.doc.parse_doc(r#"{"_id":"u"}"#)?
+
+        // Invalid update spec fails even when 0 documents match
+        let bad1 = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"nope"},"update":{"$bogus":{"x":1}}}"#)?
+        assert (bad1.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0)
+        assert (bad1.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let bad2 = wcc_dispatch(mut eng, r#"{"findAndModify":"items","$db":"bloodb","query":{"_id":"nope"},"update":{"$set":123}}"#)?
+        assert (bad2.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+    }
+}
+
+test "pr2-4 adv2 wire aggregate batchSize 0/errors and create validation options" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/wcc_adv2_part2b"
+        std.sys.Fs.make_dir_all(dir)?
+        let eng = bloodb.engine.Engine.new(dir, .None)
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertMany","db":"bloodb","collection":"nums","documents":[{"_id":"a","x":1},{"_id":"b","x":2}]}"#, .None)?
+
+        let agg_miss = wcc_dispatch(mut eng, r#"{"aggregate":"nums","$db":"bloodb","cursor":{}}"#)?
+        assert (agg_miss.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let agg_neg = wcc_dispatch(mut eng, r#"{"aggregate":"nums","$db":"bloodb","pipeline":[],"cursor":{"batchSize":-1}}"#)?
+        assert (agg_neg.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        let agg0 = wcc_dispatch(mut eng, r#"{"aggregate":"nums","$db":"bloodb","pipeline":[{"$sort":{"_id":1}}],"cursor":{"batchSize":0}}"#)?
+        let cur0 = agg0.get("cursor") ?? bloodb.doc.doc_empty_obj()
+        let cid0 = (cur0.get("id") ?? bloodb.doc.DocValue.Int(0i64)).as_i64() ?? 0i64
+        assert cid0 > 0i64 && (cur0.get("firstBatch") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Arr([])
+        let gm = wcc_dispatch(mut eng, "{\"getMore\":${cid0},\"collection\":\"nums\",\"$$db\":\"bloodb\",\"batchSize\":10}")?
+        let nb = match (gm.get("cursor") ?? bloodb.doc.doc_empty_obj()).get("nextBatch") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert nb.len() == 2u64
+
+        assert (wcc_dispatch(mut eng, r#"{"create":"c_cap_f","$db":"bloodb","capped":false}"#)?.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        assert (wcc_dispatch(mut eng, r#"{"create":"c_cap_t","$db":"bloodb","capped":true}"#)?.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(2i64)
+        assert (wcc_dispatch(mut eng, r#"{"create":"c_bad_lvl","$db":"bloodb","validationLevel":123}"#)?.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(121i64)
+        assert (wcc_dispatch(mut eng, r#"{"create":"c_bogus_warn","$db":"bloodb","validationLevel":"bogus","validationAction":"warn"}"#)?.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(121i64)
+        assert (wcc_dispatch(mut eng, r#"{"create":"c_off_warn","$db":"bloodb","validator":{"$jsonSchema":{"required":["email"]}},"validationLevel":"off","validationAction":"warn"}"#)?.get("ok") ?? bloodb.doc.DocValue.Float(0.0)) == bloodb.doc.DocValue.Float(1.0)
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"bloodb","collection":"c_off_warn","document":{"_id":"ok1"}}"#, .None)?
+        assert wcc_exec(mut eng, r#"{"action":"createCollection","db":"bloodb","collection":"c_rpc_bad","validationLevel":123}"#, .None).status == 400u16
+    }
+}
+
+test "pr2-4 adv2 mvcc tx listCollections dropDatabase listIndexes createCollection and db-level osi" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/wcc_adv2_mvcc"
+        std.sys.Fs.make_dir_all(dir)?
+        let eng = bloodb.engine.Engine.new(dir, .None)
+
+        // RYOW inside transaction: dropDatabase + listCollections + insertOne + listCollections
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"dbA","collection":"c1","document":{"_id":"1"}}"#, .None)?
+        let tx_ryow = wcc_exec_ok(mut eng, r#"{"action":"transaction","ops":[{"action":"dropDatabase","db":"dbA"},{"action":"listCollections","db":"dbA"},{"action":"insertOne","db":"dbA","collection":"c2","document":{"_id":"2"}},{"action":"listCollections","db":"dbA"}]}"#, .None)?
+        let res_list = match (tx_ryow.get("result") ?? bloodb.doc.doc_empty_obj()).get("results") { .Some(.Arr(xs)) => xs, _ => [] }
+        assert (res_list[1].get("collections") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Arr([])
+        assert (res_list[3].get("collections") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Arr([bloodb.doc.DocValue.Str("c2")])
+
+        // Stateful txId snapshot isolation for dropDatabase, listIndexes, createCollection, and DB-level OSI
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"dbB","collection":"c_old","document":{"_id":"o1"}}"#, .None)?
+        let tx_id = ((wcc_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .None)?.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"dropCollection","db":"dbB","collection":"c_old"}"#, .None)?
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"dbB","collection":"c_new","document":{"_id":"n1"}}"#, .None)?
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"setSchema","db":"dbB","collection":"c_old","schema":{"required":["req"]},"level":"strict"}"#, .None)?
+        assert ((wcc_exec_ok(mut eng, "{\"action\":\"listIndexes\",\"db\":\"dbB\",\"collection\":\"c_old\",\"txId\":\"${tx_id}\"}", .None)?.get("result") ?? bloodb.doc.doc_empty_obj()).get("collectionExists") ?? bloodb.doc.DocValue.Bool(false)) == bloodb.doc.DocValue.Bool(true)
+        assert ((wcc_exec_ok(mut eng, "{\"action\":\"listIndexes\",\"db\":\"dbB\",\"collection\":\"c_new\",\"txId\":\"${tx_id}\"}", .None)?.get("result") ?? bloodb.doc.doc_empty_obj()).get("collectionExists") ?? bloodb.doc.DocValue.Bool(true)) == bloodb.doc.DocValue.Bool(false)
+        let _ = wcc_exec_ok(mut eng, "{\"action\":\"createCollection\",\"db\":\"dbB\",\"collection\":\"c_old\",\"txId\":\"${tx_id}\"}", .None)?
+        assert ((wcc_exec_ok(mut eng, "{\"action\":\"getSchema\",\"db\":\"dbB\",\"collection\":\"c_old\",\"txId\":\"${tx_id}\"}", .None)?.get("result") ?? bloodb.doc.doc_empty_obj()).get("schema") ?? bloodb.doc.DocValue.Int(1i64)) == bloodb.doc.DocValue.Null
+        let dd_res = wcc_exec_ok(mut eng, "{\"action\":\"dropDatabase\",\"db\":\"dbB\",\"txId\":\"${tx_id}\"}", .None)?
+        assert ((dd_res.get("result") ?? bloodb.doc.doc_empty_obj()).get("droppedCollections") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Arr([bloodb.doc.DocValue.Str("c_old")])
+        assert wcc_exec(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx_id}\"}", .None).status == 409u16
+
+        // DB-level OSI conflict when concurrent insert creates new collection AFTER dropDatabase in txId
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"dbC","collection":"c1","document":{"_id":"1"}}"#, .None)?
+        let tx2 = ((wcc_exec_ok(mut eng, r#"{"action":"beginTransaction"}"#, .None)?.get("result") ?? bloodb.doc.doc_empty_obj()).get("txId") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+        let _ = wcc_exec_ok(mut eng, "{\"action\":\"dropDatabase\",\"db\":\"dbC\",\"txId\":\"${tx2}\"}", .None)?
+        let _ = wcc_exec_ok(mut eng, r#"{"action":"insertOne","db":"dbC","collection":"c2","document":{"_id":"2"}}"#, .None)?
+        assert wcc_exec(mut eng, "{\"action\":\"commitTransaction\",\"txId\":\"${tx2}\"}", .None).status == 409u16
+    }
+}
+

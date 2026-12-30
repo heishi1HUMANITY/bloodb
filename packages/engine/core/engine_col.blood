@@ -516,7 +516,7 @@ pub fn col_check_schema(col: Collection, old_doc: Option<bloodb.doc.DocValue>, n
         .Some(c) => c
         .None => return false
     }
-    if cfg.schema is .Null { return false }
+    if cfg.schema is .Null || cfg.level == "off" { return false }
     match validate_against_schema(new_doc, cfg.schema, "$") {
         .None => false
         .Some(err_msg) => {

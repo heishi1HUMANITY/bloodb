@@ -15,12 +15,8 @@ priv fn extract_credential(req: bloodb.doc.DocValue, supplied: Option<str>) -> s
 }
 
 priv fn is_write_or_ddl_action(action: str) -> bool {
-    action == "insertOne" || action == "insertMany"
-        || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
-        || action == "deleteOne" || action == "deleteMany"
-        || action == "createCollection" || action == "dropCollection"
-        || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
-        || action == "setSchema" || action == "sweepTtl"
+    is_col_write_perm_action(action) || is_col_ddl_perm_action(action)
+        || action == "dropDatabase" || action == "sweepTtl"
         || action == "transaction" || action == "beginTransaction" || action == "commitTransaction"
         || action == "groupCommit"
 }
@@ -104,7 +100,7 @@ priv fn is_col_ddl_perm_action(action: str) -> bool {
 priv fn is_col_write_perm_action(action: str) -> bool {
     action == "insertOne" || action == "insertMany"
         || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
-        || action == "deleteOne" || action == "deleteMany"
+        || action == "deleteOne" || action == "deleteMany" || action == "findOneAndDelete"
 }
 
 priv fn check_key_rotation_perm(principal: bloodb.engine.Principal, action: str, req: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
@@ -187,6 +183,13 @@ priv fn check_perm_for_action(principal: bloodb.engine.Principal, action: str, r
         let ckey_opt = opt_req_storage_key(req)?
         if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.Read, ckey_opt) {
             fail bloodb.doc.DbError.Forbidden { msg: "Permission denied for 'watch'" }
+        }
+        return
+    }
+    if action == "dropDatabase" {
+        let _ = req_db(req)?
+        if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.DbAdmin, .None) {
+            fail bloodb.doc.DbError.Forbidden { msg: "Action 'dropDatabase' requires global dbAdmin or root role" }
         }
         return
     }
@@ -317,12 +320,8 @@ priv fn principal_has_any_write(p: bloodb.engine.Principal) -> bool {
 }
 
 priv fn is_wal_writer_op_action(action: str) -> bool {
-    action == "insertOne" || action == "insertMany"
-        || action == "updateOne" || action == "updateMany" || action == "findOneAndUpdate"
-        || action == "deleteOne" || action == "deleteMany"
-        || action == "createCollection" || action == "dropCollection"
-        || action == "createIndex" || action == "createTextIndex" || action == "createVectorIndex" || action == "dropIndex"
-        || action == "setSchema"
+    is_col_write_perm_action(action) || is_col_ddl_perm_action(action)
+        || action == "dropDatabase"
         || action == "checkpoint" || action == "pruneWalArchive" || action == "sweepTtl" || action == "replPromote"
         || action == "backup" || action == "restorePitr"
 }

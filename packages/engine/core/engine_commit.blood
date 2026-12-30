@@ -18,7 +18,9 @@ pub fn record_wal_halt_if_indeterminate(mut state: DbState, e: bloodb.doc.DbErro
 
 /// Earliest LSN safely readable given retained MVCC entries and any whole-LSN truncation floor.
 pub fn mvcc_effective_min_lsn(state: DbState) -> u64 {
-    let m = mvcc_min_lsn(state.mvcc_log, state.last_lsn)
+    let m_doc = mvcc_min_lsn(state.mvcc_log, state.last_lsn)
+    let m_col = mvcc_col_min_lsn(state.mvcc_col_log, state.last_lsn)
+    let m = if m_col < m_doc { m_col } else { m_doc }
     if state.mvcc_dropped_lsn > m { state.mvcc_dropped_lsn } else { m }
 }
 
@@ -35,7 +37,47 @@ pub fn flush_mvcc_frame(
     if mvcc_prune_with_budget(mut state.mvcc_log, mut state.mvcc_bytes, MAX_MVCC_ENTRIES, MAX_MVCC_BYTES) is .Some(dropped_lsn) {
         if dropped_lsn > state.mvcc_dropped_lsn {
             state.mvcc_dropped_lsn = dropped_lsn
+            let _ = mvcc_prune_col_log(mut state.mvcc_col_log, state.mvcc_dropped_lsn, MAX_MVCC_ENTRIES)
         }
+    }
+}
+
+/// Append collection-existence MVCC entries for one frame and prune using `mvcc_prune_col_log`.
+pub fn flush_mvcc_col_frame(
+    mut state: DbState,
+    frame_lsn: u64,
+    move entries: Vec<MvccColEntry>,
+) {
+    if entries.is_empty() || frame_lsn <= state.mvcc_dropped_lsn { return }
+    for entry in move entries {
+        state.mvcc_col_log.push(move entry)
+    }
+    if mvcc_prune_col_log(mut state.mvcc_col_log, state.mvcc_dropped_lsn, MAX_MVCC_ENTRIES) is .Some(dropped_lsn) {
+        if dropped_lsn > state.mvcc_dropped_lsn {
+            state.mvcc_dropped_lsn = dropped_lsn
+        }
+    }
+}
+
+/// Capture collection-existence transition in `pending_col_mvcc` immediately BEFORE applying `op` to `cols`.
+pub fn capture_op_col_mvcc(
+    cols: std.Map<str, Collection>,
+    lsn: u64,
+    op: TxOp,
+    mut pending_col_mvcc: Vec<MvccColEntry>,
+) {
+    match op {
+        .DropCol { col } => {
+            if cols.contains(col) {
+                pending_col_mvcc.push(MvccColEntry { lsn, col: col.clone(), prev_existed: true })
+            }
+        }
+        .PutDoc { col, .. } | .SetSchema { col, .. } | .CreateIndex { col, .. } | .CreateTextIndex { col, .. } | .CreateVectorIndex { col, .. } => {
+            if !cols.contains(col) {
+                pending_col_mvcc.push(MvccColEntry { lsn, col: col.clone(), prev_existed: false })
+            }
+        }
+        _ => {}
     }
 }
 
@@ -246,6 +288,7 @@ pub fn commit_ops_locked_ts_with_vecs(
     }
     let stamped_ops: Vec<TxOp> = []
     let pending_mvcc: Vec<MvccEntry> = []
+    let pending_col_mvcc: Vec<MvccColEntry> = []
     let pending_changes: Vec<ChangeEvent> = []
     let warn_count: u64 = 0u64
     let rebuilds: u64 = 0u64
@@ -256,6 +299,7 @@ pub fn commit_ops_locked_ts_with_vecs(
         let sop = stamp_tx_op_lsn(ops[i], new_lsn)
         validate_tx_op_storable(sop)?
         // Capture pre-image from shadow immediately BEFORE applying this op.
+        capture_op_col_mvcc(shadow, new_lsn, sop, mut pending_col_mvcc)
         let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, new_lsn, now_ms, sop, mut pending_mvcc, mut pending_changes)?
         let (warned, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, sop, Option.Some(new_lsn), prev_opt, defer_vec, mut dirty_vec)?
         if warned {
@@ -277,6 +321,7 @@ pub fn commit_ops_locked_ts_with_vecs(
         }
     }
     flush_mvcc_frame(mut eng.state, new_lsn, move pending_mvcc)
+    flush_mvcc_col_frame(mut eng.state, new_lsn, move pending_col_mvcc)
     flush_change_events(mut eng.state, move pending_changes)
     apply_committed_shadow_cols(mut eng, mut shadow, shadow_ddl, touched)
     eng.state.last_lsn = new_lsn
@@ -337,6 +382,7 @@ pub fn commit_ops_group_locked_with_vecs(
     let next_tx = eng.state.next_tx_num
     let frames: Vec<(u64, u64, i64, Vec<TxOp>)> = []
     let pending_mvcc_frames: Vec<(u64, Vec<MvccEntry>)> = []
+    let pending_col_mvcc_frames: Vec<(u64, Vec<MvccColEntry>)> = []
     let pending_change_frames: Vec<Vec<ChangeEvent>> = []
     let out_lsns: Vec<u64> = []
     let warn_count: u64 = 0u64
@@ -351,12 +397,14 @@ pub fn commit_ops_group_locked_with_vecs(
             next_tx = next_tx + 1u64
             let stamped: Vec<TxOp> = []
             let frame_mvcc: Vec<MvccEntry> = []
+            let frame_col_mvcc: Vec<MvccColEntry> = []
             let frame_changes: Vec<ChangeEvent> = []
             let i: u64 = 0u64
             while i < ops.len() {
                 let sop = stamp_tx_op_lsn(ops[i], next_lsn)
                 validate_tx_op_storable(sop)?
                 // Capture pre-image from progressing shadow immediately BEFORE applying this op.
+                capture_op_col_mvcc(shadow, next_lsn, sop, mut frame_col_mvcc)
                 let prev_opt = capture_op_mvcc_and_change_prev(mut shadow, eng.data_dir, next_lsn, now_ms, sop, mut frame_mvcc, mut frame_changes)?
                 let (warned, rb) = apply_op_to_cols_paged_ddl_counted_prev_defer(mut shadow, mut shadow_ddl, eng.data_dir, sop, Option.Some(next_lsn), prev_opt, defer_vec, mut dirty_vec)?
                 if warned {
@@ -368,6 +416,7 @@ pub fn commit_ops_group_locked_with_vecs(
             }
             frames.push((next_lsn, next_tx, now_ms, move stamped))
             pending_mvcc_frames.push((next_lsn, move frame_mvcc))
+            pending_col_mvcc_frames.push((next_lsn, move frame_col_mvcc))
             pending_change_frames.push(move frame_changes)
             out_lsns.push(next_lsn)
         }
@@ -386,6 +435,9 @@ pub fn commit_ops_group_locked_with_vecs(
     }
     for (flsn, f_mvcc) in move pending_mvcc_frames {
         flush_mvcc_frame(mut eng.state, flsn, move f_mvcc)
+    }
+    for (flsn, f_col_mvcc) in move pending_col_mvcc_frames {
+        flush_mvcc_col_frame(mut eng.state, flsn, move f_col_mvcc)
     }
     for f_changes in move pending_change_frames {
         flush_change_events(mut eng.state, move f_changes)

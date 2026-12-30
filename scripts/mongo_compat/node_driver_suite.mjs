@@ -134,12 +134,15 @@ export function encodeBson(val) {
 }
 
 function extractError(err, { setupFailed = false } = {}) {
-  let code = typeof err?.code === 'number' ? err.code : null;
+  const numOrNull = (v) => {
+    const n = toJsVal(v);
+    return typeof n === 'number' ? n : null;
+  };
+  let code = numOrNull(err?.code);
   const codeName = typeof err?.codeName === 'string' ? err.codeName : null;
   if (code === null && Array.isArray(err?.writeErrors) && err.writeErrors.length > 0) {
     const we = err.writeErrors[0];
-    if (typeof we?.code === 'number') code = we.code;
-    else if (typeof we?.err?.code === 'number') code = we.err.code;
+    code = numOrNull(we?.code) ?? numOrNull(we?.err?.code);
   }
   const out = {
     code: setupFailed ? null : code,

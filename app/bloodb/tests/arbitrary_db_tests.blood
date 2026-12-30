@@ -399,7 +399,7 @@ test "arbitrary_db adversarial wire auth gate createIndexes allowlist and invali
         }
 
         // 4. Unknown command still returns 59 CommandNotFound
-        let unk = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"findAndModify":"items"}"#)?)
+        let unk = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"noSuchWireCommandXYZ":"items"}"#)?)
         assert (unk.get("code") ?? bloodb.doc.DocValue.Int(0i64)) == bloodb.doc.DocValue.Int(59i64)
     }
 }

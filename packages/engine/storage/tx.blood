@@ -15,6 +15,7 @@ pub struct TxWorkspace {
     pub read_scans: Vec<str>,
     pub written_keys: Vec<(str, str)>,
     pub written_cols: Vec<str>,
+    pub written_dbs: Vec<str> = [],
     pub staged_ops: Vec<TxOp>,
 }
 
@@ -35,6 +36,7 @@ pub fn TxWorkspace.new_with_owner(tx_id: str, read_lsn: u64, now_ms: i64, ttl_ms
         read_scans: [],
         written_keys: [],
         written_cols: [],
+        written_dbs: [],
         staged_ops: [],
     }
 }
@@ -74,6 +76,13 @@ pub fn TxWorkspace.record_write_key(mut ws: TxWorkspace, col: str, id_key: str) 
 pub fn TxWorkspace.record_write_col(mut ws: TxWorkspace, col: str) {
     if !ws.written_cols.contains(col) {
         ws.written_cols.push(col.clone())
+    }
+}
+
+/// Record that this transaction performed a database-level write (`dropDatabase`).
+pub fn TxWorkspace.record_write_db(mut ws: TxWorkspace, db: str) {
+    if !ws.written_dbs.contains(db) {
+        ws.written_dbs.push(db.clone())
     }
 }
 
@@ -173,6 +182,7 @@ pub fn save_tx_workspace(data_dir: str, ws: TxWorkspace) needs { std.sys.Fs } fa
     bloodb.doc.set_field(mut obj, "readScans", encode_strs(ws.read_scans))
     bloodb.doc.set_field(mut obj, "writtenKeys", encode_pairs(ws.written_keys))
     bloodb.doc.set_field(mut obj, "writtenCols", encode_strs(ws.written_cols))
+    bloodb.doc.set_field(mut obj, "writtenDbs", encode_strs(ws.written_dbs))
     bloodb.doc.set_field(mut obj, "stagedOps", bloodb.doc.DocValue.Str("v2-bson-only"))
     bloodb.doc.set_field(mut obj, "stagedOpsBson", bloodb.doc.DocValue.Binary { subtype: 0u8, data: ops_bson })
     let raw = std.bytes.of_str(bloodb.doc.encode_doc(obj))
@@ -249,6 +259,7 @@ pub fn load_tx_workspace(data_dir: str, tx_id: str) -> TxWorkspace needs { std.s
         read_scans: decode_strs(doc.get("readScans")),
         written_keys: decode_pairs(doc.get("writtenKeys")),
         written_cols: decode_strs(doc.get("writtenCols")),
+        written_dbs: decode_strs(doc.get("writtenDbs")),
         staged_ops: ops,
     }
 }
