@@ -521,6 +521,18 @@ pub fn TextIndex.to_def_doc(idx: TextIndex) -> bloodb.doc.DocValue {
     o
 }
 
+priv fn default_text_index_name(fields: Vec<(str, f64)>) -> str {
+    let n = "text"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let (f, _) = fields[i]
+        n.push("_")
+        n.push(f)
+        i = i + 1u64
+    }
+    n
+}
+
 /// Deserialize a `TextIndex` definition document.
 pub fn text_index_from_def_doc(d: bloodb.doc.DocValue) -> TextIndex fails { bloodb.doc.DbError } {
     if d.get("collation") is .Some(_) {
@@ -532,16 +544,20 @@ pub fn text_index_from_def_doc(d: bloodb.doc.DocValue) -> TextIndex fails { bloo
         .Some(.Obj(kf)) => {
             let i: u64 = 0u64
             while i < kf.len() {
+                let fk = kf[i].key
+                if fk == r"$**" || fk.ends_with(r".$**") || fk.contains(r"$**") {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: "Wildcard index '${fk}' is not supported" }
+                }
                 match kf[i].val {
                     .Str(t) => {
                         if t == "text" {
-                            let w = (weights.get(kf[i].key) ?? bloodb.doc.DocValue.Float(1.0)).as_f64() ?? 1.0
-                            fields.push((kf[i].key.clone(), if w <= 0.0 { 1.0 } else { w }))
+                            let w = (weights.get(fk) ?? bloodb.doc.DocValue.Float(1.0)).as_f64() ?? 1.0
+                            fields.push((fk.clone(), if w <= 0.0 { 1.0 } else { w }))
                         } else {
-                            fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported index type '${t}' for field '${kf[i].key}' in text index; all key values must be 'text'" }
+                            fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported index type '${t}' for field '${fk}' in text index; all key values must be 'text'" }
                         }
                     }
-                    _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported index key value for field '${kf[i].key}' in text index; all key values must be 'text'" }
+                    _ => fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported index key value for field '${fk}' in text index; all key values must be 'text'" }
                 }
                 i = i + 1u64
             }
@@ -552,30 +568,8 @@ pub fn text_index_from_def_doc(d: bloodb.doc.DocValue) -> TextIndex fails { bloo
         fail bloodb.doc.DbError.InvalidQuery { msg: "Text index must include at least one 'text' field" }
     }
     let name = match d.get("name") {
-        .Some(.Str(s)) => {
-            if s.is_empty() {
-                let n = "text"
-                let i: u64 = 0u64
-                while i < fields.len() {
-                    let (f, _) = fields[i]
-                    n.push("_")
-                    n.push(f)
-                    i = i + 1u64
-                }
-                n
-            } else { s.clone() }
-        }
-        _ => {
-            let n = "text"
-            let i: u64 = 0u64
-            while i < fields.len() {
-                let (f, _) = fields[i]
-                n.push("_")
-                n.push(f)
-                i = i + 1u64
-            }
-            n
-        }
+        .Some(.Str(s)) => if s.is_empty() { default_text_index_name(fields) } else { s.clone() }
+        _ => default_text_index_name(fields)
     }
     TextIndex.new(name, fields)
 }

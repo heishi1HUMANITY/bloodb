@@ -49,10 +49,82 @@ _HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _PKG_VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([^"]+)"')
 _JS_IDENT_START = re.compile(r"[A-Za-z_$]")
 _JS_IDENT_CONT = re.compile(r"[A-Za-z0-9_$]")
+_JS_COND_KEYWORDS = frozenset({"if", "while", "for", "with"})
 _JS_REGEX_PREV_KEYWORDS = frozenset(
     {"return", "throw", "case", "else", "in", "of", "typeof", "void", "delete", "await", "yield", "new"}
 )
-_JS_REGEX_PREV_PUNCT = frozenset({"(", "[", "{", ",", "=", ":", ";", "!", "?", "&", "|", "+", "-", "*", "%", "^", "~", "<", ">", "\n"})
+_JS_REGEX_PREV_PUNCT = frozenset({"(", "[", "{", ",", "=", ":", ";", "!", "?", "&", "|", "+", "-", "*", "%", "^", "~", "<", ">"})
+
+METRIC_KEYS = (
+    "verified_feature_coverage",
+    "core_crud_coverage",
+    "driver_compatibility",
+    "explicit_rejection_coverage",
+    "silent_ignore_violations",
+)
+EXPECTED_COVERAGE_KEYS = frozenset(
+    {
+        "schema_version",
+        "catalog_name",
+        "catalog_version",
+        "target_mongodb_version",
+        "bloodb_version",
+        "bloodb_commit",
+        "total_catalog_features",
+        "last_verified_date",
+        "driver_versions",
+        "aggregation_rules",
+        "out_of_scope",
+        "status_counts",
+        "metrics",
+        "categories",
+        "features",
+    }
+)
+REQUIRED_COV_FEATURE_KEYS = frozenset(
+    {
+        "id",
+        "name",
+        "category",
+        "core_crud",
+        "status",
+        "evidence_cases",
+        "caveats",
+        "wire_rejection_verified",
+        "evidence",
+    }
+)
+OPTIONAL_COV_FEATURE_KEYS = frozenset({"http_alternative", "wire_rejection_error", "notes"})
+ALLOWED_COV_FEATURE_KEYS = REQUIRED_COV_FEATURE_KEYS | OPTIONAL_COV_FEATURE_KEYS
+DRIVER_ENTRY_KEYS = frozenset(
+    {
+        "suite",
+        "driver_name",
+        "driver_version",
+        "total",
+        "match",
+        "diffs",
+        "pass_rate_percent",
+        "silent_ignore_violations",
+        "by_kind",
+    }
+)
+DRIVER_OVERALL_KEYS = frozenset(
+    {
+        "total",
+        "match",
+        "diffs",
+        "pass_rate_percent",
+        "silent_ignore_violations",
+        "by_kind",
+    }
+)
+BY_KIND_ENTRY_KEYS = frozenset({"matched", "total"})
+CATEGORY_OUT_KEYS = frozenset({"id", "title", "description", "counts"})
+CATEGORY_COUNTS_KEYS = frozenset(VALID_STATUSES) | {"total"}
+WIRE_REJECTION_ERROR_KEYS = frozenset({"code", "codeName"})
+EVIDENCE_REQ_KEYS = frozenset({"suite", "case_id", "kind", "status", "bloodb_error_code"})
+EVIDENCE_ALLOWED_KEYS = EVIDENCE_REQ_KEYS | {"bloodb_error_code_name"}
 
 
 class CoverageValidationError(ValueError):
@@ -108,6 +180,8 @@ def _extract_pymongo_cases(py_path: Path) -> dict[str, str]:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
             if fname in ("make_case", "make_unsupported_case"):
+                if any(isinstance(arg, ast.Starred) for arg in node.args):
+                    raise CoverageValidationError(f"Dynamic *args in {fname} call in {py_path}")
                 kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
                 if any(kw.arg is None for kw in node.keywords):
                     raise CoverageValidationError(f"Dynamic **kwargs in {fname} call in {py_path}")
@@ -226,29 +300,78 @@ def _skip_js_regex(text: str, pos: int) -> int:
     return pos
 
 
+def _is_js_cond_open(prev_tok: tuple[str, str], prev_prev_tok: tuple[str, str]) -> bool:
+    if prev_tok[0] == "ident" and prev_tok[1] in _JS_COND_KEYWORDS:
+        return prev_prev_tok != ("punct", ".")
+    if prev_tok == ("ident", "await") and prev_prev_tok == ("ident", "for"):
+        return True
+    return False
+
+
 def _skip_js_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> int:
     n = len(text)
     depth = 1
+    prev_prev_tok = ("punct", ";")
+    prev_tok = ("punct", open_ch)
+    paren_stack: list[bool] = []
+    after_cond_paren = False
     while pos < n and depth > 0:
         ch = text[pos]
-        if ch in ("'", '"'):
-            _, pos = _scan_js_string(text, pos, ch)
-        elif ch == "`":
-            _, pos = _scan_js_template(text, pos)
-        elif ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+        if ch.isspace():
+            pos += 1
+            continue
+        if ch == "/" and pos + 1 < n and text[pos + 1] == "/":
             nl = text.find("\n", pos + 2)
             pos = n if nl == -1 else nl + 1
-        elif ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+            continue
+        if ch == "/" and pos + 1 < n and text[pos + 1] == "*":
             end = text.find("*/", pos + 2)
             if end == -1:
                 raise CoverageValidationError("Unterminated JS block comment")
             pos = end + 2
+            continue
+        if ch in ("'", '"'):
+            _, pos = _scan_js_string(text, pos, ch)
+            prev_prev_tok, prev_tok = prev_tok, ("str", "")
+            after_cond_paren = False
+            continue
+        if ch == "`":
+            _, pos = _scan_js_template(text, pos)
+            prev_prev_tok, prev_tok = prev_tok, ("tpl", "")
+            after_cond_paren = False
+            continue
+        if ch == "/":
+            is_regex = (
+                after_cond_paren
+                or (prev_tok[0] == "punct" and prev_tok[1] in _JS_REGEX_PREV_PUNCT)
+                or (prev_tok[0] == "ident" and prev_tok[1] in _JS_REGEX_PREV_KEYWORDS)
+            )
+            if is_regex:
+                pos = _skip_js_regex(text, pos)
+                prev_prev_tok, prev_tok = prev_tok, ("regex", "")
+                after_cond_paren = False
+                continue
+        if _JS_IDENT_START.match(ch):
+            end = pos + 1
+            while end < n and _JS_IDENT_CONT.match(text[end]):
+                end += 1
+            prev_prev_tok, prev_tok = prev_tok, ("ident", text[pos:end])
+            after_cond_paren = False
+            pos = end
+            continue
+        if ch == "(":
+            paren_stack.append(_is_js_cond_open(prev_tok, prev_prev_tok))
+            after_cond_paren = False
+        elif ch == ")":
+            after_cond_paren = paren_stack.pop() if paren_stack else False
         else:
-            if ch == open_ch:
-                depth += 1
-            elif ch == close_ch:
-                depth -= 1
-            pos += 1
+            after_cond_paren = False
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+        prev_prev_tok, prev_tok = prev_tok, ("punct", ch)
+        pos += 1
     return pos
 
 
@@ -257,7 +380,10 @@ def _tokenize_js(text: str) -> list[tuple[str, str]]:
     tokens: list[tuple[str, str]] = []
     n = len(text)
     pos = 0
+    prev_prev_tok = ("punct", ";")
     prev_tok = ("punct", ";")
+    paren_stack: list[bool] = []
+    after_cond_paren = False
     while pos < n:
         ch = text[pos]
         if ch.isspace():
@@ -275,33 +401,45 @@ def _tokenize_js(text: str) -> list[tuple[str, str]]:
             continue
         if ch in ("'", '"'):
             sval, pos = _scan_js_string(text, pos, ch)
-            prev_tok = ("str", sval)
+            prev_prev_tok, prev_tok = prev_tok, ("str", sval)
+            after_cond_paren = False
             tokens.append(prev_tok)
             continue
         if ch == "`":
             tval, pos = _scan_js_template(text, pos)
-            prev_tok = ("tpl", "") if tval is None else ("str", tval)
+            prev_prev_tok, prev_tok = prev_tok, (("tpl", "") if tval is None else ("str", tval))
+            after_cond_paren = False
             tokens.append(prev_tok)
             continue
         if ch == "/":
             is_regex = (
-                (prev_tok[0] == "punct" and prev_tok[1] in _JS_REGEX_PREV_PUNCT)
+                after_cond_paren
+                or (prev_tok[0] == "punct" and prev_tok[1] in _JS_REGEX_PREV_PUNCT)
                 or (prev_tok[0] == "ident" and prev_tok[1] in _JS_REGEX_PREV_KEYWORDS)
             )
             if is_regex:
                 pos = _skip_js_regex(text, pos)
-                prev_tok = ("regex", "")
+                prev_prev_tok, prev_tok = prev_tok, ("regex", "")
+                after_cond_paren = False
                 tokens.append(prev_tok)
                 continue
         if _JS_IDENT_START.match(ch):
             end = pos + 1
             while end < n and _JS_IDENT_CONT.match(text[end]):
                 end += 1
-            prev_tok = ("ident", text[pos:end])
+            prev_prev_tok, prev_tok = prev_tok, ("ident", text[pos:end])
+            after_cond_paren = False
             tokens.append(prev_tok)
             pos = end
             continue
-        prev_tok = ("punct", ch)
+        if ch == "(":
+            paren_stack.append(_is_js_cond_open(prev_tok, prev_prev_tok))
+            after_cond_paren = False
+        elif ch == ")":
+            after_cond_paren = paren_stack.pop() if paren_stack else False
+        else:
+            after_cond_paren = False
+        prev_prev_tok, prev_tok = prev_tok, ("punct", ch)
         tokens.append(prev_tok)
         pos += 1
     return tokens
@@ -334,26 +472,64 @@ def _split_js_call_args(tokens: list[tuple[str, str]], open_paren_idx: int) -> t
 
 
 def _extract_js_kind_opt(arg_tokens: list[tuple[str, str]], cid: str, js_path: Path) -> str:
-    if len(arg_tokens) < 2 or arg_tokens[0] != ("punct", "{"):
+    if len(arg_tokens) < 2 or arg_tokens[0] != ("punct", "{") or arg_tokens[-1] != ("punct", "}"):
         raise CoverageValidationError(f"Unsupported 4th options arg in makeCase({cid!r}) in {js_path}")
     depth = 0
-    i = 0
-    while i < len(arg_tokens):
+    expect_key = True
+    found_kind: str | None = None
+    i = 1
+    end = len(arg_tokens) - 1
+    while i < end:
         tk, tv = arg_tokens[i]
+        if depth == 0 and expect_key:
+            if (
+                i + 2 < end
+                and arg_tokens[i] == ("punct", ".")
+                and arg_tokens[i + 1] == ("punct", ".")
+                and arg_tokens[i + 2] == ("punct", ".")
+            ):
+                raise CoverageValidationError(f"Spread property not supported in makeCase({cid!r}) options in {js_path}")
+            if tk == "punct" and tv == "[":
+                raise CoverageValidationError(
+                    f"Computed property key not supported in makeCase({cid!r}) options in {js_path}"
+                )
+            if tk == "ident" and tv in ("get", "set", "async") and i + 1 < end and arg_tokens[i + 1] == ("ident", "kind"):
+                raise CoverageValidationError(
+                    f"Unsupported accessor/method 'kind' in makeCase({cid!r}) in {js_path}"
+                )
+            if tk in ("ident", "str") and tv == "kind":
+                next_tok = arg_tokens[i + 1] if i + 1 < end else None
+                if next_tok != ("punct", ":"):
+                    raise CoverageValidationError(
+                        f"Shorthand or non-literal 'kind' property in makeCase({cid!r}) in {js_path}"
+                    )
+                if found_kind is not None:
+                    raise CoverageValidationError(f"Duplicate 'kind' property in makeCase({cid!r}) in {js_path}")
+                if i + 2 >= end:
+                    raise CoverageValidationError(f"Missing value for 'kind' in makeCase({cid!r}) in {js_path}")
+                val_tk, val_tv = arg_tokens[i + 2]
+                if val_tk != "str" or val_tv not in CASE_KINDS:
+                    raise CoverageValidationError(f"Non-literal or invalid kind in makeCase({cid!r}) in {js_path}")
+                if i + 3 < end and arg_tokens[i + 3] != ("punct", ","):
+                    raise CoverageValidationError(f"Complex kind expression in makeCase({cid!r}) in {js_path}")
+                found_kind = val_tv
+                expect_key = False
+                i += 3
+                continue
+            expect_key = False
+            i += 1
+            continue
+
         if tk == "punct" and tv in ("{", "[", "("):
             depth += 1
         elif tk == "punct" and tv in ("}", "]", ")"):
             depth -= 1
-        elif depth == 1 and tk in ("ident", "str") and tv == "kind":
-            if i + 2 < len(arg_tokens) and arg_tokens[i + 1] == ("punct", ":"):
-                val_tk, val_tv = arg_tokens[i + 2]
-                if val_tk != "str" or val_tv not in CASE_KINDS:
-                    raise CoverageValidationError(f"Non-literal or invalid kind in makeCase({cid!r}) in {js_path}")
-                if i + 3 < len(arg_tokens) and arg_tokens[i + 3] not in (("punct", ","), ("punct", "}")):
-                    raise CoverageValidationError(f"Complex kind expression in makeCase({cid!r}) in {js_path}")
-                return val_tv
+            if depth < 0:
+                raise CoverageValidationError(f"Unbalanced brackets in makeCase({cid!r}) options in {js_path}")
+        elif tk == "punct" and tv == "," and depth == 0:
+            expect_key = True
         i += 1
-    return "parity"
+    return found_kind if found_kind is not None else "parity"
 
 
 def _extract_js_cases(js_path: Path) -> dict[str, str]:
@@ -444,6 +620,10 @@ def _validate_hex_commit(raw: Any) -> str:
 def _validate_wire_rejection_error(err_obj: Any, feature_id: str) -> dict[str, Any]:
     if not isinstance(err_obj, dict):
         raise CoverageValidationError(f"Feature {feature_id!r} missing wire_rejection_error dict")
+    if set(err_obj.keys()) != WIRE_REJECTION_ERROR_KEYS:
+        raise CoverageValidationError(
+            f"Feature {feature_id!r} wire_rejection_error must have exact keys {sorted(WIRE_REJECTION_ERROR_KEYS)}, got {sorted(err_obj.keys())}"
+        )
     code = err_obj.get("code")
     code_name = err_obj.get("codeName")
     if not _is_exact_int(code) or code <= 0:
@@ -457,6 +637,32 @@ def _validate_wire_rejection_error(err_obj: Any, feature_id: str) -> dict[str, A
     return {"code": code, "codeName": code_name.strip()}
 
 
+def _validate_aggregation_rules(agg_rules: Any) -> None:
+    if not isinstance(agg_rules, dict):
+        raise CoverageValidationError("aggregation_rules must be an object")
+    statuses = agg_rules.get("statuses")
+    if not isinstance(statuses, dict):
+        raise CoverageValidationError("aggregation_rules.statuses must be an object")
+    if set(statuses.keys()) != set(VALID_STATUSES):
+        raise CoverageValidationError(
+            f"aggregation_rules.statuses keys must match VALID_STATUSES, got {sorted(statuses.keys())}"
+        )
+    for st in VALID_STATUSES:
+        val = statuses.get(st)
+        if not isinstance(val, str) or not val.strip():
+            raise CoverageValidationError(f"aggregation_rules.statuses[{st!r}] must be a non-empty string")
+
+    metrics = agg_rules.get("metrics")
+    if not isinstance(metrics, dict) or not metrics:
+        raise CoverageValidationError("aggregation_rules.metrics must be a non-empty object")
+    for mk in METRIC_KEYS:
+        if mk not in metrics:
+            raise CoverageValidationError(f"aggregation_rules.metrics missing required key {mk!r}")
+        mval = metrics.get(mk)
+        if not isinstance(mval, str) or not mval.strip():
+            raise CoverageValidationError(f"aggregation_rules.metrics[{mk!r}] must be a non-empty string")
+
+
 def _validate_catalog_structure(catalog: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     if not isinstance(catalog, dict):
         raise CoverageValidationError("Catalog must be a JSON object")
@@ -468,8 +674,7 @@ def _validate_catalog_structure(catalog: dict[str, Any]) -> tuple[list[dict[str,
         raise CoverageValidationError("catalog_version must be a non-empty string")
     if not isinstance(catalog.get("target_mongodb_version"), str) or not catalog["target_mongodb_version"].strip():
         raise CoverageValidationError("target_mongodb_version must be a non-empty string")
-    if not isinstance(catalog.get("aggregation_rules"), dict):
-        raise CoverageValidationError("aggregation_rules must be an object")
+    _validate_aggregation_rules(catalog.get("aggregation_rules"))
     if not isinstance(catalog.get("out_of_scope"), list):
         raise CoverageValidationError("out_of_scope must be a list")
 
@@ -498,6 +703,8 @@ def _validate_catalog_structure(catalog: dict[str, Any]) -> tuple[list[dict[str,
             raise CoverageValidationError(f"Invalid or duplicate category id: {cid!r}")
         if not isinstance(title, str) or not title.strip():
             raise CoverageValidationError(f"Category {cid!r} missing title")
+        if "description" in cat and cat["description"] is not None and not isinstance(cat["description"], str):
+            raise CoverageValidationError(f"Category {cid!r} description must be a string")
         cat_map[cid] = cat
 
     features = catalog.get("features")
@@ -546,18 +753,58 @@ def _validate_feature_rules(
     if not isinstance(caveats, list) or any(not isinstance(c, str) or not c.strip() for c in caveats):
         raise CoverageValidationError(f"Feature {fid!r} caveats must be a list of non-empty strings")
 
+    for opt_k in ("notes", "http_alternative"):
+        if opt_k in feat and feat[opt_k] is not None:
+            opt_val = feat[opt_k]
+            if not isinstance(opt_val, str) or not opt_val.strip():
+                raise CoverageValidationError(
+                    f"Feature {fid!r} optional field {opt_k!r} must be a non-empty string when present"
+                )
+
     http_alt = feat.get("http_alternative")
     wire_err = feat.get("wire_rejection_error")
+    if status not in ("fail_closed_unsupported", "supported_http_only") and wire_err is not None:
+        raise CoverageValidationError(
+            f"Feature {fid!r} with status {status!r} must not define wire_rejection_error"
+        )
 
     for ev in live_evidence:
-        if ev.get("kind") not in CASE_KINDS:
+        if not isinstance(ev, dict):
+            raise CoverageValidationError(f"Feature {fid!r} evidence entry must be an object, got {type(ev).__name__}")
+        ev_keys = set(ev.keys())
+        if not EVIDENCE_REQ_KEYS.issubset(ev_keys) or not ev_keys.issubset(EVIDENCE_ALLOWED_KEYS):
+            raise CoverageValidationError(f"Feature {fid!r} evidence entry has invalid keys {sorted(ev_keys)}")
+        if not isinstance(ev.get("suite"), str) or not ev["suite"].strip():
+            raise CoverageValidationError(f"Feature {fid!r} evidence suite must be non-empty string")
+        if not isinstance(ev.get("case_id"), str) or not ev["case_id"].strip():
+            raise CoverageValidationError(f"Feature {fid!r} evidence case_id must be non-empty string")
+        if not isinstance(ev.get("status"), str) or not ev["status"].strip():
+            raise CoverageValidationError(f"Feature {fid!r} evidence status must be non-empty string")
+        kind = ev.get("kind")
+        if kind not in CASE_KINDS:
             raise CoverageValidationError(
-                f"Feature {fid!r} evidence {ev.get('suite')}/{ev.get('case_id')} has invalid kind {ev.get('kind')!r}"
+                f"Feature {fid!r} evidence {ev['suite']}/{ev['case_id']} has invalid kind {kind!r}"
             )
-        if ev.get("bloodb_error_code") is not None and not _is_exact_int(ev.get("bloodb_error_code")):
-            raise CoverageValidationError(
-                f"Feature {fid!r} evidence bloodb_error_code must be int or None, got {ev.get('bloodb_error_code')!r}"
-            )
+        bcode = ev.get("bloodb_error_code")
+        bname = ev.get("bloodb_error_code_name")
+        if kind == "parity":
+            if bcode is not None:
+                raise CoverageValidationError(
+                    f"Feature {fid!r} parity evidence {ev['suite']}/{ev['case_id']} must have bloodb_error_code=None, got {bcode!r}"
+                )
+            if bname is not None:
+                raise CoverageValidationError(
+                    f"Feature {fid!r} parity evidence {ev['suite']}/{ev['case_id']} must not have bloodb_error_code_name, got {bname!r}"
+                )
+        else:
+            if not _is_exact_int(bcode) or bcode <= 0:
+                raise CoverageValidationError(
+                    f"Feature {fid!r} {kind} evidence {ev['suite']}/{ev['case_id']} bloodb_error_code must be positive int, got {bcode!r}"
+                )
+            if not isinstance(bname, str) or not bname.strip():
+                raise CoverageValidationError(
+                    f"Feature {fid!r} {kind} evidence {ev['suite']}/{ev['case_id']} must have non-empty bloodb_error_code_name, got {bname!r}"
+                )
 
     if status == "supported_verified":
         if not live_evidence:
@@ -647,18 +894,34 @@ def _validate_feature_rules(
 
 
 def _build_driver_compatibility(compat_report: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, dict[str, Any]]]]:
-    cases = compat_report.get("cases") or []
-    suites_raw = compat_report.get("suites") or {}
-    meta = compat_report.get("meta") or {}
-    raw_bloodb = (compat_report.get("raw") or {}).get("bloodb") or {}
-    raw_real = (compat_report.get("raw") or {}).get("real") or {}
-    meta_versions = meta.get("driver_versions") or {}
+    if not isinstance(compat_report, dict):
+        raise CoverageValidationError("compat_report must be a JSON object")
+    cases = compat_report.get("cases") if compat_report.get("cases") is not None else []
+    suites_raw = compat_report.get("suites") if compat_report.get("suites") is not None else {}
+    meta = compat_report.get("meta") if compat_report.get("meta") is not None else {}
+    raw_obj = compat_report.get("raw") if compat_report.get("raw") is not None else {}
+    if not isinstance(cases, list) or not isinstance(suites_raw, dict) or not isinstance(meta, dict) or not isinstance(raw_obj, dict):
+        raise CoverageValidationError("Malformed top-level fields in compat_report")
+    raw_bloodb = raw_obj.get("bloodb") if raw_obj.get("bloodb") is not None else {}
+    raw_real = raw_obj.get("real") if raw_obj.get("real") is not None else {}
+    meta_versions = meta.get("driver_versions") if meta.get("driver_versions") is not None else {}
+    if not isinstance(raw_bloodb, dict) or not isinstance(raw_real, dict) or not isinstance(meta_versions, dict):
+        raise CoverageValidationError("Malformed raw/driver_versions in compat_report")
 
     raw_bloodb_index: dict[str, dict[str, dict[str, Any]]] = {}
     for sname, sres in raw_bloodb.items():
+        if sres is not None and not isinstance(sres, dict):
+            raise CoverageValidationError(f"Malformed raw.bloodb[{sname!r}] entry")
         smap: dict[str, dict[str, Any]] = {}
-        for rc in (sres or {}).get("cases") or []:
+        rc_list = (sres or {}).get("cases") or []
+        if not isinstance(rc_list, list):
+            raise CoverageValidationError(f"Malformed raw.bloodb[{sname!r}].cases")
+        for rc in rc_list:
+            if not isinstance(rc, dict):
+                raise CoverageValidationError(f"Malformed case entry in raw.bloodb[{sname!r}]")
             cid = rc.get("id")
+            if not isinstance(cid, str) or not cid:
+                raise CoverageValidationError(f"Invalid case id in raw.bloodb[{sname!r}]: {cid!r}")
             if cid in smap:
                 raise CoverageValidationError(f"Duplicate raw.bloodb case {sname}/{cid}")
             smap[cid] = rc
@@ -677,31 +940,32 @@ def _build_driver_compatibility(compat_report: dict[str, Any]) -> tuple[dict[str
 
     by_suite: dict[str, list[dict[str, Any]]] = {s: [] for s in suite_order}
     for c in cases:
+        if not isinstance(c, dict):
+            raise CoverageValidationError("Each compat_report case entry must be an object")
+        s = c.get("suite")
+        cid = c.get("id")
+        if not isinstance(s, str) or not s or not isinstance(cid, str) or not cid:
+            raise CoverageValidationError(f"Case missing suite/id: {c!r}")
         kind = c.get("kind")
         if kind not in CASE_KINDS:
-            raise CoverageValidationError(
-                f"Case {c.get('suite')}/{c.get('id')} has invalid kind {kind!r}"
-            )
-        s = c.get("suite")
-        if s not in raw_bloodb_index or c.get("id") not in raw_bloodb_index[s]:
-            raise CoverageValidationError(
-                f"Case {s}/{c.get('id')} missing from compat_report['raw']['bloodb']"
-            )
-        rc = raw_bloodb_index[s][c["id"]]
+            raise CoverageValidationError(f"Case {s}/{cid} has invalid kind {kind!r}")
+        if s not in raw_bloodb_index or cid not in raw_bloodb_index[s]:
+            raise CoverageValidationError(f"Case {s}/{cid} missing from compat_report['raw']['bloodb']")
+        rc = raw_bloodb_index[s][cid]
         if rc.get("kind", "parity") != kind:
             raise CoverageValidationError(
-                f"Case {s}/{c['id']} kind mismatch: cases={kind!r}, raw.bloodb={rc.get('kind', 'parity')!r}"
+                f"Case {s}/{cid} kind mismatch: cases={kind!r}, raw.bloodb={rc.get('kind', 'parity')!r}"
             )
         if c.get("status") == "match":
             if kind in REJECTION_KINDS:
                 err = rc.get("error") or {}
-                if rc.get("ok") is not False or not _is_exact_int(err.get("code")) or err["code"] <= 0:
+                if not isinstance(err, dict) or rc.get("ok") is not False or not _is_exact_int(err.get("code")) or err["code"] <= 0:
                     raise CoverageValidationError(
-                        f"Matched rejection case {s}/{c['id']} contradicts raw.bloodb (ok={rc.get('ok')!r}, code={err.get('code')!r})"
+                        f"Matched rejection case {s}/{cid} contradicts raw.bloodb (ok={rc.get('ok')!r}, code={err.get('code') if isinstance(err, dict) else None!r})"
                     )
             elif kind == "parity" and rc.get("ok") is not True:
                 raise CoverageValidationError(
-                    f"Matched parity case {s}/{c['id']} contradicts raw.bloodb (ok={rc.get('ok')!r})"
+                    f"Matched parity case {s}/{cid} contradicts raw.bloodb (ok={rc.get('ok')!r})"
                 )
 
         if s not in by_suite:
@@ -851,9 +1115,12 @@ def evaluate_catalog(
         raise CoverageValidationError("bloodb_version must be non-empty string")
     commit_norm = _validate_hex_commit(bloodb_commit)
     date_norm = _validate_iso_date(last_verified_date)
+    if not isinstance(compat_report, dict):
+        raise CoverageValidationError("compat_report must be a JSON object")
 
     if strict:
-        real_ver = (compat_report.get("meta") or {}).get("real_mongo_version")
+        meta = compat_report.get("meta")
+        real_ver = meta.get("real_mongo_version") if isinstance(meta, dict) else None
         if not isinstance(real_ver, str) or real_ver.strip() != catalog["target_mongodb_version"]:
             raise CoverageValidationError(
                 f"compat_report meta.real_mongo_version={real_ver!r} != catalog target_mongodb_version={catalog['target_mongodb_version']!r}"
@@ -864,6 +1131,11 @@ def evaluate_catalog(
     if overall_drv["total"] <= 0:
         raise CoverageValidationError("compat_report contains zero executed test cases")
     if strict:
+        for s, ver in driver_versions.items():
+            if not isinstance(ver, str) or not ver.strip() or ver.strip().lower() == "unknown":
+                raise CoverageValidationError(
+                    f"Strict mode failed: driver_versions[{s!r}]={ver!r} must not be empty or 'unknown'"
+                )
         if overall_drv["silent_ignore_violations"] > 0:
             raise CoverageValidationError(
                 f"Strict mode failed: silent_ignore_violations={overall_drv['silent_ignore_violations']}"
@@ -892,6 +1164,8 @@ def evaluate_catalog(
             referenced_cases.add(ref)
             c = case_index[ref]
             raw_err = (raw_bloodb_index.get(c["suite"], {}).get(c["id"]) or {}).get("error") or {}
+            if not isinstance(raw_err, dict):
+                raw_err = {}
             ev_entry: dict[str, Any] = {
                 "suite": c["suite"],
                 "case_id": c["id"],
@@ -899,7 +1173,7 @@ def evaluate_catalog(
                 "status": c["status"],
                 "bloodb_error_code": raw_err.get("code"),
             }
-            if raw_err.get("codeName"):
+            if "codeName" in raw_err and raw_err.get("codeName") is not None:
                 ev_entry["bloodb_error_code_name"] = raw_err["codeName"]
             live_evidence.append(ev_entry)
 
@@ -921,11 +1195,11 @@ def evaluate_catalog(
             "wire_rejection_verified": wire_rej_verified,
             "evidence": live_evidence,
         }
-        if feat.get("http_alternative"):
+        if feat.get("http_alternative") is not None:
             out_feat["http_alternative"] = feat["http_alternative"]
         if feat.get("wire_rejection_error") is not None:
             out_feat["wire_rejection_error"] = dict(feat["wire_rejection_error"])
-        if feat.get("notes"):
+        if feat.get("notes") is not None:
             out_feat["notes"] = feat["notes"]
         evaluated_features.append(out_feat)
 
@@ -958,8 +1232,21 @@ def evaluate_catalog(
     }
 
 
+def _md_line(text: Any) -> str:
+    return str(text).replace("\r", " ").replace("\n", " ").strip()
+
+
 def _md_esc(text: Any) -> str:
-    return str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+    return _md_line(text).replace("|", "&#124;")
+
+
+def _md_code(text: Any) -> str:
+    s = _md_line(text)
+    max_run = max((len(m.group(0)) for m in re.finditer(r"`+", s)), default=0)
+    fence = "`" * (max_run + 1)
+    if s.startswith("`") or s.endswith("`"):
+        return f"{fence} {s} {fence}"
+    return f"{fence}{s}{fence}"
 
 
 def render_compatibility_md(coverage: dict[str, Any]) -> str:
@@ -981,22 +1268,22 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
         "",
         "| Field | Value |",
         "| :--- | :--- |",
-        f"| **Catalog** | {_md_esc(coverage['catalog_name'])} `v{_md_esc(coverage['catalog_version'])}` |",
-        f"| **Target MongoDB Version** | `mongod {_md_esc(coverage['target_mongodb_version'])}` |",
-        f"| **BlooDB Version** | `{_md_esc(coverage['bloodb_version'])}` |",
-        f"| **BlooDB Commit** | `{_md_esc(coverage['bloodb_commit'])}` |",
-        f"| **Last Verified Date** | `{_md_esc(coverage['last_verified_date'])}` |",
-        f"| **Total Catalog Features** | `{_md_esc(coverage['total_catalog_features'])}` |",
+        f"| **Catalog** | {_md_esc(coverage['catalog_name'])} {_md_code('v' + _md_esc(coverage['catalog_version']))} |",
+        f"| **Target MongoDB Version** | {_md_code('mongod ' + _md_esc(coverage['target_mongodb_version']))} |",
+        f"| **BlooDB Version** | {_md_code(_md_esc(coverage['bloodb_version']))} |",
+        f"| **BlooDB Commit** | {_md_code(_md_esc(coverage['bloodb_commit']))} |",
+        f"| **Last Verified Date** | {_md_code(_md_esc(coverage['last_verified_date']))} |",
+        f"| **Total Catalog Features** | {_md_code(_md_esc(coverage['total_catalog_features']))} |",
         "| **Reproduction Command** | `.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` |",
         "",
         "## 5 Independent Public Metrics",
         "",
         "| Metric | Value | Ratio / Breakdown | Formula |",
         "| :--- | ---: | :--- | :--- |",
-        f"| **MongoDB Compatibility Catalog Coverage (Verified)** | **{vfc['percent']:.2f}%** | `{vfc['numerator']}/{vfc['denominator']}` strict (`{vfc['including_partial_numerator']}/{vfc['denominator']}` = `{vfc['including_partial_percent']:.2f}%` incl. partial) | `{_md_esc(vfc['formula'])}` |",
-        f"| **Core CRUD Coverage (Verified)** | **{ccc['percent']:.2f}%** | `{ccc['numerator']}/{ccc['denominator']}` strict (`{ccc['including_partial_numerator']}/{ccc['denominator']}` = `{ccc['including_partial_percent']:.2f}%` incl. partial) | `{_md_esc(ccc['formula'])}` |",
+        f"| **MongoDB Compatibility Catalog Coverage (Verified)** | **{vfc['percent']:.2f}%** | `{vfc['numerator']}/{vfc['denominator']}` strict (`{vfc['including_partial_numerator']}/{vfc['denominator']}` = `{vfc['including_partial_percent']:.2f}%` incl. partial) | {_md_code(_md_esc(vfc['formula']))} |",
+        f"| **Core CRUD Coverage (Verified)** | **{ccc['percent']:.2f}%** | `{ccc['numerator']}/{ccc['denominator']}` strict (`{ccc['including_partial_numerator']}/{ccc['denominator']}` = `{ccc['including_partial_percent']:.2f}%` incl. partial) | {_md_code(_md_esc(ccc['formula']))} |",
         f"| **Driver Compatibility (Live vs `mongod`)** | **{drv['overall']['pass_rate_percent']:.2f}%** | `{drv['overall']['match']}/{drv['overall']['total']}` cases (`{drv['overall']['diffs']}` diffs) | `matched_cases / total_live_driver_cases * 100` |",
-        f"| **Explicit Rejection Coverage** | **{erc['percent']:.2f}%** | `{erc['numerator']}/{erc['denominator']}` Wire-unsupported features verified | `{_md_esc(erc['formula'])}` |",
+        f"| **Explicit Rejection Coverage** | **{erc['percent']:.2f}%** | `{erc['numerator']}/{erc['denominator']}` Wire-unsupported features verified | {_md_code(_md_esc(erc['formula']))} |",
         f"| **Silent-Ignore Violations** | **{siv['value']}** | Required `{siv['required']}` (`ok={str(siv['ok']).lower()}`) | `count(silent_ignore_violation)` |",
         "",
         "## 6-State Status Breakdown",
@@ -1009,7 +1296,7 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
     for st in VALID_STATUSES:
         cnt = sc[st]
         lines.append(
-            f"| `{_md_esc(st)}` | {cnt} | {_pct(cnt, total_f):.2f}% | {_md_esc(status_descs[st])} |"
+            f"| {_md_code(_md_esc(st))} | {cnt} | {_pct(cnt, total_f):.2f}% | {_md_esc(status_descs[st])} |"
         )
     lines.append("")
 
@@ -1024,7 +1311,7 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
     for sname, sd in drv["drivers"].items():
         bk = sd["by_kind"]
         lines.append(
-            f"| `{_md_esc(sname)}` | {_md_esc(sd['driver_name'])} | `{_md_esc(sd['driver_version'])}` | {sd['total']} | **{sd['match']}** | {sd['diffs']} | **{sd['pass_rate_percent']:.2f}%** | "
+            f"| {_md_code(_md_esc(sname))} | {_md_esc(sd['driver_name'])} | {_md_code(_md_esc(sd['driver_version']))} | {sd['total']} | **{sd['match']}** | {sd['diffs']} | **{sd['pass_rate_percent']:.2f}%** | "
             f"{bk['parity']['matched']}/{bk['parity']['total']} | "
             f"{bk['error_parity']['matched']}/{bk['error_parity']['total']} | "
             f"{bk['unsupported_must_error']['matched']}/{bk['unsupported_must_error']['total']} | "
@@ -1050,7 +1337,7 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
     for cat in coverage["categories"]:
         cc = cat["counts"]
         lines.append(
-            f"| {_md_esc(cat['title'])} (`{_md_esc(cat['id'])}`) | {cc['supported_verified']} | {cc['supported_partial']} | "
+            f"| {_md_esc(cat['title'])} ({_md_code(_md_esc(cat['id']))}) | {cc['supported_verified']} | {cc['supported_partial']} | "
             f"{cc['supported_http_only']} | {cc['fail_closed_unsupported']} | {cc['unverified']} | {cc['not_implemented']} | **{cc['total']}** |"
         )
     lines.append("")
@@ -1062,10 +1349,10 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
         features_by_cat[feat["category"]].append(feat)
 
     for cat in coverage["categories"]:
-        lines.append(f"### {cat['title']} (`{cat['id']}`)")
+        lines.append(f"### {_md_line(cat['title'])} ({_md_code(cat['id'])})")
         lines.append("")
         if cat.get("description"):
-            lines.append(cat["description"])
+            lines.append(_md_line(cat["description"]))
             lines.append("")
         lines.append("| Feature | Status | Core CRUD | Wire Rejection / HTTP Alternative / Caveats | Live Evidence Cases |")
         lines.append("| :--- | :--- | :---: | :--- | :--- |")
@@ -1073,7 +1360,7 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
             details_parts: list[str] = []
             if feat.get("wire_rejection_error"):
                 we = feat["wire_rejection_error"]
-                details_parts.append(f"Wire error `{we['code']}` (`{we['codeName']}`)")
+                details_parts.append(f"Wire error {_md_code(we['code'])} ({_md_code(we['codeName'])})")
             if feat.get("http_alternative"):
                 details_parts.append(f"HTTP/CLI alt: {feat['http_alternative']}")
             for cav in feat.get("caveats") or []:
@@ -1082,10 +1369,10 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
                 details_parts.append(feat["notes"])
             details_str = _md_esc("; ".join(details_parts)) if details_parts else "—"
             ev_list = feat.get("evidence_cases") or []
-            ev_str = ", ".join(f"`{_md_esc(e)}`" for e in ev_list) if ev_list else "—"
+            ev_str = ", ".join(_md_code(_md_esc(e)) for e in ev_list) if ev_list else "—"
             core_str = "Yes" if feat["core_crud"] else "No"
             lines.append(
-                f"| {_md_esc(feat['name'])} | `{_md_esc(feat['status'])}` | {core_str} | {details_str} | {ev_str} |"
+                f"| {_md_esc(feat['name'])} | {_md_code(_md_esc(feat['status']))} | {core_str} | {details_str} | {ev_str} |"
             )
         lines.append("")
 
@@ -1104,7 +1391,7 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
         "",
     ])
     for st in VALID_STATUSES:
-        lines.append(f"- **`{st}`**: {status_descs[st]}")
+        lines.append(f"- **{_md_code(st)}**: {_md_line(status_descs[st])}")
     lines.append("")
     return "\n".join(lines)
 
@@ -1120,9 +1407,9 @@ def render_readme_section(coverage: dict[str, Any]) -> str:
 
     lines: list[str] = [
         README_BEGIN,
-        f"## MongoDB Compatibility Scorecard (vs Real `mongod {_md_esc(coverage['target_mongodb_version'])}`)",
+        f"## MongoDB Compatibility Scorecard (vs Real {_md_code('mongod ' + _md_line(coverage['target_mongodb_version']))})",
         "",
-        f"Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on `{_md_esc(coverage['last_verified_date'])}` (`{_md_esc(coverage['total_catalog_features'])}` cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):",
+        f"Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on {_md_code(_md_line(coverage['last_verified_date']))} ({_md_code(_md_line(coverage['total_catalog_features']))} cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):",
         "",
         "| Metric | Value | Breakdown |",
         "| :--- | ---: | :--- |",
@@ -1138,7 +1425,7 @@ def render_readme_section(coverage: dict[str, Any]) -> str:
     for sname, sd in drv["drivers"].items():
         bk = sd["by_kind"]
         lines.append(
-            f"| `{_md_esc(sname)}` | {_md_esc(sd['driver_name'])} | `{_md_esc(sd['driver_version'])}` | {sd['total']} | **{sd['match']}** | "
+            f"| {_md_code(_md_esc(sname))} | {_md_esc(sd['driver_name'])} | {_md_code(_md_esc(sd['driver_version']))} | {sd['total']} | **{sd['match']}** | "
             f"{bk['parity']['matched']}/{bk['parity']['total']} | "
             f"{bk['error_parity']['matched']}/{bk['error_parity']['total']} | "
             f"{bk['unsupported_must_error']['matched']}/{bk['unsupported_must_error']['total']} | "
@@ -1175,7 +1462,7 @@ def render_readme_section(coverage: dict[str, Any]) -> str:
             detail_parts.append(f"{len(feat['evidence_cases'])} live compat case(s)")
         detail_str = _md_esc("; ".join(detail_parts)) if detail_parts else "—"
         lines.append(
-            f"| {_md_esc(feat['name'])} | `{_md_esc(feat['status'])}` | `{_md_esc(w_err['code'])}` (`{_md_esc(w_err['codeName'])}`) | {detail_str} |"
+            f"| {_md_esc(feat['name'])} | {_md_code(_md_esc(feat['status']))} | {_md_code(_md_esc(w_err['code']))} ({_md_code(_md_esc(w_err['codeName']))}) | {detail_str} |"
         )
     lines.append("")
     lines.append(
@@ -1207,17 +1494,22 @@ def _verify_driver_compat_and_versions(
     coverage: dict[str, Any],
     suite_cases: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
-    drv = (coverage.get("metrics") or {}).get("driver_compatibility")
-    if not isinstance(drv, dict) or not isinstance(drv.get("overall"), dict) or not isinstance(drv.get("drivers"), dict):
-        raise CoverageValidationError("Missing metrics.driver_compatibility in compat_coverage.json")
+    metrics = coverage.get("metrics")
+    if not isinstance(metrics, dict):
+        raise CoverageValidationError("Missing metrics in compat_coverage.json")
+    drv = metrics.get("driver_compatibility")
+    if not isinstance(drv, dict) or set(drv.keys()) != {"overall", "drivers"}:
+        raise CoverageValidationError("driver_compatibility must have exact keys {'overall', 'drivers'}")
+    if not isinstance(drv.get("overall"), dict) or not isinstance(drv.get("drivers"), dict):
+        raise CoverageValidationError("Missing metrics.driver_compatibility overall/drivers objects")
 
     expected_suites = set(suite_cases.keys())
     drv_versions = coverage.get("driver_versions")
     if not isinstance(drv_versions, dict) or set(drv_versions.keys()) != expected_suites:
         raise CoverageValidationError("driver_versions keys do not match suites")
     for s, ver in drv_versions.items():
-        if not isinstance(ver, str) or not ver.strip():
-            raise CoverageValidationError(f"driver_versions[{s!r}] must be non-empty string")
+        if not isinstance(ver, str) or not ver.strip() or ver.strip().lower() == "unknown":
+            raise CoverageValidationError(f"driver_versions[{s!r}] must be a known non-empty string")
 
     drivers = drv["drivers"]
     if set(drivers.keys()) != expected_suites:
@@ -1226,12 +1518,17 @@ def _verify_driver_compat_and_versions(
         )
 
     expected_ov_by_kind = {k: {"matched": 0, "total": 0} for k in CASE_KINDS}
+    expected_drivers: dict[str, Any] = {}
     ov_total = 0
 
     for s, cids_map in suite_cases.items():
         sd = drivers[s]
         if not isinstance(sd, dict):
             raise CoverageValidationError(f"Driver {s!r} entry must be an object")
+        if set(sd.keys()) != DRIVER_ENTRY_KEYS:
+            raise CoverageValidationError(
+                f"Driver {s!r} entry has invalid keys {sorted(sd.keys())}"
+            )
         for req_int_k in ("total", "match", "diffs", "silent_ignore_violations"):
             if not _is_exact_int(sd.get(req_int_k)):
                 raise CoverageValidationError(f"Driver {s!r} {req_int_k!r} must be exact int")
@@ -1239,17 +1536,24 @@ def _verify_driver_compat_and_versions(
             raise CoverageValidationError(f"Driver {s!r} pass_rate_percent must be a number")
 
         n_cases = len(cids_map)
-        if sd["suite"] != s or sd.get("driver_name") != DRIVER_DISPLAY_NAMES[s]:
+        if sd.get("suite") != s or sd.get("driver_name") != DRIVER_DISPLAY_NAMES[s]:
             raise CoverageValidationError(f"Driver {s!r} metadata mismatch")
-        if not isinstance(sd.get("driver_version"), str) or not sd["driver_version"].strip():
-            raise CoverageValidationError(f"Driver {s!r} missing driver_version")
-        if sd["driver_version"] != drv_versions[s]:
+        sver = sd.get("driver_version")
+        if not isinstance(sver, str) or not sver.strip() or sver.strip().lower() == "unknown":
+            raise CoverageValidationError(f"Driver {s!r} driver_version must be a known non-empty string")
+        if sver != drv_versions[s]:
             raise CoverageValidationError(f"Driver {s!r} driver_version != top-level driver_versions")
         if sd["total"] != n_cases or sd["match"] != n_cases or sd["diffs"] != 0 or sd["silent_ignore_violations"] != 0:
             raise CoverageValidationError(f"Driver {s!r} counts mismatch suite ({n_cases} cases)")
         if not _strict_equal(sd["pass_rate_percent"], _pct(n_cases, n_cases)):
             raise CoverageValidationError(f"Driver {s!r} pass_rate_percent mismatch")
 
+        bk_raw = sd.get("by_kind")
+        if not isinstance(bk_raw, dict) or set(bk_raw.keys()) != set(CASE_KINDS):
+            raise CoverageValidationError(f"Driver {s!r} by_kind must have exact keys {list(CASE_KINDS)}")
+        for k in CASE_KINDS:
+            if not isinstance(bk_raw[k], dict) or set(bk_raw[k].keys()) != BY_KIND_ENTRY_KEYS:
+                raise CoverageValidationError(f"Driver {s!r} by_kind[{k!r}] must have exact keys {{'matched', 'total'}}")
         expected_bk = {
             k: {
                 "matched": sum(1 for kv in cids_map.values() if kv == k),
@@ -1257,13 +1561,36 @@ def _verify_driver_compat_and_versions(
             }
             for k in CASE_KINDS
         }
-        if not _strict_equal(sd.get("by_kind"), expected_bk):
+        if not _strict_equal(bk_raw, expected_bk):
             raise CoverageValidationError(f"Driver {s!r} by_kind drifted from suite file kinds")
+
+        expected_drivers[s] = {
+            "suite": s,
+            "driver_name": DRIVER_DISPLAY_NAMES[s],
+            "driver_version": drv_versions[s],
+            "total": n_cases,
+            "match": n_cases,
+            "diffs": 0,
+            "pass_rate_percent": _pct(n_cases, n_cases),
+            "silent_ignore_violations": 0,
+            "by_kind": expected_bk,
+        }
 
         ov_total += n_cases
         for k in CASE_KINDS:
             expected_ov_by_kind[k]["matched"] += expected_bk[k]["matched"]
             expected_ov_by_kind[k]["total"] += expected_bk[k]["total"]
+
+    if set(drv["overall"].keys()) != DRIVER_OVERALL_KEYS:
+        raise CoverageValidationError(
+            f"driver_compatibility.overall has invalid keys {sorted(drv['overall'].keys())}"
+        )
+    ov_bk = drv["overall"].get("by_kind")
+    if not isinstance(ov_bk, dict) or set(ov_bk.keys()) != set(CASE_KINDS):
+        raise CoverageValidationError("driver_compatibility.overall.by_kind invalid")
+    for k in CASE_KINDS:
+        if not isinstance(ov_bk[k], dict) or set(ov_bk[k].keys()) != BY_KIND_ENTRY_KEYS:
+            raise CoverageValidationError(f"driver_compatibility.overall.by_kind[{k!r}] invalid")
 
     expected_ov = {
         "total": ov_total,
@@ -1275,7 +1602,7 @@ def _verify_driver_compat_and_versions(
     }
     if not _strict_equal(drv["overall"], expected_ov):
         raise CoverageValidationError("driver_compatibility.overall drifted from recomputed suite totals")
-    return drv
+    return {"overall": expected_ov, "drivers": expected_drivers}
 
 
 def verify_freshness(
@@ -1298,6 +1625,12 @@ def verify_freshness(
 
     catalog = json.loads(cat_p.read_text(encoding="utf-8"))
     coverage = json.loads(cov_p.read_text(encoding="utf-8"))
+    if not isinstance(coverage, dict):
+        raise CoverageValidationError("compat_coverage.json must be a JSON object")
+    if set(coverage.keys()) != EXPECTED_COVERAGE_KEYS:
+        raise CoverageValidationError(
+            f"compat_coverage.json top-level keys mismatch: {sorted(coverage.keys())}"
+        )
 
     categories, cat_map = _validate_catalog_structure(catalog)
 
@@ -1310,16 +1643,31 @@ def verify_freshness(
         raise CoverageValidationError(
             f"compat_coverage.json bloodb_version={coverage.get('bloodb_version')!r} != package.blood {pkg_version!r}"
         )
-    _validate_hex_commit(coverage.get("bloodb_commit", ""))
-    _validate_iso_date(coverage.get("last_verified_date", ""))
+    commit_raw = coverage.get("bloodb_commit")
+    if commit_raw != _validate_hex_commit(commit_raw):
+        raise CoverageValidationError(f"compat_coverage.json bloodb_commit must be lowercase hex, got {commit_raw!r}")
+    _validate_iso_date(coverage.get("last_verified_date"))
 
     for k in ("catalog_version", "catalog_name", "target_mongodb_version", "out_of_scope", "aggregation_rules"):
         if not _strict_equal(coverage.get(k), catalog.get(k)):
             raise CoverageValidationError(f"compat_coverage.json {k!r} drifted from compat_catalog.json")
 
+    cov_cats = coverage.get("categories")
+    if not isinstance(cov_cats, list) or not all(isinstance(c, dict) for c in cov_cats):
+        raise CoverageValidationError("compat_coverage.json 'categories' must be a list of objects")
+    for c in cov_cats:
+        if set(c.keys()) != CATEGORY_OUT_KEYS:
+            raise CoverageValidationError(
+                f"compat_coverage.json category {c.get('id')!r} has invalid keys {sorted(c.keys())}"
+            )
+        if not isinstance(c.get("counts"), dict) or set(c["counts"].keys()) != CATEGORY_COUNTS_KEYS:
+            raise CoverageValidationError(
+                f"compat_coverage.json category {c.get('id')!r} counts has invalid keys"
+            )
+
     cov_cat_defs = [
         {"id": c.get("id"), "title": c.get("title"), "description": c.get("description", "")}
-        for c in (coverage.get("categories") or [])
+        for c in cov_cats
     ]
     cat_defs = [
         {"id": c.get("id"), "title": c.get("title"), "description": c.get("description", "")}
@@ -1347,6 +1695,15 @@ def verify_freshness(
     for cf, vf in zip(cat_features, cov_features):
         if not isinstance(vf, dict) or vf.get("id") in seen_cov_fids:
             raise CoverageValidationError(f"Duplicate or invalid feature in compat_coverage.json: {vf!r}")
+        vf_keys = set(vf.keys())
+        if not REQUIRED_COV_FEATURE_KEYS.issubset(vf_keys) or not vf_keys.issubset(ALLOWED_COV_FEATURE_KEYS):
+            raise CoverageValidationError(
+                f"Feature {vf.get('id')!r} in compat_coverage.json has invalid keys {sorted(vf_keys)}"
+            )
+        if type(vf.get("wire_rejection_verified")) is not bool:
+            raise CoverageValidationError(
+                f"Feature {vf.get('id')!r} wire_rejection_verified must be boolean"
+            )
         seen_cov_fids.add(vf["id"])
         for fld in sync_fields:
             if not _strict_equal(cf.get(fld), vf.get(fld)):
@@ -1361,8 +1718,8 @@ def verify_freshness(
     referenced_cases: set[str] = set()
     for vf in cov_features:
         ev_list = vf.get("evidence")
-        if not isinstance(ev_list, list):
-            raise CoverageValidationError(f"Feature {vf['id']!r} evidence must be a list")
+        if not isinstance(ev_list, list) or not all(isinstance(e, dict) for e in ev_list):
+            raise CoverageValidationError(f"Feature {vf['id']!r} evidence must be a list of objects")
         if [f"{e.get('suite')}/{e.get('case_id')}" for e in ev_list] != vf["evidence_cases"]:
             raise CoverageValidationError(
                 f"Feature {vf['id']!r} live evidence list mismatches evidence_cases"
@@ -1427,6 +1784,213 @@ def verify_freshness(
     return coverage
 
 
+def _validate_coverage_for_render(coverage: Any) -> dict[str, Any]:
+    """Validate compat_coverage.json structure and recomputed aggregates before rendering or checking docs."""
+    if not isinstance(coverage, dict):
+        raise CoverageValidationError("compat_coverage.json must be a JSON object")
+    if set(coverage.keys()) != EXPECTED_COVERAGE_KEYS:
+        raise CoverageValidationError(
+            f"compat_coverage.json top-level keys mismatch: {sorted(coverage.keys())}"
+        )
+    if coverage.get("schema_version") != SCHEMA_VERSION:
+        raise CoverageValidationError(f"Invalid schema_version: {coverage.get('schema_version')!r}")
+    if coverage.get("catalog_name") != CATALOG_NAME:
+        raise CoverageValidationError(f"Invalid catalog_name: {coverage.get('catalog_name')!r}")
+    for req_s in ("catalog_version", "target_mongodb_version", "bloodb_version"):
+        if not isinstance(coverage.get(req_s), str) or not coverage[req_s].strip():
+            raise CoverageValidationError(f"compat_coverage.json {req_s!r} must be non-empty string")
+    commit_raw = coverage.get("bloodb_commit")
+    if commit_raw != _validate_hex_commit(commit_raw):
+        raise CoverageValidationError(f"compat_coverage.json bloodb_commit must be lowercase hex, got {commit_raw!r}")
+    _validate_iso_date(coverage.get("last_verified_date"))
+    _validate_aggregation_rules(coverage.get("aggregation_rules"))
+
+    oos = coverage.get("out_of_scope")
+    if not isinstance(oos, list):
+        raise CoverageValidationError("out_of_scope must be a list")
+    oos_ids: set[str] = set()
+    for item in oos:
+        if not isinstance(item, dict):
+            raise CoverageValidationError("Each out_of_scope entry must be an object")
+        oid = item.get("id")
+        if not isinstance(oid, str) or not oid or oid in oos_ids:
+            raise CoverageValidationError(f"Invalid or duplicate out_of_scope id: {oid!r}")
+        oos_ids.add(oid)
+        for req_k in ("name", "reason"):
+            if not isinstance(item.get(req_k), str) or not item[req_k].strip():
+                raise CoverageValidationError(f"out_of_scope {oid!r} missing non-empty {req_k!r}")
+
+    cov_cats = coverage.get("categories")
+    if not isinstance(cov_cats, list) or not cov_cats:
+        raise CoverageValidationError("compat_coverage.json 'categories' must be a non-empty list")
+    cat_map: dict[str, dict[str, Any]] = {}
+    cat_defs: list[dict[str, Any]] = []
+    for c in cov_cats:
+        if not isinstance(c, dict) or set(c.keys()) != CATEGORY_OUT_KEYS:
+            raise CoverageValidationError(f"Invalid category object in compat_coverage.json: {c!r}")
+        cid = c.get("id")
+        title = c.get("title")
+        desc = c.get("description")
+        if not isinstance(cid, str) or not cid or cid in cat_map:
+            raise CoverageValidationError(f"Invalid or duplicate category id: {cid!r}")
+        if not isinstance(title, str) or not title.strip():
+            raise CoverageValidationError(f"Category {cid!r} missing title")
+        if not isinstance(desc, str):
+            raise CoverageValidationError(f"Category {cid!r} description must be a string")
+        if not isinstance(c.get("counts"), dict) or set(c["counts"].keys()) != CATEGORY_COUNTS_KEYS:
+            raise CoverageValidationError(f"Category {cid!r} counts has invalid keys")
+        cat_entry = {"id": cid, "title": title, "description": desc}
+        cat_map[cid] = cat_entry
+        cat_defs.append(cat_entry)
+
+    cov_features = coverage.get("features")
+    if (
+        not isinstance(cov_features, list)
+        or not cov_features
+        or not _is_exact_int(coverage.get("total_catalog_features"))
+        or coverage["total_catalog_features"] != len(cov_features)
+    ):
+        raise CoverageValidationError("total_catalog_features mismatch with non-empty features list")
+
+    drv_versions = coverage.get("driver_versions")
+    if not isinstance(drv_versions, dict) or not drv_versions:
+        raise CoverageValidationError("driver_versions must be a non-empty object")
+    for s, ver in drv_versions.items():
+        if not isinstance(s, str) or not s.strip():
+            raise CoverageValidationError(f"Invalid suite name in driver_versions: {s!r}")
+        if not isinstance(ver, str) or not ver.strip() or ver.strip().lower() == "unknown":
+            raise CoverageValidationError(f"driver_versions[{s!r}] must be a known non-empty string")
+
+    metrics = coverage.get("metrics")
+    if not isinstance(metrics, dict):
+        raise CoverageValidationError("metrics must be an object")
+    drv = metrics.get("driver_compatibility")
+    if not isinstance(drv, dict) or set(drv.keys()) != {"overall", "drivers"}:
+        raise CoverageValidationError("driver_compatibility must have exact keys {'overall', 'drivers'}")
+    drivers = drv.get("drivers")
+    overall = drv.get("overall")
+    if not isinstance(drivers, dict) or not isinstance(overall, dict):
+        raise CoverageValidationError("driver_compatibility overall/drivers must be objects")
+    if set(drivers.keys()) != set(drv_versions.keys()):
+        raise CoverageValidationError("driver_compatibility.drivers keys do not match driver_versions")
+
+    re_drivers: dict[str, Any] = {}
+    ov_total = 0
+    ov_match = 0
+    ov_diffs = 0
+    ov_silent = 0
+    ov_by_kind = {k: {"matched": 0, "total": 0} for k in CASE_KINDS}
+    for s, sd in drivers.items():
+        if not isinstance(sd, dict) or set(sd.keys()) != DRIVER_ENTRY_KEYS:
+            raise CoverageValidationError(f"Driver {s!r} entry invalid")
+        if sd.get("suite") != s:
+            raise CoverageValidationError(f"Driver {s!r} suite field mismatch")
+        if not isinstance(sd.get("driver_name"), str) or not sd["driver_name"].strip():
+            raise CoverageValidationError(f"Driver {s!r} missing driver_name")
+        if sd.get("driver_version") != drv_versions[s]:
+            raise CoverageValidationError(f"Driver {s!r} driver_version != top-level driver_versions")
+        for req_int_k in ("total", "match", "diffs", "silent_ignore_violations"):
+            if not _is_exact_int(sd.get(req_int_k)) or sd[req_int_k] < 0:
+                raise CoverageValidationError(f"Driver {s!r} {req_int_k!r} must be non-negative int")
+        if sd["match"] + sd["diffs"] != sd["total"] or sd["silent_ignore_violations"] > sd["diffs"]:
+            raise CoverageValidationError(f"Driver {s!r} inconsistent totals/diffs/silent_ignore_violations")
+        if not _is_exact_number(sd.get("pass_rate_percent")) or not _strict_equal(
+            sd["pass_rate_percent"], _pct(sd["match"], sd["total"])
+        ):
+            raise CoverageValidationError(f"Driver {s!r} pass_rate_percent mismatch")
+        bk = sd.get("by_kind")
+        if not isinstance(bk, dict) or set(bk.keys()) != set(CASE_KINDS):
+            raise CoverageValidationError(f"Driver {s!r} by_kind keys invalid")
+        bk_matched_sum = 0
+        bk_total_sum = 0
+        re_bk: dict[str, dict[str, int]] = {}
+        for k in CASE_KINDS:
+            entry = bk.get(k)
+            if not isinstance(entry, dict) or set(entry.keys()) != BY_KIND_ENTRY_KEYS:
+                raise CoverageValidationError(f"Driver {s!r} by_kind[{k!r}] keys invalid")
+            km, kt = entry["matched"], entry["total"]
+            if not _is_exact_int(km) or not _is_exact_int(kt) or km < 0 or kt < 0 or km > kt:
+                raise CoverageValidationError(f"Driver {s!r} by_kind[{k!r}] invalid counts")
+            bk_matched_sum += km
+            bk_total_sum += kt
+            re_bk[k] = {"matched": km, "total": kt}
+            ov_by_kind[k]["matched"] += km
+            ov_by_kind[k]["total"] += kt
+        if bk_matched_sum != sd["match"] or bk_total_sum != sd["total"]:
+            raise CoverageValidationError(f"Driver {s!r} by_kind sums do not match total/match")
+        ov_total += sd["total"]
+        ov_match += sd["match"]
+        ov_diffs += sd["diffs"]
+        ov_silent += sd["silent_ignore_violations"]
+        re_drivers[s] = {
+            "suite": s,
+            "driver_name": sd["driver_name"],
+            "driver_version": drv_versions[s],
+            "total": sd["total"],
+            "match": sd["match"],
+            "diffs": sd["diffs"],
+            "pass_rate_percent": _pct(sd["match"], sd["total"]),
+            "silent_ignore_violations": sd["silent_ignore_violations"],
+            "by_kind": re_bk,
+        }
+
+    if set(overall.keys()) != DRIVER_OVERALL_KEYS:
+        raise CoverageValidationError("driver_compatibility.overall keys invalid")
+    re_overall = {
+        "total": ov_total,
+        "match": ov_match,
+        "diffs": ov_diffs,
+        "pass_rate_percent": _pct(ov_match, ov_total),
+        "silent_ignore_violations": ov_silent,
+        "by_kind": ov_by_kind,
+    }
+    if not _strict_equal(overall, re_overall):
+        raise CoverageValidationError("driver_compatibility.overall does not match recomputed driver sums")
+    re_drv = {"overall": re_overall, "drivers": re_drivers}
+
+    seen_fids: set[str] = set()
+    for vf in cov_features:
+        if not isinstance(vf, dict):
+            raise CoverageValidationError("Each feature in compat_coverage.json must be an object")
+        vf_keys = set(vf.keys())
+        if not REQUIRED_COV_FEATURE_KEYS.issubset(vf_keys) or not vf_keys.issubset(ALLOWED_COV_FEATURE_KEYS):
+            raise CoverageValidationError(
+                f"Feature {vf.get('id')!r} in compat_coverage.json has invalid keys {sorted(vf_keys)}"
+            )
+        fid = vf.get("id")
+        if not isinstance(fid, str) or not fid.strip() or fid in seen_fids:
+            raise CoverageValidationError(f"Invalid or duplicate feature id: {fid!r}")
+        seen_fids.add(fid)
+        if type(vf.get("wire_rejection_verified")) is not bool:
+            raise CoverageValidationError(f"Feature {fid!r} wire_rejection_verified must be boolean")
+        ev_list = vf.get("evidence")
+        if not isinstance(ev_list, list) or not all(isinstance(e, dict) for e in ev_list):
+            raise CoverageValidationError(f"Feature {fid!r} evidence must be a list of objects")
+        if [f"{e.get('suite')}/{e.get('case_id')}" for e in ev_list] != vf.get("evidence_cases"):
+            raise CoverageValidationError(f"Feature {fid!r} evidence list mismatches evidence_cases")
+        recomputed_wrv = _validate_feature_rules(
+            vf,
+            cat_map=cat_map,
+            live_evidence=ev_list,
+            overall_silent_ignores=ov_silent,
+        )
+        if not _strict_equal(vf.get("wire_rejection_verified"), recomputed_wrv):
+            raise CoverageValidationError(
+                f"Feature {fid!r} wire_rejection_verified={vf.get('wire_rejection_verified')!r} != {recomputed_wrv!r}"
+            )
+
+    re_status, re_cats, re_metrics = _compute_aggregates(cat_defs, cov_features, re_drv)
+    if not _strict_equal(coverage.get("status_counts"), re_status):
+        raise CoverageValidationError("status_counts drifted from recomputed feature counts")
+    if sum(re_status.values()) != coverage["total_catalog_features"]:
+        raise CoverageValidationError("status_counts sum != total_catalog_features")
+    if not _strict_equal(coverage.get("categories"), re_cats):
+        raise CoverageValidationError("categories breakdown drifted from recomputed feature counts")
+    if not _strict_equal(coverage.get("metrics"), re_metrics):
+        raise CoverageValidationError("metrics drifted from recomputed values")
+    return coverage
+
+
 def _cmd_build(args: argparse.Namespace) -> int:
     repo_root = args.repo_root.resolve()
     catalog_path = args.catalog if args.catalog.is_absolute() else (repo_root / args.catalog)
@@ -1435,7 +1999,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    meta = report.get("meta") or {}
+    if not isinstance(report, dict):
+        raise CoverageValidationError("compat_report must be a JSON object")
+    meta = report.get("meta") if report.get("meta") is not None else {}
+    if not isinstance(meta, dict):
+        raise CoverageValidationError("compat_report.meta must be a JSON object")
 
     bloodb_version = args.bloodb_version or meta.get("bloodb_version") or read_bloodb_package_version(repo_root)
     bloodb_commit = args.bloodb_commit or meta.get("bloodb_commit")
@@ -1479,7 +2047,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
     docs_path = args.docs if args.docs.is_absolute() else (repo_root / args.docs)
     readme_path = args.readme if args.readme.is_absolute() else (repo_root / args.readme)
 
-    coverage = json.loads(cov_path.read_text(encoding="utf-8"))
+    coverage = _validate_coverage_for_render(json.loads(cov_path.read_text(encoding="utf-8")))
     if args.write:
         _write_rendered_docs(coverage, docs_path=docs_path, readme_path=readme_path)
         return 0

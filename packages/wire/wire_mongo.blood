@@ -1057,6 +1057,9 @@ priv fn wire_check_fast_meta_cmd(
     fields: Vec<bloodb.doc.DocField>,
 ) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs } {
     if wire_try_fast_meta_cmd(host, cname) is .Some(meta_doc) {
+        if (meta_doc.get("ok") ?? bloodb.doc.DocValue.Float(1.0)) == bloodb.doc.DocValue.Float(0.0) {
+            return .Some(meta_doc)
+        }
         return match (try { wire_reject_unsupported_cmd_opts(fields, cname)? }) {
             .Ok(()) => .Some(meta_doc)
             .Err(e) => .Some(wire_err_doc_code(wire_error_code(e), e.code(), e.message()))

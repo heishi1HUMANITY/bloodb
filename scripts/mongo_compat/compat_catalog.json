@@ -166,7 +166,7 @@
         "mongoose_app/filter_sort_paginate_tasks"
       ],
       "caveats": [
-        "Inclusion/exclusion projections and $slice are supported; positional $, $elemMatch, and $meta projection operators are unsupported and fail closed."
+        "Inclusion projections (including _id: 0) and $slice are supported, and $meta: 'textScore' is supported on $text queries; general exclusion projections ({field: 0}) are implemented in packages/engine/query/query_update.blood but not yet parity-tested against mongod; positional $, $elemMatch, and non-textScore $meta projection operators are unsupported and fail closed."
       ]
     },
     {
@@ -945,6 +945,8 @@
       "evidence_cases": [
         "pymongo/create_list_drop_indexes",
         "node_driver/create_list_drop_indexes",
+        "pymongo/index_vs_collscan_equivalence",
+        "node_driver/index_vs_collscan_equivalence",
         "mongoose_app/sync_indexes_and_create_users",
         "mongoose_app/unique_email_duplicate_rejected"
       ],
@@ -1230,12 +1232,14 @@
       "name": "dropIndexes command",
       "category": "commands_ddl",
       "core_crud": false,
-      "status": "supported_verified",
+      "status": "supported_partial",
       "evidence_cases": [
         "pymongo/create_list_drop_indexes",
         "node_driver/create_list_drop_indexes"
       ],
-      "caveats": []
+      "caveats": [
+        "Single index removal by exact string name is verified against mongod; wildcard '*' (drop all indexes) and key-pattern spec removal are unsupported (code 26 / code 2)."
+      ]
     },
     {
       "id": "cmd_drop_database",
@@ -1363,7 +1367,7 @@
     },
     {
       "id": "wire_handshake_meta",
-      "name": "Wire handshake & metadata (hello, isMaster, ping, buildInfo, endSessions)",
+      "name": "Wire handshake & metadata (isMaster live-verified; hello, ping, buildInfo, endSessions implemented)",
       "category": "wire_protocol",
       "core_crud": false,
       "status": "supported_partial",
@@ -1373,7 +1377,7 @@
         "mongoose_app/sync_indexes_and_create_users"
       ],
       "caveats": [
-        "Driver discovery works across PyMongo, Node mongodb, and Mongoose; emits synthetic standalone primary metadata without full mongod build/topology fields."
+        "OP_MSG / OP_QUERY isMaster driver discovery is live-verified across PyMongo, Node mongodb, and Mongoose; hello, standalone ping, buildInfo, and endSessions are implemented in packages/wire/wire_mongo.blood with synthetic standalone primary metadata and not yet individually parity-tested against mongod."
       ]
     },
     {
