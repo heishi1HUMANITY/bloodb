@@ -859,6 +859,110 @@ async function runSuite(uri, timeoutMs) {
       )
     );
 
+    cases.push(
+      await makeUnsupportedCase(
+        'unsupported_let',
+        'unsupported_errors',
+        async () => {
+          const col = await freshCol('node_unsup_let');
+          await col.insertOne({ _id: 1, v: 'x' });
+          return col;
+        },
+        async (col) => col.find({ v: 'x' }, { let: { target: 'x' } }).toArray()
+      )
+    );
+
+    cases.push(
+      await makeUnsupportedCase(
+        'unsupported_pipeline_update',
+        'unsupported_errors',
+        async () => {
+          const col = await freshCol('node_unsup_pipe_upd');
+          await col.insertOne({ _id: 'pu1', v: 1 });
+          return col;
+        },
+        async (col) => {
+          const r = await col.updateOne({ _id: 'pu1' }, [{ $set: { v: 2 } }]);
+          return r.modifiedCount;
+        }
+      )
+    );
+
+    cases.push(
+      await makeUnsupportedCase(
+        'unsupported_capped_collection',
+        'unsupported_errors',
+        async () => {
+          const db = getDb();
+          try {
+            await db.dropCollection('node_unsup_capped');
+          } catch (err) {
+            if (isTransportOrTopologyError(err)) throw err;
+          }
+          return db;
+        },
+        async (db) => {
+          await db.createCollection('node_unsup_capped', { capped: true, size: 4096 });
+          await db.dropCollection('node_unsup_capped');
+          return { created: true };
+        }
+      )
+    );
+
+    cases.push(
+      await makeUnsupportedCase(
+        'unsupported_bypass_doc_validation',
+        'unsupported_errors',
+        async () => freshCol('node_unsup_bdv'),
+        async (col) => {
+          const r = await col.insertOne({ _id: 'bdv1', v: 1 }, { bypassDocumentValidation: true });
+          return r.insertedId;
+        }
+      )
+    );
+
+    cases.push(
+      await makeUnsupportedCase(
+        'unsupported_agg_out',
+        'unsupported_errors',
+        async () => {
+          const col = await freshCol('node_unsup_out');
+          await col.insertOne({ _id: 1, v: 10 });
+          return col;
+        },
+        async (col) => {
+          const out = await col.aggregate([{ $out: 'node_unsup_out_dst' }]).toArray();
+          try {
+            await getDb().dropCollection('node_unsup_out_dst');
+          } catch (err) {
+            if (isTransportOrTopologyError(err)) throw err;
+          }
+          return { count: out.length };
+        }
+      )
+    );
+
+    cases.push(
+      await makeUnsupportedCase(
+        'unsupported_agg_merge',
+        'unsupported_errors',
+        async () => {
+          const col = await freshCol('node_unsup_merge');
+          await col.insertOne({ _id: 1, v: 10 });
+          return col;
+        },
+        async (col) => {
+          const out = await col.aggregate([{ $merge: { into: 'node_unsup_merge_dst' } }]).toArray();
+          try {
+            await getDb().dropCollection('node_unsup_merge_dst');
+          } catch (err) {
+            if (isTransportOrTopologyError(err)) throw err;
+          }
+          return { count: out.length };
+        }
+      )
+    );
+
     const elapsed_ms = Number((performance.now() - t0).toFixed(3));
     return {
       suite: 'node_driver',

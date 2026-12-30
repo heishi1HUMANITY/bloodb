@@ -13,6 +13,7 @@ if str(MONGO_COMPAT_DIR) not in sys.path:
     sys.path.insert(0, str(MONGO_COMPAT_DIR))
 
 import bench_compare as bc  # noqa: E402
+import compat_coverage as cc  # noqa: E402
 import normalizer as norm  # noqa: E402
 import run_compat as rc_mod  # noqa: E402
 import wire_bench_client as wbc  # noqa: E402
@@ -446,6 +447,444 @@ class WireFramingTests(unittest.TestCase):
         bad_op = wbc.pack_msg_header(21, 1, 0, 2004) + b"\x00" * 5
         with self.assertRaises(ValueError):
             wbc.parse_op_msg_frame(bad_op)
+
+
+class CompatCoverageTests(unittest.TestCase):
+    def _sample_catalog_and_report(self):
+        catalog = {
+            "catalog_version": "1.0.0",
+            "catalog_name": "MongoDB Compatibility Catalog",
+            "target_mongodb_version": "8.3.16",
+            "categories": [
+                {"id": "core_crud", "title": "Core CRUD", "description": "CRUD ops"},
+                {"id": "wire_fail_closed", "title": "Fail Closed", "description": "Rejections"},
+            ],
+            "aggregation_rules": {
+                "statuses": {st: f"Desc for {st}" for st in cc.VALID_STATUSES},
+                "metrics": {
+                    "verified_feature_coverage": "desc",
+                    "core_crud_coverage": "desc",
+                    "driver_compatibility": "desc",
+                    "explicit_rejection_coverage": "desc",
+                    "silent_ignore_violations": "desc",
+                },
+            },
+            "out_of_scope": [
+                {"id": "oos_1", "name": "Sharding", "reason": "Single node"},
+            ],
+            "features": [
+                {
+                    "id": "f_crud_ok",
+                    "name": "insertOne",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "supported_verified",
+                    "evidence_cases": ["pymongo/c_insert"],
+                    "caveats": [],
+                },
+                {
+                    "id": "f_crud_partial",
+                    "name": "find projection",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "supported_partial",
+                    "evidence_cases": ["node_driver/c_proj"],
+                    "caveats": ["Positional $ unsupported"],
+                },
+                {
+                    "id": "f_crud_not_impl",
+                    "name": "bulkWrite",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "not_implemented",
+                    "evidence_cases": [],
+                    "caveats": [],
+                },
+                {
+                    "id": "f_crud_unverified",
+                    "name": "killCursors",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "unverified",
+                    "evidence_cases": [],
+                    "caveats": ["Implemented in engine"],
+                },
+                {
+                    "id": "f_http_only",
+                    "name": "ACID transactions",
+                    "category": "wire_fail_closed",
+                    "core_crud": False,
+                    "status": "supported_http_only",
+                    "evidence_cases": ["pymongo/c_tx"],
+                    "caveats": [],
+                    "http_alternative": "HTTP /api",
+                    "wire_rejection_error": {"code": 20, "codeName": "IllegalOperation"},
+                },
+                {
+                    "id": "f_fail_closed",
+                    "name": "collation",
+                    "category": "wire_fail_closed",
+                    "core_crud": False,
+                    "status": "fail_closed_unsupported",
+                    "evidence_cases": ["mongoose_app/c_col"],
+                    "caveats": [],
+                    "wire_rejection_error": {"code": 2, "codeName": "INVALID_QUERY"},
+                },
+            ],
+        }
+        report = {
+            "meta": {
+                "real_mongo_version": "8.3.16",
+                "driver_versions": {"pymongo": "4.20.3", "node_driver": "7.10.1", "mongoose_app": "9.13.7"},
+            },
+            "suites": {
+                "pymongo": {"total": 2, "match": 2},
+                "node_driver": {"total": 1, "match": 1},
+                "mongoose_app": {"total": 1, "match": 1},
+            },
+            "overall": {"total": 4, "match": 4, "silent_ignore_violation": 0},
+            "diffs": [],
+            "cases": [
+                {"suite": "pymongo", "id": "c_insert", "category": "crud", "kind": "parity", "status": "match"},
+                {"suite": "node_driver", "id": "c_proj", "category": "crud", "kind": "parity", "status": "match"},
+                {"suite": "pymongo", "id": "c_tx", "category": "unsupported_errors", "kind": "unsupported_must_error", "status": "match"},
+                {"suite": "mongoose_app", "id": "c_col", "category": "unsupported_errors", "kind": "unsupported_must_error", "status": "match"},
+            ],
+            "raw": {
+                "bloodb": {
+                    "pymongo": {
+                        "driver_version": "4.20.3",
+                        "cases": [
+                            {"id": "c_insert", "kind": "parity", "ok": True, "error": None},
+                            {"id": "c_tx", "kind": "unsupported_must_error", "ok": False, "error": {"code": 20, "codeName": "IllegalOperation"}},
+                        ],
+                    },
+                    "node_driver": {
+                        "driver_version": "7.10.1",
+                        "cases": [{"id": "c_proj", "kind": "parity", "ok": True, "error": None}],
+                    },
+                    "mongoose_app": {
+                        "driver_version": "9.13.7",
+                        "cases": [
+                            {"id": "c_col", "kind": "unsupported_must_error", "ok": False, "error": {"code": 2, "codeName": "INVALID_QUERY"}},
+                        ],
+                    },
+                }
+            },
+        }
+        return catalog, report
+
+    def test_exact_five_metrics_and_anti_inflation_separation(self):
+        catalog, report = self._sample_catalog_and_report()
+        cov = cc.evaluate_catalog(
+            catalog,
+            report,
+            bloodb_version="0.3.0",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        self.assertEqual(cov["total_catalog_features"], 6)
+        self.assertEqual(
+            cov["status_counts"],
+            {
+                "supported_verified": 1,
+                "supported_partial": 1,
+                "supported_http_only": 1,
+                "fail_closed_unsupported": 1,
+                "not_implemented": 1,
+                "unverified": 1,
+            },
+        )
+        m = cov["metrics"]
+        # fail_closed_unsupported and supported_partial must NOT inflate strict verified_feature_coverage
+        vfc = m["verified_feature_coverage"]
+        self.assertEqual(vfc["numerator"], 1)
+        self.assertEqual(vfc["denominator"], 6)
+        self.assertEqual(vfc["percent"], 16.67)
+        self.assertEqual(vfc["including_partial_numerator"], 2)
+        self.assertEqual(vfc["including_partial_percent"], 33.33)
+
+        # core_crud_coverage: 1/4 strict, 2/4 incl. partial
+        ccc = m["core_crud_coverage"]
+        self.assertEqual(ccc["numerator"], 1)
+        self.assertEqual(ccc["denominator"], 4)
+        self.assertEqual(ccc["percent"], 25.0)
+        self.assertEqual(ccc["including_partial_numerator"], 2)
+
+        # driver_compatibility: 4/4 (100%)
+        drv = m["driver_compatibility"]
+        self.assertEqual(drv["overall"]["match"], 4)
+        self.assertEqual(drv["overall"]["total"], 4)
+        self.assertEqual(drv["overall"]["pass_rate_percent"], 100.0)
+        self.assertEqual(drv["overall"]["by_kind"]["parity"], {"matched": 2, "total": 2})
+        self.assertEqual(drv["overall"]["by_kind"]["unsupported_must_error"], {"matched": 2, "total": 2})
+
+        # explicit_rejection_coverage: 2/3 (fail_closed_unsupported + supported_http_only verified, not_implemented unverified)
+        erc = m["explicit_rejection_coverage"]
+        self.assertEqual(erc["numerator"], 2)
+        self.assertEqual(erc["denominator"], 3)
+        self.assertEqual(erc["percent"], 66.67)
+        self.assertEqual(erc["by_status"]["fail_closed_unsupported"], {"verified": 1, "total": 1})
+        self.assertEqual(erc["by_status"]["supported_http_only"], {"verified": 1, "total": 1})
+        self.assertEqual(erc["by_status"]["not_implemented"], {"verified": 0, "total": 1})
+
+        self.assertEqual(m["silent_ignore_violations"], {"value": 0, "required": 0, "ok": True})
+
+    def test_anti_inflation_validation_rejections(self):
+        import copy
+
+        def check_bad(mutator):
+            cat, rep = self._sample_catalog_and_report()
+            mutator(cat, rep)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.evaluate_catalog(
+                    cat,
+                    rep,
+                    bloodb_version="0.3.0",
+                    bloodb_commit="abcdef1234567",
+                    last_verified_date="2026-12-30",
+                    strict=True,
+                )
+
+        # supported_verified without evidence
+        check_bad(lambda c, r: (
+            c["features"][0].update({"evidence_cases": []}),
+            c["features"].append({"id": "extra", "name": "e", "category": "core_crud", "core_crud": False, "status": "supported_verified", "evidence_cases": ["pymongo/c_insert"], "caveats": []}),
+        ))
+        # supported_verified with non-match evidence
+        check_bad(lambda c, r: r["cases"][0].update({"status": "value_mismatch"}))
+        # supported_partial without caveats
+        check_bad(lambda c, r: c["features"][1].update({"caveats": []}))
+        # fail_closed_unsupported without wire_rejection_error
+        check_bad(lambda c, r: c["features"][5].pop("wire_rejection_error"))
+        # fail_closed_unsupported with silent ignore
+        check_bad(lambda c, r: r["cases"][3].update({"status": "silent_ignore_violation"}))
+        # fail_closed_unsupported with mismatched error code
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"].update({"code": 99}))
+        # fail_closed_unsupported with None error code (no raw error code bypass!)
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"].pop("code"))
+        # fail_closed_unsupported with mismatched codeName
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"].update({"codeName": "WrongCodeName"}))
+        # supported_http_only without http_alternative
+        check_bad(lambda c, r: c["features"][4].pop("http_alternative"))
+        # not_implemented with evidence_cases
+        check_bad(lambda c, r: c["features"][2].update({"evidence_cases": ["pymongo/c_insert"]}))
+        # unverified with evidence_cases
+        check_bad(lambda c, r: c["features"][3].update({"evidence_cases": ["pymongo/c_insert"]}))
+        # orphan test case not referenced by any feature
+        check_bad(lambda c, r: r["cases"].append({"suite": "pymongo", "id": "orphan_case", "category": "crud", "kind": "parity", "status": "match"}))
+        # duplicate feature IDs
+        check_bad(lambda c, r: c["features"].append(copy.deepcopy(c["features"][0])))
+        # missing / unknown / mismatched real_mongo_version
+        check_bad(lambda c, r: r["meta"].pop("real_mongo_version"))
+        check_bad(lambda c, r: r["meta"].update({"real_mongo_version": "unknown"}))
+        check_bad(lambda c, r: r["meta"].update({"real_mongo_version": "7.0.0"}))
+        # invalid kind and raw.bloodb contradictions
+        check_bad(lambda c, r: r["cases"][0].update({"kind": "bogus_kind"}))
+        check_bad(lambda c, r: r["raw"]["bloodb"]["pymongo"]["cases"][0].update({"ok": False}))
+        check_bad(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0].update({"kind": "parity"}))
+
+        # wire_rejection_verified MUST stay False on supported_verified feature with error_parity case
+        cat_ep, rep_ep = self._sample_catalog_and_report()
+        cat_ep["features"][0]["evidence_cases"] = ["pymongo/c_insert", "pymongo/c_ep"]
+        rep_ep["cases"].append({"suite": "pymongo", "id": "c_ep", "category": "error_parity", "kind": "error_parity", "status": "match"})
+        rep_ep["raw"]["bloodb"]["pymongo"]["cases"].append(
+            {"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound"}}
+        )
+        cov_ep = cc.evaluate_catalog(
+            cat_ep,
+            rep_ep,
+            bloodb_version="0.3.0",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        self.assertFalse(cov_ep["features"][0]["wire_rejection_verified"])
+
+    def test_build_render_check_roundtrip_and_tamper_detection(self):
+        import copy
+        import json
+        import tempfile
+
+        catalog, report = self._sample_catalog_and_report()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text('Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8")
+
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    cases = []\n    cases.append(make_case("c_insert", "crud", lambda: 1))\n    cases.append(make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error"))\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "cases.push(await makeCase('c_proj', 'crud', async () => 1));\n",
+                encoding="utf-8",
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "cases.push(await makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' }));\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+            (root / "README.md").write_text(
+                f"# BlooDB\n\n{cc.README_BEGIN}\nold\n{cc.README_END}\n\n## Tail\n",
+                encoding="utf-8",
+            )
+
+            cov_path = root / "benchmarks" / "results" / "compat_coverage.json"
+            docs_path = root / "docs" / "compatibility.md"
+            rdm_path = root / "README.md"
+
+            rc_build = cc.main([
+                "--repo-root", str(root),
+                "build",
+                "--report", str(rep_path),
+                "--catalog", str(cat_path),
+                "--out", str(cov_path),
+                "--bloodb-commit", "deadbeef1234",
+                "--date", "2026-12-30",
+            ])
+            self.assertEqual(rc_build, 0)
+            rc_render = cc.main([
+                "--repo-root", str(root),
+                "render",
+                "--coverage", str(cov_path),
+                "--docs", str(docs_path),
+                "--readme", str(rdm_path),
+                "--write",
+            ])
+            self.assertEqual(rc_render, 0)
+            rc_check = cc.main(["--repo-root", str(root), "check"])
+            self.assertEqual(rc_check, 0)
+
+            orig_cov_txt = cov_path.read_text(encoding="utf-8")
+            orig_doc = docs_path.read_text(encoding="utf-8")
+            orig_rdm = rdm_path.read_text(encoding="utf-8")
+            orig_cov = json.loads(orig_cov_txt)
+
+            def check_tampered_cov(mutator):
+                bad = copy.deepcopy(orig_cov)
+                mutator(bad)
+                cov_path.write_text(json.dumps(bad, indent=2), encoding="utf-8")
+                with self.assertRaises(cc.CoverageValidationError):
+                    cc.verify_freshness(root)
+                cov_path.write_text(orig_cov_txt, encoding="utf-8")
+
+            # Tamper 1: docs/compatibility.md & README.md drift
+            docs_path.write_text(orig_doc + "\ntampered\n", encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            docs_path.write_text(orig_doc, encoding="utf-8")
+
+            rdm_path.write_text(orig_rdm.replace("100.00%", "99.00%"), encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            rdm_path.write_text(orig_rdm, encoding="utf-8")
+
+            # Tamper 2: compat_catalog.json drift & duplicate feature IDs
+            bad_cat = copy.deepcopy(catalog)
+            bad_cat["features"][0]["name"] = "tampered"
+            cat_path.write_text(json.dumps(bad_cat, indent=2), encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            bad_cat_dup = copy.deepcopy(catalog)
+            bad_cat_dup["features"].append(copy.deepcopy(catalog["features"][0]))
+            cat_path.write_text(json.dumps(bad_cat_dup, indent=2), encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            cat_path.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+
+            # Tamper 3: bloodb_version, stored metrics, pass_rate_percent, by_kind, fabricated driver, driver_versions
+            check_tampered_cov(lambda b: b.update({"bloodb_version": "9.9.9"}))
+            check_tampered_cov(lambda b: b["metrics"]["verified_feature_coverage"].update({"percent": 99.99}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"]["pymongo"].update({"pass_rate_percent": 12.34}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"]["pymongo"]["by_kind"]["parity"].update({"matched": 0}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["overall"]["by_kind"]["parity"].update({"matched": 0}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["drivers"].update({"fake": copy.deepcopy(b["metrics"]["driver_compatibility"]["drivers"]["pymongo"])}))
+            check_tampered_cov(lambda b: b["driver_versions"].update({"pymongo": "0.0.0"}))
+            check_tampered_cov(lambda b: b["driver_versions"].pop("pymongo"))
+
+            # Tamper 4: bool-as-int tampering (False == 0, True == 1)
+            check_tampered_cov(lambda b: b["metrics"]["silent_ignore_violations"].update({"value": False}))
+            check_tampered_cov(lambda b: b["metrics"]["driver_compatibility"]["overall"].update({"diffs": False}))
+            check_tampered_cov(lambda b: b["status_counts"].update({"supported_verified": True}))
+
+            # Tamper 5: forged evidence kind & None bloodb_error_code
+            check_tampered_cov(lambda b: b["features"][0]["evidence"][0].update({"kind": "unsupported_must_error"}))
+            check_tampered_cov(lambda b: b["features"][5]["evidence"][0].update({"bloodb_error_code": None}))
+            check_tampered_cov(lambda b: b["features"][5]["evidence"][0].update({"bloodb_error_code_name": "WrongName"}))
+
+            # Tamper 6: suite parser edge cases (unmapped kwarg, template literal, commented-out case)
+            orig_py = (mc_dir / "pymongo_suite.py").read_text(encoding="utf-8")
+            (mc_dir / "pymongo_suite.py").write_text(
+                orig_py + '    cases.append(make_case(case_id="extra_kwarg", category="crud", fn=lambda: 1))\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+            (mc_dir / "pymongo_suite.py").write_text(orig_py, encoding="utf-8")
+
+            orig_nd = (mc_dir / "node_driver_suite.mjs").read_text(encoding="utf-8")
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "// makeCase('commented_out', 'crud', async () => 1);\nconst s = \"makeCase('in_string', 'crud')\";\nfunction helper_makeCase() {}\nobj.makeCase('in_member', 'crud');\n"
+                + orig_nd,
+                encoding="utf-8",
+            )
+            extracted_nd = cc.extract_suite_cases(root)["node_driver"]
+            self.assertEqual(extracted_nd, {"c_proj": "parity"})
+
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                orig_nd + "cases.push(await makeCase(`tpl_case`, 'crud', async () => 1));\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(root)
+
+    def test_markdown_escaping_and_dirty_tree_guard(self):
+        import copy
+
+        cat, rep = self._sample_catalog_and_report()
+        cat["catalog_name"] = "MongoDB Compatibility Catalog"
+        cat["features"][5]["wire_rejection_error"]["codeName"] = "BAD|NAME\r\nLINE2"
+        rep["raw"]["bloodb"]["mongoose_app"]["cases"][0]["error"]["codeName"] = "BAD|NAME\r\nLINE2"
+        rep["meta"]["driver_versions"]["pymongo"] = "4.20|evil\n"
+        cov = cc.evaluate_catalog(
+            cat,
+            rep,
+            bloodb_version="0.3|rc1",
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-30",
+            strict=True,
+        )
+        doc_md = cc.render_compatibility_md(cov)
+        rdm_md = cc.render_readme_section(cov)
+        self.assertIn("4.20\\|evil", doc_md)
+        self.assertIn("4.20\\|evil", rdm_md)
+        self.assertIn("BAD\\|NAME  LINE2", doc_md)
+        self.assertIn("BAD\\|NAME  LINE2", rdm_md)
+        self.assertIn("0.3\\|rc1", doc_md)
+
+        # Dirty-tree provenance guard refuses --update-scorecard when Blood sources are dirty
+        with patch.object(rc_mod, "_check_bloodb_sources_clean", return_value=[" M packages/wire/wire_mongo.blood"]):
+            with patch.object(sys, "argv", ["run_compat.py", "--target", "both", "--strict", "--update-scorecard"]):
+                self.assertEqual(rc_mod.main(), 2)
+
+    def test_live_repo_suite_case_extraction_matches_97_cases(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        extracted = cc.extract_suite_cases(repo_root)
+        self.assertEqual(len(extracted["pymongo"]), 42)
+        self.assertEqual(len(extracted["node_driver"]), 42)
+        self.assertEqual(len(extracted["mongoose_app"]), 13)
+        self.assertEqual(sum(len(v) for v in extracted.values()), 97)
+        self.assertEqual(list(extracted["pymongo"].keys()), list(extracted["node_driver"].keys()))
+        self.assertEqual(extracted["pymongo"], extracted["node_driver"])
 
 
 if __name__ == "__main__":

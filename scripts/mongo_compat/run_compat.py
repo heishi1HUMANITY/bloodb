@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,15 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from compat_coverage import (  # noqa: E402
+    DEFAULT_CATALOG_REL,
+    DEFAULT_DOCS_REL,
+    DEFAULT_README_REL,
+    evaluate_catalog,
+    read_bloodb_package_version,
+    render_compatibility_md,
+    update_readme_text,
+)
 from normalizer import build_diff_report, render_markdown_report  # noqa: E402
 
 
@@ -337,6 +347,29 @@ def _validate_real_only(real_runs: dict[str, dict[str, Any]]) -> tuple[int, list
     return total_cases, real_errors
 
 
+def _detect_git_commit() -> str:
+    res = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _check_bloodb_sources_clean(repo_root: Path | None = None) -> list[str]:
+    root = repo_root or REPO_ROOT
+    res = subprocess.run(
+        ["git", "status", "--porcelain", "--", "packages/", "app/", "workspace.blood", "package.lock"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [ln for ln in res.stdout.splitlines() if ln.strip()]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run BlooDB MongoDB Wire compatibility harness")
     parser.add_argument("--target", choices=["both", "real", "bloodb"], default="both")
@@ -347,7 +380,23 @@ def main() -> int:
     parser.add_argument("--timeout-ms", type=int, default=2000)
     parser.add_argument("--out-dir", default=".cache/mongo_compat/reports")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--update-scorecard", action="store_true")
+    parser.add_argument("--allow-dirty", action="store_true")
+    parser.add_argument("--coverage-out", default="benchmarks/results/compat_coverage.json")
     args = parser.parse_args()
+
+    if args.update_scorecard and args.target != "both":
+        parser.error("--update-scorecard requires --target both")
+    if args.update_scorecard and not args.allow_dirty:
+        dirty_lines = _check_bloodb_sources_clean()
+        if dirty_lines:
+            print(
+                "ERROR: Refusing --update-scorecard while BlooDB source files have uncommitted changes "
+                "(commit BlooDB source edits first so bloodb_commit matches the tested binary, or pass --allow-dirty for local dry-runs):\n  "
+                + "\n  ".join(dirty_lines),
+                file=sys.stderr,
+            )
+            return 2
 
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     if not suites:
@@ -366,6 +415,9 @@ def main() -> int:
         "timeout_ms": args.timeout_ms,
         "bloodb_bin": str(bloodb_bin),
         "bloodb_in_memory": args.bloodb_in_memory,
+        "bloodb_version": read_bloodb_package_version(REPO_ROOT),
+        "bloodb_commit": _detect_git_commit(),
+        "last_verified_date": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
     }
 
     mongoms_proc = None
@@ -403,6 +455,16 @@ def main() -> int:
     finally:
         stop_mongoms(mongoms_proc)
         stop_bloodb(bloodb_proc, bloodb_data)
+
+    driver_versions: dict[str, str] = {}
+    for s in suites:
+        ver = (
+            (bloodb_runs.get(s) or {}).get("driver_version")
+            or (real_runs.get(s) or {}).get("driver_version")
+            or "unknown"
+        )
+        driver_versions[s] = str(ver)
+    meta["driver_versions"] = driver_versions
 
     if args.target == "real":
         total_cases, real_errors = _validate_real_only(real_runs)
@@ -446,6 +508,33 @@ def main() -> int:
     if args.strict and len(report["diffs"]) > 0:
         print(f"STRICT FAILURE: {len(report['diffs'])} diffs found.", file=sys.stderr)
         return 1
+
+    if args.update_scorecard:
+        catalog_path = REPO_ROOT / DEFAULT_CATALOG_REL
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        coverage = evaluate_catalog(
+            catalog,
+            report,
+            bloodb_version=meta["bloodb_version"],
+            bloodb_commit=meta["bloodb_commit"],
+            last_verified_date=meta["last_verified_date"],
+            strict=True,
+        )
+        cov_path = resolve_repo_path(args.coverage_out)
+        cov_path.parent.mkdir(parents=True, exist_ok=True)
+        cov_path.write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
+
+        docs_path = REPO_ROOT / DEFAULT_DOCS_REL
+        docs_path.parent.mkdir(parents=True, exist_ok=True)
+        docs_path.write_text(render_compatibility_md(coverage), encoding="utf-8")
+
+        readme_path = REPO_ROOT / DEFAULT_README_REL
+        readme_path.write_text(
+            update_readme_text(readme_path.read_text(encoding="utf-8"), coverage),
+            encoding="utf-8",
+        )
+        print(f"Scorecard updated:\n  - {cov_path}\n  - {docs_path}\n  - {readme_path}")
+
     return 0
 
 

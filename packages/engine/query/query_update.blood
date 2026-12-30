@@ -488,6 +488,14 @@ priv fn validate_replacement_fields(fields: Vec<bloodb.doc.DocField>) fails { bl
 priv fn validate_push_spec(pval: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
     if pval is .Obj(pfields) {
         if is_operator_obj(pfields) {
+            let pi: u64 = 0u64
+            while pi < pfields.len() {
+                let k = pfields[pi].key
+                if k != r"$each" && k != r"$sort" && k != r"$slice" {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported $$push modifier '${k}'" }
+                }
+                pi = pi + 1u64
+            }
             if pval.get(r"$each") is .Some(ev) {
                 if !(ev is .Arr(_)) {
                     fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
@@ -502,6 +510,26 @@ priv fn validate_push_spec(pval: bloodb.doc.DocValue) fails { bloodb.doc.DbError
             if pval.get(r"$slice") is .Some(sl) {
                 let dummy: Vec<bloodb.doc.DocValue> = []
                 apply_push_slice(mut dummy, sl)?
+            }
+        }
+    }
+}
+
+priv fn validate_add_to_set_spec(val: bloodb.doc.DocValue) fails { bloodb.doc.DbError } {
+    if val is .Obj(pf) {
+        if is_operator_obj(pf) {
+            let pi: u64 = 0u64
+            while pi < pf.len() {
+                let k = pf[pi].key
+                if k != r"$each" {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported $$addToSet modifier '${k}'" }
+                }
+                pi = pi + 1u64
+            }
+            if val.get(r"$each") is .Some(ev) {
+                if !(ev is .Arr(_)) {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
+                }
             }
         }
     }
@@ -558,15 +586,7 @@ priv fn validate_update_entry(op: str, entry: bloodb.doc.DocField) fails { blood
     } else if op == r"$push" {
         validate_push_spec(entry.val)?
     } else if op == r"$addToSet" {
-        if entry.val is .Obj(pf) {
-            if is_operator_obj(pf) {
-                if entry.val.get(r"$each") is .Some(ev) {
-                    if !(ev is .Arr(_)) {
-                        fail bloodb.doc.DbError.InvalidQuery { msg: r"$each expects an array" }
-                    }
-                }
-            }
-        }
+        validate_add_to_set_spec(entry.val)?
     }
 }
 
@@ -689,6 +709,9 @@ priv fn validate_proj_path(path: str) fails { bloodb.doc.DbError } {
         while i < parts.len() {
             if parts[i].is_empty() {
                 fail bloodb.doc.DbError.InvalidQuery { msg: "Empty segment in projection path '${path}'" }
+            }
+            if parts[i].starts_with(r"$") {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported projection path segment '${parts[i]}' in '${path}'" }
             }
             i = i + 1u64
         }
