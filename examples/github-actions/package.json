@@ -1,0 +1,13 @@
+{
+  "name": "bloodb-example-github-actions",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal runnable Node.js test consumer for the GitHub Actions + @bloodb/bloodb CI example",
+  "scripts": {
+    "test": "node --test ./index.test.mjs"
+  },
+  "devDependencies": {
+    "@bloodb/bloodb": "^0.3.1"
+  }
+}

@@ -8,17 +8,17 @@ Self-contained Python `unittest` suite using `pymongo` against an ephemeral in-m
 
 1. `BLOODB_BIN=/path/to/bloodb`
 2. `bloodb` on `PATH`
-3. Local `@bloodb/bloodb` install via `npx --no-install bloodb`
+3. Local `@bloodb/bloodb` install (resolved directly via `@bloodb/bloodb` `resolveBinary()`, or `npx --no-install bloodb` inside a dedicated process group)
 
 ## What It Verifies
 
-- Subprocess launch (`bloodb serve --in-memory --port 0 --mongo-port 0 --ready-json`) and single-line JSON readiness parsing
+- Subprocess launch (`bloodb serve --in-memory --port 0 --mongo-port 0 --ready-json`) in a dedicated POSIX process group and bounded single-line JSON readiness parsing
 - CRUD (`insert_one`, `insert_many`, `find_one`, `find`, `find_one_and_update`, `delete_one`, `count_documents`)
 - Unique index enforcement (`DuplicateKeyError`, code `11000`)
 - Aggregation pipeline (`$match`, `$group`, `$sort`)
 - Multi-database namespace isolation
 - Fail-closed Wire rejection for unsupported `collation` (`OperationFailure`, code `2`)
-- Clean `SIGTERM` teardown with zero zombie processes
+- Clean process-group `SIGTERM` teardown with zero zombie or orphan processes
 
 ## Run
 

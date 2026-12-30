@@ -75,7 +75,7 @@ Workspace-level grants in [`workspace.blood`](../workspace.blood):
 All filesystem operations in `bloodb.engine` route through the private `sio_*` gateway in [`packages/engine/storage/storage_io.blood`](../packages/engine/storage/storage_io.blood), which also defines `StorageMode` (`Disk` vs. `Memory`).
 
 - **`StorageMode.Disk`**: Uses host OS file descriptors (`std.sys.Host`), advisory `flock` (`bloodb.lock`), and durable `std.os.SyncMode.Stable` (`fsync`).
-- **`StorageMode.Memory`** (`--in-memory`): Runs the exact same page, WAL, and index code paths inside `provide { std.sys.MemFs() }` anchored at `IN_MEMORY_DATA_DIR = "/bloodb_memory"`, touching zero host files.
+- **`StorageMode.Memory`** (`--in-memory`): Shares the same engine, page, WAL, and index pipeline inside `provide { std.sys.MemFs() }` anchored at `IN_MEMORY_DATA_DIR = "/bloodb_memory"`, touching zero host files, while explicitly bypassing disk-only WAL archival (`wal_archive/*.wal`) during checkpoints ([`engine_checkpoint.blood`](../packages/engine/core/engine_checkpoint.blood#L760-L765)).
 
 ### Slotted Pages (`BPAG`), LRU Buffer Pool & Safe Filenames
 
@@ -152,7 +152,7 @@ CLI / CGI Processes ──────► POSIX flock (acquire_lock on <data_dir
 When `--mongo-port` is enabled, BlooDB runs a non-blocking TCP event loop via `std.sys.Poll` ([`packages/wire/wire_reactor.blood`](../packages/wire/wire_reactor.blood)):
 - **Connection management**: Multiplexes up to `DEFAULT_MAX_WIRE_CONNS = 128` active connections (configurable via `--mongo-max-conns`), using a bounded `Rejecting` drain pool (`MAX_REJECTING_CONNS = 16`) when saturated, `MAX_WIRE_MSG_BYTES = 32 MiB`, and `MAX_WIRE_TX_BYTES = 64 MiB`.
 - **Protocol framing (`wire_mongo.blood`)**: Decodes `OP_MSG` (`2013`, rejecting unknown required flag bits) and `OP_QUERY` (`2004`, replying with `OP_REPLY` `1` for driver handshake discovery), normalizes Int64 `cursor.id` (`cur_<n>`), encodes/decodes IEEE 754-2008 BID `Decimal128` (`0x13`), and executes commands exclusively through `bloodb.command.CommandHost`.
-- **Namespace & security gates**: Isolates arbitrary `<db>.<col>` namespaces (`[a-zA-Z0-9_-]{1,63}`, returning `73 InvalidNamespace` on malformed `$db`), fails closed when authentication is enabled (`13 UNAUTHORIZED`), rejects unsupported Wire options (`2 INVALID_QUERY`) and Wire multi-doc transactions (`20 IllegalOperation`), and maps unknown commands to `59 CommandNotFound`.
+- **Namespace & security gates**: Isolates arbitrary `<db>.<col>` namespaces (`[a-zA-Z0-9_-]{1,63}`, returning `73 InvalidNamespace` on malformed `$db`), fails closed when authentication is enabled (`13 UNAUTHORIZED` for commands; `MechanismUnavailable` with no numeric `code` for `saslStart`/`saslContinue`), rejects unsupported Wire options (`2 INVALID_QUERY`) and Wire multi-doc transactions (`20 IllegalOperation`), and maps unknown commands to `59 CommandNotFound`.
 
 ### Five Modes in One Binary (`app/bloodb/main.blood`)
 

@@ -2,9 +2,13 @@
 
 Demonstrates running concurrent Vitest test files against isolated ephemeral BlooDB instances in both Node.js `worker_threads` (`pool: 'threads'`) and child processes (`pool: 'forks'`).
 
-## Why `worker_threads` Requires Explicit `await db.stop()`
+## Worker Teardown Models (Vitest `forks`, Vitest `threads`, Jest)
 
-When Vitest runs tests in `pool: 'threads'`, each test file executes inside a Node.js `worker_threads` worker. Worker thread termination does **not** deliver process-level POSIX signals (`SIGINT`, `SIGTERM`, `SIGHUP`) to the worker's `process` object, and `process.on('exit')` inside a worker is not guaranteed to run on forced termination. Always call `await db.stop()` inside `afterAll` so the spawned `bloodb` subprocess and any temporary state are torn down cleanly.
+Always call `await db.stop()` inside `afterAll` so spawned `bloodb` subprocesses and temporary disk directories are torn down deterministically across every test runner:
+
+- **Vitest `pool: 'forks'`**: Forked Node child processes run in real OS processes and receive normal `process.on('exit')` and POSIX signals (`SIGINT`/`SIGTERM`/`SIGHUP`). Still call `await db.stop()` in `afterAll` for deterministic teardown.
+- **Vitest `pool: 'threads'`**: `worker_threads` do **not** receive process-level POSIX signals and `process.on('exit')` does **not** reliably run on `worker.terminate()`, so `await db.stop()` in `afterAll` is **mandatory**.
+- **Jest (`jest-environment-node`)**: Jest executes tests inside a VM context with a sandboxed `process` object that disconnects `@bloodb/bloodb`'s `process.on('exit')` and signal hooks, so `await db.stop()` in `afterAll` is **mandatory** (omitting it causes Jest to force-exit workers and leak `bloodb` processes and temp directories).
 
 ## Run
 

@@ -102,12 +102,25 @@ describe("Mongoose + BlooDB", () => {
   });
 
   it("executes $match, $group, and $sort aggregation pipelines", async () => {
-    await Product.create([
-      { sku: "AGG-1", name: "Hub", category: "electronics", priceCents: 3000 },
-      { sku: "AGG-2", name: "Cable", category: "electronics", priceCents: 1200 },
+    const AggEntrySchema = new mongoose.Schema(
+      {
+        sku: { type: String, required: true, unique: true },
+        category: { type: String, enum: ["compute", "network", "storage"], required: true },
+        priceCents: { type: Number, required: true, min: 1 },
+      },
+      { versionKey: false, autoIndex: false }
+    );
+    const AggEntry = mongoose.model("AggEntry", AggEntrySchema);
+
+    await AggEntry.create([
+      { sku: "AGG-S1", category: "storage", priceCents: 4500 },
+      { sku: "AGG-S2", category: "storage", priceCents: 500 },
+      { sku: "AGG-N1", category: "network", priceCents: 1200 },
+      { sku: "AGG-C1", category: "compute", priceCents: 3000 },
+      { sku: "AGG-C2", category: "compute", priceCents: 2000 },
     ]);
 
-    const summary = await Product.aggregate([
+    const summary = await AggEntry.aggregate([
       { $match: { priceCents: { $gte: 1200 } } },
       {
         $group: {
@@ -119,9 +132,10 @@ describe("Mongoose + BlooDB", () => {
       { $sort: { _id: 1 } },
     ]);
 
-    assert.equal(summary.length, 2);
-    assert.deepEqual(summary[0], { _id: "books", count: 2, totalCents: 4100 });
-    assert.deepEqual(summary[1], { _id: "electronics", count: 2, totalCents: 4200 });
+    assert.equal(summary.length, 3);
+    assert.deepEqual(summary[0], { _id: "compute", count: 2, totalCents: 5000 });
+    assert.deepEqual(summary[1], { _id: "network", count: 1, totalCents: 1200 });
+    assert.deepEqual(summary[2], { _id: "storage", count: 1, totalCents: 4500 });
   });
 
   it("isolates databases when using db.getUri(dbName)", async () => {

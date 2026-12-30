@@ -153,7 +153,14 @@ jobs:
       - name: Run hermetic E2E review suite
         run: python3 scripts/e2e_review_suite.py dist/bloodb
 
+      - name: Install locked Mongoose dependency for npm E2E (no silent skip)
+        env:
+          MONGOMS_DISABLE_POSTINSTALL: "1"
+        run: npm --prefix scripts/mongo_compat ci --no-audit --no-fund --ignore-scripts
+
       - name: Run npm package E2E tests
+        env:
+          BLOODB_REQUIRE_MONGOOSE: "1"
         run: node --test npm/test/bloodb.test.mjs
 
       - name: Run CI-verified runnable examples (local-pack parity)
@@ -290,8 +297,14 @@ jobs:
             --platform "$TARGET_PLATFORM" \
             --out-dir dist/release
 
+      - name: Install locked Mongoose dependency for npm E2E (no silent skip)
+        env:
+          MONGOMS_DISABLE_POSTINSTALL: "1"
+        run: npm --prefix scripts/mongo_compat ci --no-audit --no-fund --ignore-scripts
+
       - name: Run npm package E2E tests against packaged release
         env:
           BLOODB_TEST_RELEASE_DIR: dist/release
+          BLOODB_REQUIRE_MONGOOSE: "1"
         run: node --test npm/test/bloodb.test.mjs
 

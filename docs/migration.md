@@ -122,7 +122,7 @@ In both APIs:
 | `httpPort` | `number` | Actual bound HTTP/Studio TCP port. |
 | `pid` | `number \| undefined` | OS process ID of the spawned `bloodb` child. |
 | `storageMode` | `"memory" \| "disk"` | Active storage backend reported by `--ready-json`. |
-| `dataDir` | `string \| undefined` | Active data directory (`"/bloodb_memory"` in memory mode, or host directory in disk mode). |
+| `dataDir` | `string \| undefined` | `undefined` in `--in-memory` mode (`--ready-json` omits `dataDir`), or the active host directory path in disk mode (`inMemory: false`). |
 | `getUri(dbName?)` | `string` | Validates `dbName` against `/^[a-zA-Z0-9_-]{1,63}$/` and returns `<mongoUri>/<dbName>`. |
 | `stop(timeoutMs?)` | `Promise<void>` | Sends `SIGTERM` (default `5000` ms grace, then `SIGKILL`), cleans up auto-created temp dirs, and is idempotent. |
 | `resolveBinary(explicitPath?)` | `string` | Resolves the `bloodb` binary path (`explicitPath` -> `BLOODB_BIN` -> `npm/vendor/` -> `~/.cache/bloodb/v<version>/`). |
@@ -136,29 +136,30 @@ BlooDB supports two storage backends controlled by `inMemory` and `dataDir` in [
 
 | Mode | Trigger | Backend | Filesystem Behavior | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| **In-Memory** *(default)* | `start()` or `{ inMemory: true }` | `bloodb serve --in-memory` (`std.sys.MemFs`) | **Zero host disk writes**, zero `fsync` calls, virtual root `/bloodb_memory`. | Unit & integration tests, CI pipelines, ephemeral worker isolation. |
+| **In-Memory** *(default)* | `start()` or `{ inMemory: true }` | `bloodb serve --in-memory` (`std.sys.MemFs`) | **Zero host disk writes**, zero `fsync` calls, internal `MemFs` virtual root `/bloodb_memory` (`db.dataDir` is `undefined`). | Unit & integration tests, CI pipelines, ephemeral worker isolation. |
 | **Auto-Temp Disk** | `{ inMemory: false }` (no `dataDir`) | `bloodb serve --data <tmp>` (`SyncMode.Stable`) | Creates `os.tmpdir()/bloodb-*` and **auto-deletes** it on `stop()` / child exit / signal cleanup. | Testing WAL crash recovery, disk persistence, or page caching with automatic cleanup. |
-| **Persistent Disk** | `{ dataDir: "./tmp/db" }` | `bloodb serve --data <dataDir>` (`SyncMode.Stable`) | Per-write WAL `fsync`; `stop()` **never deletes** a user-supplied `dataDir`. | Re-opening data across process restarts or inspecting snapshots/backups. |
+| **Persistent Disk** | `{ dataDir: "./tmp/db" }` | `bloodb serve --data <dataDir>` (`SyncMode.Stable`) | Durable WAL append `fsync` (`SyncMode.Stable`); `stop()` **never deletes** a user-supplied `dataDir`. | Re-opening data across process restarts or inspecting snapshots/backups. |
 
 > [!NOTE]
 > **Option validation rule:** Passing both `inMemory: true` and `dataDir` throws `"Cannot combine inMemory: true with dataDir"`. Omit `inMemory` (or set `inMemory: false`) whenever you pass `dataDir`.
 
 ### Why `--in-memory` Is Default for Tests
 
-In disk mode, BlooDB executes synchronous `std.os.SyncMode.Stable` (`fsync`) on every committed WAL frame for fail-closed durability. In `--in-memory` mode (`std.sys.MemFs`), BlooDB bypasses disk `fsync` completely while exercising the exact same BSON/page/WAL/index code paths—delivering ~18.5× faster startup+ping+stop (~30 ms vs. ~556 ms for `mongod 8.3.16`), ~6.9× faster Mongoose v9 test runs, and ~7.4 MiB peak RSS (~25× less than `mongod`).
+In disk mode, BlooDB executes synchronous `std.os.SyncMode.Stable` (`fsync`) on every durable WAL append—including coalesced frame batches during group commit ([`packages/engine/storage/wal.blood`](../packages/engine/storage/wal.blood))—for fail-closed durability. In `--in-memory` mode (`std.sys.MemFs`), BlooDB bypasses disk `fsync` completely while exercising the exact same BSON/page/WAL/index code paths—delivering ~18.5× faster startup+ping+stop (~30 ms vs. ~556 ms for `mongod 8.3.16`), ~6.9× faster Mongoose v9 test runs, and ~7.4 MiB peak RSS (~25× less than `mongod`).
 
 ---
 
 ## Test Runner & Worker Lifecycle (Vitest & Jest)
 
-`@bloodb/bloodb` manages the `bloodb` child process using a per-process registry on `globalThis` ([`npm/lib/core.cjs`](../npm/lib/core.cjs)). Understanding how your test runner spawns workers is critical to avoiding leaked child processes.
+`@bloodb/bloodb` manages the `bloodb` child process using a per-process registry on `globalThis` ([`npm/lib/core.cjs`](../npm/lib/core.cjs)). Understanding how your test runner executes workers is critical to avoiding leaked child processes and temp directories.
 
-### `worker_threads` (Vitest `pool: 'threads'`) vs. Forked Processes (Vitest `pool: 'forks'` / Jest)
+### Vitest `pool: 'threads'` vs. Jest (`jest-environment-node`) vs. Vitest `pool: 'forks'`
 
-| Execution Model | Runner Default | Signal & Exit Behavior | Required Teardown |
+| Execution Model | Runner / Pool | Signal & Exit Behavior | Required Teardown |
 | :--- | :--- | :--- | :--- |
-| **`worker_threads`** | Vitest `pool: 'threads'` | Worker threads do **not** receive main-process POSIX signals (`SIGINT`, `SIGTERM`, `SIGHUP`) and do **not** fire `process.on('exit')` when `worker.terminate()` runs. | You **must** call `await db.stop()` in `afterAll` (or `try ... finally`). |
-| **Child processes** | Vitest `pool: 'forks'`, Jest (`maxWorkers`) | Each worker is a separate OS process. `@bloodb/bloodb` hooks `SIGINT`/`SIGTERM`/`SIGHUP` (1000 ms `SIGTERM` grace, 250 ms `SIGKILL` cap) and `exit` to terminate managed `bloodb` children and delete auto-created temp dirs. | Still call `await db.stop()` in `afterAll` for deterministic cleanup and open-handle hygiene. |
+| **`worker_threads`** | Vitest `pool: 'threads'` | Worker threads do **not** receive main-process POSIX signals (`SIGINT`, `SIGTERM`, `SIGHUP`) and do **not** fire `process.on('exit')` when `worker.terminate()` runs. | **Mandatory:** call `await db.stop()` in `afterAll` (or `try ... finally`). |
+| **Sandboxed VM `process` (`jest-environment-node`)** | Jest (`maxWorkers`, default `testEnvironment: "node"`) | Even when Jest spawns worker child processes, `jest-environment-node` (`createProcessObject.js`) replaces `process` inside the test VM context with a cloned `EventEmitter` disconnected from the real OS worker `process`. As a result, `@bloodb/bloodb`'s `process.on('exit')` and POSIX signal hooks (`SIGINT`/`SIGTERM`/`SIGHUP`) do **not** fire inside Jest workers; omitting `await db.stop()` causes Jest to force-exit workers and leak `bloodb` child processes and auto-created temp dirs. | **Mandatory:** call `await db.stop()` in `afterAll` (or `try ... finally`). |
+| **Real forked child processes** | Vitest `pool: 'forks'` | Each worker is a real forked Node OS process with direct access to the real `process` object. `@bloodb/bloodb`'s `SIGINT`/`SIGTERM`/`SIGHUP` hooks (1000 ms `SIGTERM` grace, 250 ms `SIGKILL` cap) and `exit` hook **do** run to terminate managed `bloodb` children and delete auto-created temp dirs. | Still call `await db.stop()` in `afterAll` for deterministic port release and open-handle hygiene. |
 
 ### Vitest Example (`pool: 'forks'` or `pool: 'threads'`)
 
@@ -188,7 +189,7 @@ describe("User model", () => {
 
   afterAll(async () => {
     await mongoose.disconnect();
-    await db?.stop(); // Mandatory in Vitest worker_threads; recommended everywhere
+    await db?.stop(); // Mandatory in Vitest pool: 'threads'; recommended in pool: 'forks'
   });
 
   it("enforces unique email indexes", async () => {
@@ -217,7 +218,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await client?.close();
-  await mongod?.stop();
+  await mongod?.stop(); // Mandatory in Jest (jest-environment-node sandboxes process)
 });
 
 test("inserts and queries documents", async () => {
@@ -235,11 +236,11 @@ Because `start()` binds `mongoPort: 0` and `httpPort: 0` by default, starting on
 ### Runnable Examples
 
 See the complete runnable reference projects in `examples/`:
-- [`../examples/mongoose/`](../examples/mongoose/) — Mongoose v9 schemas, unique indexes, `populate`, and aggregations
+- [`../examples/mongoose/`](../examples/mongoose/) — Mongoose v9 CRUD, schema validation, unique index duplicate-key error (`11000`), `$match`/`$group`/`$sort` aggregation, and multi-DB isolation
 - [`../examples/vitest/`](../examples/vitest/) — Vitest suite lifecycle with `pool: 'threads'` and `pool: 'forks'` safety
 - [`../examples/jest/`](../examples/jest/) — Jest test suite with `BloodbMemoryServer`
 - [`../examples/pymongo/`](../examples/pymongo/) — Python `pymongo` integration driving `bloodb serve --mongo-port 0 --ready-json`
-- [`../examples/github-actions/`](../examples/github-actions/) — GitHub Actions CI workflow template
+- [`../examples/github-actions/`](../examples/github-actions/) — GitHub Actions CI workflow template and runnable Node test fixture
 
 ---
 
@@ -259,7 +260,8 @@ BlooDB prioritizes **exact parity or explicit failure**: unsupported Wire featur
 | :--- | :--- | :--- |
 | **Multi-document ACID transactions** (`abortTransaction`, `commitTransaction`, `prepareTransaction`, `startTransaction`, `autocommit`, `txnNumber`, `recoveryToken`, `coordinator`) | `20` (`IllegalOperation`) | Supported over BlooDB HTTP `/api` (`transaction`, `beginTransaction` / `commitTransaction` / `abortTransaction`), CLI, and `bloodb shell`. |
 | **Unsupported query/write/agg options & stages** (`collation`, `hint`, `let`, `arrayFilters`, aggregation pipeline updates, `capped: true`, `bypassDocumentValidation: true`, `$out`, `$merge`) | `2` (`INVALID_QUERY`) | Remove unsupported options or restructure pipeline updates into standard update operators (`$set`, `$inc`, `$unset`, `$push`, `$pull`). |
-| **Wire authentication** (when `--api-key` or `auth.bdb` RBAC is active, or `saslStart`/`saslContinue`) | `13` (`UNAUTHORIZED`) | Leave auth disabled for local ephemeral tests, or use HTTP `/api`, REST `/db/{col}/{op}`, CLI, or CGI for RBAC-protected workloads. |
+| **Wire authentication (non-SASL commands)** (when `--api-key` or `auth.bdb` RBAC is active) | `13` (`UNAUTHORIZED`) | Leave auth disabled for local ephemeral tests, or use HTTP `/api`, REST `/db/{col}/{op}`, CLI, or CGI for RBAC-protected workloads. |
+| **SASL handshake commands** (`saslStart`, `saslContinue`) | `ok: 1` (auth disabled); `ok: 0`, `MechanismUnavailable` with no numeric `code` (auth enabled) | SASL authentication is not supported on the Mongo wire gateway; leave auth disabled for local Wire tests, or use HTTP `/api`, CLI, or CGI for RBAC-protected workloads. |
 | **Malformed `$db` / `<db>.<col>` namespace** | `73` (`InvalidNamespace`) | Ensure database names match `/^[a-zA-Z0-9_-]{1,63}$/` and do not duplicate `$db`. |
 | **Unknown Wire commands** | `59` (`CommandNotFound`) | Check [`docs/compatibility.md`](compatibility.md) for supported Wire commands vs. HTTP/CLI-only features (`explain`, BM25/vector HTTP APIs, backups, PITR). |
 

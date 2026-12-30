@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import queue
+import select
 import shutil
 import signal
 import subprocess
 import threading
+import time
 import unittest
 
 import pymongo
@@ -62,9 +64,84 @@ def resolve_bloodb_command() -> list[str]:
     )
 
 
+def _is_own_pgroup(pid: int) -> bool:
+    if os.name == "nt":
+        return False
+    try:
+        return os.getpgid(pid) == pid and pid != os.getpgrp()
+    except OSError:
+        return False
+
+
+def _signal_process_or_group(proc: subprocess.Popen[str], pgid: int | None, sig: int) -> None:
+    if pgid is not None and os.name != "nt":
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+    elif proc.poll() is None:
+        try:
+            if sig == signal.SIGTERM:
+                proc.terminate()
+            elif sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                os.kill(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def _drain_stderr_bounded(proc: subprocess.Popen[str], timeout_sec: float = 0.5) -> str:
+    if proc.stderr is None:
+        return ""
+    try:
+        fd = proc.stderr.fileno()
+    except Exception:
+        return ""
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            readable, _, _ = select.select([fd], [], [], min(remaining, 0.05))
+        except (OSError, ValueError):
+            break
+        if not readable:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) >= 65536:
+            break
+    return bytes(buf).decode("utf-8", errors="replace").strip()
+
+
+def _terminate_before_ready(proc: subprocess.Popen[str], pgid: int | None) -> str:
+    _signal_process_or_group(proc, pgid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        _signal_process_or_group(proc, pgid, signal.SIGKILL)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+    if pgid is not None and os.name != "nt":
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return _drain_stderr_bounded(proc, timeout_sec=0.5)
+
+
 def _read_ready_json(proc: subprocess.Popen[str], timeout_sec: float = 10.0) -> dict[str, object]:
     if proc.stdout is None:
         raise RuntimeError("bloodb stdout pipe is not available")
+    pgid = proc.pid if _is_own_pgroup(proc.pid) else None
     out_q: queue.Queue[str | None] = queue.Queue()
 
     def _reader() -> None:
@@ -75,6 +152,8 @@ def _read_ready_json(proc: subprocess.Popen[str], timeout_sec: float = 10.0) -> 
                 if stripped:
                     out_q.put(stripped)
                     return
+        except Exception:
+            pass
         finally:
             out_q.put(None)
 
@@ -83,14 +162,14 @@ def _read_ready_json(proc: subprocess.Popen[str], timeout_sec: float = 10.0) -> 
     try:
         line = out_q.get(timeout=timeout_sec)
     except queue.Empty as exc:
-        stderr_tail = proc.stderr.read() if proc.stderr else ""
+        stderr_tail = _terminate_before_ready(proc, pgid)
         raise RuntimeError(
             f"Timed out after {timeout_sec}s waiting for bloodb --ready-json\nstderr: {stderr_tail}"
         ) from exc
 
     if line is None:
         rc = proc.poll()
-        stderr_tail = proc.stderr.read() if proc.stderr else ""
+        stderr_tail = _drain_stderr_bounded(proc, timeout_sec=0.5)
         raise RuntimeError(
             f"bloodb exited before emitting --ready-json (returncode={rc})\nstderr: {stderr_tail}"
         )
@@ -103,19 +182,26 @@ def _read_ready_json(proc: subprocess.Popen[str], timeout_sec: float = 10.0) -> 
 
 class BloodbPyMongoTests(unittest.TestCase):
     proc: subprocess.Popen[str] | None = None
+    _pgid: int | None = None
     client: MongoClient | None = None
     ready_info: dict[str, object] = {}
 
     @classmethod
     def setUpClass(cls) -> None:
         cmd = resolve_bloodb_command()
+        popen_kwargs: dict[str, object] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         cls.proc = subprocess.Popen(
             [*cmd, "serve", "--in-memory", "--port", "0", "--mongo-port", "0", "--ready-json"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            **popen_kwargs,
         )
+        cls._pgid = cls.proc.pid if os.name != "nt" else None
         try:
             cls.ready_info = _read_ready_json(cls.proc, timeout_sec=10.0)
             mongo_uri = str(cls.ready_info["mongoUri"])
@@ -136,31 +222,65 @@ class BloodbPyMongoTests(unittest.TestCase):
             cls.client.close()
             cls.client = None
         proc = cls.proc
+        pgid = cls._pgid
         cls.proc = None
+        cls._pgid = None
         if proc is None:
             return
         pid = proc.pid
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                rc = proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2.0)
-                if assert_clean:
-                    raise AssertionError(f"bloodb (pid={pid}) did not exit cleanly after SIGTERM")
-                return
-        else:
-            rc = proc.returncode
+        rc: int | None
+        try:
+            if proc.poll() is None:
+                _signal_process_or_group(proc, pgid, signal.SIGTERM)
+                try:
+                    rc = proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    _signal_process_or_group(proc, pgid, signal.SIGKILL)
+                    proc.wait(timeout=2.0)
+                    if assert_clean:
+                        raise AssertionError(f"bloodb (pid={pid}) did not exit cleanly after SIGTERM")
+                    return
+            else:
+                rc = proc.returncode
+                if pgid is not None and os.name != "nt":
+                    _signal_process_or_group(proc, pgid, signal.SIGTERM)
 
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
+            # Verify any descendants in the process group also exit cleanly.
+            if pgid is not None and os.name != "nt":
+                pg_deadline = time.monotonic() + 2.0
+                while time.monotonic() < pg_deadline:
+                    try:
+                        os.killpg(pgid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.02)
+                else:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    kill_deadline = time.monotonic() + 1.0
+                    while time.monotonic() < kill_deadline:
+                        try:
+                            os.killpg(pgid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.02)
+                    if assert_clean:
+                        raise AssertionError(
+                            f"bloodb process group pgid={pgid} had surviving child processes after SIGTERM"
+                        )
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
         if assert_clean:
-            if rc not in (0, -signal.SIGTERM):
-                raise AssertionError(f"Expected clean SIGTERM exit (0 or -SIGTERM), got {rc}")
+            if rc not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
+                raise AssertionError(f"Expected clean SIGTERM exit (0, -SIGTERM, or 143), got {rc}")
             if proc.poll() is None:
                 raise AssertionError(f"bloodb process pid={pid} is still running")
             try:
@@ -171,6 +291,13 @@ class BloodbPyMongoTests(unittest.TestCase):
                 pass
             else:
                 raise AssertionError(f"bloodb process pid={pid} still exists as a zombie or live process")
+            if pgid is not None and os.name != "nt":
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise AssertionError(f"bloodb process group pgid={pgid} still has live processes")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -219,14 +346,18 @@ class BloodbPyMongoTests(unittest.TestCase):
 
     def test_aggregation_pipeline(self) -> None:
         assert self.client is not None
-        col = self.client["pymongo_example"]["ledger"]
+        col = self.client["pymongo_example"]["ledger_agg"]
         col.delete_many({})
+        # Seed independent fixture in reverse alphabetical order with excluded docs
+        # so deleting either $match or $sort causes assertions to fail.
         col.insert_many(
             [
-                {"dept": "eng", "amount": 100, "active": True},
-                {"dept": "eng", "amount": 250, "active": True},
                 {"dept": "ops", "amount": 90, "active": True},
                 {"dept": "ops", "amount": 500, "active": False},
+                {"dept": "fin", "amount": 400, "active": True},
+                {"dept": "eng", "amount": 100, "active": True},
+                {"dept": "eng", "amount": 250, "active": True},
+                {"dept": "arch", "amount": 999, "active": False},
             ]
         )
 
@@ -243,6 +374,7 @@ class BloodbPyMongoTests(unittest.TestCase):
             rows,
             [
                 {"_id": "eng", "total": 350, "count": 2},
+                {"_id": "fin", "total": 400, "count": 1},
                 {"_id": "ops", "total": 90, "count": 1},
             ],
         )

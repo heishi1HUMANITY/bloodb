@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
 from unittest import mock
 import urllib.error
@@ -78,6 +80,20 @@ def _make_valid_examples_tree(root: Path) -> None:
     (ex / "pymongo" / "requirements.txt").write_text("pymongo>=4.10,<5\n", encoding="utf-8")
 
     (ex / "github-actions").mkdir(parents=True, exist_ok=True)
+    (ex / "github-actions" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "bloodb-example-github-actions",
+                "private": True,
+                "type": "module",
+                "scripts": {"test": "node --test ./index.test.mjs"},
+                "devDependencies": {"@bloodb/bloodb": "^0.3.1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ex / "github-actions" / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (ex / "github-actions" / "index.test.mjs").write_text("// smoke test\n", encoding="utf-8")
     (ex / "github-actions" / "ci.yml").write_text(
         "name: CI\n"
         "on:\n"
@@ -88,9 +104,46 @@ def _make_valid_examples_tree(root: Path) -> None:
         "  test:\n"
         "    runs-on: ubuntu-24.04\n"
         "    steps:\n"
+        "      - run: npm ci\n"
         "      - run: npm test # uses @bloodb/bloodb\n",
         encoding="utf-8",
     )
+
+
+def _suite_payload(
+    *,
+    total_suites: int = 1,
+    passed_suites: int = 1,
+    failed_suites: int = 0,
+    pending_suites: int = 0,
+    total_tests: int = 4,
+    passed_tests: int = 4,
+    failed_tests: int = 0,
+    pending_tests: int = 0,
+    todo_tests: int = 0,
+    test_results: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    if test_results is None:
+        test_results = [
+            {
+                "name": "suite_0",
+                "status": "passed",
+                "assertionResults": [{"status": "passed"} for _ in range(total_tests)],
+            }
+        ]
+    return {
+        "success": True,
+        "numTotalTestSuites": total_suites,
+        "numPassedTestSuites": passed_suites,
+        "numFailedTestSuites": failed_suites,
+        "numPendingTestSuites": pending_suites,
+        "numTotalTests": total_tests,
+        "numPassedTests": passed_tests,
+        "numFailedTests": failed_tests,
+        "numPendingTests": pending_tests,
+        "numTodoTests": todo_tests,
+        "testResults": test_results,
+    }
 
 
 class VerifyExamplesUnitTests(unittest.TestCase):
@@ -98,6 +151,7 @@ class VerifyExamplesUnitTests(unittest.TestCase):
         ve.validate_example_manifests(ve.REPO_ROOT)
 
         ci_text = (ve.REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ve.validate_yaml_structure(ci_text, ".github/workflows/ci.yml")
         self.assertIn("Run npm package E2E tests", ci_text)
         self.assertIn("Run CI-verified runnable examples (local-pack parity)", ci_text)
         self.assertIn("python3 scripts/verify_examples.py --mode local-pack --binary dist/bloodb.cgi", ci_text)
@@ -105,6 +159,7 @@ class VerifyExamplesUnitTests(unittest.TestCase):
             ci_text.index("Run npm package E2E tests"),
             ci_text.index("Run CI-verified runnable examples (local-pack parity)"),
         )
+        self.assertIn("BLOODB_REQUIRE_MONGOOSE", ci_text)
 
         smoke_path = ve.REPO_ROOT / ".github" / "workflows" / "examples-smoke.yml"
         self.assertTrue(smoke_path.is_file())
@@ -171,142 +226,197 @@ class VerifyExamplesUnitTests(unittest.TestCase):
                 ve.validate_example_manifests(root)
             req.write_text(orig_req, encoding="utf-8")
 
+            # Missing package-lock.json in github-actions
+            lock = root / "examples" / "github-actions" / "package-lock.json"
+            orig_lock = lock.read_text(encoding="utf-8")
+            lock.unlink()
+            with self.assertRaises(FileNotFoundError):
+                ve.validate_example_manifests(root)
+            lock.write_text(orig_lock, encoding="utf-8")
+
     def test_missing_host_tools_fails_loudly(self) -> None:
         with mock.patch.object(shutil, "which", side_effect=lambda name, path=None: None if name == "npm" else "/usr/bin/" + name):
             with self.assertRaises(RuntimeError) as ctx:
                 ve.check_required_host_tools(("mongoose",))
             self.assertIn("npm", str(ctx.exception))
 
-    def test_github_actions_workflow_rejects_bad_yaml_services_and_write_perms(self) -> None:
+    def test_github_actions_workflow_hardened_yaml_perms_services_and_steps(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             wf = Path(td) / "ci.yml"
 
-            # Tabs disallowed
-            wf.write_text("name: CI\n\ton:\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                ve.validate_github_actions_workflow(wf)
-
-            # Write permissions disallowed
+            # Valid inline `on: [push, pull_request]` must be accepted
             wf.write_text(
-                "name: CI\non:\n  push:\npermissions:\n  contents: write\njobs:\n  test:\n    steps:\n      - run: npm test # @bloodb/bloodb\n",
+                "name: CI\n"
+                "on: [push, pull_request]\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - run: npm ci\n"
+                "      - run: npm test # @bloodb/bloodb\n",
                 encoding="utf-8",
             )
-            with self.assertRaises(ValueError):
-                ve.validate_github_actions_workflow(wf)
+            self.assertTrue(ve.validate_github_actions_workflow(wf)["valid"])
 
-            # Docker services disallowed
-            wf.write_text(
-                "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n    services:\n      mongo:\n        image: mongo\n    steps:\n      - run: npm test # @bloodb/bloodb\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                ve.validate_github_actions_workflow(wf)
-
-            # Missing @bloodb/bloodb reference
-            wf.write_text(
-                "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n    steps:\n      - run: npm test\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                ve.validate_github_actions_workflow(wf)
+            invalid_cases = [
+                # Tabs disallowed
+                "name: CI\n\ton:\n",
+                # Broken YAML syntax (unclosed quote, unclosed [, invalid {{{)
+                (
+                    'name: "unclosed quote\n'
+                    "on:\n  push: [broken_flow_seq\n"
+                    "permissions:\n  contents: read\n"
+                    "jobs:\n  test:\n    runs-on: ubuntu-24.04\n"
+                    "    steps:\n      - {{{totally invalid yaml @bloodb/bloodb\n"
+                ),
+                # Unbalanced brackets on list item
+                (
+                    "name: CI\non: [push]\npermissions:\n  contents: read\n"
+                    "jobs:\n  test:\n    steps:\n      - {{{invalid\n      - run: npm ci && npm test # @bloodb/bloodb\n"
+                ),
+                # Top-level write permission
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: write\njobs:\n  test:\n"
+                    "    steps:\n      - run: npm ci\n      - run: npm test # @bloodb/bloodb\n"
+                ),
+                # Extra top-level permission scope (even if contents: read is present)
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: read\n  packages: write\n  id-token: write\n"
+                    "jobs:\n  test:\n    steps:\n      - run: npm ci\n      - run: npm test # @bloodb/bloodb\n"
+                ),
+                # Job-level write escalation
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n"
+                    "    permissions:\n      contents: write\n"
+                    "    steps:\n      - run: npm ci\n      - run: npm test # @bloodb/bloodb\n"
+                ),
+                # Block Docker services disallowed
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n"
+                    "    services:\n      mongo:\n        image: mongo\n"
+                    "    steps:\n      - run: npm ci\n      - run: npm test # @bloodb/bloodb\n"
+                ),
+                # Inline Docker services disallowed
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n"
+                    "    services: { mongo: { image: mongo:8 } }\n"
+                    "    steps:\n      - run: npm ci\n      - run: npm test # @bloodb/bloodb\n"
+                ),
+                # Missing install step
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n"
+                    "    steps:\n      - run: npm test # @bloodb/bloodb\n"
+                ),
+                # Missing test step
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n"
+                    "    steps:\n      - run: npm ci # @bloodb/bloodb\n"
+                ),
+                # Missing @bloodb/bloodb reference
+                (
+                    "name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  test:\n"
+                    "    steps:\n      - run: npm ci\n      - run: npm test\n"
+                ),
+            ]
+            for idx, bad_yml in enumerate(invalid_cases):
+                wf.write_text(bad_yml, encoding="utf-8")
+                with self.subTest(case=idx), self.assertRaises(ValueError):
+                    ve.validate_github_actions_workflow(wf)
 
     def test_no_silent_skips_in_all_runner_parsers(self) -> None:
         # 1. node --test TAP
-        good_tap = "TAP version 13\n# tests 5\n# pass 5\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n"
-        self.assertEqual(ve.parse_node_tap_counts(good_tap)["pass"], 5)
+        good_tap = "TAP version 13\nok 1 - test a\n# tests 5\n# pass 5\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n"
+        self.assertEqual(ve.parse_node_tap_counts(good_tap, min_tests=5)["pass"], 5)
         for bad_tap in (
             good_tap.replace("# tests 5\n# pass 5", "# tests 0\n# pass 0"),
             good_tap.replace("# skipped 0", "# skipped 1"),
             good_tap.replace("# todo 0", "# todo 1"),
             good_tap.replace("# fail 0", "# fail 1"),
+            "TAP version 13\nok 1 - skipped_suite # SKIP\n# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n",
+            "TAP version 13\nok 1 - todo_case # TODO\n# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n",
+            "TAP version 13\nnot ok 1 - bad\n# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n",
             "TAP version 13\n",
         ):
             with self.assertRaises(ValueError):
                 ve.parse_node_tap_counts(bad_tap)
+        with self.assertRaises(ValueError):
+            ve.parse_node_tap_counts(good_tap, min_tests=6)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 2. Vitest JSON
-            v_rep = root / "vitest.json"
-            v_rep.write_text(
-                json.dumps(
-                    {
-                        "success": True,
-                        "numTotalTests": 4,
-                        "numPassedTests": 4,
-                        "numFailedTests": 0,
-                        "numPendingTests": 0,
-                        "numTodoTests": 0,
-                        "testResults": [{"assertionResults": [{"status": "passed"}]}],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(ve.parse_vitest_json_report(v_rep), {"total": 4, "passed": 4})
+            # 2. Vitest JSON & 3. Jest JSON
+            for kind, parser in (("vitest", ve.parse_vitest_json_report), ("jest", ve.parse_jest_json_report)):
+                rep = root / f"{kind}.json"
+                rep.write_text(json.dumps(_suite_payload(total_suites=2, passed_suites=2, total_tests=4, passed_tests=4, test_results=[
+                    {"name": "a", "status": "passed", "assertionResults": [{"status": "passed"}, {"status": "passed"}]},
+                    {"name": "b", "status": "passed", "assertionResults": [{"status": "passed"}, {"status": "passed"}]},
+                ])), encoding="utf-8")
+                self.assertEqual(parser(rep, min_suites=2, min_tests=4), {"suites": 2, "total": 4, "passed": 4})
 
-            for bad_payload in (
-                {"success": True, "numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0, "numPendingTests": 0, "numTodoTests": 0},
-                {"success": True, "numTotalTests": 4, "numPassedTests": 3, "numFailedTests": 0, "numPendingTests": 1, "numTodoTests": 0},
-                {"success": True, "numTotalTests": 4, "numPassedTests": 3, "numFailedTests": 0, "numPendingTests": 0, "numTodoTests": 1},
-                {
-                    "success": True,
-                    "numTotalTests": 4,
-                    "numPassedTests": 4,
-                    "numFailedTests": 0,
-                    "numPendingTests": 0,
-                    "numTodoTests": 0,
-                    "testResults": [{"assertionResults": [{"status": "skipped"}]}],
-                },
-            ):
-                v_rep.write_text(json.dumps(bad_payload), encoding="utf-8")
                 with self.assertRaises(ValueError):
-                    ve.parse_vitest_json_report(v_rep)
+                    parser(rep, min_suites=3, min_tests=4)
+                with self.assertRaises(ValueError):
+                    parser(rep, min_suites=2, min_tests=5)
 
-            # 3. Jest JSON
-            j_rep = root / "jest.json"
-            j_rep.write_text(
-                json.dumps(
-                    {
-                        "success": True,
-                        "numTotalTests": 4,
-                        "numPassedTests": 4,
-                        "numFailedTests": 0,
-                        "numPendingTests": 0,
-                        "numTodoTests": 0,
-                        "testResults": [{"assertionResults": [{"status": "passed"}]}],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(ve.parse_jest_json_report(j_rep), {"total": 4, "passed": 4})
-            j_rep.write_text(
-                json.dumps(
-                    {
-                        "success": True,
-                        "numTotalTests": 4,
-                        "numPassedTests": 3,
-                        "numFailedTests": 0,
-                        "numPendingTests": 1,
-                        "numTodoTests": 0,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                ve.parse_jest_json_report(j_rep)
+                bad_payloads = [
+                    _suite_payload(total_tests=0, passed_tests=0, test_results=[{"status": "passed", "assertionResults": []}]),
+                    _suite_payload(total_tests=4, passed_tests=3, pending_tests=1),
+                    _suite_payload(total_tests=4, passed_tests=3, todo_tests=1),
+                    # Skipped suite with 2/2 assertions passing in the remaining suite (repro 5!)
+                    _suite_payload(
+                        total_suites=2,
+                        passed_suites=1,
+                        pending_suites=1,
+                        total_tests=2,
+                        passed_tests=2,
+                        test_results=[
+                            {"name": "users.test.mjs", "status": "passed", "assertionResults": [{"status": "passed"}, {"status": "passed"}]},
+                            {"name": "orders.test.mjs", "status": "skipped", "assertionResults": []},
+                        ],
+                    ),
+                    # Assertion count mismatch
+                    _suite_payload(
+                        total_suites=1,
+                        passed_suites=1,
+                        total_tests=4,
+                        passed_tests=4,
+                        test_results=[{"name": "a", "status": "passed", "assertionResults": [{"status": "passed"}]}],
+                    ),
+                    # Skipped assertion inside passed suite
+                    _suite_payload(
+                        total_suites=1,
+                        passed_suites=1,
+                        total_tests=1,
+                        passed_tests=1,
+                        test_results=[{"name": "a", "status": "passed", "assertionResults": [{"status": "skipped"}]}],
+                    ),
+                ]
+                for bad_payload in bad_payloads:
+                    rep.write_text(json.dumps(bad_payload), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        parser(rep)
 
         # 4. Python unittest
-        self.assertEqual(ve.parse_unittest_output("test_a ... ok\n\nRan 5 tests in 0.120s\n\nOK\n"), {"total": 5, "passed": 5})
+        self.assertEqual(
+            ve.parse_unittest_output("test_a ... ok\n\nRan 5 tests in 0.120s\n\nOK\n", min_tests=5),
+            {"total": 5, "passed": 5},
+        )
+        with self.assertRaises(ValueError):
+            ve.parse_unittest_output("test_a ... ok\n\nRan 5 tests in 0.120s\n\nOK\n", min_tests=6)
         for bad_ut in (
             "Ran 0 tests in 0.000s\n\nOK\n",
             "Ran 5 tests in 0.120s\n\nOK (skipped=1)\n",
+            "test_skip ... skipped 'reason'\n\nRan 2 tests in 0.010s\n\nOK (skipped=1)\nOK\n",
+            "test_skip ... skipped 'reason'\n\nRan 2 tests in 0.010s\n\nOK\n",
             "Ran 5 tests in 0.120s\n\nFAILED (failures=1)\n",
             "no summary",
         ):
             with self.assertRaises(ValueError):
                 ve.parse_unittest_output(bad_ut)
 
-    def test_leak_detection_catches_temp_dirs_and_processes(self) -> None:
+    def test_leak_detection_catches_temp_dirs_and_kills_processes_first(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work_root = Path(td).resolve()
             tmp_dir = work_root / "tmp"
@@ -321,7 +431,6 @@ class VerifyExamplesUnitTests(unittest.TestCase):
             with self.assertRaises(AssertionError) as ctx_dir:
                 ve.assert_clean_run_resources(work_root, tmp_dir, {}, "leaked-dir")
             self.assertIn("bloodb-abc123", str(ctx_dir.exception))
-            leaked_dir.rmdir()
 
             # Synthetic ps filtering scoped strictly to work_root
             fake_after = {
@@ -332,22 +441,108 @@ class VerifyExamplesUnitTests(unittest.TestCase):
             self.assertEqual(len(leaked), 1)
             self.assertEqual(leaked[0][0], 1002)
 
-            # Real spawned dummy child tagged with work_root + bloodb is caught and cleaned up
-            dummy_bin = work_root / "bloodb-dummy-leak"
-            dummy_bin.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
-            dummy_bin.chmod(0o755)
+            # Real spawned dummy child (single python process tagged with work_root + bloodb)
+            # AND leaked_dir STILL present: assert_clean_run_resources MUST kill the leaked process
+            # AND report both process and directory leaks in one AssertionError.
             before = ve.snapshot_processes()
-            proc = subprocess.Popen([str(dummy_bin)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", str(work_root / "bloodb-dummy-leak")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             try:
-                with self.assertRaises(AssertionError) as ctx_proc:
-                    ve.assert_clean_run_resources(work_root, tmp_dir, before, "leaked-proc")
-                self.assertIn("Leaked bloodb child processes", str(ctx_proc.exception))
-            finally:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                with self.assertRaises(AssertionError) as ctx_both:
+                    ve.assert_clean_run_resources(work_root, tmp_dir, before, "leaked-both")
+                msg = str(ctx_both.exception)
+                self.assertIn("Leaked bloodb child processes", msg)
+                self.assertIn("bloodb-abc123", msg)
+                # Confirm process was actually killed before AssertionError was raised
                 proc.wait(timeout=2)
+                self.assertIsNotNone(proc.returncode)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                leaked_dir.rmdir()
+
+    def test_guarded_run_resources_cleans_up_on_exception_and_preserves_original_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work_root = Path(td).resolve()
+            tmp_dir = work_root / "tmp"
+            tmp_dir.mkdir(parents=True)
+
+            proc: subprocess.Popen[bytes] | None = None
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    with ve._guarded_run_resources(work_root, tmp_dir, "guarded-err"):
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", "import time; time.sleep(30)", str(work_root / "bloodb-guarded-leak")],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        raise RuntimeError("original test failure")
+                self.assertIn("original test failure", str(ctx.exception))
+                assert proc is not None
+                proc.wait(timeout=2)
+                self.assertIsNotNone(proc.returncode)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
+    def test_pymongo_read_ready_json_timeout_terminates_without_deadlock(self) -> None:
+        pymongo_dir = ve.REPO_ROOT / "examples" / "pymongo"
+        fake_pymongo = types.ModuleType("pymongo")
+        fake_pymongo.MongoClient = object  # type: ignore[attr-defined]
+        fake_pymongo.ReturnDocument = object  # type: ignore[attr-defined]
+        fake_coll = types.ModuleType("pymongo.collation")
+        fake_coll.Collation = object  # type: ignore[attr-defined]
+        fake_err = types.ModuleType("pymongo.errors")
+        fake_err.DuplicateKeyError = Exception  # type: ignore[attr-defined]
+        fake_err.OperationFailure = Exception  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "pymongo": fake_pymongo,
+                "pymongo.collation": fake_coll,
+                "pymongo.errors": fake_err,
+            },
+        ), mock.patch.object(sys, "path", [str(pymongo_dir), *sys.path]):
+            import importlib
+            mod = importlib.import_module("test_bloodb_pymongo")
+            importlib.reload(mod)
+
+            with tempfile.TemporaryDirectory() as td:
+                fake_script = Path(td) / "hang.sh"
+                fake_script.write_text("#!/bin/sh\necho 'hanging before ready' >&2\nexec sleep 30\n", encoding="utf-8")
+                fake_script.chmod(0o755)
+                proc = subprocess.Popen(
+                    [str(fake_script)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                t0 = time.monotonic()
+                try:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        mod._read_ready_json(proc, timeout_sec=0.25)
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 2.5)
+                    self.assertIn("Timed out after 0.25s", str(ctx.exception))
+                    self.assertIn("hanging before ready", str(ctx.exception))
+                    self.assertIsNotNone(proc.poll())
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    for s in (proc.stdout, proc.stderr):
+                        if s is not None:
+                            s.close()
 
     def test_clean_env_strips_blood_and_preserves_proxy_and_tls(self) -> None:
         with tempfile.TemporaryDirectory() as td:
