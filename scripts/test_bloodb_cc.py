@@ -617,9 +617,42 @@ class QualityChecks(unittest.TestCase):
     def test_blood_test_filenames_are_domain_based(self):
         repo_root = Path(__file__).resolve().parent.parent
         legacy_re = re.compile(
-            r"(?:^|_)(?:step\d+|pr\d+[a-z]*|p\d+_p\d+|refactor_stage\d+|v\d+_features|review_regression)(?:_|$)",
+            r"(?:^|[_-])(?:step[_-]?\d+|pr[_-]?\d+[a-z]*|p\d+(?:[_-]p\d+)?|refactor[_-]stage\d+|v\d+[_-]features|review[_-]regression)(?:[_-]|$)",
             re.IGNORECASE,
         )
+        # Positive & negative table-driven checks so the guard cannot become vacuous
+        legacy_samples = [
+            "step1_behavioral_tests",
+            "step2_query_index_tests",
+            "step3_search_agg_tests",
+            "step4_protocol_cli_tests",
+            "step5_command_auth_schema_tests",
+            "step6_codec_wal_tests",
+            "step7_storage_engine_tests",
+            "pr0b_id_parity_tests",
+            "p1_p2_integration_tests",
+            "storage_p1_p2_tests",
+            "refactor_stage1_tests",
+            "v02_features_tests",
+            "review_regression_tests",
+            "step-8_query_tests",
+            "pr_23_query_tests",
+            "p1_query_tests",
+            "p2-5_storage_tests",
+        ]
+        for bad_stem in legacy_samples:
+            self.assertIsNotNone(legacy_re.search(bad_stem), f"legacy_re failed to catch {bad_stem!r}")
+
+        domain_samples = [
+            "query_auth_schema_search_tests",
+            "storage_fault_replication_tests",
+            "id_parity_compat_tests",
+            "e2e_review_suite",
+            "http2_server_tests",
+        ]
+        for good_stem in domain_samples:
+            self.assertIsNone(legacy_re.search(good_stem), f"legacy_re falsely rejected {good_stem!r}")
+
         renamed_files = [
             "app/bloodb/tests/server_index_durability_tests.blood",
             "app/bloodb/tests/protocol_cli_cgi_tests.blood",
@@ -627,7 +660,7 @@ class QualityChecks(unittest.TestCase):
             "app/bloodb/tests/codec_wal_streaming_tests.blood",
             "app/bloodb/tests/storage_pager_checkpoint_tests.blood",
             "app/bloodb/tests/id_parity_compat_tests.blood",
-            "app/bloodb/tests/feature_integration_tests.blood",
+            "app/bloodb/tests/query_auth_schema_search_tests.blood",
             "app/bloodb/tests/storage_fault_replication_tests.blood",
             "app/bloodb/tests/command_engine_lifecycle_tests.blood",
             "app/bloodb/tests/engine_capabilities_tests.blood",
@@ -651,17 +684,27 @@ class QualityChecks(unittest.TestCase):
             rel = p.relative_to(repo_root).as_posix()
             self.assertTrue(cc.test_path(rel), f"test_path() returned False for {rel}")
 
-        test_files = []
-        for root_dir in ("app", "packages"):
-            for p in sorted((repo_root / root_dir).rglob("*.blood")):
+        # Scan all tracked/source files repo-wide independently of cc.test_path()
+        allowed_exceptions = {"scripts/e2e_review_suite.py"}
+        scanned = []
+        for root_dir in ("app", "packages", "scripts", "npm", "docs"):
+            base = repo_root / root_dir
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*")):
+                if not p.is_file():
+                    continue
+                if any(part in ("node_modules", "__pycache__", ".cache") for part in p.parts):
+                    continue
                 rel = p.relative_to(repo_root).as_posix()
-                if cc.test_path(rel):
-                    test_files.append(rel)
-                    self.assertIsNone(
-                        legacy_re.search(p.stem),
-                        f"Legacy development-history test filename must not exist: {rel}",
-                    )
-        self.assertGreaterEqual(len(test_files), 25)
+                if rel in allowed_exceptions:
+                    continue
+                scanned.append(rel)
+                self.assertIsNone(
+                    legacy_re.search(p.stem),
+                    f"Legacy development-history filename must not exist: {rel}",
+                )
+        self.assertGreaterEqual(len(scanned), 90)
 
 
 if __name__ == "__main__":
