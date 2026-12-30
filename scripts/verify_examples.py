@@ -774,6 +774,9 @@ def start_local_release_server(release_dir: Path) -> Iterator[_ReleaseServerCont
         def do_GET(self) -> None:  # noqa: N802
             req_path = self.path.split("?", 1)[0]
             item = files.get(req_path)
+            status = 200 if item is not None else 404
+            with lock:
+                requests_log.append((req_path, status))
             if item is not None:
                 body, ctype = item
                 self.send_response(200)
@@ -781,13 +784,10 @@ def start_local_release_server(release_dir: Path) -> Iterator[_ReleaseServerCont
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                status = 200
             else:
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
-                status = 404
-            with lock:
-                requests_log.append((req_path, status))
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
