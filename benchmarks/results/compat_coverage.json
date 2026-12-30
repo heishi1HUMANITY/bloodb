@@ -4,7 +4,7 @@
   "catalog_version": "1.0.0",
   "target_mongodb_version": "8.3.16",
   "bloodb_version": "0.3.0",
-  "bloodb_commit": "b0f60f28c92c6b1b67e62d480645fab1b043a616",
+  "bloodb_commit": "d241accfe0af5406671801edbdd39bab8109a48f",
   "total_catalog_features": 127,
   "last_verified_date": "2026-12-30",
   "driver_versions": {
@@ -72,8 +72,8 @@
     }
   ],
   "status_counts": {
-    "supported_verified": 47,
-    "supported_partial": 8,
+    "supported_verified": 46,
+    "supported_partial": 9,
     "supported_http_only": 6,
     "fail_closed_unsupported": 9,
     "not_implemented": 25,
@@ -81,9 +81,9 @@
   },
   "metrics": {
     "verified_feature_coverage": {
-      "numerator": 47,
+      "numerator": 46,
       "denominator": 127,
-      "percent": 37.01,
+      "percent": 36.22,
       "formula": "supported_verified / total_catalog_features * 100",
       "including_partial_numerator": 55,
       "including_partial_percent": 43.31
@@ -309,8 +309,8 @@
       "title": "Database, Collection & Admin Commands",
       "description": "Database/collection lifecycle, index DDL, schema validation, error parity, and operational commands.",
       "counts": {
-        "supported_verified": 7,
-        "supported_partial": 1,
+        "supported_verified": 6,
+        "supported_partial": 2,
         "supported_http_only": 1,
         "fail_closed_unsupported": 0,
         "not_implemented": 6,
@@ -519,7 +519,7 @@
         "mongoose_app/filter_sort_paginate_tasks"
       ],
       "caveats": [
-        "Inclusion/exclusion projections and $slice are supported; positional $, $elemMatch, and $meta projection operators are unsupported and fail closed."
+        "Inclusion projections (including _id: 0) and $slice are supported, and $meta: 'textScore' is supported on $text queries; general exclusion projections ({field: 0}) are implemented in packages/engine/query/query_update.blood but not yet parity-tested against mongod; positional $, $elemMatch, and non-textScore $meta projection operators are unsupported and fail closed."
       ],
       "wire_rejection_verified": false,
       "evidence": [
@@ -1999,6 +1999,8 @@
       "evidence_cases": [
         "pymongo/create_list_drop_indexes",
         "node_driver/create_list_drop_indexes",
+        "pymongo/index_vs_collscan_equivalence",
+        "node_driver/index_vs_collscan_equivalence",
         "mongoose_app/sync_indexes_and_create_users",
         "mongoose_app/unique_email_duplicate_rejected"
       ],
@@ -2017,6 +2019,20 @@
         {
           "suite": "node_driver",
           "case_id": "create_list_drop_indexes",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "index_vs_collscan_equivalence",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "index_vs_collscan_equivalence",
           "kind": "parity",
           "status": "match",
           "bloodb_error_code": null
@@ -2558,12 +2574,14 @@
       "name": "dropIndexes command",
       "category": "commands_ddl",
       "core_crud": false,
-      "status": "supported_verified",
+      "status": "supported_partial",
       "evidence_cases": [
         "pymongo/create_list_drop_indexes",
         "node_driver/create_list_drop_indexes"
       ],
-      "caveats": [],
+      "caveats": [
+        "Single index removal by exact string name is verified against mongod; wildcard '*' (drop all indexes) and key-pattern spec removal are unsupported (code 26 / code 2)."
+      ],
       "wire_rejection_verified": false,
       "evidence": [
         {
@@ -2794,7 +2812,7 @@
     },
     {
       "id": "wire_handshake_meta",
-      "name": "Wire handshake & metadata (hello, isMaster, ping, buildInfo, endSessions)",
+      "name": "Wire handshake & metadata (isMaster live-verified; hello, ping, buildInfo, endSessions implemented)",
       "category": "wire_protocol",
       "core_crud": false,
       "status": "supported_partial",
@@ -2804,7 +2822,7 @@
         "mongoose_app/sync_indexes_and_create_users"
       ],
       "caveats": [
-        "Driver discovery works across PyMongo, Node mongodb, and Mongoose; emits synthetic standalone primary metadata without full mongod build/topology fields."
+        "OP_MSG / OP_QUERY isMaster driver discovery is live-verified across PyMongo, Node mongodb, and Mongoose; hello, standalone ping, buildInfo, and endSessions are implemented in packages/wire/wire_mongo.blood with synthetic standalone primary metadata and not yet individually parity-tested against mongod."
       ],
       "wire_rejection_verified": false,
       "evidence": [

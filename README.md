@@ -83,7 +83,7 @@ Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update
 
 | Metric | Value | Breakdown |
 | :--- | ---: | :--- |
-| **MongoDB Compatibility Catalog Coverage (Verified)** | **37.01%** | `47/127` strict (`55/127` = `43.31%` incl. partial) |
+| **MongoDB Compatibility Catalog Coverage (Verified)** | **36.22%** | `46/127` strict (`55/127` = `43.31%` incl. partial) |
 | **Core CRUD Coverage (Verified)** | **88.24%** | `15/17` strict (`16/17` = `94.12%` incl. partial) |
 | **Driver Compatibility (Live vs `mongod`)** | **100.00%** | `97/97` cases (`0` diffs) |
 | **Explicit Rejection Coverage** | **25.00%** | `10/40` Wire-unsupported catalog features live-verified |

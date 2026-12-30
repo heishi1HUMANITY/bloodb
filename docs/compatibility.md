@@ -9,7 +9,7 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 | **Catalog** | MongoDB Compatibility Catalog `v1.0.0` |
 | **Target MongoDB Version** | `mongod 8.3.16` |
 | **BlooDB Version** | `0.3.0` |
-| **BlooDB Commit** | `b0f60f28c92c6b1b67e62d480645fab1b043a616` |
+| **BlooDB Commit** | `d241accfe0af5406671801edbdd39bab8109a48f` |
 | **Last Verified Date** | `2026-12-30` |
 | **Total Catalog Features** | `127` |
 | **Reproduction Command** | `.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` |
@@ -18,7 +18,7 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 
 | Metric | Value | Ratio / Breakdown | Formula |
 | :--- | ---: | :--- | :--- |
-| **MongoDB Compatibility Catalog Coverage (Verified)** | **37.01%** | `47/127` strict (`55/127` = `43.31%` incl. partial) | `supported_verified / total_catalog_features * 100` |
+| **MongoDB Compatibility Catalog Coverage (Verified)** | **36.22%** | `46/127` strict (`55/127` = `43.31%` incl. partial) | `supported_verified / total_catalog_features * 100` |
 | **Core CRUD Coverage (Verified)** | **88.24%** | `15/17` strict (`16/17` = `94.12%` incl. partial) | `core_crud_supported_verified / total_core_crud_features * 100` |
 | **Driver Compatibility (Live vs `mongod`)** | **100.00%** | `97/97` cases (`0` diffs) | `matched_cases / total_live_driver_cases * 100` |
 | **Explicit Rejection Coverage** | **25.00%** | `10/40` Wire-unsupported features verified | `wire_rejection_verified / (fail_closed_unsupported + supported_http_only + not_implemented) * 100` |
@@ -28,8 +28,8 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 
 | Status | Count | Share of Catalog | Meaning |
 | :--- | ---: | ---: | :--- |
-| `supported_verified` | 47 | 37.01% | Wire behavior matches live mongod in symmetric driver compatibility tests (non-empty evidence_cases, all match). |
-| `supported_partial` | 8 | 6.30% | Core subset matches live mongod with documented caveats/unsupported sub-behaviors (non-empty evidence_cases, all match, mandatory caveats). |
+| `supported_verified` | 46 | 36.22% | Wire behavior matches live mongod in symmetric driver compatibility tests (non-empty evidence_cases, all match). |
+| `supported_partial` | 9 | 7.09% | Core subset matches live mongod with documented caveats/unsupported sub-behaviors (non-empty evidence_cases, all match, mandatory caveats). |
 | `supported_http_only` | 6 | 4.72% | Implemented and supported over BlooDB HTTP /api, CLI, or Shell rather than MongoDB Wire (mandatory http_alternative; optional live Wire fail-closed rejection evidence). |
 | `fail_closed_unsupported` | 9 | 7.09% | Explicitly rejected over MongoDB Wire with a positive MongoDB error code and zero silent ignores, verified live against real mongod (mandatory wire_rejection_error and unsupported_must_error/error_parity evidence). |
 | `not_implemented` | 25 | 19.69% | Standard MongoDB catalog feature not implemented in BlooDB (empty evidence_cases). |
@@ -56,7 +56,7 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 | Aggregation Pipeline Stages & Accumulators (`aggregation`) | 6 | 1 | 0 | 0 | 6 | 8 | **21** |
 | Secondary Indexes & Query Planning (`indexes`) | 1 | 1 | 2 | 0 | 5 | 3 | **12** |
 | BSON Data Types & Cross-Type Ordering (`bson_types`) | 5 | 2 | 0 | 0 | 0 | 2 | **9** |
-| Database, Collection & Admin Commands (`commands_ddl`) | 7 | 1 | 1 | 0 | 2 | 6 | **17** |
+| Database, Collection & Admin Commands (`commands_ddl`) | 6 | 2 | 1 | 0 | 2 | 6 | **17** |
 | Wire Protocol, Sessions, Multi-DB & Concurrency (`wire_protocol`) | 3 | 1 | 3 | 0 | 1 | 0 | **8** |
 | Unsupported Wire Options & Fail-Closed Rejections (`wire_fail_closed`) | 0 | 0 | 0 | 9 | 0 | 0 | **9** |
 
@@ -71,7 +71,7 @@ Document insert, query, projection, cursor batching, update, replace, upsert, de
 | insertOne (auto ObjectId and custom _id) | `supported_verified` | Yes | — | `pymongo/insert_one_auto_id`, `pymongo/insert_one_custom_id`, `node_driver/insert_one_auto_id`, `node_driver/insert_one_custom_id` |
 | insertMany (ordered, unordered, partial writeErrors 11000) | `supported_verified` | Yes | — | `pymongo/insert_many_ordered_ok`, `pymongo/insert_many_ordered_dup_key`, `pymongo/insert_many_unordered_dup_key`, `node_driver/insert_many_ordered_ok`, `node_driver/insert_many_ordered_dup_key`, `node_driver/insert_many_unordered_dup_key` |
 | find / findOne with filter, sort, skip, limit | `supported_verified` | Yes | — | `pymongo/find_one_and_filter_ops`, `pymongo/find_sort_skip_limit_projection`, `node_driver/find_one_and_filter_ops`, `node_driver/find_sort_skip_limit_projection`, `mongoose_app/filter_sort_paginate_tasks` |
-| find projection (inclusion and exclusion) | `supported_partial` | Yes | Inclusion/exclusion projections and $slice are supported; positional $, $elemMatch, and $meta projection operators are unsupported and fail closed. | `pymongo/find_sort_skip_limit_projection`, `node_driver/find_sort_skip_limit_projection`, `mongoose_app/filter_sort_paginate_tasks` |
+| find projection (inclusion and exclusion) | `supported_partial` | Yes | Inclusion projections (including _id: 0) and $slice are supported, and $meta: 'textScore' is supported on $text queries; general exclusion projections ({field: 0}) are implemented in packages/engine/query/query_update.blood but not yet parity-tested against mongod; positional $, $elemMatch, and non-textScore $meta projection operators are unsupported and fail closed. | `pymongo/find_sort_skip_limit_projection`, `node_driver/find_sort_skip_limit_projection`, `mongoose_app/filter_sort_paginate_tasks` |
 | Cursor batchSize and getMore pagination | `supported_verified` | Yes | — | `pymongo/find_cursor_get_more`, `node_driver/find_cursor_get_more` |
 | updateOne | `supported_verified` | Yes | — | `pymongo/update_one_operators`, `node_driver/update_one_operators` |
 | updateMany | `supported_verified` | Yes | — | `pymongo/update_many`, `node_driver/update_many` |
@@ -168,7 +168,7 @@ B-tree, unique, compound, sparse, partial, TTL, text, and vector indexes plus pl
 
 | Feature | Status | Core CRUD | Wire Rejection / HTTP Alternative / Caveats | Live Evidence Cases |
 | :--- | :--- | :---: | :--- | :--- |
-| createIndexes (single-field unique and non-unique B-tree) | `supported_partial` | No | Single-field unique and non-unique B-tree indexes are verified against mongod; compound/sparse/partial/TTL/text indexes are implemented but unverified against mongod; collation, 2dsphere, hashed, and wildcard indexes are unsupported. | `pymongo/create_list_drop_indexes`, `node_driver/create_list_drop_indexes`, `mongoose_app/sync_indexes_and_create_users`, `mongoose_app/unique_email_duplicate_rejected` |
+| createIndexes (single-field unique and non-unique B-tree) | `supported_partial` | No | Single-field unique and non-unique B-tree indexes are verified against mongod; compound/sparse/partial/TTL/text indexes are implemented but unverified against mongod; collation, 2dsphere, hashed, and wildcard indexes are unsupported. | `pymongo/create_list_drop_indexes`, `node_driver/create_list_drop_indexes`, `pymongo/index_vs_collscan_equivalence`, `node_driver/index_vs_collscan_equivalence`, `mongoose_app/sync_indexes_and_create_users`, `mongoose_app/unique_email_duplicate_rejected` |
 | IXSCAN vs COLLSCAN result and sort equivalence | `supported_verified` | No | — | `pymongo/index_vs_collscan_equivalence`, `node_driver/index_vs_collscan_equivalence` |
 | Compound B-tree indexes | `unverified` | No | Implemented in packages/engine/index/index.blood and index_plan.blood; not yet parity-tested against live mongod in the compat harness. | — |
 | Sparse indexes (sparse: true) | `unverified` | No | Implemented in packages/engine/index/index.blood and index_plan.blood; not yet parity-tested against live mongod in the compat harness. | — |
@@ -207,7 +207,7 @@ Database/collection lifecycle, index DDL, schema validation, error parity, and o
 | drop collection command | `supported_verified` | No | — | `pymongo/create_list_drop_collection`, `node_driver/create_list_drop_collection` |
 | listCollections command | `supported_verified` | No | — | `pymongo/create_list_drop_collection`, `node_driver/create_list_drop_collection` |
 | listIndexes command | `supported_verified` | No | — | `pymongo/create_list_drop_indexes`, `node_driver/create_list_drop_indexes` |
-| dropIndexes command | `supported_verified` | No | — | `pymongo/create_list_drop_indexes`, `node_driver/create_list_drop_indexes` |
+| dropIndexes command | `supported_partial` | No | Single index removal by exact string name is verified against mongod; wildcard '*' (drop all indexes) and key-pattern spec removal are unsupported (code 26 / code 2). | `pymongo/create_list_drop_indexes`, `node_driver/create_list_drop_indexes` |
 | dropDatabase command | `supported_verified` | No | — | `pymongo/drop_database`, `node_driver/drop_database`, `mongoose_app/drop_database_cleanup` |
 | Legacy count Wire command | `unverified` | No | Basic query/filter count is implemented in packages/wire/wire_mongo.blood (limit/skip fail closed with code 2); not yet parity-tested against live mongod in the compat harness. | — |
 | $jsonSchema validator via Wire create | `unverified` | No | Implemented in packages/engine/schema.blood and packages/wire/wire_mongo.blood and verified by Blood unit tests; not yet parity-tested against live mongod in the compat harness. | — |
@@ -227,7 +227,7 @@ OP_MSG/OP_QUERY framing, handshake metadata, multi-database isolation, concurren
 
 | Feature | Status | Core CRUD | Wire Rejection / HTTP Alternative / Caveats | Live Evidence Cases |
 | :--- | :--- | :---: | :--- | :--- |
-| Wire handshake & metadata (hello, isMaster, ping, buildInfo, endSessions) | `supported_partial` | No | Driver discovery works across PyMongo, Node mongodb, and Mongoose; emits synthetic standalone primary metadata without full mongod build/topology fields. | `pymongo/insert_one_auto_id`, `node_driver/insert_one_auto_id`, `mongoose_app/sync_indexes_and_create_users` |
+| Wire handshake & metadata (isMaster live-verified; hello, ping, buildInfo, endSessions implemented) | `supported_partial` | No | OP_MSG / OP_QUERY isMaster driver discovery is live-verified across PyMongo, Node mongodb, and Mongoose; hello, standalone ping, buildInfo, and endSessions are implemented in packages/wire/wire_mongo.blood with synthetic standalone primary metadata and not yet individually parity-tested against mongod. | `pymongo/insert_one_auto_id`, `node_driver/insert_one_auto_id`, `mongoose_app/sync_indexes_and_create_users` |
 | Arbitrary validated multi-DB namespace isolation | `supported_verified` | No | — | `pymongo/arbitrary_db_isolation`, `node_driver/arbitrary_db_isolation` |
 | Concurrent multi-client Wire TCP connections | `supported_verified` | No | — | `pymongo/concurrent_4_workers`, `node_driver/concurrent_4_workers` |
 | Mongoose v9 ODM schema, populate, CRUD, and aggregate workflow | `supported_verified` | No | — | `mongoose_app/sync_indexes_and_create_users`, `mongoose_app/unique_email_duplicate_rejected`, `mongoose_app/schema_validation_rejects_invalid_enum`, `mongoose_app/create_tasks_with_owner_ref`, `mongoose_app/find_and_populate_owner`, `mongoose_app/filter_sort_paginate_tasks`, `mongoose_app/find_by_id_and_update_new`, `mongoose_app/find_one_and_update_upsert`, `mongoose_app/find_one_and_delete`, `mongoose_app/count_documents_by_status`, `mongoose_app/aggregate_tasks_per_user`, `mongoose_app/delete_many_completed`, `mongoose_app/drop_database_cleanup` |
