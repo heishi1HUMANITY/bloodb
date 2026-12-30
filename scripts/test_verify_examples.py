@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -611,6 +612,111 @@ class VerifyExamplesUnitTests(unittest.TestCase):
                 self.assertIn(("/SHA256SUMS.txt", 200), reqs)
                 self.assertIn((f"/{tb_name}", 200), reqs)
                 self.assertIn(("/missing.tar.gz", 404), reqs)
+
+    def test_run_checked_timeout_kills_process_group_descendants(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td)
+            cmd = ["/bin/sh", "-c", "node -e 'setInterval(()=>{},1000)' & echo $!; wait"]
+            child_pid: int | None = None
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    ve._run_checked(
+                        cmd,
+                        cwd=cwd,
+                        env=os.environ.copy(),
+                        label="timeout-descendant-kill",
+                        timeout=0.5,
+                    )
+                msg = str(ctx.exception)
+                self.assertIn("timed out after 0.5s", msg)
+                self.assertIsInstance(ctx.exception.__cause__, subprocess.TimeoutExpired)
+
+                m = re.search(r"--- stdout ---\n(\d+)\b", msg)
+                self.assertIsNotNone(m, f"Expected spawned node child PID in stdout, got:\n{msg}")
+                assert m is not None
+                child_pid = int(m.group(1))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, 9)
+                    except OSError:
+                        pass
+
+    def test_read_lockfile_bloodb_version_and_github_actions_npm_ci_selection(self) -> None:
+        real_lock = ve.REPO_ROOT / "examples" / "github-actions" / "package-lock.json"
+        self.assertEqual(ve.read_lockfile_bloodb_version(real_lock), "0.3.1")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_valid_examples_tree(root)
+            lock_path = root / "examples" / "github-actions" / "package-lock.json"
+
+            # Missing entry -> safe None fallback
+            self.assertIsNone(ve.read_lockfile_bloodb_version(lock_path))
+            # Corrupt JSON -> safe None fallback
+            corrupt = root / "corrupt-lock.json"
+            corrupt.write_text("{not json", encoding="utf-8")
+            self.assertIsNone(ve.read_lockfile_bloodb_version(corrupt))
+            # Non-existent file -> safe None fallback
+            self.assertIsNone(ve.read_lockfile_bloodb_version(root / "does-not-exist.json"))
+
+            # Lockfile pins 0.3.1 while npm/package.json is bumped to 0.3.2
+            (root / "npm" / "package.json").write_text(
+                json.dumps({"name": "@bloodb/bloodb", "version": "0.3.2"}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "lockfileVersion": 3,
+                        "packages": {
+                            "node_modules/@bloodb/bloodb": {"version": "0.3.1"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            calls: list[tuple[bool, bool]] = []
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+
+            def _fake_install(*args: object, **kwargs: object) -> tuple[Path, Path, Path, Path, dict[str, str]]:
+                calls.append((bool(kwargs["use_npm_ci"]), bool(kwargs["rewrite_dep"])))
+                return root / "proj", root / "home", tmp_dir, root / "bin", {}
+
+            tap_ok = subprocess.CompletedProcess(
+                ["node"],
+                0,
+                "TAP version 13\nok 1 - a\nok 2 - b\n# tests 2\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n",
+                "",
+            )
+            with mock.patch.object(ve, "_install_node_example", side_effect=_fake_install), mock.patch.object(
+                ve, "_run_checked", return_value=tap_ok
+            ):
+                res_match = ve.run_github_actions_example(
+                    repo_root=root,
+                    work_root=root,
+                    dep_spec="0.3.1",
+                    version="0.3.1",
+                    host_platform="linux-x64",
+                    server_ctx=None,
+                )
+                self.assertTrue(res_match["used_npm_ci"])
+
+                res_diff = ve.run_github_actions_example(
+                    repo_root=root,
+                    work_root=root,
+                    dep_spec="0.3.2",
+                    version="0.3.2",
+                    host_platform="linux-x64",
+                    server_ctx=None,
+                )
+                self.assertFalse(res_diff["used_npm_ci"])
+
+            self.assertEqual(calls, [(True, False), (False, True)])
 
 
 if __name__ == "__main__":

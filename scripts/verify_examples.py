@@ -58,6 +58,38 @@ def read_npm_version(repo_root: Path = REPO_ROOT) -> str:
     return pkg_rel._normalize_clean_version(ver.strip())
 
 
+def read_lockfile_bloodb_version(lockfile_path: Path) -> str | None:
+    if not lockfile_path.is_file():
+        return None
+    try:
+        data = json.loads(lockfile_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    packages = data.get("packages")
+    if isinstance(packages, dict):
+        entry = packages.get("node_modules/@bloodb/bloodb")
+        if isinstance(entry, dict):
+            ver = entry.get("version")
+            if isinstance(ver, str) and ver.strip():
+                try:
+                    return pkg_rel._normalize_clean_version(ver.strip())
+                except ValueError:
+                    return ver.strip()
+    deps = data.get("dependencies")
+    if isinstance(deps, dict):
+        entry = deps.get("@bloodb/bloodb")
+        if isinstance(entry, dict):
+            ver = entry.get("version")
+            if isinstance(ver, str) and ver.strip():
+                try:
+                    return pkg_rel._normalize_clean_version(ver.strip())
+                except ValueError:
+                    return ver.strip()
+    return None
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -1084,38 +1116,97 @@ def _assert_binary_provenance(bin_path: Path, expected_sha256: str | None, label
         )
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    if os.name != "nt":
+        for sig, wait_s in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                pass
+            if wait_s > 0:
+                try:
+                    proc.wait(timeout=wait_s)
+                except subprocess.TimeoutExpired:
+                    pass
+    else:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def _run_checked(
     cmd: list[str],
     *,
     cwd: Path,
     env: dict[str, str],
     label: str,
-    timeout: int = 240,
+    timeout: float = 240,
 ) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=(os.name != "nt"),
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-        )
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        _kill_process_group(proc)
+        drain_out = ""
+        drain_err = ""
+        try:
+            drain_out, drain_err = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        exc_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        exc_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        out_s = drain_out or exc_out
+        err_s = drain_err or exc_err
         raise RuntimeError(
             f"[{label}] Command {' '.join(cmd)} timed out after {timeout}s:\n"
             f"--- stdout ---\n{out_s}\n--- stderr ---\n{err_s}"
         ) from exc
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_group(proc)
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
 
     if proc.returncode != 0:
         raise RuntimeError(
             f"[{label}] Command {' '.join(cmd)} failed (exit {proc.returncode}):\n"
-            f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+            f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
         )
-    return proc
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _install_node_example(
@@ -1505,6 +1596,379 @@ def _run_vitest_forks_implicit_cleanup_probe(
         report.unlink(missing_ok=True)
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            state = stat_text[rparen + 2 : rparen + 3] if rparen != -1 else ""
+            return state != "Z"
+        except OSError:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _kill_pid_and_wait(pid: int | None, timeout: float = 2.0) -> None:
+    if pid is None or pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return
+        time.sleep(0.02)
+
+
+def _cleanup_supervised_proc(
+    proc: subprocess.Popen[str],
+    db_pid: int | None,
+    data_dir: Path | None,
+) -> None:
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+    _kill_pid_and_wait(db_pid)
+    if data_dir is not None:
+        shutil.rmtree(data_dir, ignore_errors=True)
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _wait_for_ready_json_file(
+    proc: subprocess.Popen[str],
+    ready_file: Path,
+    label: str,
+    timeout: float = 25.0,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ready_file.is_file():
+            try:
+                raw = ready_file.read_text(encoding="utf-8")
+                if raw.strip():
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        return data
+            except (OSError, json.JSONDecodeError):
+                pass
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=3)
+            raise RuntimeError(
+                f"[{label}] Runner exited (rc={proc.returncode}) before writing {ready_file}:\n"
+                f"--- stdout ---\n{out}\n--- stderr ---\n{err}"
+            )
+        time.sleep(0.025)
+
+    _kill_process_group(proc)
+    try:
+        out, err = proc.communicate(timeout=3)
+    except subprocess.TimeoutExpired:
+        out, err = "", ""
+    raise RuntimeError(
+        f"[{label}] Timed out after {timeout}s waiting for {ready_file}:\n"
+        f"--- stdout ---\n{out}\n--- stderr ---\n{err}"
+    )
+
+
+def _validate_probe_db_ready(
+    info: dict[str, object],
+    tmp_dir: Path,
+    label: str,
+) -> tuple[int, Path]:
+    db_pid = int(info["dbPid"])  # type: ignore[arg-type]
+    data_dir = Path(str(info["dataDir"]))
+    if not _is_pid_alive(db_pid):
+        raise AssertionError(f"[{label}] Expected bloodb dbPid={db_pid} to be alive before SIGTERM")
+    if not data_dir.is_dir():
+        raise AssertionError(f"[{label}] Expected auto dataDir to exist before SIGTERM: {data_dir}")
+    if not data_dir.name.startswith("bloodb-"):
+        raise AssertionError(f"[{label}] Expected auto bloodb-* dataDir, got {data_dir}")
+    if not str(data_dir.resolve()).startswith(str(tmp_dir.resolve()) + os.sep):
+        raise AssertionError(f"[{label}] Expected auto dataDir inside {tmp_dir}, got {data_dir}")
+    return db_pid, data_dir
+
+
+def _run_vitest_forks_sigterm_probe(
+    *,
+    work_root: Path,
+    proj_dir: Path,
+    tmp_dir: Path,
+    env: dict[str, str],
+) -> None:
+    """Verify external SIGTERM to a real Vitest pool:'forks' worker delivers SIGTERM to @bloodb/bloodb, stopping bloodb and deleting dataDir."""
+    probe = proj_dir / "tests" / "_sigterm_forks_probe.test.mjs"
+    ready_file = tmp_dir / "_vitest_forks_sigterm_ready.json"
+    ready_tmp = tmp_dir / "_vitest_forks_sigterm_ready.json.tmp"
+    probe.write_text(
+        'import fs from "node:fs";\n'
+        'import { describe, it } from "vitest";\n'
+        'import { start } from "@bloodb/bloodb";\n'
+        'describe("vitest forks worker sigterm", () => {\n'
+        '  it("awaits external SIGTERM", async () => {\n'
+        '    const db = await start({ inMemory: false });\n'
+        f'    const readyTmp = {json.dumps(str(ready_tmp))};\n'
+        f'    const readyFile = {json.dumps(str(ready_file))};\n'
+        '    fs.writeFileSync(readyTmp, JSON.stringify({ workerPid: process.pid, dbPid: db.pid, dataDir: db.dataDir }));\n'
+        '    fs.renameSync(readyTmp, readyFile);\n'
+        '    await new Promise((resolve) => setTimeout(resolve, 30000));\n'
+        '  }, 35000);\n'
+        '});\n',
+        encoding="utf-8",
+    )
+    try:
+        with _guarded_run_resources(work_root, tmp_dir, "vitest:forks-sigterm"):
+            proc = subprocess.Popen(
+                [
+                    "npx",
+                    "--no-install",
+                    "vitest",
+                    "run",
+                    "--config",
+                    "vitest.forks.config.mjs",
+                    "_sigterm_forks_probe",
+                ],
+                cwd=str(proj_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=(os.name != "nt"),
+            )
+            db_pid: int | None = None
+            data_dir: Path | None = None
+            try:
+                info = _wait_for_ready_json_file(proc, ready_file, "vitest:forks-sigterm")
+                worker_pid = int(info["workerPid"])  # type: ignore[arg-type]
+                if worker_pid == proc.pid:
+                    raise AssertionError(
+                        f"[vitest:forks-sigterm] Expected forked workerPid != runner pid ({proc.pid})"
+                    )
+                db_pid, data_dir = _validate_probe_db_ready(info, tmp_dir, "vitest:forks-sigterm")
+
+                os.kill(worker_pid, signal.SIGTERM)
+                rc = proc.wait(timeout=10.0)
+                if rc == 0:
+                    raise AssertionError("[vitest:forks-sigterm] Expected non-zero Vitest exit after worker SIGTERM")
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if not _is_pid_alive(db_pid):
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError(
+                        f"[vitest:forks-sigterm] bloodb child pid={db_pid} survived forked worker SIGTERM"
+                    )
+
+                dir_deadline = time.monotonic() + 1.0
+                while time.monotonic() < dir_deadline:
+                    if not data_dir.exists():
+                        break
+                    time.sleep(0.02)
+                if data_dir.exists():
+                    raise AssertionError(
+                        f"[vitest:forks-sigterm] Auto dataDir survived forked worker SIGTERM: {data_dir}"
+                    )
+            finally:
+                _cleanup_supervised_proc(proc, db_pid, data_dir)
+                ready_file.unlink(missing_ok=True)
+                ready_tmp.unlink(missing_ok=True)
+    finally:
+        probe.unlink(missing_ok=True)
+        ready_file.unlink(missing_ok=True)
+        ready_tmp.unlink(missing_ok=True)
+
+
+def _run_vitest_threads_sigterm_probe(
+    *,
+    work_root: Path,
+    proj_dir: Path,
+    tmp_dir: Path,
+    env: dict[str, str],
+) -> None:
+    """Verify Vitest pool:'threads' worker_threads do NOT handle parent SIGTERM (confirming mandatory afterAll db.stop())."""
+    probe = proj_dir / "tests" / "_sigterm_threads_probe.test.mjs"
+    ready_file = tmp_dir / "_vitest_threads_sigterm_ready.json"
+    ready_tmp = tmp_dir / "_vitest_threads_sigterm_ready.json.tmp"
+    probe.write_text(
+        'import fs from "node:fs";\n'
+        'import { isMainThread, threadId } from "node:worker_threads";\n'
+        'import { describe, it } from "vitest";\n'
+        'import { start } from "@bloodb/bloodb";\n'
+        'describe("vitest threads sigterm", () => {\n'
+        '  it("awaits external parent SIGTERM", async () => {\n'
+        '    const db = await start({ inMemory: false });\n'
+        f'    const readyTmp = {json.dumps(str(ready_tmp))};\n'
+        f'    const readyFile = {json.dumps(str(ready_file))};\n'
+        '    fs.writeFileSync(readyTmp, JSON.stringify({ parentPid: process.pid, isMainThread, threadId, dbPid: db.pid, dataDir: db.dataDir }));\n'
+        '    fs.renameSync(readyTmp, readyFile);\n'
+        '    await new Promise((resolve) => setTimeout(resolve, 30000));\n'
+        '  }, 35000);\n'
+        '});\n',
+        encoding="utf-8",
+    )
+    try:
+        with _guarded_run_resources(work_root, tmp_dir, "vitest:threads-sigterm"):
+            proc = subprocess.Popen(
+                [
+                    "npx",
+                    "--no-install",
+                    "vitest",
+                    "run",
+                    "--config",
+                    "vitest.config.mjs",
+                    "_sigterm_threads_probe",
+                ],
+                cwd=str(proj_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=(os.name != "nt"),
+            )
+            db_pid: int | None = None
+            data_dir: Path | None = None
+            try:
+                info = _wait_for_ready_json_file(proc, ready_file, "vitest:threads-sigterm")
+                if info.get("isMainThread") is not False:
+                    raise AssertionError(
+                        f"[vitest:threads-sigterm] Expected worker_thread (isMainThread=false), got {info}"
+                    )
+                parent_pid = int(info["parentPid"])  # type: ignore[arg-type]
+                db_pid, data_dir = _validate_probe_db_ready(info, tmp_dir, "vitest:threads-sigterm")
+
+                os.kill(parent_pid, signal.SIGTERM)
+                rc = proc.wait(timeout=10.0)
+                if rc == 0:
+                    raise AssertionError("[vitest:threads-sigterm] Expected non-zero Vitest exit after SIGTERM")
+
+                # Worker threads do not receive main-process POSIX signals, so bloodb + dataDir survive
+                # unless afterAll(() => db.stop()) runs.
+                time.sleep(0.3)
+                if not _is_pid_alive(db_pid):
+                    raise AssertionError(
+                        f"[vitest:threads-sigterm] Expected bloodb pid={db_pid} to remain running when worker_thread skips SIGTERM cleanup"
+                    )
+                if not data_dir.is_dir():
+                    raise AssertionError(
+                        f"[vitest:threads-sigterm] Expected dataDir to remain when worker_thread skips SIGTERM cleanup: {data_dir}"
+                    )
+            finally:
+                _cleanup_supervised_proc(proc, db_pid, data_dir)
+                ready_file.unlink(missing_ok=True)
+                ready_tmp.unlink(missing_ok=True)
+    finally:
+        probe.unlink(missing_ok=True)
+        ready_file.unlink(missing_ok=True)
+        ready_tmp.unlink(missing_ok=True)
+
+
+def _run_jest_worker_sigterm_probe(
+    *,
+    work_root: Path,
+    proj_dir: Path,
+    tmp_dir: Path,
+    env: dict[str, str],
+) -> None:
+    """Verify Jest jest-environment-node's sandboxed process does NOT deliver SIGTERM to @bloodb/bloodb (confirming mandatory afterAll db.stop())."""
+    probe = proj_dir / "tests" / "_sigterm_jest_probe.test.cjs"
+    ready_file = tmp_dir / "_jest_worker_sigterm_ready.json"
+    ready_tmp = tmp_dir / "_jest_worker_sigterm_ready.json.tmp"
+    probe.write_text(
+        'const fs = require("node:fs");\n'
+        'const { start } = require("@bloodb/bloodb");\n'
+        'test("awaits external worker SIGTERM", async () => {\n'
+        '  const db = await start({ inMemory: false });\n'
+        f'  const readyTmp = {json.dumps(str(ready_tmp))};\n'
+        f'  const readyFile = {json.dumps(str(ready_file))};\n'
+        '  fs.writeFileSync(readyTmp, JSON.stringify({ workerPid: process.pid, dbPid: db.pid, dataDir: db.dataDir }));\n'
+        '  fs.renameSync(readyTmp, readyFile);\n'
+        '  await new Promise((resolve) => setTimeout(resolve, 30000));\n'
+        '}, 35000);\n',
+        encoding="utf-8",
+    )
+    try:
+        with _guarded_run_resources(work_root, tmp_dir, "jest:worker-sigterm"):
+            proc = subprocess.Popen(
+                [
+                    "npx",
+                    "--no-install",
+                    "jest",
+                    "--maxWorkers=2",
+                    "--testPathPattern=_sigterm_jest_probe",
+                ],
+                cwd=str(proj_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=(os.name != "nt"),
+            )
+            db_pid: int | None = None
+            data_dir: Path | None = None
+            try:
+                info = _wait_for_ready_json_file(proc, ready_file, "jest:worker-sigterm")
+                worker_pid = int(info["workerPid"])  # type: ignore[arg-type]
+                if worker_pid == proc.pid:
+                    raise AssertionError(
+                        f"[jest:worker-sigterm] Expected workerPid != runner pid ({proc.pid})"
+                    )
+                db_pid, data_dir = _validate_probe_db_ready(info, tmp_dir, "jest:worker-sigterm")
+
+                os.kill(worker_pid, signal.SIGTERM)
+                rc = proc.wait(timeout=10.0)
+                if rc == 0:
+                    raise AssertionError("[jest:worker-sigterm] Expected non-zero Jest exit after worker SIGTERM")
+
+                # jest-environment-node sandboxes `process` in a VM EventEmitter, so real OS SIGTERM
+                # does not reach @bloodb/bloodb's listener and explicit afterAll db.stop() is mandatory.
+                time.sleep(0.3)
+                if not _is_pid_alive(db_pid):
+                    raise AssertionError(
+                        f"[jest:worker-sigterm] Expected bloodb pid={db_pid} to survive Jest sandboxed worker SIGTERM"
+                    )
+                if not data_dir.is_dir():
+                    raise AssertionError(
+                        f"[jest:worker-sigterm] Expected dataDir to survive Jest sandboxed worker SIGTERM: {data_dir}"
+                    )
+            finally:
+                _cleanup_supervised_proc(proc, db_pid, data_dir)
+                ready_file.unlink(missing_ok=True)
+                ready_tmp.unlink(missing_ok=True)
+    finally:
+        probe.unlink(missing_ok=True)
+        ready_file.unlink(missing_ok=True)
+        ready_tmp.unlink(missing_ok=True)
+
+
 def _run_sigterm_signal_probe(
     *,
     work_root: Path,
@@ -1686,8 +2150,16 @@ def run_vitest_example(
     _run_worker_lifecycle_probe("vitest", runner="vitest-threads", work_root=work_root, proj_dir=proj_dir, tmp_dir=tmp_dir, env=env)
     _run_worker_lifecycle_probe("vitest", runner="vitest-forks", work_root=work_root, proj_dir=proj_dir, tmp_dir=tmp_dir, env=env)
     _run_vitest_forks_implicit_cleanup_probe(work_root=work_root, proj_dir=proj_dir, tmp_dir=tmp_dir, env=env)
+    _run_vitest_forks_sigterm_probe(work_root=work_root, proj_dir=proj_dir, tmp_dir=tmp_dir, env=env)
+    _run_vitest_threads_sigterm_probe(work_root=work_root, proj_dir=proj_dir, tmp_dir=tmp_dir, env=env)
 
-    return {"example": "vitest", "threads": threads_counts, "forks": forks_counts}
+    return {
+        "example": "vitest",
+        "threads": threads_counts,
+        "forks": forks_counts,
+        "forks_sigterm_probe": "cleaned",
+        "threads_sigterm_probe": "sandboxed-no-signal-verified",
+    }
 
 
 def run_jest_example(
@@ -1722,8 +2194,9 @@ def run_jest_example(
         counts = parse_jest_json_report(jest_report, min_suites=2, min_tests=4)
 
     _run_worker_lifecycle_probe("jest", runner="jest", work_root=work_root, proj_dir=proj_dir, tmp_dir=tmp_dir, env=env)
+    _run_jest_worker_sigterm_probe(work_root=work_root, proj_dir=proj_dir, tmp_dir=tmp_dir, env=env)
 
-    return {"example": "jest", "counts": counts}
+    return {"example": "jest", "counts": counts, "worker_sigterm_probe": "sandboxed-no-signal-verified"}
 
 
 def run_pymongo_example(
@@ -1835,7 +2308,8 @@ def run_github_actions_example(
     expected_sha256: str | None = None,
 ) -> dict[str, object]:
     wf_summary = validate_github_actions_workflow(repo_root / "examples" / "github-actions" / "ci.yml")
-    use_npm_ci = server_ctx is None and version == read_npm_version(repo_root)
+    lockfile_version = read_lockfile_bloodb_version(repo_root / "examples" / "github-actions" / "package-lock.json")
+    use_npm_ci = server_ctx is None and lockfile_version is not None and version == lockfile_version
     proj_dir, _, tmp_dir, _, env = _install_node_example(
         "github-actions",
         repo_root=repo_root,
