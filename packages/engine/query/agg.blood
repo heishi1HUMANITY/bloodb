@@ -448,6 +448,16 @@ priv fn run_unwind(docs: Vec<bloodb.doc.DocValue>, spec: bloodb.doc.DocValue) ->
 }
 
 priv fn parse_lookup_spec(spec: bloodb.doc.DocValue) -> (str, str, str, str) fails { bloodb.doc.DbError } {
+    if spec is .Obj(fields) {
+        let fi: u64 = 0u64
+        while fi < fields.len() {
+            let fk = fields[fi].key
+            if fk != "from" && fk != "localField" && fk != "foreignField" && fk != "as" {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Unsupported option '${fk}' in $$lookup stage" }
+            }
+            fi = fi + 1u64
+        }
+    }
     let from = match spec.get("from") {
         .Some(.Str(s)) => s
         _ => fail bloodb.doc.DbError.InvalidQuery { msg: r"$lookup requires string 'from'" }

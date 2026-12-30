@@ -616,9 +616,13 @@ pub fn index_def_from_doc(d: bloodb.doc.DocValue) -> IndexDef fails { bloodb.doc
             }
             let i: u64 = 0u64
             while i < fields.len() {
-                let dir = parse_index_key_dir(fields[i].key, fields[i].val)?
+                let fk = fields[i].key
+                if fk == r"$**" || fk.ends_with(r".$**") || fk.contains(r"$**") {
+                    fail bloodb.doc.DbError.InvalidQuery { msg: "Wildcard index '${fk}' is not supported" }
+                }
+                let dir = parse_index_key_dir(fk, fields[i].val)?
                 keys.push(IndexKeyField {
-                    field: fields[i].key.clone(),
+                    field: fk.clone(),
                     dir,
                 })
                 i = i + 1u64

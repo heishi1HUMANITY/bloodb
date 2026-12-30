@@ -10,6 +10,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 
 const execFileAsync = promisify(execFile);
 
@@ -26,7 +27,22 @@ const MONGOOSE_ENTRY = path.join(REPO_ROOT, "scripts", "mongo_compat", "node_mod
 
 const require = createRequire(import.meta.url);
 const { start, BloodbMemoryServer, downloadBinary } = require("../lib/index.cjs");
-const { getVendorPath, getCachePath, resolveBinary, ensureBinary } = require("../lib/binary.cjs");
+const {
+  SUPPORTED_PLATFORMS,
+  MIN_LINUX_GLIBC,
+  parseGlibcVersion,
+  isGlibcAtLeast,
+  detectLinuxLibc,
+  extractBloodbFromTarGz,
+  getPlatform,
+  getVendorPath,
+  getCachePath,
+  resolveBinary,
+  ensureBinary,
+  parseSha256Sums,
+} = require("../lib/binary.cjs");
+
+const HOST_PLATFORM = getPlatform();
 
 function buildStrippedEnv(extra = {}) {
   const rawPath = process.env.PATH || "";
@@ -45,41 +61,69 @@ function buildStrippedEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
-function startReleaseHttpServer(releaseDir) {
-  const tarballName = `bloodb-v${PKG_VERSION}-linux-x64.tar.gz`;
-  const tarballBytes = fs.readFileSync(path.join(releaseDir, tarballName));
+function startReleaseHttpServer(releaseDir, platform = HOST_PLATFORM) {
+  const defaultTarballName = `bloodb-v${PKG_VERSION}-${platform}.tar.gz`;
   const sumsText = fs.readFileSync(path.join(releaseDir, "SHA256SUMS.txt"), "utf8");
+  const tarballs = new Map();
+  for (const name of fs.readdirSync(releaseDir)) {
+    if (name.startsWith(`bloodb-v${PKG_VERSION}-`) && name.endsWith(".tar.gz")) {
+      tarballs.set(name, fs.readFileSync(path.join(releaseDir, name)));
+    }
+  }
+  assert.ok(tarballs.has(defaultTarballName), `Missing ${defaultTarballName} in ${releaseDir}`);
 
   const server = http.createServer((req, res) => {
     const urlPath = (req.url || "").split("?")[0];
-    if (urlPath === `/redirect/${tarballName}`) {
-      res.writeHead(302, { Location: `/files/${tarballName}` });
-      res.end();
-      return;
-    }
     if (urlPath === `/redirect/SHA256SUMS.txt`) {
       res.writeHead(302, { Location: `/files/SHA256SUMS.txt` });
       res.end();
       return;
     }
-    if (urlPath === `/files/${tarballName}` || urlPath === `/tampered/${tarballName}`) {
-      res.writeHead(200, {
-        "Content-Type": "application/gzip",
-        "Content-Length": String(tarballBytes.length),
-      });
-      res.end(tarballBytes);
-      return;
+    if (urlPath.startsWith("/redirect/")) {
+      const name = urlPath.slice("/redirect/".length);
+      if (tarballs.has(name)) {
+        res.writeHead(302, { Location: `/files/${name}` });
+        res.end();
+        return;
+      }
     }
-    if (urlPath === `/files/SHA256SUMS.txt`) {
-      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(sumsText);
-      return;
+    if (urlPath.startsWith("/files/")) {
+      const name = urlPath.slice("/files/".length);
+      if (name === "SHA256SUMS.txt") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(sumsText);
+        return;
+      }
+      const bytes = tarballs.get(name);
+      if (bytes) {
+        res.writeHead(200, {
+          "Content-Type": "application/gzip",
+          "Content-Length": String(bytes.length),
+        });
+        res.end(bytes);
+        return;
+      }
     }
-    if (urlPath === `/tampered/SHA256SUMS.txt`) {
-      const badHex = "0".repeat(64);
-      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(`${badHex}  ${tarballName}\n`);
-      return;
+    if (urlPath.startsWith("/tampered/")) {
+      const name = urlPath.slice("/tampered/".length);
+      if (name === "SHA256SUMS.txt") {
+        const badHex = "0".repeat(64);
+        const body = Array.from(tarballs.keys())
+          .map((tbName) => `${badHex}  ${tbName}\n`)
+          .join("");
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(body);
+        return;
+      }
+      const bytes = tarballs.get(name);
+      if (bytes) {
+        res.writeHead(200, {
+          "Content-Type": "application/gzip",
+          "Content-Length": String(bytes.length),
+        });
+        res.end(bytes);
+        return;
+      }
     }
     res.writeHead(404);
     res.end("Not found");
@@ -152,12 +196,13 @@ function sendOpMsgPing(host, port) {
 }
 
 test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CLI, and Mongoose v9", async () => {
-  assert.ok(fs.existsSync(CGI_BINARY), `Missing portable binary ${CGI_BINARY}; run blood run scripts/build.blood first`);
-
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-npm-e2e-"));
   const envReleaseDir = process.env.BLOODB_TEST_RELEASE_DIR
     ? path.resolve(REPO_ROOT, process.env.BLOODB_TEST_RELEASE_DIR)
     : null;
+  if (!envReleaseDir) {
+    assert.ok(fs.existsSync(CGI_BINARY), `Missing portable binary ${CGI_BINARY}; run blood run scripts/build.blood first`);
+  }
   const releaseDir = envReleaseDir || path.join(workRoot, "release");
   const packDir = path.join(workRoot, "pack");
   const projDir = path.join(workRoot, "consumer-proj");
@@ -168,7 +213,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
 
   let httpCtx = null;
   try {
-    const expectedTarball = path.join(releaseDir, `bloodb-v${PKG_VERSION}-linux-x64.tar.gz`);
+    const expectedTarball = path.join(releaseDir, `bloodb-v${PKG_VERSION}-${HOST_PLATFORM}.tar.gz`);
     const expectedSums = path.join(releaseDir, "SHA256SUMS.txt");
     if (envReleaseDir) {
       assert.ok(fs.existsSync(expectedTarball), `BLOODB_TEST_RELEASE_DIR missing ${expectedTarball}`);
@@ -184,7 +229,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
           "--version",
           PKG_VERSION,
           "--platform",
-          "linux-x64",
+          HOST_PLATFORM,
           "--out-dir",
           releaseDir,
         ],
@@ -197,11 +242,11 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
     assert.ok(fs.existsSync(expectedSums));
 
     // 2. Start local HTTP server with redirect + tampered-checksum endpoints
-    httpCtx = await startReleaseHttpServer(releaseDir);
+    httpCtx = await startReleaseHttpServer(releaseDir, HOST_PLATFORM);
     const baseUrl = `http://127.0.0.1:${httpCtx.port}`;
 
     // 3. Tampered SHA-256 download must fail closed and leave no binary behind
-    const tamperedDest = path.join(workRoot, "tampered-dest", "bloodb-linux-x64");
+    const tamperedDest = path.join(workRoot, "tampered-dest", `bloodb-${HOST_PLATFORM}`);
     await assert.rejects(
       () =>
         downloadBinary({
@@ -239,6 +284,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
       }
     );
     const dryRunCombined = `${dryRunStdout}\n${dryRunStderr}`;
+    assert.ok(dryRunCombined.includes('"mode": "dry-run"'), `Expected prepublishOnly dry-run gate output:\n${dryRunCombined}`);
     assert.ok(dryRunCombined.includes(`${PKG_NAME}@${PKG_VERSION}`), `Missing ${PKG_NAME}@${PKG_VERSION} in dry-run output`);
     assert.ok(dryRunCombined.includes("bin/bloodb.cjs"), "Missing bin/bloodb.cjs in dry-run tarball contents");
     assert.equal(/auto-corrected|npm pkg fix/i.test(dryRunCombined), false, `Unexpected npm pkg fix warning:\n${dryRunCombined}`);
@@ -280,8 +326,8 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
       env: noBloodEnv,
       encoding: "utf8",
     });
-    const installedVendorBin = path.join(projDir, "node_modules", ...PKG_NAME.split("/"), "vendor", "bloodb-linux-x64");
-    assert.ok(fs.existsSync(installedVendorBin), "Expected postinstall to download vendor/bloodb-linux-x64");
+    const installedVendorBin = path.join(projDir, "node_modules", ...PKG_NAME.split("/"), "vendor", `bloodb-${HOST_PLATFORM}`);
+    assert.ok(fs.existsSync(installedVendorBin), `Expected postinstall to download vendor/bloodb-${HOST_PLATFORM}`);
 
     // 5. Verify npx bloodb --version outputs bloodb 0.3.0
     const { stdout: verStdout } = await execFileAsync("npx", ["--no-install", "bloodb", "--version"], {
@@ -470,7 +516,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
 
 test("downloadBinary rejects disallowed redirects cleanly as Promise rejections (no uncaughtException)", async () => {
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-redir-test-"));
-  const destPath = path.join(workRoot, "bloodb-linux-x64");
+  const destPath = path.join(workRoot, `bloodb-${HOST_PLATFORM}`);
   const server = http.createServer((req, res) => {
     if (req.url && req.url.startsWith("/evil-http/")) {
       res.writeHead(302, { Location: "http://example.com/SHA256SUMS.txt" });
@@ -569,23 +615,32 @@ test("downloadBinary rejects >64 MiB gzip bombs & non-regular tarball entries wi
   const beforeDlDirs = new Set(
     fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("bloodb-dl-"))
   );
-  const tarBombName = `bloodb-v${PKG_VERSION}-linux-x64.tar.gz`;
+  const tarBombName = `bloodb-v${PKG_VERSION}-${HOST_PLATFORM}.tar.gz`;
   const payloadDir = path.join(workRoot, "payload");
   fs.mkdirSync(payloadDir, { recursive: true });
   const bigBin = path.join(payloadDir, "bloodb");
   const fd = fs.openSync(bigBin, "w");
-  fs.ftruncateSync(fd, 65 * 1024 * 1024);
-  fs.closeSync(fd);
+  try {
+    // Write real non-zero bytes so macOS APFS / bsdtar does not convert a sparse hole into a PAX GNU.sparse.* entry.
+    const oneMiB = Buffer.alloc(1024 * 1024, 0x41);
+    for (let i = 0; i < 65; i++) {
+      fs.writeSync(fd, oneMiB);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.chmodSync(bigBin, 0o755);
   const bombTgz = path.join(workRoot, tarBombName);
-  spawnSync("tar", ["-czf", bombTgz, "-C", payloadDir, "bloodb"], { stdio: "pipe" });
+  const bombTarRes = spawnSync("tar", ["-czf", bombTgz, "-C", payloadDir, "bloodb"], { encoding: "utf8" });
+  assert.equal(bombTarRes.status, 0, `tar bomb build failed: ${bombTarRes.stderr || ""}`);
   const bombSha = crypto.createHash("sha256").update(fs.readFileSync(bombTgz)).digest("hex");
 
   const dirPayload = path.join(workRoot, "dir-payload");
   fs.mkdirSync(path.join(dirPayload, "bloodb"), { recursive: true });
   fs.chmodSync(path.join(dirPayload, "bloodb"), 0o500);
   const dirTgz = path.join(workRoot, "dir-" + tarBombName);
-  spawnSync("tar", ["-czf", dirTgz, "-C", dirPayload, "bloodb"], { stdio: "pipe" });
+  const dirTarRes = spawnSync("tar", ["-czf", dirTgz, "-C", dirPayload, "bloodb"], { encoding: "utf8" });
+  assert.equal(dirTarRes.status, 0, `tar dir build failed: ${dirTarRes.stderr || ""}`);
   const dirSha = crypto.createHash("sha256").update(fs.readFileSync(dirTgz)).digest("hex");
   fs.chmodSync(path.join(dirPayload, "bloodb"), 0o700);
 
@@ -656,7 +711,9 @@ test("null/empty binaryPath is rejected and index.d.ts declares private construc
 });
 
 const INDEX_CJS_PATH = path.join(NPM_DIR, "lib", "index.cjs");
-const NATIVE_BINARY = path.join(REPO_ROOT, "dist", "bloodb");
+const NATIVE_BINARY = process.env.BLOODB_TEST_BIN
+  ? path.resolve(process.env.BLOODB_TEST_BIN)
+  : path.join(REPO_ROOT, "dist", "bloodb");
 
 function spawnIsolatedParent(scriptCode, envExtra = {}) {
   const child = spawn(process.execPath, ["--input-type=module", "-e", scriptCode], {
@@ -1176,36 +1233,31 @@ test("Test E: User-provided dataDir and its persisted data survive parent SIGTER
   }
 });
 
-function findPidsByCmdlineSubstring(substr) {
-  const pids = [];
-  for (const entry of fs.readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
-    try {
-      const cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, "utf8");
-      if (cmdline.includes(substr)) {
-        pids.push(Number(entry));
-      }
-    } catch {
-      // process may have exited
-    }
+function listProcesses() {
+  const res = spawnSync("ps", ["-e", "-ww", "-o", "pid=,ppid=,args="], { encoding: "utf8" });
+  assert.equal(res.status, 0, `ps command failed (status=${res.status}): ${res.stderr || ""}`);
+  const procs = [];
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid === process.pid) continue;
+    procs.push({ pid, ppid: Number(m[2]), args: m[3] });
   }
-  return pids;
+  return procs;
+}
+
+function findPidsByCmdlineSubstring(substr) {
+  return listProcesses()
+    .filter((p) => p.args.includes(substr))
+    .map((p) => p.pid);
 }
 
 function findDirectChildPid(parentPid) {
-  for (const entry of fs.readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
-    try {
-      const status = fs.readFileSync(`/proc/${entry}/status`, "utf8");
-      const m = status.match(/^PPid:\s+(\d+)/m);
-      if (m && Number(m[1]) === parentPid) {
-        return Number(entry);
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return null;
+  const match = listProcesses().find((p) => p.ppid === parentPid);
+  return match ? match.pid : null;
 }
 
 test("Finding 1: process.prependOnceListener('SIGTERM') registered AFTER start() preserves custom exit code", async () => {
@@ -1703,3 +1755,538 @@ test("R2-2: Starting db2 heals SIGTERM listener removed via process.removeAllLis
     fs.rmSync(workRoot, { recursive: true, force: true });
   }
 });
+
+function buildTarHeader({
+  name,
+  size = 0,
+  typeflag = "0",
+  mode = 0o755,
+  prefix = "",
+  linkname = "",
+  corruptChecksum = false,
+}) {
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write(name, 0, Math.min(Buffer.byteLength(name), 100), "utf8");
+  hdr.write(mode.toString(8).padStart(7, "0") + "\0", 100, 8, "ascii");
+  hdr.write("0000000\0", 108, 8, "ascii");
+  hdr.write("0000000\0", 116, 8, "ascii");
+  hdr.write(size.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
+  hdr.write("00000000000\0", 136, 12, "ascii");
+  hdr.fill(0x20, 148, 156);
+  const tfByte = typeof typeflag === "number" ? typeflag : typeflag.charCodeAt(0);
+  hdr[156] = tfByte;
+  if (linkname) {
+    hdr.write(linkname, 157, Math.min(Buffer.byteLength(linkname), 100), "utf8");
+  }
+  hdr.write("ustar\0", 257, 6, "ascii");
+  hdr.write("00", 263, 2, "ascii");
+  if (prefix) {
+    hdr.write(prefix, 345, Math.min(Buffer.byteLength(prefix), 155), "utf8");
+  }
+  let sum = 0;
+  for (let i = 0; i < 512; i++) {
+    sum += hdr[i];
+  }
+  if (corruptChecksum) {
+    sum = (sum + 1) & 0o777777;
+  }
+  hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+  return hdr;
+}
+
+function buildTarRecord(opts, payload = Buffer.alloc(0)) {
+  const size = opts.size !== undefined ? opts.size : payload.length;
+  const hdr = buildTarHeader({ ...opts, size });
+  if (payload.length === 0) {
+    return hdr;
+  }
+  const padLen = (512 - (payload.length % 512)) % 512;
+  return padLen > 0 ? Buffer.concat([hdr, payload, Buffer.alloc(padLen, 0)]) : Buffer.concat([hdr, payload]);
+}
+
+function buildPaxPayload(entries) {
+  const chunks = [];
+  for (const [k, v] of entries) {
+    const body = Buffer.from(` ${k}=${v}\n`, "utf8");
+    let lenDigits = 1;
+    while (true) {
+      const total = lenDigits + body.length;
+      const actualDigits = String(total).length;
+      if (actualDigits === lenDigits) {
+        chunks.push(Buffer.from(String(total), "ascii"), body);
+        break;
+      }
+      lenDigits = actualDigits;
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+function finalizeTarGz(records) {
+  return zlib.gzipSync(Buffer.concat([...records, Buffer.alloc(1024, 0)]));
+}
+
+test("getPlatform() & detectLinuxLibc() enforce glibc >= 2.36, musl, unknown libc, darwin-arm64, and unsupported-platform boundaries", () => {
+  assert.deepEqual(SUPPORTED_PLATFORMS, ["linux-x64", "linux-arm64", "darwin-arm64"]);
+  assert.equal(Object.isFrozen(SUPPORTED_PLATFORMS), true);
+  assert.deepEqual(MIN_LINUX_GLIBC, [2, 36]);
+  assert.equal(Object.isFrozen(MIN_LINUX_GLIBC), true);
+
+  assert.deepEqual(parseGlibcVersion("2.35"), [2, 35]);
+  assert.deepEqual(parseGlibcVersion("2.36"), [2, 36]);
+  assert.deepEqual(parseGlibcVersion("2.39.1"), [2, 39]);
+  assert.equal(parseGlibcVersion(""), null);
+  assert.equal(parseGlibcVersion("unknown"), null);
+  assert.equal(parseGlibcVersion(null), null);
+
+  assert.equal(isGlibcAtLeast("2.35"), false);
+  assert.equal(isGlibcAtLeast("2.36"), true);
+  assert.equal(isGlibcAtLeast("2.39.1"), true);
+  assert.equal(isGlibcAtLeast("3.0"), true);
+  assert.equal(isGlibcAtLeast("bad"), false);
+
+  assert.equal(getPlatform({ platform: "linux", arch: "x64", libc: { family: "glibc", version: "2.36" } }), "linux-x64");
+  assert.equal(getPlatform({ platform: "linux", arch: "arm64", libc: { family: "glibc", version: "2.36" } }), "linux-arm64");
+  assert.equal(getPlatform({ platform: "linux", arch: "x64", libc: { family: "glibc", version: "2.39" } }), "linux-x64");
+  assert.equal(getPlatform({ platform: "linux", arch: "arm64", libc: { family: "glibc", version: "2.39" } }), "linux-arm64");
+  assert.equal(getPlatform({ platform: "darwin", arch: "arm64" }), "darwin-arm64");
+
+  for (const arch of ["x64", "arm64"]) {
+    assert.throws(
+      () => getPlatform({ platform: "linux", arch, libc: { family: "glibc", version: "2.35" } }),
+      (err) => err.message.includes("2.35") && err.message.includes("2.36") && /BLOODB_BIN/.test(err.message)
+    );
+    assert.throws(
+      () => getPlatform({ platform: "linux", arch, libc: { family: "musl", version: null } }),
+      (err) => /musl/i.test(err.message) && /glibc/i.test(err.message) && /BLOODB_BIN/.test(err.message)
+    );
+    for (const badLibc of [
+      { family: "unknown", version: null },
+      null,
+      undefined,
+      { family: "glibc", version: null },
+      { family: "glibc", version: "not-a-version" },
+    ]) {
+      assert.throws(
+        () => getPlatform({ platform: "linux", arch, libc: badLibc }),
+        (err) =>
+          err.message.includes("glibc >= 2.36") &&
+          err.message.includes(`linux/${arch}`) &&
+          /BLOODB_BIN/.test(err.message)
+      );
+    }
+  }
+
+  assert.throws(
+    () => getPlatform({ platform: "darwin", arch: "x64" }),
+    (err) => /darwin-arm64/i.test(err.message) && /Apple Silicon/i.test(err.message) && /BLOODB_BIN/.test(err.message)
+  );
+
+  for (const [platform, arch] of [
+    ["win32", "x64"],
+    ["linux", "riscv64"],
+  ]) {
+    assert.throws(
+      () => getPlatform({ platform, arch, libc: { family: "glibc", version: "2.39" } }),
+      (err) =>
+        err.message.includes("linux-x64") &&
+        err.message.includes("linux-arm64") &&
+        err.message.includes("darwin-arm64") &&
+        err.message.includes("BLOODB_BIN")
+    );
+  }
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: { glibcVersionRuntime: "2.39" }, sharedObjects: ["/lib/ld-musl-x86_64.so.1"] }),
+      hasMuslFiles: () => true,
+      lddOutput: () => "musl libc (x86_64)",
+    }),
+    { family: "glibc", version: "2.39" }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: {}, sharedObjects: ["/lib/ld-musl-aarch64.so.1"] }),
+      hasMuslFiles: () => false,
+      lddOutput: () => "",
+    }),
+    { family: "musl", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => null,
+      hasMuslFiles: () => true,
+      lddOutput: () => "",
+    }),
+    { family: "musl", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => null,
+      hasMuslFiles: () => false,
+      lddOutput: () => "musl libc (x86_64)\nVersion 1.2.5\n",
+    }),
+    { family: "musl", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => null,
+      hasMuslFiles: () => false,
+      lddOutput: () => "ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39\n",
+    }),
+    { family: "glibc", version: "2.39" }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: { osName: "Linux" }, sharedObjects: [] }),
+      hasMuslFiles: () => false,
+      lddOutput: () => "",
+    }),
+    { family: "musl", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: { platform: "darwin", osName: "Darwin" }, sharedObjects: [] }),
+    }),
+    { family: "unknown", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: { platform: "darwin", osName: "Darwin" }, sharedObjects: [] }),
+      hasMuslFiles: () => false,
+      lddOutput: () => "",
+    }),
+    { family: "unknown", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: { platform: "win32", osName: "Windows_NT" }, sharedObjects: [] }),
+    }),
+    { family: "unknown", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => null,
+      hasMuslFiles: () => false,
+      lddOutput: () => "",
+    }),
+    { family: "unknown", version: null }
+  );
+});
+
+test("parseSha256Sums() rejects duplicate (identical or conflicting) and empty-filename entries", () => {
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  const target = `bloodb-v${PKG_VERSION}-linux-x64.tar.gz`;
+  const other = `bloodb-v${PKG_VERSION}-darwin-arm64.tar.gz`;
+
+  assert.equal(parseSha256Sums(`${shaA}  ${target}\n${shaB}  *${other}\n`, target), shaA);
+
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaA}  ${target}\n`, target),
+    new RegExp(`duplicate checksum entry for '${target}'`)
+  );
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaB}  ${target}\n`, target),
+    new RegExp(`duplicate checksum entry for '${target}'`)
+  );
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaB}  ${other}\n${shaB}  ${other}\n`, target),
+    new RegExp(`duplicate checksum entry for '${other}'`)
+  );
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaB}  ${other}\n${shaA}  ${other}\n`, target),
+    new RegExp(`duplicate checksum entry for '${other}'`)
+  );
+
+  for (const badManifest of [`${shaA}   \n`, `${shaA}  *\n`, `${shaA}  *   \n`]) {
+    assert.throws(() => parseSha256Sums(badManifest, target), /empty filename/i);
+  }
+});
+
+test("extractBloodbFromTarGz() handles USTAR, macOS PAX + AppleDouble, GNU longname, PAX deletion, non-payload typeflags, and rejects invalid/malicious archives", async () => {
+  const binBytes = Buffer.from("#!/bin/sh\necho bloodb-test\n", "utf8");
+
+  // 1. Standard USTAR with LICENSE, README.md, bloodb
+  {
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "LICENSE", mode: 0o644 }, Buffer.from("MIT\n")),
+      buildTarRecord({ name: "README.md", mode: 0o644 }, Buffer.from("# BlooDB\n")),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+
+  // 2. macOS BSD-style PAX (typeflag 'x' with path, size, LIBARCHIVE.xattr) + sibling ._bloodb AppleDouble
+  {
+    const appleDouble = Buffer.from([0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00]);
+    const paxPayload = buildPaxPayload([
+      ["path", "./bloodb"],
+      ["size", String(binBytes.length)],
+      ["LIBARCHIVE.xattr.com.apple.quarantine", "0081;65b00000;Safari;"],
+    ]);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "._bloodb", mode: 0o644 }, appleDouble),
+      buildTarRecord({ name: "PaxHeader/bloodb", typeflag: "x", mode: 0o644 }, paxPayload),
+      buildTarRecord({ name: "placeholder", size: 0, mode: 0o755 }, Buffer.alloc(0)),
+      ...(() => {
+        const pad = (512 - (binBytes.length % 512)) % 512;
+        return [pad > 0 ? Buffer.concat([binBytes, Buffer.alloc(pad, 0)]) : binBytes];
+      })(),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+
+    // Also verify end-to-end via downloadBinary()
+    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-pax-dl-"));
+    const tbName = `bloodb-v${PKG_VERSION}-${HOST_PLATFORM}.tar.gz`;
+    const sha = crypto.createHash("sha256").update(tgz).digest("hex");
+    const server = http.createServer((req, res) => {
+      if (req.url === "/SHA256SUMS.txt") {
+        res.writeHead(200);
+        res.end(`${sha}  ${tbName}\n`);
+        return;
+      }
+      if (req.url === `/${tbName}`) {
+        res.writeHead(200);
+        res.end(tgz);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const destPath = path.join(workRoot, "bloodb");
+      await downloadBinary({
+        baseUrl: `http://127.0.0.1:${server.address().port}`,
+        destPath,
+      });
+      assert.deepEqual(fs.readFileSync(destPath), binBytes);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(workRoot, { recursive: true, force: true });
+    }
+  }
+
+  // 3. GNU longname ('L')
+  {
+    const longPath = "docs/" + "a".repeat(120) + "/README.md\0";
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "././@LongLink", typeflag: "L", mode: 0o644 }, Buffer.from(longPath, "utf8")),
+      buildTarRecord({ name: "docs/" + "a".repeat(95), mode: 0o644 }, Buffer.from("readme\n")),
+      buildTarRecord({ name: "././@LongLink", typeflag: "L", mode: 0o644 }, Buffer.from("bloodb\0", "utf8")),
+      buildTarRecord({ name: "ignored-short-name", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+
+  // 4. Reject symlink ('2'), hardlink ('1'), directory ('5'), and FIFO ('6')
+  for (const [label, opts] of [
+    ["symlink", { name: "bloodb", typeflag: "2", linkname: "/etc/passwd" }],
+    ["hardlink", { name: "bloodb", typeflag: "1", linkname: "LICENSE" }],
+    ["directory", { name: "bloodb/", typeflag: "5" }],
+    ["fifo", { name: "bloodb", typeflag: "6" }],
+  ]) {
+    const tgz = finalizeTarGz([buildTarRecord(opts)]);
+    await assert.rejects(
+      () => extractBloodbFromTarGz(tgz),
+      /not a regular file/i,
+      `Expected rejection for ${label}`
+    );
+  }
+
+  // 5. Reject duplicate bloodb entries
+  {
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+      buildTarRecord({ name: "./bloodb", mode: 0o755 }, binBytes),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /found multiple/i);
+  }
+
+  // 6. Reject corrupted tar header checksum
+  {
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "bloodb", mode: 0o755, corruptChecksum: true }, binBytes),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /Invalid tar header checksum/i);
+  }
+
+  // 7. Reject truncated tar payload
+  {
+    const hdr = buildTarHeader({ name: "bloodb", size: 2048, typeflag: "0" });
+    const tgz = zlib.gzipSync(Buffer.concat([hdr, Buffer.from("short")]));
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /Truncated tar archive/i);
+  }
+
+  // 8a. Reject PAX-declared size > 64 MiB gzip bomb immediately
+  {
+    const paxPayload = buildPaxPayload([
+      ["path", "bloodb"],
+      ["size", String(65 * 1024 * 1024)],
+    ]);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "PaxHeader/bloodb", typeflag: "x", mode: 0o644 }, paxPayload),
+      buildTarRecord({ name: "bloodb", size: 0, mode: 0o755 }, Buffer.alloc(0)),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /exceeds maximum uncompressed size/i);
+  }
+
+  // 8b. Reject > 66 MiB uncompressed padding bomb via streaming gzip without buffering >66 MiB
+  {
+    const totalZeros = 68 * 1024 * 1024;
+    const hdr = buildTarHeader({ name: "padding.bin", size: totalZeros, typeflag: "0", mode: 0o644 });
+    const gzipStream = zlib.createGzip({ level: 9 });
+    const gzChunks = [];
+    const paddingBombBuf = await new Promise((resolve, reject) => {
+      gzipStream.on("data", (c) => gzChunks.push(c));
+      gzipStream.on("error", reject);
+      gzipStream.on("end", () => resolve(Buffer.concat(gzChunks)));
+      gzipStream.write(hdr);
+      const zero1MiB = Buffer.alloc(1024 * 1024, 0);
+      for (let i = 0; i < 68; i++) {
+        gzipStream.write(zero1MiB);
+      }
+      gzipStream.end(Buffer.alloc(1024, 0));
+    });
+    await assert.rejects(() => extractBloodbFromTarGz(paddingBombBuf), /exceeds maximum uncompressed size/i);
+  }
+
+  // 9. Reject PAX GNU.sparse.* entries fail-closed (in both 'x' and 'g' headers)
+  for (const [metaType, sparsePairs] of [
+    ["x", [["GNU.sparse.major", "1"], ["GNU.sparse.minor", "0"], ["GNU.sparse.name", "bloodb"], ["GNU.sparse.realsize", String(binBytes.length)]]],
+    ["g", [["GNU.sparse.map", "0,512"]]],
+  ]) {
+    const paxPayload = buildPaxPayload(sparsePairs);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "PaxHeader/bloodb", typeflag: metaType, mode: 0o644 }, paxPayload),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /Unsupported PAX sparse entry/i);
+  }
+
+  // 10. Handle non-payload typeflags ('1'-'6') without skipping entrySize blocks
+  {
+    // 10a. Hardlink ('1') with non-zero header size=4 before 'bloodb' extracts cleanly
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "LICENSE.link", typeflag: "1", linkname: "LICENSE", size: 4, mode: 0o644 }),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+  {
+    // 10b. Directory ('5') with size=1024 followed by two 'bloodb' entries catches the duplicate instead of smuggling the second
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "docs", typeflag: "5", size: 1024, mode: 0o755 }),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, Buffer.from("second-bloodb")),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /found multiple/i);
+  }
+
+  // 11. Handle POSIX PAX empty keyword deletion (path= and size= in 'g' and 'x' headers)
+  {
+    const gSet = buildPaxPayload([
+      ["path", "wrong-global-path"],
+      ["size", "9999"],
+    ]);
+    const gDelete = buildPaxPayload([
+      ["path", ""],
+      ["size", ""],
+    ]);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "pax_global_header", typeflag: "g", mode: 0o644 }, gSet),
+      buildTarRecord({ name: "pax_global_header", typeflag: "g", mode: 0o644 }, gDelete),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+  {
+    const gSet = buildPaxPayload([
+      ["path", "wrong-global-path"],
+      ["size", "9999"],
+    ]);
+    const xDelete = buildPaxPayload([
+      ["path", ""],
+      ["size", ""],
+    ]);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "pax_global_header", typeflag: "g", mode: 0o644 }, gSet),
+      buildTarRecord({ name: "PaxHeader/bloodb", typeflag: "x", mode: 0o644 }, xDelete),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+
+  // 12. Reject 0-byte 'bloodb' entry fail-closed
+  {
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "bloodb", size: 0, mode: 0o755 }, Buffer.alloc(0)),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /empty \(0 bytes\)/i);
+  }
+});
+
+test("downloadBinary() resolves host platform from unified multi-platform SHA256SUMS.txt", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-multi-sums-"));
+  const hostBin = Buffer.from("#!/bin/sh\necho host-binary\n", "utf8");
+  const hostTgz = finalizeTarGz([buildTarRecord({ name: "bloodb", mode: 0o755 }, hostBin)]);
+  const hostSha = crypto.createHash("sha256").update(hostTgz).digest("hex");
+
+  const sumsLines = [
+    `${"1".repeat(64)}  bloodb-v${PKG_VERSION}-darwin-arm64.tar.gz`,
+    `${"2".repeat(64)}  bloodb-v${PKG_VERSION}-linux-arm64.tar.gz`,
+    `${"3".repeat(64)}  bloodb-v${PKG_VERSION}-linux-x64.tar.gz`,
+  ].map((line) =>
+    line.endsWith(`-${HOST_PLATFORM}.tar.gz`)
+      ? `${hostSha}  bloodb-v${PKG_VERSION}-${HOST_PLATFORM}.tar.gz`
+      : line
+  );
+  const unifiedSums = sumsLines.join("\n") + "\n";
+
+  const hostTarName = `bloodb-v${PKG_VERSION}-${HOST_PLATFORM}.tar.gz`;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/SHA256SUMS.txt") {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(unifiedSums);
+      return;
+    }
+    if (req.url === `/${hostTarName}`) {
+      res.writeHead(200, { "Content-Type": "application/gzip" });
+      res.end(hostTgz);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const destPath = path.join(workRoot, `bloodb-${HOST_PLATFORM}`);
+    const outPath = await downloadBinary({
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      destPath,
+    });
+    assert.equal(outPath, destPath);
+    assert.deepEqual(fs.readFileSync(destPath), hostBin);
+    assert.equal((fs.statSync(destPath).mode & 0o111) !== 0, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+

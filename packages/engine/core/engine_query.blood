@@ -65,6 +65,25 @@ priv fn strip_text_meta_fields(spec: bloodb.doc.DocValue) -> bloodb.doc.DocValue
     }
 }
 
+priv fn strip_text_meta_proj_fields(spec: bloodb.doc.DocValue) -> bloodb.doc.DocValue fails { bloodb.doc.DbError } {
+    match spec {
+        .Obj(fields) => {
+            let clean: Vec<bloodb.doc.DocField> = []
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if is_text_score_meta(fields[i].val) {
+                    validate_proj_path(fields[i].key)?
+                } else {
+                    clean.push(fields[i].clone())
+                }
+                i = i + 1u64
+            }
+            if clean.is_empty() { bloodb.doc.DocValue.Null } else { bloodb.doc.DocValue.Obj(clean) }
+        }
+        _ => spec.clone()
+    }
+}
+
 priv fn strip_text_clause(filter: bloodb.doc.DocValue) -> (Option<str>, bloodb.doc.DocValue) {
     match filter {
         .Obj(fields) => {
@@ -538,7 +557,7 @@ pub fn query_collection_paged(
 ) -> (Vec<bloodb.doc.DocValue>, QueryStats) needs { std.sys.Clock, std.sys.Fs } fails { bloodb.doc.DbError } {
     validate_query_filter_syntax(filter, true)?
     let (text_q_opt, rem_filter) = strip_text_clause(filter)
-    let effective_proj = if text_q_opt is .Some(_) { strip_text_meta_fields(projection) } else { projection.clone() }
+    let effective_proj = if text_q_opt is .Some(_) { strip_text_meta_proj_fields(projection)? } else { projection.clone() }
     let effective_sort = if text_q_opt is .Some(_) { strip_text_meta_fields(sort_spec) } else { sort_spec.clone() }
     validate_projection(effective_proj, false)?
     let _ = parse_sort_spec(effective_sort)?

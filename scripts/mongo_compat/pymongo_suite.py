@@ -405,17 +405,19 @@ def run_suite(uri: str, timeout_ms: int) -> dict[str, Any]:
         def c_aggregate_pipeline():
             col = fresh_col("py_agg")
             col.insert_many([
-                {"_id": 1, "dept": "eng", "sal": 100},
-                {"_id": 2, "dept": "eng", "sal": 200},
-                {"_id": 3, "dept": "sales", "sal": 150},
-                {"_id": 4, "dept": "ops", "sal": 50},
+                {"_id": 1, "dept": "hr", "sal": 120},
+                {"_id": 2, "dept": "sales", "sal": 150},
+                {"_id": 3, "dept": "eng", "sal": 100},
+                {"_id": 4, "dept": "eng", "sal": 200},
+                {"_id": 5, "dept": "eng", "sal": 50},
+                {"_id": 6, "dept": "ops", "sal": 50},
             ])
             out = list(
                 col.aggregate([
                     {"$match": {"sal": {"$gte": 100}}},
                     {"$group": {"_id": "$dept", "total": {"$sum": "$sal"}, "cnt": {"$sum": 1}}},
                     {"$sort": {"total": -1, "_id": 1}},
-                    {"$project": {"_id": 1, "total": 1, "cnt": 1}},
+                    {"$project": {"_id": 1, "total": 1}},
                     {"$limit": 2},
                 ])
             )
@@ -682,6 +684,92 @@ def run_suite(uri: str, timeout_ms: int) -> dict[str, Any]:
             })
 
         cases.append(make_case("unsupported_transaction_cmd", "unsupported_errors", c_unsupported_transaction_cmd, kind="unsupported_must_error"))
+
+        cases.append(
+            make_unsupported_case(
+                "unsupported_let",
+                "unsupported_errors",
+                lambda: fresh_col("py_unsup_let").insert_one({"_id": 1, "v": "x"}),
+                lambda _: list(fresh_col("py_unsup_let").find({"v": "x"}, let={"target": "x"})),
+            )
+        )
+
+        cases.append(
+            make_unsupported_case(
+                "unsupported_pipeline_update",
+                "unsupported_errors",
+                lambda: fresh_col("py_unsup_pipe_upd").insert_one({"_id": "pu1", "v": 1}),
+                lambda _: fresh_col("py_unsup_pipe_upd").update_one(
+                    {"_id": "pu1"},
+                    [{"$set": {"v": 2}}],
+                ).modified_count,
+            )
+        )
+
+        def c_setup_capped():
+            db = get_db()
+            try:
+                db.drop_collection("py_unsup_capped")
+            except OperationFailure:
+                pass
+            return db
+
+        def c_target_capped(db):
+            db.create_collection("py_unsup_capped", capped=True, size=4096)
+            db.drop_collection("py_unsup_capped")
+            return {"created": True}
+
+        cases.append(
+            make_unsupported_case(
+                "unsupported_capped_collection",
+                "unsupported_errors",
+                c_setup_capped,
+                c_target_capped,
+            )
+        )
+
+        cases.append(
+            make_unsupported_case(
+                "unsupported_bypass_doc_validation",
+                "unsupported_errors",
+                lambda: fresh_col("py_unsup_bdv"),
+                lambda col: col.insert_one({"_id": "bdv1", "v": 1}, bypass_document_validation=True).inserted_id,
+            )
+        )
+
+        def c_target_agg_out(col):
+            out = list(col.aggregate([{"$out": "py_unsup_out_dst"}]))
+            try:
+                get_db().drop_collection("py_unsup_out_dst")
+            except OperationFailure:
+                pass
+            return {"count": len(out)}
+
+        cases.append(
+            make_unsupported_case(
+                "unsupported_agg_out",
+                "unsupported_errors",
+                lambda: fresh_col("py_unsup_out").insert_one({"_id": 1, "v": 10}),
+                lambda _: c_target_agg_out(fresh_col("py_unsup_out")),
+            )
+        )
+
+        def c_target_agg_merge(col):
+            out = list(col.aggregate([{"$merge": {"into": "py_unsup_merge_dst"}}]))
+            try:
+                get_db().drop_collection("py_unsup_merge_dst")
+            except OperationFailure:
+                pass
+            return {"count": len(out)}
+
+        cases.append(
+            make_unsupported_case(
+                "unsupported_agg_merge",
+                "unsupported_errors",
+                lambda: fresh_col("py_unsup_merge").insert_one({"_id": 1, "v": 10}),
+                lambda _: c_target_agg_merge(fresh_col("py_unsup_merge")),
+            )
+        )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {

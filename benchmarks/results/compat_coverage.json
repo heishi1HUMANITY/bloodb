@@ -1,0 +1,3422 @@
+{
+  "schema_version": "1.0.0",
+  "catalog_name": "MongoDB Compatibility Catalog",
+  "catalog_version": "1.0.0",
+  "target_mongodb_version": "8.3.16",
+  "bloodb_version": "0.3.0",
+  "bloodb_commit": "3b743fb4f0660749a5ce0930af16381b08d94715",
+  "total_catalog_features": 127,
+  "last_verified_date": "2026-12-30",
+  "driver_versions": {
+    "pymongo": "4.20.3",
+    "node_driver": "7.10.1",
+    "mongoose_app": "9.13.7"
+  },
+  "aggregation_rules": {
+    "statuses": {
+      "supported_verified": "Wire behavior matches live mongod in symmetric driver compatibility tests (non-empty evidence_cases, all match).",
+      "supported_partial": "Core subset matches live mongod with documented caveats/unsupported sub-behaviors (non-empty evidence_cases, all match, mandatory caveats).",
+      "supported_http_only": "Implemented and supported over BlooDB HTTP /api, CLI, or Shell rather than MongoDB Wire (mandatory http_alternative; optional live Wire fail-closed rejection evidence).",
+      "fail_closed_unsupported": "Explicitly rejected over MongoDB Wire with a positive MongoDB error code and zero silent ignores, verified live against real mongod (mandatory wire_rejection_error and unsupported_must_error/error_parity evidence).",
+      "not_implemented": "Standard MongoDB catalog feature not implemented in BlooDB (empty evidence_cases).",
+      "unverified": "Implemented in BlooDB source code (engine/command/wire), but not yet parity-tested against live mongod in the compat harness (empty evidence_cases)."
+    },
+    "metrics": {
+      "verified_feature_coverage": "Strict percentage of catalog features with status == 'supported_verified' (fail_closed_unsupported is never counted as supported; supported_partial is reported separately as an auxiliary value).",
+      "core_crud_coverage": "Strict percentage of core_crud catalog features with status == 'supported_verified' (supported_partial reported separately as an auxiliary value).",
+      "driver_compatibility": "Live symmetric test pass rates per driver (pymongo, node_driver, mongoose_app) and overall, broken down by test kind (parity, error_parity, unsupported_must_error).",
+      "explicit_rejection_coverage": "Percentage of Wire-unsupported catalog features (fail_closed_unsupported + supported_http_only + not_implemented) that have live-verified fail-closed Wire error evidence.",
+      "silent_ignore_violations": "Count of cases where BlooDB silently accepted an unsupported option/command or invalid error case; must equal 0."
+    }
+  },
+  "out_of_scope": [
+    {
+      "id": "oos_sharding",
+      "name": "Sharding & Distributed Cluster Routing",
+      "reason": "BlooDB is a single-node primary (with optional streaming read replicas), not a sharded mongos cluster."
+    },
+    {
+      "id": "oos_replica_set_elections",
+      "name": "Replica Set Elections & Oplog Tailings",
+      "reason": "BlooDB uses explicit HTTP/WAL replication rather than MongoDB Raft replica set elections or local.oplog.rs."
+    },
+    {
+      "id": "oos_gridfs",
+      "name": "GridFS Large Binary Chunking",
+      "reason": "BlooDB targets structured documents up to the 16 MiB BSON limit rather than chunked blob storage."
+    },
+    {
+      "id": "oos_server_js_mapreduce",
+      "name": "Server-Side JavaScript ($where, $function, mapReduce)",
+      "reason": "BlooDB executes pure safe Blood query/aggregation operators with zero embedded JS runtime."
+    },
+    {
+      "id": "oos_atlas_search",
+      "name": "Atlas Search / Vector Search Cloud Extensions ($search, $vectorSearch)",
+      "reason": "Atlas-managed cloud stages are outside standalone mongod parity scope (BlooDB provides native BM25 and NSW vector search over HTTP/CLI/Shell)."
+    },
+    {
+      "id": "oos_csfle",
+      "name": "Client-Side Field Level Encryption & Queryable Encryption",
+      "reason": "Enterprise key-vault / libmongocrypt workflows are out of scope for v0.3."
+    },
+    {
+      "id": "oos_wire_sasl_x509",
+      "name": "Wire SASL / SCRAM / X.509 / Kerberos Authentication",
+      "reason": "When auth is enabled, Wire fails closed (code 13 UNAUTHORIZED) and saslStart/saslContinue return MechanismUnavailable; authenticated access uses HTTP /api, REST, CLI, or CGI."
+    },
+    {
+      "id": "oos_legacy_opcodes",
+      "name": "Deprecated Pre-3.6 Wire Opcodes (OP_INSERT, OP_UPDATE, OP_DELETE, OP_GET_MORE)",
+      "reason": "Only modern OP_MSG (2013) and handshake/find OP_QUERY (2004) are supported."
+    }
+  ],
+  "status_counts": {
+    "supported_verified": 46,
+    "supported_partial": 9,
+    "supported_http_only": 6,
+    "fail_closed_unsupported": 9,
+    "not_implemented": 25,
+    "unverified": 32
+  },
+  "metrics": {
+    "verified_feature_coverage": {
+      "numerator": 46,
+      "denominator": 127,
+      "percent": 36.22,
+      "formula": "supported_verified / total_catalog_features * 100",
+      "including_partial_numerator": 55,
+      "including_partial_percent": 43.31
+    },
+    "core_crud_coverage": {
+      "numerator": 15,
+      "denominator": 17,
+      "percent": 88.24,
+      "formula": "core_crud_supported_verified / total_core_crud_features * 100",
+      "including_partial_numerator": 16,
+      "including_partial_percent": 94.12
+    },
+    "driver_compatibility": {
+      "overall": {
+        "total": 97,
+        "match": 97,
+        "diffs": 0,
+        "pass_rate_percent": 100.0,
+        "silent_ignore_violations": 0,
+        "by_kind": {
+          "parity": {
+            "matched": 74,
+            "total": 74
+          },
+          "error_parity": {
+            "matched": 3,
+            "total": 3
+          },
+          "unsupported_must_error": {
+            "matched": 20,
+            "total": 20
+          }
+        }
+      },
+      "drivers": {
+        "pymongo": {
+          "suite": "pymongo",
+          "driver_name": "Python `pymongo`",
+          "driver_version": "4.20.3",
+          "total": 42,
+          "match": 42,
+          "diffs": 0,
+          "pass_rate_percent": 100.0,
+          "silent_ignore_violations": 0,
+          "by_kind": {
+            "parity": {
+              "matched": 31,
+              "total": 31
+            },
+            "error_parity": {
+              "matched": 1,
+              "total": 1
+            },
+            "unsupported_must_error": {
+              "matched": 10,
+              "total": 10
+            }
+          }
+        },
+        "node_driver": {
+          "suite": "node_driver",
+          "driver_name": "Node.js `mongodb`",
+          "driver_version": "7.10.1",
+          "total": 42,
+          "match": 42,
+          "diffs": 0,
+          "pass_rate_percent": 100.0,
+          "silent_ignore_violations": 0,
+          "by_kind": {
+            "parity": {
+              "matched": 31,
+              "total": 31
+            },
+            "error_parity": {
+              "matched": 1,
+              "total": 1
+            },
+            "unsupported_must_error": {
+              "matched": 10,
+              "total": 10
+            }
+          }
+        },
+        "mongoose_app": {
+          "suite": "mongoose_app",
+          "driver_name": "Node.js `mongoose`",
+          "driver_version": "9.13.7",
+          "total": 13,
+          "match": 13,
+          "diffs": 0,
+          "pass_rate_percent": 100.0,
+          "silent_ignore_violations": 0,
+          "by_kind": {
+            "parity": {
+              "matched": 12,
+              "total": 12
+            },
+            "error_parity": {
+              "matched": 1,
+              "total": 1
+            },
+            "unsupported_must_error": {
+              "matched": 0,
+              "total": 0
+            }
+          }
+        }
+      }
+    },
+    "explicit_rejection_coverage": {
+      "numerator": 10,
+      "denominator": 40,
+      "percent": 25.0,
+      "formula": "wire_rejection_verified / (fail_closed_unsupported + supported_http_only + not_implemented) * 100",
+      "by_status": {
+        "fail_closed_unsupported": {
+          "verified": 9,
+          "total": 9
+        },
+        "supported_http_only": {
+          "verified": 1,
+          "total": 6
+        },
+        "not_implemented": {
+          "verified": 0,
+          "total": 25
+        }
+      }
+    },
+    "silent_ignore_violations": {
+      "value": 0,
+      "required": 0,
+      "ok": true
+    }
+  },
+  "categories": [
+    {
+      "id": "core_crud",
+      "title": "Core CRUD Operations",
+      "description": "Document insert, query, projection, cursor batching, update, replace, upsert, delete, atomic findAndModify, count, and distinct operations.",
+      "counts": {
+        "supported_verified": 15,
+        "supported_partial": 1,
+        "supported_http_only": 0,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 1,
+        "unverified": 0,
+        "total": 17
+      }
+    },
+    {
+      "id": "query_operators",
+      "title": "Query & Projection Operators",
+      "description": "MQL filter comparison, logical, element, array, regex, and expression operators.",
+      "counts": {
+        "supported_verified": 6,
+        "supported_partial": 0,
+        "supported_http_only": 0,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 3,
+        "unverified": 9,
+        "total": 18
+      }
+    },
+    {
+      "id": "update_operators",
+      "title": "Update Operators & Modifiers",
+      "description": "MQL field and array update operators and array update modifiers.",
+      "counts": {
+        "supported_verified": 4,
+        "supported_partial": 1,
+        "supported_http_only": 0,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 2,
+        "unverified": 9,
+        "total": 16
+      }
+    },
+    {
+      "id": "aggregation",
+      "title": "Aggregation Pipeline Stages & Accumulators",
+      "description": "Aggregation pipeline transformation stages and $group accumulators.",
+      "counts": {
+        "supported_verified": 6,
+        "supported_partial": 1,
+        "supported_http_only": 0,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 8,
+        "unverified": 6,
+        "total": 21
+      }
+    },
+    {
+      "id": "indexes",
+      "title": "Secondary Indexes & Query Planning",
+      "description": "B-tree, unique, compound, sparse, partial, TTL, text, and vector indexes plus planner equivalence.",
+      "counts": {
+        "supported_verified": 1,
+        "supported_partial": 1,
+        "supported_http_only": 2,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 3,
+        "unverified": 5,
+        "total": 12
+      }
+    },
+    {
+      "id": "bson_types",
+      "title": "BSON Data Types & Cross-Type Ordering",
+      "description": "Wire BSON scalar, binary, temporal, numeric types, and MongoDB cross-type comparison semantics.",
+      "counts": {
+        "supported_verified": 5,
+        "supported_partial": 2,
+        "supported_http_only": 0,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 2,
+        "unverified": 0,
+        "total": 9
+      }
+    },
+    {
+      "id": "commands_ddl",
+      "title": "Database, Collection & Admin Commands",
+      "description": "Database/collection lifecycle, index DDL, schema validation, error parity, and operational commands.",
+      "counts": {
+        "supported_verified": 6,
+        "supported_partial": 2,
+        "supported_http_only": 1,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 6,
+        "unverified": 2,
+        "total": 17
+      }
+    },
+    {
+      "id": "wire_protocol",
+      "title": "Wire Protocol, Sessions, Multi-DB & Concurrency",
+      "description": "OP_MSG/OP_QUERY framing, handshake metadata, multi-database isolation, concurrency, ODM workflows, and HTTP-only extensions.",
+      "counts": {
+        "supported_verified": 3,
+        "supported_partial": 1,
+        "supported_http_only": 3,
+        "fail_closed_unsupported": 0,
+        "not_implemented": 0,
+        "unverified": 1,
+        "total": 8
+      }
+    },
+    {
+      "id": "wire_fail_closed",
+      "title": "Unsupported Wire Options & Fail-Closed Rejections",
+      "description": "Unsupported MongoDB Wire options and stages verified to fail closed with explicit positive error codes and zero silent ignores.",
+      "counts": {
+        "supported_verified": 0,
+        "supported_partial": 0,
+        "supported_http_only": 0,
+        "fail_closed_unsupported": 9,
+        "not_implemented": 0,
+        "unverified": 0,
+        "total": 9
+      }
+    }
+  ],
+  "features": [
+    {
+      "id": "crud_insert_one",
+      "name": "insertOne (auto ObjectId and custom _id)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/insert_one_auto_id",
+        "pymongo/insert_one_custom_id",
+        "node_driver/insert_one_auto_id",
+        "node_driver/insert_one_custom_id"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "insert_one_auto_id",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "insert_one_custom_id",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "insert_one_auto_id",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "insert_one_custom_id",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_insert_many",
+      "name": "insertMany (ordered, unordered, partial writeErrors 11000)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/insert_many_ordered_ok",
+        "pymongo/insert_many_ordered_dup_key",
+        "pymongo/insert_many_unordered_dup_key",
+        "node_driver/insert_many_ordered_ok",
+        "node_driver/insert_many_ordered_dup_key",
+        "node_driver/insert_many_unordered_dup_key"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "insert_many_ordered_ok",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "insert_many_ordered_dup_key",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "insert_many_unordered_dup_key",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "insert_many_ordered_ok",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "insert_many_ordered_dup_key",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "insert_many_unordered_dup_key",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_find_sort_skip_limit",
+      "name": "find / findOne with filter, sort, skip, limit",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_filter_ops",
+        "pymongo/find_sort_skip_limit_projection",
+        "node_driver/find_one_and_filter_ops",
+        "node_driver/find_sort_skip_limit_projection",
+        "mongoose_app/filter_sort_paginate_tasks"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "find_sort_skip_limit_projection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_sort_skip_limit_projection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "filter_sort_paginate_tasks",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_find_projection",
+      "name": "find projection (inclusion and exclusion)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/find_sort_skip_limit_projection",
+        "node_driver/find_sort_skip_limit_projection",
+        "mongoose_app/filter_sort_paginate_tasks"
+      ],
+      "caveats": [
+        "Inclusion projections (including _id: 0) and $slice are supported, and $meta: 'textScore' is supported on $text queries; general exclusion projections ({field: 0}) are implemented in packages/engine/query/query_update.blood but not yet parity-tested against mongod; positional $, $elemMatch, and non-textScore $meta projection operators are unsupported and fail closed."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_sort_skip_limit_projection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_sort_skip_limit_projection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "filter_sort_paginate_tasks",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_cursor_get_more",
+      "name": "Cursor batchSize and getMore pagination",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_cursor_get_more",
+        "node_driver/find_cursor_get_more"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_cursor_get_more",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_cursor_get_more",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_update_one",
+      "name": "updateOne",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/update_one_operators",
+        "node_driver/update_one_operators"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_update_many",
+      "name": "updateMany",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/update_many",
+        "node_driver/update_many"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_replace_one",
+      "name": "replaceOne",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/replace_one",
+        "node_driver/replace_one"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "replace_one",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "replace_one",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_upsert",
+      "name": "upsert (update and findAndModify upsert: true)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/update_upsert_new_doc",
+        "node_driver/update_upsert_new_doc",
+        "mongoose_app/find_one_and_update_upsert"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_upsert_new_doc",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_upsert_new_doc",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_one_and_update_upsert",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_delete_one",
+      "name": "deleteOne",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/delete_one",
+        "node_driver/delete_one"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "delete_one",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "delete_one",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_delete_many",
+      "name": "deleteMany",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/delete_many",
+        "node_driver/delete_many",
+        "mongoose_app/delete_many_completed"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "delete_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "delete_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "delete_many_completed",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_find_one_and_update",
+      "name": "findOneAndUpdate (findAndModify update)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_update_after",
+        "node_driver/find_one_and_update_after",
+        "mongoose_app/find_by_id_and_update_new"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_update_after",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_update_after",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_by_id_and_update_new",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_find_one_and_replace",
+      "name": "findOneAndReplace (findAndModify replace)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_replace",
+        "node_driver/find_one_and_replace"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_replace",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_replace",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_find_one_and_delete",
+      "name": "findOneAndDelete (findAndModify remove)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_delete",
+        "node_driver/find_one_and_delete",
+        "mongoose_app/find_one_and_delete"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_delete",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_delete",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_one_and_delete",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_count_documents",
+      "name": "countDocuments (aggregation-backed driver count)",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/count_documents",
+        "node_driver/count_documents",
+        "mongoose_app/count_documents_by_status",
+        "mongoose_app/schema_validation_rejects_invalid_enum"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "count_documents",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "count_documents",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "count_documents_by_status",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "schema_validation_rejects_invalid_enum",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_distinct",
+      "name": "distinct",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/distinct",
+        "node_driver/distinct"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "distinct",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "distinct",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "crud_bulk_write_command",
+      "name": "bulkWrite database command",
+      "category": "core_crud",
+      "core_crud": true,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_comparison_range",
+      "name": "$gt, $gte, $lt, $lte comparison operators",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_filter_ops",
+        "node_driver/find_one_and_filter_ops"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "qop_ne",
+      "name": "$ne not-equal operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_filter_ops",
+        "node_driver/find_one_and_filter_ops"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "qop_in_nin",
+      "name": "$in and $nin set membership operators",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_filter_ops",
+        "node_driver/find_one_and_filter_ops",
+        "mongoose_app/filter_sort_paginate_tasks"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "filter_sort_paginate_tasks",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "qop_and_or",
+      "name": "$and and $or logical operators",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_filter_ops",
+        "node_driver/find_one_and_filter_ops"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "qop_exists",
+      "name": "$exists field presence operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_filter_ops",
+        "node_driver/find_one_and_filter_ops"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "qop_regex_basic",
+      "name": "$regex basic pattern matching",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/find_one_and_filter_ops",
+        "node_driver/find_one_and_filter_ops"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "find_one_and_filter_ops",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "qop_eq",
+      "name": "$eq explicit equality operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_nor",
+      "name": "$nor logical operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_not",
+      "name": "$not field negation operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_type",
+      "name": "$type BSON type operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_size",
+      "name": "$size array length operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_all",
+      "name": "$all array containment operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_elem_match",
+      "name": "$elemMatch array element predicate",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_expr",
+      "name": "$expr aggregation expression filter",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_eval.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_regex_options",
+      "name": "$regex with $options flags (i, m, s)",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented for flags i, m, s in packages/engine/query/query.blood (flag x fails closed with code 2); not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_mod",
+      "name": "$mod modulo query operator",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_geo",
+      "name": "Geospatial query operators ($geoWithin, $near, $geoIntersects)",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "qop_bitwise",
+      "name": "Bitwise query operators ($bitsAllSet, $bitsAnySet)",
+      "category": "query_operators",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_set",
+      "name": "$set field assignment operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/update_one_operators",
+        "pymongo/update_many",
+        "node_driver/update_one_operators",
+        "node_driver/update_many"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "update_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "uop_inc",
+      "name": "$inc numeric increment operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/update_one_operators",
+        "pymongo/update_many",
+        "node_driver/update_one_operators",
+        "node_driver/update_many"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "update_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_many",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "uop_unset",
+      "name": "$unset field removal operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/update_one_operators",
+        "node_driver/update_one_operators"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "uop_pull",
+      "name": "$pull array element removal operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/update_one_operators",
+        "node_driver/update_one_operators"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "uop_push",
+      "name": "$push array append operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/update_one_operators",
+        "node_driver/update_one_operators"
+      ],
+      "caveats": [
+        "Basic $push is verified against mongod; $each/$sort/$slice modifiers are implemented in packages/engine/query/query_update.blood but unverified against mongod; $position is unsupported."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "update_one_operators",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "uop_set_on_insert",
+      "name": "$setOnInsert upsert-only field assignment",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_mul",
+      "name": "$mul numeric multiplication operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_min_max",
+      "name": "$min and $max conditional update operators",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_rename",
+      "name": "$rename field rename operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_current_date",
+      "name": "$currentDate timestamp update operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_add_to_set",
+      "name": "$addToSet unique array append operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_pop",
+      "name": "$pop array head/tail removal operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_pull_all",
+      "name": "$pullAll multi-value array removal operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_push_modifiers",
+      "name": "$push modifiers ($each, $sort, $slice)",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/query_update.blood and covered by Blood unit tests; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_bit",
+      "name": "$bit bitwise update operator",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "uop_positional_array",
+      "name": "Positional $ and $[] array update operators",
+      "category": "update_operators",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_match",
+      "name": "$match stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/aggregate_pipeline",
+        "node_driver/aggregate_pipeline"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "agg_group_sum",
+      "name": "$group stage with $sum accumulator",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/aggregate_pipeline",
+        "node_driver/aggregate_pipeline",
+        "mongoose_app/aggregate_tasks_per_user"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "aggregate_tasks_per_user",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "agg_sort",
+      "name": "$sort stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/aggregate_pipeline",
+        "node_driver/aggregate_pipeline",
+        "mongoose_app/aggregate_tasks_per_user"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "aggregate_tasks_per_user",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "agg_project",
+      "name": "$project stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/aggregate_pipeline",
+        "node_driver/aggregate_pipeline"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "agg_limit",
+      "name": "$limit stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/aggregate_pipeline",
+        "node_driver/aggregate_pipeline"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "aggregate_pipeline",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "agg_unwind",
+      "name": "$unwind stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "mongoose_app/aggregate_tasks_per_user"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "mongoose_app",
+          "case_id": "aggregate_tasks_per_user",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "agg_lookup",
+      "name": "$lookup foreign collection join stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/aggregate_lookup",
+        "node_driver/aggregate_lookup",
+        "mongoose_app/aggregate_tasks_per_user"
+      ],
+      "caveats": [
+        "Equality join (from/localField/foreignField/as) is verified against mongod; pipeline/let subpipeline $lookup form is unsupported."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "aggregate_lookup",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "aggregate_lookup",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "aggregate_tasks_per_user",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "agg_add_fields_set",
+      "name": "$addFields / $set stages",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/agg.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_unset",
+      "name": "$unset stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/agg.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_skip",
+      "name": "$skip stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/agg.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_count",
+      "name": "$count stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/agg.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_facet",
+      "name": "$facet multi-pipeline stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/agg.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_group_extra_accumulators",
+      "name": "$group extra accumulators ($avg, $min, $max, $first, $last, $push, $addToSet)",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/query/agg.blood; only $sum is currently parity-tested against live mongod."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_graph_lookup",
+      "name": "$graphLookup stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_union_with",
+      "name": "$unionWith stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_bucket",
+      "name": "$bucket / $bucketAuto stages",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_replace_root",
+      "name": "$replaceRoot / $replaceWith stages",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_sort_by_count",
+      "name": "$sortByCount stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_sample",
+      "name": "$sample stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_redact",
+      "name": "$redact stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "agg_geo_near",
+      "name": "$geoNear stage",
+      "category": "aggregation",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_create_indexes",
+      "name": "createIndexes (single-field unique and non-unique B-tree)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/create_list_drop_indexes",
+        "node_driver/create_list_drop_indexes",
+        "pymongo/index_vs_collscan_equivalence",
+        "node_driver/index_vs_collscan_equivalence",
+        "mongoose_app/sync_indexes_and_create_users",
+        "mongoose_app/unique_email_duplicate_rejected"
+      ],
+      "caveats": [
+        "Single-field unique and non-unique B-tree indexes are verified against mongod; compound/sparse/partial/TTL/text indexes are implemented but unverified against mongod; collation, 2dsphere, hashed, and wildcard indexes are unsupported."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "create_list_drop_indexes",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "create_list_drop_indexes",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "pymongo",
+          "case_id": "index_vs_collscan_equivalence",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "index_vs_collscan_equivalence",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "sync_indexes_and_create_users",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "unique_email_duplicate_rejected",
+          "kind": "error_parity",
+          "status": "match",
+          "bloodb_error_code": 11000,
+          "bloodb_error_code_name": "DUPLICATE_KEY"
+        }
+      ]
+    },
+    {
+      "id": "idx_ixscan_collscan_equivalence",
+      "name": "IXSCAN vs COLLSCAN result and sort equivalence",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/index_vs_collscan_equivalence",
+        "node_driver/index_vs_collscan_equivalence"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "index_vs_collscan_equivalence",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "index_vs_collscan_equivalence",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "idx_compound",
+      "name": "Compound B-tree indexes",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/index/index.blood and index_plan.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_sparse",
+      "name": "Sparse indexes (sparse: true)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/index/index.blood and index_plan.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_partial",
+      "name": "Partial indexes (partialFilterExpression)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/index/index.blood and index_plan.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_ttl",
+      "name": "TTL indexes (expireAfterSeconds)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/index/index.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_text_bm25",
+      "name": "Text indexes ($text / EN+JA BM25 full-text search)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/search/search.blood and index_plan.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_explain",
+      "name": "Query plan inspection (explain)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "supported_http_only",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [],
+      "http_alternative": "HTTP /api (explain), CLI, Shell"
+    },
+    {
+      "id": "idx_vector_nsw",
+      "name": "Vector similarity search (NSW)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "supported_http_only",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [],
+      "http_alternative": "HTTP /api (createVectorIndex, vectorSearch), CLI, Shell"
+    },
+    {
+      "id": "idx_geospatial",
+      "name": "Geospatial indexes (2dsphere, 2d)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_hashed",
+      "name": "Hashed indexes",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "idx_wildcard",
+      "name": "Wildcard indexes ($**)",
+      "category": "indexes",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "bson_objectid",
+      "name": "ObjectId (12-byte BSON 0x07)",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/objectid_roundtrip",
+        "node_driver/objectid_roundtrip",
+        "mongoose_app/create_tasks_with_owner_ref",
+        "mongoose_app/find_and_populate_owner"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "objectid_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "objectid_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "create_tasks_with_owner_ref",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_and_populate_owner",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "bson_binary_uuid",
+      "name": "Binary subtypes (0x00, UUID 0x04, 0x80)",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/binary_subtypes_and_uuid",
+        "node_driver/binary_subtypes_and_uuid"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "binary_subtypes_and_uuid",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "binary_subtypes_and_uuid",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "bson_datetime",
+      "name": "DateTime (UTC millisecond BSON 0x09)",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/date_decimal128_int64_roundtrip",
+        "node_driver/date_decimal128_int64_roundtrip"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "bson_double",
+      "name": "Double (IEEE 754 float64 BSON 0x01)",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/date_decimal128_int64_roundtrip",
+        "node_driver/date_decimal128_int64_roundtrip"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "bson_int32_int64",
+      "name": "Int32 / Int64 integers",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/date_decimal128_int64_roundtrip",
+        "node_driver/date_decimal128_int64_roundtrip"
+      ],
+      "caveats": [
+        "Stored internally as i64 and emitted as Int32 when within 32-bit signed range (except top-level cursor.id forced to Int64); explicit Int64 tag on small integers is normalized to Int32."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "bson_decimal128",
+      "name": "Decimal128 (IEEE 754-2008 BID)",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/date_decimal128_int64_roundtrip",
+        "node_driver/date_decimal128_int64_roundtrip"
+      ],
+      "caveats": [
+        "Limited to signed 64-bit significand, scale <= 38, and positive exponent <= 18; NaN and Infinity Decimal128 values fail closed."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "date_decimal128_int64_roundtrip",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "bson_mixed_sort_order",
+      "name": "Mixed-type BSON sort order",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/mixed_bson_sort_order",
+        "node_driver/mixed_bson_sort_order"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "mixed_bson_sort_order",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "mixed_bson_sort_order",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "bson_timestamp",
+      "name": "Timestamp lossless type (BSON 0x11)",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [],
+      "notes": "Currently decoded into DateTime rather than preserving lossless (t, i) Timestamp."
+    },
+    {
+      "id": "bson_min_max_key",
+      "name": "MinKey / MaxKey BSON types",
+      "category": "bson_types",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_create_collection",
+      "name": "create collection command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/create_list_drop_collection",
+        "node_driver/create_list_drop_collection"
+      ],
+      "caveats": [
+        "Basic collection creation and $jsonSchema validator/validationLevel/validationAction are implemented; capped, timeseries, viewOn, and collation options are rejected."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "create_list_drop_collection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "create_list_drop_collection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "cmd_drop",
+      "name": "drop collection command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/create_list_drop_collection",
+        "node_driver/create_list_drop_collection"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "create_list_drop_collection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "create_list_drop_collection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "cmd_list_collections",
+      "name": "listCollections command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/create_list_drop_collection",
+        "node_driver/create_list_drop_collection"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "create_list_drop_collection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "create_list_drop_collection",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "cmd_list_indexes",
+      "name": "listIndexes command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/create_list_drop_indexes",
+        "node_driver/create_list_drop_indexes"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "create_list_drop_indexes",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "create_list_drop_indexes",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "cmd_drop_indexes",
+      "name": "dropIndexes command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/create_list_drop_indexes",
+        "node_driver/create_list_drop_indexes"
+      ],
+      "caveats": [
+        "Single index removal by exact string name is verified against mongod; wildcard '*' (drop all indexes) and key-pattern spec removal are unsupported (code 26 / code 2)."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "create_list_drop_indexes",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "create_list_drop_indexes",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "cmd_drop_database",
+      "name": "dropDatabase command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/drop_database",
+        "node_driver/drop_database",
+        "mongoose_app/drop_database_cleanup"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "drop_database",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "drop_database",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "drop_database_cleanup",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "cmd_count_command",
+      "name": "Legacy count Wire command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Basic query/filter count is implemented in packages/wire/wire_mongo.blood (limit/skip fail closed with code 2); not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_json_schema_validator",
+      "name": "$jsonSchema validator via Wire create",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/engine/schema.blood and packages/wire/wire_mongo.blood and verified by Blood unit tests; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_unknown_command_error",
+      "name": "Unknown command error parity (code 59 CommandNotFound)",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/unknown_command_error",
+        "node_driver/unknown_command_error"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unknown_command_error",
+          "kind": "error_parity",
+          "status": "match",
+          "bloodb_error_code": 59,
+          "bloodb_error_code_name": "CommandNotFound"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unknown_command_error",
+          "kind": "error_parity",
+          "status": "match",
+          "bloodb_error_code": 59,
+          "bloodb_error_code_name": "CommandNotFound"
+        }
+      ]
+    },
+    {
+      "id": "cmd_unique_constraint_error",
+      "name": "Unique constraint duplicate key error parity (code 11000)",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/insert_many_ordered_dup_key",
+        "node_driver/insert_many_ordered_dup_key",
+        "mongoose_app/unique_email_duplicate_rejected"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "insert_many_ordered_dup_key",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "insert_many_ordered_dup_key",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "unique_email_duplicate_rejected",
+          "kind": "error_parity",
+          "status": "match",
+          "bloodb_error_code": 11000,
+          "bloodb_error_code_name": "DUPLICATE_KEY"
+        }
+      ]
+    },
+    {
+      "id": "cmd_hot_backup_pitr",
+      "name": "Online hot backups and Point-in-Time Recovery (PITR)",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "supported_http_only",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [],
+      "http_alternative": "HTTP /api & CLI (checkpoint, backup, pitr)"
+    },
+    {
+      "id": "cmd_list_databases",
+      "name": "listDatabases command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_coll_mod",
+      "name": "collMod command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_rename_collection",
+      "name": "renameCollection command",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_coll_db_stats",
+      "name": "collStats / dbStats Wire commands",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_views",
+      "name": "Views (create with viewOn)",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "cmd_timeseries",
+      "name": "Time-series collections (create with timeseries)",
+      "category": "commands_ddl",
+      "core_crud": false,
+      "status": "not_implemented",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "wire_handshake_meta",
+      "name": "Wire handshake & metadata (isMaster live-verified; hello, ping, buildInfo, endSessions implemented)",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "supported_partial",
+      "evidence_cases": [
+        "pymongo/insert_one_auto_id",
+        "node_driver/insert_one_auto_id",
+        "mongoose_app/sync_indexes_and_create_users"
+      ],
+      "caveats": [
+        "OP_MSG / OP_QUERY isMaster driver discovery is live-verified across PyMongo, Node mongodb, and Mongoose; hello, standalone ping, buildInfo, and endSessions are implemented in packages/wire/wire_mongo.blood with synthetic standalone primary metadata and not yet individually parity-tested against mongod."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "insert_one_auto_id",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "insert_one_auto_id",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "sync_indexes_and_create_users",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "wire_multi_db_isolation",
+      "name": "Arbitrary validated multi-DB namespace isolation",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/arbitrary_db_isolation",
+        "node_driver/arbitrary_db_isolation"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "arbitrary_db_isolation",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "arbitrary_db_isolation",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "wire_concurrent_clients",
+      "name": "Concurrent multi-client Wire TCP connections",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "pymongo/concurrent_4_workers",
+        "node_driver/concurrent_4_workers"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "concurrent_4_workers",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "concurrent_4_workers",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "wire_mongoose_odm",
+      "name": "Mongoose v9 ODM schema, populate, CRUD, and aggregate workflow",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "supported_verified",
+      "evidence_cases": [
+        "mongoose_app/sync_indexes_and_create_users",
+        "mongoose_app/unique_email_duplicate_rejected",
+        "mongoose_app/schema_validation_rejects_invalid_enum",
+        "mongoose_app/create_tasks_with_owner_ref",
+        "mongoose_app/find_and_populate_owner",
+        "mongoose_app/filter_sort_paginate_tasks",
+        "mongoose_app/find_by_id_and_update_new",
+        "mongoose_app/find_one_and_update_upsert",
+        "mongoose_app/find_one_and_delete",
+        "mongoose_app/count_documents_by_status",
+        "mongoose_app/aggregate_tasks_per_user",
+        "mongoose_app/delete_many_completed",
+        "mongoose_app/drop_database_cleanup"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [
+        {
+          "suite": "mongoose_app",
+          "case_id": "sync_indexes_and_create_users",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "unique_email_duplicate_rejected",
+          "kind": "error_parity",
+          "status": "match",
+          "bloodb_error_code": 11000,
+          "bloodb_error_code_name": "DUPLICATE_KEY"
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "schema_validation_rejects_invalid_enum",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "create_tasks_with_owner_ref",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_and_populate_owner",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "filter_sort_paginate_tasks",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_by_id_and_update_new",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_one_and_update_upsert",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "find_one_and_delete",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "count_documents_by_status",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "aggregate_tasks_per_user",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "delete_many_completed",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        },
+        {
+          "suite": "mongoose_app",
+          "case_id": "drop_database_cleanup",
+          "kind": "parity",
+          "status": "match",
+          "bloodb_error_code": null
+        }
+      ]
+    },
+    {
+      "id": "wire_kill_cursors",
+      "name": "Explicit killCursors command",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "unverified",
+      "evidence_cases": [],
+      "caveats": [
+        "Implemented in packages/wire/wire_mongo.blood and packages/command/command_cursor.blood; not yet parity-tested against live mongod in the compat harness."
+      ],
+      "wire_rejection_verified": false,
+      "evidence": []
+    },
+    {
+      "id": "wire_acid_transactions",
+      "name": "Multi-document ACID transactions",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "supported_http_only",
+      "evidence_cases": [
+        "pymongo/unsupported_transaction_cmd",
+        "node_driver/unsupported_transaction_cmd"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_transaction_cmd",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 20,
+          "bloodb_error_code_name": "IllegalOperation"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_transaction_cmd",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 20,
+          "bloodb_error_code_name": "IllegalOperation"
+        }
+      ],
+      "http_alternative": "HTTP /api (transaction, beginTransaction/commitTransaction/abortTransaction), CLI, Shell",
+      "wire_rejection_error": {
+        "code": 20,
+        "codeName": "IllegalOperation"
+      }
+    },
+    {
+      "id": "wire_auth_rbac",
+      "name": "Authentication & collection-scoped RBAC",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "supported_http_only",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [],
+      "http_alternative": "HTTP /api, REST, CLI, CGI (Argon2id users, sessions, API keys)",
+      "wire_rejection_error": {
+        "code": 13,
+        "codeName": "UNAUTHORIZED"
+      },
+      "notes": "Wire auth fail-closed gate (code 13 UNAUTHORIZED) is verified in scripts/e2e_review_suite.py, not yet in live mongod compat harness."
+    },
+    {
+      "id": "wire_change_streams",
+      "name": "Change streams (watch / SSE with resume tokens)",
+      "category": "wire_protocol",
+      "core_crud": false,
+      "status": "supported_http_only",
+      "evidence_cases": [],
+      "caveats": [],
+      "wire_rejection_verified": false,
+      "evidence": [],
+      "http_alternative": "HTTP /api (watch) & SSE /changes"
+    },
+    {
+      "id": "fc_collation",
+      "name": "collation option",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_collation",
+        "node_driver/unsupported_collation"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_collation",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_collation",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_hint",
+      "name": "hint index override option",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_hint",
+        "node_driver/unsupported_hint"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_hint",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_hint",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_let",
+      "name": "let variable bindings option",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_let",
+        "node_driver/unsupported_let"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_let",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_let",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_array_filters",
+      "name": "arrayFilters positional update option",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_array_filters",
+        "node_driver/unsupported_array_filters"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_array_filters",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_array_filters",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_pipeline_update",
+      "name": "Aggregation pipeline updates (update / findAndModify array update)",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_pipeline_update",
+        "node_driver/unsupported_pipeline_update"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_pipeline_update",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_pipeline_update",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_capped_collection",
+      "name": "capped: true collections",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_capped_collection",
+        "node_driver/unsupported_capped_collection"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_capped_collection",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_capped_collection",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_bypass_doc_validation",
+      "name": "bypassDocumentValidation: true option",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_bypass_doc_validation",
+        "node_driver/unsupported_bypass_doc_validation"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_bypass_doc_validation",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_bypass_doc_validation",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_agg_out",
+      "name": "$out aggregation stage",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_agg_out",
+        "node_driver/unsupported_agg_out"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_agg_out",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_agg_out",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    },
+    {
+      "id": "fc_agg_merge",
+      "name": "$merge aggregation stage",
+      "category": "wire_fail_closed",
+      "core_crud": false,
+      "status": "fail_closed_unsupported",
+      "evidence_cases": [
+        "pymongo/unsupported_agg_merge",
+        "node_driver/unsupported_agg_merge"
+      ],
+      "caveats": [],
+      "wire_rejection_verified": true,
+      "evidence": [
+        {
+          "suite": "pymongo",
+          "case_id": "unsupported_agg_merge",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        },
+        {
+          "suite": "node_driver",
+          "case_id": "unsupported_agg_merge",
+          "kind": "unsupported_must_error",
+          "status": "match",
+          "bloodb_error_code": 2,
+          "bloodb_error_code_name": "INVALID_QUERY"
+        }
+      ],
+      "wire_rejection_error": {
+        "code": 2,
+        "codeName": "INVALID_QUERY"
+      }
+    }
+  ]
+}

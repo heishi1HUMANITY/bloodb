@@ -71,6 +71,9 @@ jobs:
       - name: Run Quality V3 measurement unit tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
+      - name: Verify MongoDB compatibility catalog & scorecard freshness
+        run: python3 scripts/mongo_compat/compat_coverage.py check
+
       - name: Run Quality V3 Zero-Gate (CC <= 20, 0 prod lints, 0 dead/test-only)
         run: |
           set -euo pipefail
@@ -130,6 +133,23 @@ jobs:
       - name: Run toolchain & artifact doctor
         run: blood run .agents/skills/verify-bloodb/scripts/doctor.blood
 
+      - name: Inspect binary linkage (Linux)
+        run: |
+          set -euo pipefail
+          ldd dist/bloodb.cgi
+          readelf -V dist/bloodb.cgi | awk '/Version needs/,0'
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "-V", "dist/bloodb.cgi"], text=True)
+          versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)]
+          highest = max(versions) if versions else (0, 0)
+          highest_str = ".".join(map(str, highest))
+          print(f"Highest GLIBC symbol version: GLIBC_{highest_str}")
+          if highest > (2, 36):
+              print(f"ERROR: GLIBC_{highest_str} exceeds maximum allowed 2.36", file=sys.stderr)
+              sys.exit(1)
+          PY
+
       - name: Run hermetic E2E review suite
         run: python3 scripts/e2e_review_suite.py dist/bloodb
 
@@ -143,3 +163,132 @@ jobs:
           name: bloodb-quality-reports
           path: ${{ runner.temp }}/bloodb-*.json
           if-no-files-found: ignore
+
+  platform-verify:
+    name: Platform Verify (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Ensure required system tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          missing=()
+          command -v clang >/dev/null 2>&1 || missing+=(clang)
+          command -v openssl >/dev/null 2>&1 || missing+=(openssl)
+          command -v node >/dev/null 2>&1 || missing+=(nodejs)
+          command -v python3 >/dev/null 2>&1 || missing+=(python3)
+          command -v curl >/dev/null 2>&1 || missing+=(curl)
+          command -v tar >/dev/null 2>&1 || missing+=(tar)
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+          clang --version | head -n 1
+          openssl version
+          node --version
+          python3 --version
+
+      - name: Ensure required system tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if [[ -d /opt/homebrew/opt/openssl@3/bin ]]; then
+            echo "/opt/homebrew/opt/openssl@3/bin" >> "$GITHUB_PATH"
+            export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
+          elif command -v brew >/dev/null 2>&1; then
+            OSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
+            if [[ -n "$OSSL_PREFIX" && -d "$OSSL_PREFIX/bin" ]]; then
+              echo "$OSSL_PREFIX/bin" >> "$GITHUB_PATH"
+              export PATH="$OSSL_PREFIX/bin:$PATH"
+            fi
+          fi
+          for cmd in clang openssl node python3 curl tar; do
+            command -v "$cmd" >/dev/null 2>&1 || {
+              echo "ERROR: missing required tool '$cmd' on macOS runner" >&2
+              exit 1
+            }
+          done
+          clang --version | head -n 1
+          openssl version
+          node --version
+          python3 --version
+
+      - name: Cache verified Blood release archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/blood-ci-archives
+          key: blood-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'package.blood') }}
+
+      - name: Install pinned Blood toolchain
+        run: |
+          set -euo pipefail
+          bash scripts/install_blood_ci.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch locked Blood dependencies
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            echo "ERROR: blood pkg fetch modified tracked files (package.lock out of sync)" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+      - name: Run Python script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Run 6-Gate verification & release binary build (verify.blood)
+        run: blood run scripts/verify.blood
+
+      - name: Run toolchain & artifact doctor
+        run: blood run .agents/skills/verify-bloodb/scripts/doctor.blood
+
+      - name: Inspect binary linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          ldd dist/bloodb.cgi
+          readelf -V dist/bloodb.cgi | awk '/Version needs/,0'
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "-V", "dist/bloodb.cgi"], text=True)
+          versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)]
+          highest = max(versions) if versions else (0, 0)
+          highest_str = ".".join(map(str, highest))
+          print(f"Highest GLIBC symbol version: GLIBC_{highest_str}")
+          if highest > (2, 36):
+              print(f"ERROR: GLIBC_{highest_str} exceeds maximum allowed 2.36", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Package portable release tarball
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          python3 scripts/package_release.py \
+            --binary dist/bloodb.cgi \
+            --platform "$TARGET_PLATFORM" \
+            --out-dir dist/release
+
+      - name: Run npm package E2E tests against packaged release
+        env:
+          BLOODB_TEST_RELEASE_DIR: dist/release
+        run: node --test npm/test/bloodb.test.mjs
+

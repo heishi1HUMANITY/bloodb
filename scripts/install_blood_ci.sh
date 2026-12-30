@@ -85,7 +85,8 @@ BLOOD_ROOT="${BLOOD_HOME:-$HOME/.blood}"
 CACHE_DIR="${BLOOD_ARCHIVE_CACHE:-$HOME/.cache/blood-ci-archives}"
 LOCAL_ARCHIVE="${1:-}"
 
-WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/blood-ci-install.XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+WORK_TMP="$(mktemp -d "${TMP_BASE%/}/blood-ci-install.XXXXXX")"
 chmod 700 "$WORK_TMP"
 cleanup() {
   rm -rf -- "$WORK_TMP"
@@ -154,8 +155,8 @@ STAGE_DIR="$(mktemp -d "$BLOOD_ROOT/toolchains/.stage-v${VER}.XXXXXX")"
 chmod 700 "$STAGE_DIR"
 trap 'rm -rf -- "$WORK_TMP" "$STAGE_DIR"' EXIT
 
-# Preserve mtimes (-p) without restoring special permission bits (--no-same-permissions).
-tar -xzpf "$VERIFIED_ARCHIVE" --no-same-permissions -C "$STAGE_DIR"
+# Extract without restoring special/archived permission bits (--no-same-permissions); mtimes are preserved by default.
+tar -xzf "$VERIFIED_ARCHIVE" --no-same-permissions -C "$STAGE_DIR"
 
 [[ -f "$STAGE_DIR/blood" && ! -L "$STAGE_DIR/blood" ]] || die "archive missing regular 'blood' executable"
 [[ -f "$STAGE_DIR/std-store/sysroot.k2" && ! -L "$STAGE_DIR/std-store/sysroot.k2" ]] || die "archive missing 'std-store/sysroot.k2'"

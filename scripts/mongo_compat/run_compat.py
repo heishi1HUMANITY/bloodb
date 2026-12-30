@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -25,6 +27,17 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from compat_coverage import (  # noqa: E402
+    CoverageValidationError,
+    DEFAULT_CATALOG_REL,
+    DEFAULT_COVERAGE_REL,
+    DEFAULT_DOCS_REL,
+    DEFAULT_README_REL,
+    evaluate_catalog,
+    read_bloodb_package_version,
+    render_compatibility_md,
+    update_readme_text,
+)
 from normalizer import build_diff_report, render_markdown_report  # noqa: E402
 
 
@@ -337,6 +350,83 @@ def _validate_real_only(real_runs: dict[str, dict[str, Any]]) -> tuple[int, list
     return total_cases, real_errors
 
 
+def _detect_git_commit() -> str:
+    res = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _check_bloodb_sources_clean(repo_root: Path | None = None) -> list[str]:
+    root = repo_root or REPO_ROOT
+    res = subprocess.run(
+        [
+            "git",
+            "status",
+            "--porcelain",
+            "--",
+            "packages/",
+            "app/",
+            "scripts/mongo_compat/",
+            "workspace.blood",
+            "package.lock",
+        ],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [ln for ln in res.stdout.splitlines() if ln.strip()]
+
+
+def _rebuild_bloodb_from_head(repo_root: Path | None = None) -> None:
+    root = repo_root or REPO_ROOT
+    env = os.environ.copy()
+    if shutil.which("blood", path=env.get("PATH")) is None:
+        blood_bin_dir = str(Path.home() / ".blood" / "bin")
+        current_path = env.get("PATH", "")
+        path_parts = [p for p in current_path.split(os.pathsep) if p]
+        if blood_bin_dir not in path_parts:
+            env["PATH"] = os.pathsep.join([blood_bin_dir, *path_parts]) if path_parts else blood_bin_dir
+    res = subprocess.run(
+        ["blood", "run", "scripts/build.blood"],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(
+            f"Failed to rebuild dist/bloodb from HEAD via 'blood run scripts/build.blood' (rc={res.returncode})"
+            + (f": {detail}" if detail else "")
+        )
+
+
+def _detect_bloodb_binary_version(bloodb_bin: Path) -> str:
+    res = subprocess.run(
+        [str(bloodb_bin), "--version"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Failed to run '{bloodb_bin} --version' (rc={res.returncode}): {res.stderr.strip()}"
+        )
+    out = res.stdout.strip()
+    m = re.fullmatch(r"bloodb\s+(\S+)", out)
+    if not m:
+        raise RuntimeError(f"Unexpected output from '{bloodb_bin} --version': {out!r}")
+    return m.group(1)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run BlooDB MongoDB Wire compatibility harness")
     parser.add_argument("--target", choices=["both", "real", "bloodb"], default="both")
@@ -347,15 +437,79 @@ def main() -> int:
     parser.add_argument("--timeout-ms", type=int, default=2000)
     parser.add_argument("--out-dir", default=".cache/mongo_compat/reports")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--update-scorecard", action="store_true")
+    parser.add_argument("--allow-dirty", action="store_true")
+    parser.add_argument("--no-write-docs", action="store_true")
+    parser.add_argument("--coverage-out", default="benchmarks/results/compat_coverage.json")
     args = parser.parse_args()
 
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     if not suites:
         parser.error("--suites must not be empty")
 
+    bloodb_bin = resolve_repo_path(args.bloodb_bin)
+
+    if args.update_scorecard:
+        if args.target != "both":
+            parser.error("--update-scorecard requires --target both")
+        if args.real_uri:
+            parser.error("--update-scorecard requires managed mongod (cannot be combined with --real-uri)")
+        if set(suites) != {"pymongo", "node_driver", "mongoose_app"}:
+            parser.error("--update-scorecard requires all suites: pymongo,node_driver,mongoose_app")
+        if not args.allow_dirty:
+            default_bloodb_bin = (REPO_ROOT / "dist" / "bloodb").resolve()
+            if bloodb_bin.resolve() != default_bloodb_bin:
+                print(
+                    f"ERROR: Refusing --update-scorecard with custom --bloodb-bin ({args.bloodb_bin!r}); "
+                    "custom binaries cannot be combined with --update-scorecard without --allow-dirty.",
+                    file=sys.stderr,
+                )
+                return 2
+            dirty_lines = _check_bloodb_sources_clean()
+            if dirty_lines:
+                print(
+                    "ERROR: Refusing --update-scorecard while BlooDB source files have uncommitted changes "
+                    "(commit BlooDB source edits first so bloodb_commit matches the tested binary, or pass --allow-dirty for local dry-runs):\n  "
+                    + "\n  ".join(dirty_lines),
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                _rebuild_bloodb_from_head(REPO_ROOT)
+            except (FileNotFoundError, subprocess.CalledProcessError, RuntimeError) as exc:
+                print(
+                    f"ERROR: Failed to rebuild dist/bloodb from clean HEAD before --update-scorecard: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            post_build_dirty = _check_bloodb_sources_clean()
+            if post_build_dirty:
+                print(
+                    "ERROR: Refusing --update-scorecard because rebuilding dist/bloodb modified tracked files:\n  "
+                    + "\n  ".join(post_build_dirty),
+                    file=sys.stderr,
+                )
+                return 2
+            if not bloodb_bin.is_file():
+                print(f"ERROR: BlooDB binary not found: {bloodb_bin}", file=sys.stderr)
+                return 2
+            try:
+                bin_ver = _detect_bloodb_binary_version(bloodb_bin)
+                pkg_ver = read_bloodb_package_version(REPO_ROOT)
+            except (RuntimeError, CoverageValidationError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if bin_ver != pkg_ver:
+                print(
+                    f"ERROR: Refusing --update-scorecard: {bloodb_bin} reports version {bin_ver!r}, "
+                    f"which does not match package.blood version {pkg_ver!r} "
+                    "(rebuild dist/bloodb first, or pass --allow-dirty for local dry-runs).",
+                    file=sys.stderr,
+                )
+                return 2
+
     out_dir = resolve_repo_path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    bloodb_bin = resolve_repo_path(args.bloodb_bin)
     venv_python = detect_venv_python()
 
     real_runs: dict[str, dict[str, Any]] = {}
@@ -366,6 +520,9 @@ def main() -> int:
         "timeout_ms": args.timeout_ms,
         "bloodb_bin": str(bloodb_bin),
         "bloodb_in_memory": args.bloodb_in_memory,
+        "bloodb_version": read_bloodb_package_version(REPO_ROOT),
+        "bloodb_commit": _detect_git_commit(),
+        "last_verified_date": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
     }
 
     mongoms_proc = None
@@ -403,6 +560,16 @@ def main() -> int:
     finally:
         stop_mongoms(mongoms_proc)
         stop_bloodb(bloodb_proc, bloodb_data)
+
+    driver_versions: dict[str, str] = {}
+    for s in suites:
+        ver = (
+            (bloodb_runs.get(s) or {}).get("driver_version")
+            or (real_runs.get(s) or {}).get("driver_version")
+            or "unknown"
+        )
+        driver_versions[s] = str(ver)
+    meta["driver_versions"] = driver_versions
 
     if args.target == "real":
         total_cases, real_errors = _validate_real_only(real_runs)
@@ -446,6 +613,43 @@ def main() -> int:
     if args.strict and len(report["diffs"]) > 0:
         print(f"STRICT FAILURE: {len(report['diffs'])} diffs found.", file=sys.stderr)
         return 1
+
+    if args.update_scorecard:
+        try:
+            catalog_path = REPO_ROOT / DEFAULT_CATALOG_REL
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            coverage = evaluate_catalog(
+                catalog,
+                report,
+                bloodb_version=meta["bloodb_version"],
+                bloodb_commit=meta["bloodb_commit"],
+                last_verified_date=meta["last_verified_date"],
+                strict=True,
+            )
+            cov_path = resolve_repo_path(args.coverage_out)
+            cov_path.parent.mkdir(parents=True, exist_ok=True)
+            cov_path.write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
+
+            default_cov_path = (REPO_ROOT / DEFAULT_COVERAGE_REL).resolve()
+            if not args.no_write_docs and cov_path.resolve() == default_cov_path:
+                docs_path = REPO_ROOT / DEFAULT_DOCS_REL
+                docs_path.parent.mkdir(parents=True, exist_ok=True)
+                docs_path.write_text(render_compatibility_md(coverage), encoding="utf-8")
+
+                readme_path = REPO_ROOT / DEFAULT_README_REL
+                readme_path.write_text(
+                    update_readme_text(readme_path.read_text(encoding="utf-8"), coverage),
+                    encoding="utf-8",
+                )
+                print(f"Scorecard updated:\n  - {cov_path}\n  - {docs_path}\n  - {readme_path}")
+            else:
+                print(
+                    f"Custom coverage artifact written (repo docs untouched; only {cov_path} written)."
+                )
+        except CoverageValidationError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
     return 0
 
 
