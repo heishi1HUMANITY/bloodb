@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Multi-platform ARM64 releases & release verification ([#18](https://github.com/heishi1HUMANITY/bloodb/issues/18)):** Expanded CI and GitHub Release workflows to build, package, and verify `linux-x64`, `linux-arm64` (glibc), and `darwin-arm64` (Apple Silicon) artifacts, added pure-Node USTAR/PAX tar extraction and Linux glibc/musl detection with actionable diagnostics in `@bloodb/bloodb`, and added [`scripts/verify_release.py`](scripts/verify_release.py) plus architecture-specific ELF/Mach-O header validation and `--aggregate-dir` checksum manifests in [`scripts/package_release.py`](scripts/package_release.py).
+
 ### Changed
 - **npm package scope & CLI bin:** Scoped the npm package to `@bloodb/bloodb` and normalized the `bin.bloodb` executable entry in [`npm/package.json`](npm/package.json).
 - **Blood toolchain upgrade (`0.0.25` -> `0.0.27`):** Updated the pinned Blood toolchain in [`workspace.blood`](workspace.blood) and [`scripts/install_blood_ci.sh`](scripts/install_blood_ci.sh), adopted explicit `tls.Tls` capability handling, and separated `deps` vs. `test_deps` in [`app/bloodb/package.blood`](app/bloodb/package.blood) and [`scripts/bloodb_cc.py`](scripts/bloodb_cc.py).

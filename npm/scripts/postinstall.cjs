@@ -33,7 +33,7 @@ main().catch((err) => {
   process.stderr.write(
     `[bloodb] postinstall failed: ${err && err.message ? err.message : String(err)}\n` +
       `[bloodb] Tips:\n` +
-      `  - Supported prebuilt platform: linux-x64\n` +
+      `  - Supported prebuilt platforms: linux-x64 (glibc), linux-arm64 (glibc), darwin-arm64 (Apple Silicon)\n` +
       `  - Point to an existing binary with BLOODB_BIN=/path/to/bloodb\n` +
       `  - Or skip downloading during install with BLOODB_SKIP_DOWNLOAD=1\n`
   );

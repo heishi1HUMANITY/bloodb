@@ -1,26 +1,32 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { execFileSync } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
+const { Readable } = require("node:stream");
+const zlib = require("node:zlib");
 
 const PKG_JSON_PATH = path.join(__dirname, "..", "package.json");
 const PKG_VERSION = JSON.parse(fs.readFileSync(PKG_JSON_PATH, "utf8")).version;
 const VENDOR_DIR = path.join(__dirname, "..", "vendor");
 
+const SUPPORTED_PLATFORMS = Object.freeze(["linux-x64", "linux-arm64", "darwin-arm64"]);
+
 const MAX_SUMS_BYTES = 1 * 1024 * 1024;
 const MAX_TARBALL_BYTES = 64 * 1024 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_TAR_BYTES = MAX_EXTRACTED_BINARY_BYTES + 2 * 1024 * 1024;
+const MAX_TAR_METADATA_BYTES = 1 * 1024 * 1024;
+const MAX_GNU_LONGNAME_BYTES = 65536;
 const MAX_REDIRECTS = 5;
 const DEFAULT_TIMEOUT_MS = 30000;
 
 const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
 const PLATFORM_RE = /^[a-z0-9]+-[a-z0-9_]+$/;
-const TAR_ENTRY_RE = /^-[^\s]+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(?:\.\/)?bloodb$/;
 
 function validateVersion(version) {
   if (typeof version !== "string" || !VERSION_RE.test(version)) {
@@ -36,14 +42,126 @@ function validatePlatform(platform) {
   return platform;
 }
 
-function getPlatform() {
-  if (process.platform === "linux" && process.arch === "x64") {
-    return "linux-x64";
+function defaultHasMuslFiles() {
+  try {
+    if (fs.existsSync("/etc/alpine-release")) {
+      return true;
+    }
+  } catch {
+    // ignore
   }
+  try {
+    const entries = fs.readdirSync("/lib");
+    return entries.some((name) => typeof name === "string" && name.startsWith("ld-musl-"));
+  } catch {
+    return false;
+  }
+}
+
+function defaultLddOutput() {
+  try {
+    const res = spawnSync("ldd", ["--version"], { encoding: "utf8", timeout: 2000 });
+    return `${res && res.stdout ? res.stdout : ""}${res && res.stderr ? res.stderr : ""}`;
+  } catch {
+    return "";
+  }
+}
+
+function detectLinuxLibc(probe = {}) {
+  let report = null;
+  try {
+    if (probe && typeof probe.getReport === "function") {
+      report = probe.getReport();
+    } else if (probe && Object.prototype.hasOwnProperty.call(probe, "report")) {
+      report = probe.report;
+    } else if (process.report && typeof process.report.getReport === "function") {
+      report = process.report.getReport();
+    }
+  } catch {
+    report = null;
+  }
+
+  if (
+    report &&
+    report.header &&
+    typeof report.header.glibcVersionRuntime === "string" &&
+    report.header.glibcVersionRuntime.length > 0
+  ) {
+    return { family: "glibc", version: report.header.glibcVersionRuntime };
+  }
+
+  if (report && Array.isArray(report.sharedObjects)) {
+    for (const obj of report.sharedObjects) {
+      if (typeof obj === "string" && /(?:^|\/)(?:ld-musl-|libc\.musl-)/.test(obj)) {
+        return { family: "musl", version: null };
+      }
+    }
+  }
+
+  const hasMuslFilesFn = probe && typeof probe.hasMuslFiles === "function" ? probe.hasMuslFiles : defaultHasMuslFiles;
+  try {
+    if (hasMuslFilesFn()) {
+      return { family: "musl", version: null };
+    }
+  } catch {
+    // ignore
+  }
+
+  const lddOutputFn = probe && typeof probe.lddOutput === "function" ? probe.lddOutput : defaultLddOutput;
+  let lddOut = "";
+  try {
+    lddOut = String(lddOutputFn() || "");
+  } catch {
+    lddOut = "";
+  }
+  if (/musl/i.test(lddOut)) {
+    return { family: "musl", version: null };
+  }
+  const glibcMatch = lddOut.match(/(?:glibc|GNU libc)[^\d]*(\d+\.\d+)/i);
+  if (glibcMatch) {
+    return { family: "glibc", version: glibcMatch[1] };
+  }
+
+  if (report && report.header && !report.header.glibcVersionRuntime) {
+    return { family: "musl", version: null };
+  }
+
+  return { family: "unknown", version: null };
+}
+
+function getPlatform(env) {
+  const platform = env && env.platform !== undefined ? env.platform : process.platform;
+  const arch = env && env.arch !== undefined ? env.arch : process.arch;
+
+  if (platform === "linux" && (arch === "x64" || arch === "arm64")) {
+    const libc = env && env.libc !== undefined ? env.libc : detectLinuxLibc();
+    if (libc && libc.family === "musl") {
+      throw new Error(
+        `Unsupported Linux C library (musl) on linux/${arch}. ` +
+          `Prebuilt BlooDB binaries for linux-x64 and linux-arm64 require glibc (built on Ubuntu 24.04; glibc >= 2.36) and do not run on musl/Alpine Linux. ` +
+          `Use a glibc-based Linux image (for example, Debian 12+ or Ubuntu 24.04+), or build bloodb from source (https://github.com/heishi1HUMANITY/bloodb) and set BLOODB_BIN=/path/to/bloodb (or BLOODB_SKIP_DOWNLOAD=1 during npm install).`
+      );
+    }
+    return `linux-${arch}`;
+  }
+
+  if (platform === "darwin" && arch === "arm64") {
+    return "darwin-arm64";
+  }
+
+  if (platform === "darwin" && arch === "x64") {
+    throw new Error(
+      `Unsupported platform darwin/x64 (Intel macOS). ` +
+        `Prebuilt macOS binaries target Apple Silicon (darwin-arm64). ` +
+        `On Apple Silicon, run an arm64 Node.js runtime; on Intel macOS, build bloodb from source (https://github.com/heishi1HUMANITY/bloodb) and set BLOODB_BIN=/path/to/bloodb (or BLOODB_SKIP_DOWNLOAD=1 during npm install).`
+    );
+  }
+
   throw new Error(
-    `Unsupported platform ${process.platform}/${process.arch}. ` +
-      `Prebuilt binaries are currently available for linux-x64. ` +
-      `Build bloodb from source (https://github.com/heishi1HUMANITY/bloodb) and set BLOODB_BIN=/path/to/bloodb.`
+    `Unsupported platform ${platform}/${arch}. ` +
+      `Prebuilt binaries are available for: linux-x64 (glibc), linux-arm64 (glibc), darwin-arm64 (Apple Silicon). ` +
+      `Linux prebuilt binaries require glibc >= 2.36 (not musl). ` +
+      `Build bloodb from source (https://github.com/heishi1HUMANITY/bloodb) and set BLOODB_BIN=/path/to/bloodb (or BLOODB_SKIP_DOWNLOAD=1 during npm install).`
   );
 }
 
@@ -275,72 +393,485 @@ function parseSha256Sums(text, filename) {
   throw new Error(`SHA256SUMS.txt does not contain checksum entry for '${filename}'`);
 }
 
-function makeTreeWritable(target) {
-  let st;
-  try {
-    st = fs.lstatSync(target);
-  } catch {
-    return;
+class TarByteQueue {
+  constructor() {
+    this.chunks = [];
+    this.headOffset = 0;
+    this.length = 0;
   }
-  if (st.isSymbolicLink()) return;
-  if (st.isDirectory()) {
-    try {
-      fs.chmodSync(target, 0o700);
-    } catch {
-      // ignore chmod errors during cleanup
+
+  push(buf) {
+    if (!buf || buf.length === 0) return;
+    this.chunks.push(buf);
+    this.length += buf.length;
+  }
+
+  consume(n) {
+    if (n === 0) return Buffer.alloc(0);
+    if (this.length < n) {
+      throw new Error(`Internal tar queue underflow (${this.length} < ${n})`);
     }
-    let entries = [];
-    try {
-      entries = fs.readdirSync(target);
-    } catch {
-      return;
+    const first = this.chunks[0];
+    const firstAvail = first.length - this.headOffset;
+    if (firstAvail >= n) {
+      const out = first.subarray(this.headOffset, this.headOffset + n);
+      this.headOffset += n;
+      this.length -= n;
+      if (this.headOffset === first.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+      return out;
     }
-    for (const name of entries) {
-      makeTreeWritable(path.join(target, name));
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n) {
+      const cur = this.chunks[0];
+      const avail = cur.length - this.headOffset;
+      const take = Math.min(n - written, avail);
+      cur.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.headOffset += take;
+      this.length -= take;
+      if (this.headOffset === cur.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
     }
+    return out;
+  }
+
+  consumeInto(n, targetChunks) {
+    let remaining = Math.min(n, this.length);
+    const consumed = remaining;
+    while (remaining > 0) {
+      const cur = this.chunks[0];
+      const avail = cur.length - this.headOffset;
+      const take = Math.min(remaining, avail);
+      targetChunks.push(cur.subarray(this.headOffset, this.headOffset + take));
+      remaining -= take;
+      this.headOffset += take;
+      this.length -= take;
+      if (this.headOffset === cur.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+    }
+    return consumed;
+  }
+
+  discard(n) {
+    let remaining = Math.min(n, this.length);
+    const discarded = remaining;
+    while (remaining > 0) {
+      const cur = this.chunks[0];
+      const avail = cur.length - this.headOffset;
+      if (avail <= remaining) {
+        remaining -= avail;
+        this.length -= avail;
+        this.chunks.shift();
+        this.headOffset = 0;
+      } else {
+        this.headOffset += remaining;
+        this.length -= remaining;
+        remaining = 0;
+      }
+    }
+    return discarded;
   }
 }
 
-function safeRmForce(dir) {
-  try {
-    makeTreeWritable(dir);
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // best-effort cleanup so original extraction/security errors are never masked
+function isAllZeroBlock(hdr) {
+  for (let i = 0; i < 512; i++) {
+    if (hdr[i] !== 0) return false;
+  }
+  return true;
+}
+
+function verifyTarChecksum(hdr) {
+  const rawChecksum = hdr.subarray(148, 156).toString("latin1").replace(/[\0 ]+$/, "").replace(/^ +/, "");
+  if (!/^[0-7]+$/.test(rawChecksum)) {
+    throw new Error("Invalid tar header checksum");
+  }
+  const storedSum = parseInt(rawChecksum, 8);
+
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < 512; i++) {
+    const b = i >= 148 && i < 156 ? 0x20 : hdr[i];
+    unsignedSum += b;
+    signedSum += b >= 128 ? b - 256 : b;
+  }
+  if (storedSum !== unsignedSum && storedSum !== signedSum) {
+    throw new Error("Invalid tar header checksum");
   }
 }
 
-function inspectTarballEntry(tgzPath) {
-  const listOut = execFileSync("tar", ["-tvzf", tgzPath, "bloodb"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+function parseTarSize(hdr) {
+  if ((hdr[124] & 0x80) !== 0) {
+    if ((hdr[124] & 0x40) !== 0) {
+      throw new Error("Malformed tar entry size (negative base-256)");
+    }
+    let val = BigInt(hdr[124] & 0x3f);
+    for (let i = 125; i < 136; i++) {
+      val = (val << 8n) | BigInt(hdr[i]);
+    }
+    if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error("Malformed tar entry size (exceeds MAX_SAFE_INTEGER)");
+    }
+    return Number(val);
+  }
+
+  const raw = hdr.subarray(124, 136).toString("latin1").replace(/[\0 ]+$/, "").replace(/^ +/, "");
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error("Malformed tar entry size");
+  }
+  const val = parseInt(raw, 8);
+  if (!Number.isSafeInteger(val) || val < 0) {
+    throw new Error("Malformed tar entry size");
+  }
+  return val;
+}
+
+function readNullTerminatedUtf8(buf, start, end) {
+  let nul = buf.indexOf(0x00, start);
+  if (nul === -1 || nul > end) {
+    nul = end;
+  }
+  return buf.subarray(start, nul).toString("utf8");
+}
+
+function parsePaxRecords(buf) {
+  const records = Object.create(null);
+  let pos = 0;
+  while (pos < buf.length) {
+    const spaceIdx = buf.indexOf(0x20, pos);
+    if (spaceIdx <= pos) {
+      throw new Error("Invalid PAX extended header record: missing length");
+    }
+    const lenStr = buf.subarray(pos, spaceIdx).toString("ascii");
+    if (!/^[0-9]+$/.test(lenStr)) {
+      throw new Error(`Invalid PAX extended header record length: ${lenStr}`);
+    }
+    const recLen = Number(lenStr);
+    if (!Number.isSafeInteger(recLen) || recLen <= spaceIdx - pos + 1 || pos + recLen > buf.length) {
+      throw new Error(`Invalid PAX extended header record length: ${recLen}`);
+    }
+    const recEnd = pos + recLen;
+    if (buf[recEnd - 1] !== 0x0a) {
+      throw new Error("Invalid PAX extended header record: missing trailing newline");
+    }
+    const body = buf.subarray(spaceIdx + 1, recEnd - 1);
+    const eqIdx = body.indexOf(0x3d);
+    if (eqIdx <= 0) {
+      throw new Error("Invalid PAX extended header record: missing key=value");
+    }
+    const key = body.subarray(0, eqIdx).toString("utf8");
+    const val = body.subarray(eqIdx + 1).toString("utf8");
+    records[key] = val;
+    pos = recEnd;
+  }
+  return records;
+}
+
+function parsePaxSize(rawSize) {
+  if (typeof rawSize !== "string" || !/^[0-9]+$/.test(rawSize)) {
+    throw new Error(`Invalid PAX size record: '${String(rawSize)}'`);
+  }
+  const parsed = Number(rawSize);
+  if (Number.isNaN(parsed) || parsed < 0) {
+    throw new Error(`Invalid PAX size record: '${rawSize}'`);
+  }
+  return parsed;
+}
+
+function extractBloodbFromTarGz(tarballBuf, opts = {}) {
+  if (!Buffer.isBuffer(tarballBuf)) {
+    return Promise.reject(new TypeError("tarballBuf must be a Buffer"));
+  }
+  const maxExtractedBytes =
+    opts.maxExtractedBytes !== undefined ? opts.maxExtractedBytes : MAX_EXTRACTED_BINARY_BYTES;
+  const maxDecompressedBytes =
+    opts.maxDecompressedBytes !== undefined ? opts.maxDecompressedBytes : MAX_DECOMPRESSED_TAR_BYTES;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const CHUNK_SIZE = 64 * 1024;
+    let srcOffset = 0;
+
+    const inputStream = new Readable({
+      read() {
+        if (settled) {
+          this.push(null);
+          return;
+        }
+        if (srcOffset >= tarballBuf.length) {
+          this.push(null);
+          return;
+        }
+        const end = Math.min(srcOffset + CHUNK_SIZE, tarballBuf.length);
+        const slice = tarballBuf.subarray(srcOffset, end);
+        srcOffset = end;
+        this.push(slice);
+      },
+    });
+
+    const gunzip = zlib.createGunzip({ chunkSize: CHUNK_SIZE });
+    const queue = new TarByteQueue();
+
+    let totalDecompressed = 0;
+    let state = "header";
+    let sawEofZero = false;
+
+    let globalPaxDefaults = Object.create(null);
+    let nextPaxOverrides = null;
+    let nextGnuLongName = null;
+
+    let metaType = 0;
+    let metaRemaining = 0;
+    let metaPad = 0;
+    let metaChunks = null;
+
+    let bloodbFound = false;
+    let bloodbExpectedSize = 0;
+    let bloodbRemaining = 0;
+    const bloodbChunks = [];
+
+    let skipRemaining = 0;
+
+    const abort = (err) => {
+      if (settled) return;
+      settled = true;
+      inputStream.unpipe(gunzip);
+      inputStream.destroy();
+      gunzip.destroy();
+      reject(err);
+    };
+
+    const processQueue = () => {
+      while (!settled) {
+        if (state === "header") {
+          if (queue.length < 512) break;
+          const hdr = queue.consume(512);
+
+          if (isAllZeroBlock(hdr)) {
+            if (nextPaxOverrides !== null || nextGnuLongName !== null) {
+              throw new Error("Truncated tar archive (dangling extended header metadata)");
+            }
+            sawEofZero = true;
+            continue;
+          }
+
+          if (sawEofZero) {
+            throw new Error("Invalid tar archive: non-zero block after end-of-archive");
+          }
+
+          verifyTarChecksum(hdr);
+          const headerSize = parseTarSize(hdr);
+          const typeflag = hdr[156];
+          const name = readNullTerminatedUtf8(hdr, 0, 100);
+          const isUstar = hdr.subarray(257, 262).toString("latin1") === "ustar" && hdr[262] === 0x00;
+          const prefix = isUstar ? readNullTerminatedUtf8(hdr, 345, 500) : "";
+          const headerName = prefix ? `${prefix}/${name}` : name;
+
+          if (typeflag === 0x78 || typeflag === 0x67) {
+            if (headerSize > MAX_TAR_METADATA_BYTES) {
+              throw new Error(
+                `Tar PAX extended header exceeds maximum metadata size (${headerSize} > ${MAX_TAR_METADATA_BYTES} bytes)`
+              );
+            }
+            metaType = typeflag;
+            metaRemaining = headerSize;
+            metaPad = (512 - (headerSize % 512)) % 512;
+            metaChunks = [];
+            state = "meta";
+            continue;
+          }
+
+          if (typeflag === 0x4c) {
+            if (headerSize > MAX_GNU_LONGNAME_BYTES) {
+              throw new Error(
+                `Tar GNU longname header exceeds maximum metadata size (${headerSize} > ${MAX_GNU_LONGNAME_BYTES} bytes)`
+              );
+            }
+            metaType = typeflag;
+            metaRemaining = headerSize;
+            metaPad = (512 - (headerSize % 512)) % 512;
+            metaChunks = [];
+            state = "meta";
+            continue;
+          }
+
+          const entryName =
+            nextPaxOverrides && nextPaxOverrides.path !== undefined
+              ? nextPaxOverrides.path
+              : nextGnuLongName !== null
+                ? nextGnuLongName
+                : globalPaxDefaults.path !== undefined
+                  ? globalPaxDefaults.path
+                  : headerName;
+          const entrySize =
+            nextPaxOverrides && nextPaxOverrides.size !== undefined
+              ? nextPaxOverrides.size
+              : globalPaxDefaults.size !== undefined
+                ? globalPaxDefaults.size
+                : headerSize;
+          nextPaxOverrides = null;
+          nextGnuLongName = null;
+
+          if (typeof entrySize !== "number" || Number.isNaN(entrySize) || entrySize < 0) {
+            throw new Error(`Malformed tar entry size: ${String(entrySize)}`);
+          }
+
+          const stripped = entryName.replace(/^(?:\.\/)+/, "");
+          const trimmed = stripped.replace(/\/+$/, "");
+
+          if (trimmed === "bloodb") {
+            if (stripped.endsWith("/") || (typeflag !== 0x30 && typeflag !== 0x00)) {
+              const typeLabel = typeflag === 0 ? "0" : String.fromCharCode(typeflag);
+              throw new Error(`Archive 'bloodb' entry is not a regular file (type '${typeLabel}')`);
+            }
+            if (bloodbFound) {
+              throw new Error("Expected exactly 1 'bloodb' entry in archive, found multiple");
+            }
+            if (entrySize > maxExtractedBytes) {
+              throw new Error(
+                `Archive 'bloodb' entry exceeds maximum uncompressed size (${entrySize} > ${maxExtractedBytes} bytes)`
+              );
+            }
+            if (!Number.isSafeInteger(entrySize)) {
+              throw new Error(`Malformed tar entry size: ${String(entrySize)}`);
+            }
+            bloodbFound = true;
+            bloodbExpectedSize = entrySize;
+            const padLen = (512 - (entrySize % 512)) % 512;
+            if (entrySize > 0) {
+              bloodbRemaining = entrySize;
+              skipRemaining = padLen;
+              state = "bloodb";
+            } else {
+              skipRemaining = padLen;
+              state = padLen > 0 ? "skip" : "header";
+            }
+          } else {
+            if (!Number.isSafeInteger(entrySize)) {
+              throw new Error(`Malformed tar entry size: ${String(entrySize)}`);
+            }
+            const padLen = (512 - (entrySize % 512)) % 512;
+            skipRemaining = entrySize + padLen;
+            state = skipRemaining > 0 ? "skip" : "header";
+          }
+        } else if (state === "meta") {
+          if (metaRemaining > 0) {
+            if (queue.length === 0) break;
+            const take = queue.consumeInto(metaRemaining, metaChunks);
+            metaRemaining -= take;
+          }
+          if (metaRemaining === 0) {
+            const metaBuf = Buffer.concat(metaChunks);
+            metaChunks = null;
+            if (metaType === 0x78) {
+              const rec = parsePaxRecords(metaBuf);
+              if (!nextPaxOverrides) nextPaxOverrides = Object.create(null);
+              if (Object.prototype.hasOwnProperty.call(rec, "path")) {
+                nextPaxOverrides.path = rec.path;
+              }
+              if (Object.prototype.hasOwnProperty.call(rec, "size")) {
+                nextPaxOverrides.size = parsePaxSize(rec.size);
+              }
+            } else if (metaType === 0x67) {
+              const rec = parsePaxRecords(metaBuf);
+              if (Object.prototype.hasOwnProperty.call(rec, "path")) {
+                globalPaxDefaults.path = rec.path;
+              }
+              if (Object.prototype.hasOwnProperty.call(rec, "size")) {
+                globalPaxDefaults.size = parsePaxSize(rec.size);
+              }
+            } else if (metaType === 0x4c) {
+              nextGnuLongName = metaBuf.toString("utf8").replace(/\0+$/, "");
+            }
+            skipRemaining = metaPad;
+            state = skipRemaining > 0 ? "skip" : "header";
+          }
+        } else if (state === "bloodb") {
+          if (bloodbRemaining > 0) {
+            if (queue.length === 0) break;
+            const take = queue.consumeInto(bloodbRemaining, bloodbChunks);
+            bloodbRemaining -= take;
+          }
+          if (bloodbRemaining === 0) {
+            state = skipRemaining > 0 ? "skip" : "header";
+          }
+        } else if (state === "skip") {
+          if (skipRemaining > 0) {
+            if (queue.length === 0) break;
+            const dropped = queue.discard(skipRemaining);
+            skipRemaining -= dropped;
+          }
+          if (skipRemaining === 0) {
+            state = "header";
+          }
+        }
+      }
+    };
+
+    gunzip.on("data", (chunk) => {
+      if (settled) return;
+      totalDecompressed += chunk.length;
+      if (totalDecompressed > maxDecompressedBytes) {
+        abort(
+          new Error(
+            `Archive exceeds maximum uncompressed size (${totalDecompressed} > ${maxDecompressedBytes} bytes)`
+          )
+        );
+        return;
+      }
+      queue.push(chunk);
+      try {
+        processQueue();
+      } catch (err) {
+        abort(err);
+      }
+    });
+
+    gunzip.on("end", () => {
+      if (settled) return;
+      try {
+        processQueue();
+        if (state === "bloodb" || state === "meta" || state === "skip" || skipRemaining > 0 || bloodbRemaining > 0) {
+          throw new Error("Truncated tar archive (unexpected EOF in entry payload)");
+        }
+        if (queue.length > 0) {
+          throw new Error("Truncated tar archive (incomplete 512-byte header block)");
+        }
+        if (nextPaxOverrides !== null || nextGnuLongName !== null) {
+          throw new Error("Truncated tar archive (dangling extended header metadata)");
+        }
+        if (!bloodbFound) {
+          throw new Error("Expected exactly 1 'bloodb' entry in archive, found 0");
+        }
+        settled = true;
+        resolve(Buffer.concat(bloodbChunks, bloodbExpectedSize));
+      } catch (err) {
+        abort(err);
+      }
+    });
+
+    gunzip.on("error", abort);
+    inputStream.on("error", abort);
+    inputStream.pipe(gunzip);
   });
-  const lines = listOut
-    .trim()
-    .split(/\r?\n/)
-    .filter((l) => l.length > 0);
-  if (lines.length !== 1) {
-    throw new Error(`Expected exactly 1 'bloodb' entry in archive, found ${lines.length}`);
-  }
-  const entryLine = lines[0].trim();
-  const m = entryLine.match(TAR_ENTRY_RE);
-  if (!m) {
-    throw new Error(`Archive 'bloodb' entry is not a regular file: ${entryLine}`);
-  }
-  const uncompressedSize = Number(m[1]);
-  if (!Number.isFinite(uncompressedSize) || uncompressedSize < 0 || uncompressedSize > MAX_EXTRACTED_BINARY_BYTES) {
-    throw new Error(
-      `Archive 'bloodb' entry exceeds maximum uncompressed size (${m[1]} > ${MAX_EXTRACTED_BINARY_BYTES} bytes)`
-    );
-  }
 }
 
-function installExtractedAtomic(srcFile, destPath) {
+function installExtractedBufferAtomic(binBuf, destPath) {
   const destDir = path.dirname(destPath);
   fs.mkdirSync(destDir, { recursive: true });
-  const tmpDest = path.join(destDir, `.bloodb.tmp.${process.pid}.${Date.now()}`);
+  const tmpDest = path.join(
+    destDir,
+    `.bloodb.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`
+  );
   try {
-    fs.copyFileSync(srcFile, tmpDest);
+    fs.writeFileSync(tmpDest, binBuf, { mode: 0o755 });
     fs.chmodSync(tmpDest, 0o755);
     fs.renameSync(tmpDest, destPath);
   } catch (err) {
@@ -391,45 +922,19 @@ async function downloadBinary(opts = {}) {
     );
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-dl-"));
+  const binBuf = await extractBloodbFromTarGz(tarballBuf);
+
+  const vendorTarget = opts.destPath || getVendorPath(platform);
   try {
-    const tgzPath = path.join(tmpDir, tarballName);
-    const extractDir = path.join(tmpDir, "extract");
-    fs.mkdirSync(extractDir, { recursive: true });
-    fs.writeFileSync(tgzPath, tarballBuf);
-
-    inspectTarballEntry(tgzPath);
-
-    execFileSync("tar", ["-xzf", tgzPath, "-C", extractDir, "--no-same-owner", "bloodb"], {
-      stdio: "pipe",
-    });
-
-    const extractedBin = path.join(extractDir, "bloodb");
-    const st = fs.lstatSync(extractedBin);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`Extracted 'bloodb' entry is not a regular file`);
+    installExtractedBufferAtomic(binBuf, vendorTarget);
+    return vendorTarget;
+  } catch (err) {
+    if (opts.destPath || !["EACCES", "EROFS", "EPERM"].includes(err.code)) {
+      throw err;
     }
-    if (st.size > MAX_EXTRACTED_BINARY_BYTES) {
-      throw new Error(
-        `Extracted 'bloodb' exceeds maximum uncompressed size (${st.size} > ${MAX_EXTRACTED_BINARY_BYTES} bytes)`
-      );
-    }
-    fs.chmodSync(extractedBin, 0o755);
-
-    const vendorTarget = opts.destPath || getVendorPath(platform);
-    try {
-      installExtractedAtomic(extractedBin, vendorTarget);
-      return vendorTarget;
-    } catch (err) {
-      if (opts.destPath || !["EACCES", "EROFS", "EPERM"].includes(err.code)) {
-        throw err;
-      }
-      const cacheTarget = getCachePath(platform, version);
-      installExtractedAtomic(extractedBin, cacheTarget);
-      return cacheTarget;
-    }
-  } finally {
-    safeRmForce(tmpDir);
+    const cacheTarget = getCachePath(platform, version);
+    installExtractedBufferAtomic(binBuf, cacheTarget);
+    return cacheTarget;
   }
 }
 
@@ -460,14 +965,18 @@ async function ensureBinary(explicitPath) {
 
 module.exports = {
   PKG_VERSION,
+  SUPPORTED_PLATFORMS,
   MAX_EXTRACTED_BINARY_BYTES,
+  MAX_DECOMPRESSED_TAR_BYTES,
   validateVersion,
   validatePlatform,
+  detectLinuxLibc,
   getPlatform,
   getVendorPath,
   getCachePath,
   isExecutableRegularFile,
   resolveBinary,
+  extractBloodbFromTarGz,
   downloadBinary,
   ensureBinary,
   parseSha256Sums,
