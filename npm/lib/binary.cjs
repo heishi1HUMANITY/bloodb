@@ -15,6 +15,7 @@ const PKG_VERSION = JSON.parse(fs.readFileSync(PKG_JSON_PATH, "utf8")).version;
 const VENDOR_DIR = path.join(__dirname, "..", "vendor");
 
 const SUPPORTED_PLATFORMS = Object.freeze(["linux-x64", "linux-arm64", "darwin-arm64"]);
+const MIN_LINUX_GLIBC = Object.freeze([2, 36]);
 
 const MAX_SUMS_BYTES = 1 * 1024 * 1024;
 const MAX_TARBALL_BYTES = 64 * 1024 * 1024;
@@ -27,6 +28,12 @@ const DEFAULT_TIMEOUT_MS = 30000;
 
 const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
 const PLATFORM_RE = /^[a-z0-9]+-[a-z0-9_]+$/;
+const PAX_DELETED = Symbol("PAX_DELETED");
+const NON_PAYLOAD_TYPEFLAGS = new Set([0x31, 0x32, 0x33, 0x34, 0x35, 0x36]);
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 function validateVersion(version) {
   if (typeof version !== "string" || !VERSION_RE.test(version)) {
@@ -40,6 +47,27 @@ function validatePlatform(platform) {
     throw new Error(`Invalid bloodb platform: ${String(platform)}`);
   }
   return platform;
+}
+
+function parseGlibcVersion(verStr) {
+  if (typeof verStr !== "string") {
+    return null;
+  }
+  const match = verStr.trim().match(/^(\d+)\.(\d+)(?:\.\d+)?$/);
+  if (!match) {
+    return null;
+  }
+  return [Number(match[1]), Number(match[2])];
+}
+
+function isGlibcAtLeast(verStr, minTuple = MIN_LINUX_GLIBC) {
+  const parsed = parseGlibcVersion(verStr);
+  if (!parsed) {
+    return false;
+  }
+  const [major, minor] = parsed;
+  const [minMajor, minMinor] = minTuple;
+  return major > minMajor || (major === minMajor && minor >= minMinor);
 }
 
 function defaultHasMuslFiles() {
@@ -72,7 +100,7 @@ function detectLinuxLibc(probe = {}) {
   try {
     if (probe && typeof probe.getReport === "function") {
       report = probe.getReport();
-    } else if (probe && Object.prototype.hasOwnProperty.call(probe, "report")) {
+    } else if (probe && hasOwn(probe, "report")) {
       report = probe.report;
     } else if (process.report && typeof process.report.getReport === "function") {
       report = process.report.getReport();
@@ -98,31 +126,54 @@ function detectLinuxLibc(probe = {}) {
     }
   }
 
-  const hasMuslFilesFn = probe && typeof probe.hasMuslFiles === "function" ? probe.hasMuslFiles : defaultHasMuslFiles;
-  try {
-    if (hasMuslFilesFn()) {
+  const hasCustomHasMusl = Boolean(probe && typeof probe.hasMuslFiles === "function");
+  const hasCustomLdd = Boolean(probe && typeof probe.lddOutput === "function");
+  const isNonLinuxReport = Boolean(
+    report &&
+      report.header &&
+      ((report.header.platform && report.header.platform !== "linux") ||
+        (report.header.osName && report.header.osName !== "Linux"))
+  );
+
+  if (isNonLinuxReport && !hasCustomHasMusl && !hasCustomLdd) {
+    return { family: "unknown", version: null };
+  }
+
+  if (!isNonLinuxReport || hasCustomHasMusl) {
+    const hasMuslFilesFn = hasCustomHasMusl ? probe.hasMuslFiles : defaultHasMuslFiles;
+    try {
+      if (hasMuslFilesFn()) {
+        return { family: "musl", version: null };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!isNonLinuxReport || hasCustomLdd) {
+    const lddOutputFn = hasCustomLdd ? probe.lddOutput : defaultLddOutput;
+    let lddOut = "";
+    try {
+      lddOut = String(lddOutputFn() || "");
+    } catch {
+      lddOut = "";
+    }
+    if (/musl/i.test(lddOut)) {
       return { family: "musl", version: null };
     }
-  } catch {
-    // ignore
+    const glibcMatch = lddOut.match(/(?:glibc|GNU libc)[^\d]*(\d+\.\d+)/i);
+    if (glibcMatch) {
+      return { family: "glibc", version: glibcMatch[1] };
+    }
   }
 
-  const lddOutputFn = probe && typeof probe.lddOutput === "function" ? probe.lddOutput : defaultLddOutput;
-  let lddOut = "";
-  try {
-    lddOut = String(lddOutputFn() || "");
-  } catch {
-    lddOut = "";
-  }
-  if (/musl/i.test(lddOut)) {
-    return { family: "musl", version: null };
-  }
-  const glibcMatch = lddOut.match(/(?:glibc|GNU libc)[^\d]*(\d+\.\d+)/i);
-  if (glibcMatch) {
-    return { family: "glibc", version: glibcMatch[1] };
-  }
-
-  if (report && report.header && !report.header.glibcVersionRuntime) {
+  const isLinuxReport = Boolean(
+    report &&
+      report.header &&
+      !isNonLinuxReport &&
+      (report.header.platform === "linux" || report.header.osName === "Linux")
+  );
+  if (isLinuxReport && !report.header.glibcVersionRuntime) {
     return { family: "musl", version: null };
   }
 
@@ -134,7 +185,11 @@ function getPlatform(env) {
   const arch = env && env.arch !== undefined ? env.arch : process.arch;
 
   if (platform === "linux" && (arch === "x64" || arch === "arm64")) {
-    const libc = env && env.libc !== undefined ? env.libc : detectLinuxLibc();
+    const hasExplicitLibc = Boolean(env && hasOwn(env, "libc"));
+    if (!hasExplicitLibc && process.platform !== "linux") {
+      return `linux-${arch}`;
+    }
+    const libc = hasExplicitLibc ? env.libc : detectLinuxLibc();
     if (libc && libc.family === "musl") {
       throw new Error(
         `Unsupported Linux C library (musl) on linux/${arch}. ` +
@@ -142,7 +197,24 @@ function getPlatform(env) {
           `Use a glibc-based Linux image (for example, Debian 12+ or Ubuntu 24.04+), or build bloodb from source (https://github.com/heishi1HUMANITY/bloodb) and set BLOODB_BIN=/path/to/bloodb (or BLOODB_SKIP_DOWNLOAD=1 during npm install).`
       );
     }
-    return `linux-${arch}`;
+    if (libc && libc.family === "glibc") {
+      const parsedGlibc = parseGlibcVersion(libc.version);
+      if (parsedGlibc) {
+        if (!isGlibcAtLeast(libc.version, MIN_LINUX_GLIBC)) {
+          throw new Error(
+            `Unsupported Linux glibc version ${libc.version} on linux/${arch}. ` +
+              `Prebuilt BlooDB binaries for linux-x64 and linux-arm64 require glibc >= 2.36 (built on Ubuntu 24.04). ` +
+              `Upgrade to a glibc >= 2.36 distribution (for example, Debian 12+ or Ubuntu 24.04+), or build bloodb from source (https://github.com/heishi1HUMANITY/bloodb) and set BLOODB_BIN=/path/to/bloodb (or BLOODB_SKIP_DOWNLOAD=1 during npm install).`
+          );
+        }
+        return `linux-${arch}`;
+      }
+    }
+    throw new Error(
+      `Could not verify Linux C library (glibc >= 2.36 required) on linux/${arch}. ` +
+        `Prebuilt BlooDB binaries require glibc >= 2.36 and do not run on musl/Alpine Linux. ` +
+        `Build bloodb from source (https://github.com/heishi1HUMANITY/bloodb) and set BLOODB_BIN=/path/to/bloodb (or BLOODB_SKIP_DOWNLOAD=1 during npm install).`
+    );
   }
 
   if (platform === "darwin" && arch === "arm64") {
@@ -382,15 +454,28 @@ function fetchBytes(urlStr, options = {}) {
 }
 
 function parseSha256Sums(text, filename) {
+  const seen = new Map();
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    const match = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
-    if (match && match[2].trim() === filename) {
-      return match[1].toLowerCase();
+    const match = line.match(/^([a-fA-F0-9]{64})(?:\s+\*?(.*))?$/);
+    if (!match) {
+      continue;
     }
+    const digest = match[1].toLowerCase();
+    const entryName = (match[2] || "").trim();
+    if (!entryName) {
+      throw new Error("SHA256SUMS.txt contains checksum entry with empty filename");
+    }
+    if (seen.has(entryName)) {
+      throw new Error(`SHA256SUMS.txt contains duplicate checksum entry for '${entryName}'`);
+    }
+    seen.set(entryName, digest);
   }
-  throw new Error(`SHA256SUMS.txt does not contain checksum entry for '${filename}'`);
+  if (!seen.has(filename)) {
+    throw new Error(`SHA256SUMS.txt does not contain checksum entry for '${filename}'`);
+  }
+  return seen.get(filename);
 }
 
 class TarByteQueue {
@@ -568,6 +653,9 @@ function parsePaxRecords(buf) {
     }
     const key = body.subarray(0, eqIdx).toString("utf8");
     const val = body.subarray(eqIdx + 1).toString("utf8");
+    if (key.startsWith("GNU.sparse.")) {
+      throw new Error("Unsupported PAX sparse entry in tar archive (GNU.sparse.*)");
+    }
     records[key] = val;
     pos = recEnd;
   }
@@ -704,7 +792,11 @@ function extractBloodbFromTarGz(tarballBuf, opts = {}) {
 
           const entryName =
             nextPaxOverrides && nextPaxOverrides.path !== undefined
-              ? nextPaxOverrides.path
+              ? nextPaxOverrides.path === PAX_DELETED
+                ? nextGnuLongName !== null
+                  ? nextGnuLongName
+                  : headerName
+                : nextPaxOverrides.path
               : nextGnuLongName !== null
                 ? nextGnuLongName
                 : globalPaxDefaults.path !== undefined
@@ -712,7 +804,9 @@ function extractBloodbFromTarGz(tarballBuf, opts = {}) {
                   : headerName;
           const entrySize =
             nextPaxOverrides && nextPaxOverrides.size !== undefined
-              ? nextPaxOverrides.size
+              ? nextPaxOverrides.size === PAX_DELETED
+                ? headerSize
+                : nextPaxOverrides.size
               : globalPaxDefaults.size !== undefined
                 ? globalPaxDefaults.size
                 : headerSize;
@@ -734,6 +828,9 @@ function extractBloodbFromTarGz(tarballBuf, opts = {}) {
             if (bloodbFound) {
               throw new Error("Expected exactly 1 'bloodb' entry in archive, found multiple");
             }
+            if (entrySize === 0) {
+              throw new Error("Archive 'bloodb' entry is empty (0 bytes)");
+            }
             if (entrySize > maxExtractedBytes) {
               throw new Error(
                 `Archive 'bloodb' entry exceeds maximum uncompressed size (${entrySize} > ${maxExtractedBytes} bytes)`
@@ -745,21 +842,21 @@ function extractBloodbFromTarGz(tarballBuf, opts = {}) {
             bloodbFound = true;
             bloodbExpectedSize = entrySize;
             const padLen = (512 - (entrySize % 512)) % 512;
-            if (entrySize > 0) {
-              bloodbRemaining = entrySize;
-              skipRemaining = padLen;
-              state = "bloodb";
-            } else {
-              skipRemaining = padLen;
-              state = padLen > 0 ? "skip" : "header";
-            }
+            bloodbRemaining = entrySize;
+            skipRemaining = padLen;
+            state = "bloodb";
           } else {
             if (!Number.isSafeInteger(entrySize)) {
               throw new Error(`Malformed tar entry size: ${String(entrySize)}`);
             }
-            const padLen = (512 - (entrySize % 512)) % 512;
-            skipRemaining = entrySize + padLen;
-            state = skipRemaining > 0 ? "skip" : "header";
+            if (NON_PAYLOAD_TYPEFLAGS.has(typeflag)) {
+              skipRemaining = 0;
+              state = "header";
+            } else {
+              const padLen = (512 - (entrySize % 512)) % 512;
+              skipRemaining = entrySize + padLen;
+              state = skipRemaining > 0 ? "skip" : "header";
+            }
           }
         } else if (state === "meta") {
           if (metaRemaining > 0) {
@@ -773,19 +870,27 @@ function extractBloodbFromTarGz(tarballBuf, opts = {}) {
             if (metaType === 0x78) {
               const rec = parsePaxRecords(metaBuf);
               if (!nextPaxOverrides) nextPaxOverrides = Object.create(null);
-              if (Object.prototype.hasOwnProperty.call(rec, "path")) {
-                nextPaxOverrides.path = rec.path;
+              if (hasOwn(rec, "path")) {
+                nextPaxOverrides.path = rec.path === "" ? PAX_DELETED : rec.path;
               }
-              if (Object.prototype.hasOwnProperty.call(rec, "size")) {
-                nextPaxOverrides.size = parsePaxSize(rec.size);
+              if (hasOwn(rec, "size")) {
+                nextPaxOverrides.size = rec.size === "" ? PAX_DELETED : parsePaxSize(rec.size);
               }
             } else if (metaType === 0x67) {
               const rec = parsePaxRecords(metaBuf);
-              if (Object.prototype.hasOwnProperty.call(rec, "path")) {
-                globalPaxDefaults.path = rec.path;
+              if (hasOwn(rec, "path")) {
+                if (rec.path === "") {
+                  delete globalPaxDefaults.path;
+                } else {
+                  globalPaxDefaults.path = rec.path;
+                }
               }
-              if (Object.prototype.hasOwnProperty.call(rec, "size")) {
-                globalPaxDefaults.size = parsePaxSize(rec.size);
+              if (hasOwn(rec, "size")) {
+                if (rec.size === "") {
+                  delete globalPaxDefaults.size;
+                } else {
+                  globalPaxDefaults.size = parsePaxSize(rec.size);
+                }
               }
             } else if (metaType === 0x4c) {
               nextGnuLongName = metaBuf.toString("utf8").replace(/\0+$/, "");
@@ -966,10 +1071,13 @@ async function ensureBinary(explicitPath) {
 module.exports = {
   PKG_VERSION,
   SUPPORTED_PLATFORMS,
+  MIN_LINUX_GLIBC,
   MAX_EXTRACTED_BINARY_BYTES,
   MAX_DECOMPRESSED_TAR_BYTES,
   validateVersion,
   validatePlatform,
+  parseGlibcVersion,
+  isGlibcAtLeast,
   detectLinuxLibc,
   getPlatform,
   getVendorPath,

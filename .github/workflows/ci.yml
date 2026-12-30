@@ -133,6 +133,23 @@ jobs:
       - name: Run toolchain & artifact doctor
         run: blood run .agents/skills/verify-bloodb/scripts/doctor.blood
 
+      - name: Inspect binary linkage (Linux)
+        run: |
+          set -euo pipefail
+          ldd dist/bloodb.cgi
+          readelf -V dist/bloodb.cgi | awk '/Version needs/,0'
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "-V", "dist/bloodb.cgi"], text=True)
+          versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)]
+          highest = max(versions) if versions else (0, 0)
+          highest_str = ".".join(map(str, highest))
+          print(f"Highest GLIBC symbol version: GLIBC_{highest_str}")
+          if highest > (2, 36):
+              print(f"ERROR: GLIBC_{highest_str} exceeds maximum allowed 2.36", file=sys.stderr)
+              sys.exit(1)
+          PY
+
       - name: Run hermetic E2E review suite
         run: python3 scripts/e2e_review_suite.py dist/bloodb
 
@@ -241,6 +258,24 @@ jobs:
 
       - name: Run toolchain & artifact doctor
         run: blood run .agents/skills/verify-bloodb/scripts/doctor.blood
+
+      - name: Inspect binary linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          ldd dist/bloodb.cgi
+          readelf -V dist/bloodb.cgi | awk '/Version needs/,0'
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "-V", "dist/bloodb.cgi"], text=True)
+          versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)]
+          highest = max(versions) if versions else (0, 0)
+          highest_str = ".".join(map(str, highest))
+          print(f"Highest GLIBC symbol version: GLIBC_{highest_str}")
+          if highest > (2, 36):
+              print(f"ERROR: GLIBC_{highest_str} exceeds maximum allowed 2.36", file=sys.stderr)
+              sys.exit(1)
+          PY
 
       - name: Package portable release tarball
         env:

@@ -29,6 +29,9 @@ const require = createRequire(import.meta.url);
 const { start, BloodbMemoryServer, downloadBinary } = require("../lib/index.cjs");
 const {
   SUPPORTED_PLATFORMS,
+  MIN_LINUX_GLIBC,
+  parseGlibcVersion,
+  isGlibcAtLeast,
   detectLinuxLibc,
   extractBloodbFromTarGz,
   getPlatform,
@@ -36,6 +39,7 @@ const {
   getCachePath,
   resolveBinary,
   ensureBinary,
+  parseSha256Sums,
 } = require("../lib/binary.cjs");
 
 const HOST_PLATFORM = getPlatform();
@@ -280,6 +284,7 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
       }
     );
     const dryRunCombined = `${dryRunStdout}\n${dryRunStderr}`;
+    assert.ok(dryRunCombined.includes('"mode": "dry-run"'), `Expected prepublishOnly dry-run gate output:\n${dryRunCombined}`);
     assert.ok(dryRunCombined.includes(`${PKG_NAME}@${PKG_VERSION}`), `Missing ${PKG_NAME}@${PKG_VERSION} in dry-run output`);
     assert.ok(dryRunCombined.includes("bin/bloodb.cjs"), "Missing bin/bloodb.cjs in dry-run tarball contents");
     assert.equal(/auto-corrected|npm pkg fix/i.test(dryRunCombined), false, `Unexpected npm pkg fix warning:\n${dryRunCombined}`);
@@ -1814,19 +1819,55 @@ function finalizeTarGz(records) {
   return zlib.gzipSync(Buffer.concat([...records, Buffer.alloc(1024, 0)]));
 }
 
-test("getPlatform() & detectLinuxLibc() enforce glibc, musl, darwin-arm64, and unsupported-platform boundaries", () => {
+test("getPlatform() & detectLinuxLibc() enforce glibc >= 2.36, musl, unknown libc, darwin-arm64, and unsupported-platform boundaries", () => {
   assert.deepEqual(SUPPORTED_PLATFORMS, ["linux-x64", "linux-arm64", "darwin-arm64"]);
   assert.equal(Object.isFrozen(SUPPORTED_PLATFORMS), true);
+  assert.deepEqual(MIN_LINUX_GLIBC, [2, 36]);
+  assert.equal(Object.isFrozen(MIN_LINUX_GLIBC), true);
 
+  assert.deepEqual(parseGlibcVersion("2.35"), [2, 35]);
+  assert.deepEqual(parseGlibcVersion("2.36"), [2, 36]);
+  assert.deepEqual(parseGlibcVersion("2.39.1"), [2, 39]);
+  assert.equal(parseGlibcVersion(""), null);
+  assert.equal(parseGlibcVersion("unknown"), null);
+  assert.equal(parseGlibcVersion(null), null);
+
+  assert.equal(isGlibcAtLeast("2.35"), false);
+  assert.equal(isGlibcAtLeast("2.36"), true);
+  assert.equal(isGlibcAtLeast("2.39.1"), true);
+  assert.equal(isGlibcAtLeast("3.0"), true);
+  assert.equal(isGlibcAtLeast("bad"), false);
+
+  assert.equal(getPlatform({ platform: "linux", arch: "x64", libc: { family: "glibc", version: "2.36" } }), "linux-x64");
+  assert.equal(getPlatform({ platform: "linux", arch: "arm64", libc: { family: "glibc", version: "2.36" } }), "linux-arm64");
   assert.equal(getPlatform({ platform: "linux", arch: "x64", libc: { family: "glibc", version: "2.39" } }), "linux-x64");
   assert.equal(getPlatform({ platform: "linux", arch: "arm64", libc: { family: "glibc", version: "2.39" } }), "linux-arm64");
   assert.equal(getPlatform({ platform: "darwin", arch: "arm64" }), "darwin-arm64");
 
   for (const arch of ["x64", "arm64"]) {
     assert.throws(
+      () => getPlatform({ platform: "linux", arch, libc: { family: "glibc", version: "2.35" } }),
+      (err) => err.message.includes("2.35") && err.message.includes("2.36") && /BLOODB_BIN/.test(err.message)
+    );
+    assert.throws(
       () => getPlatform({ platform: "linux", arch, libc: { family: "musl", version: null } }),
       (err) => /musl/i.test(err.message) && /glibc/i.test(err.message) && /BLOODB_BIN/.test(err.message)
     );
+    for (const badLibc of [
+      { family: "unknown", version: null },
+      null,
+      undefined,
+      { family: "glibc", version: null },
+      { family: "glibc", version: "not-a-version" },
+    ]) {
+      assert.throws(
+        () => getPlatform({ platform: "linux", arch, libc: badLibc }),
+        (err) =>
+          err.message.includes("glibc >= 2.36") &&
+          err.message.includes(`linux/${arch}`) &&
+          /BLOODB_BIN/.test(err.message)
+      );
+    }
   }
 
   assert.throws(
@@ -1904,6 +1945,29 @@ test("getPlatform() & detectLinuxLibc() enforce glibc, musl, darwin-arm64, and u
 
   assert.deepEqual(
     detectLinuxLibc({
+      getReport: () => ({ header: { platform: "darwin", osName: "Darwin" }, sharedObjects: [] }),
+    }),
+    { family: "unknown", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: { platform: "darwin", osName: "Darwin" }, sharedObjects: [] }),
+      hasMuslFiles: () => false,
+      lddOutput: () => "",
+    }),
+    { family: "unknown", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
+      getReport: () => ({ header: { platform: "win32", osName: "Windows_NT" }, sharedObjects: [] }),
+    }),
+    { family: "unknown", version: null }
+  );
+
+  assert.deepEqual(
+    detectLinuxLibc({
       getReport: () => null,
       hasMuslFiles: () => false,
       lddOutput: () => "",
@@ -1912,7 +1976,37 @@ test("getPlatform() & detectLinuxLibc() enforce glibc, musl, darwin-arm64, and u
   );
 });
 
-test("extractBloodbFromTarGz() handles USTAR, macOS PAX + AppleDouble, GNU longname, and rejects invalid/malicious archives", async () => {
+test("parseSha256Sums() rejects duplicate (identical or conflicting) and empty-filename entries", () => {
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  const target = `bloodb-v${PKG_VERSION}-linux-x64.tar.gz`;
+  const other = `bloodb-v${PKG_VERSION}-darwin-arm64.tar.gz`;
+
+  assert.equal(parseSha256Sums(`${shaA}  ${target}\n${shaB}  *${other}\n`, target), shaA);
+
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaA}  ${target}\n`, target),
+    new RegExp(`duplicate checksum entry for '${target}'`)
+  );
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaB}  ${target}\n`, target),
+    new RegExp(`duplicate checksum entry for '${target}'`)
+  );
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaB}  ${other}\n${shaB}  ${other}\n`, target),
+    new RegExp(`duplicate checksum entry for '${other}'`)
+  );
+  assert.throws(
+    () => parseSha256Sums(`${shaA}  ${target}\n${shaB}  ${other}\n${shaA}  ${other}\n`, target),
+    new RegExp(`duplicate checksum entry for '${other}'`)
+  );
+
+  for (const badManifest of [`${shaA}   \n`, `${shaA}  *\n`, `${shaA}  *   \n`]) {
+    assert.throws(() => parseSha256Sums(badManifest, target), /empty filename/i);
+  }
+});
+
+test("extractBloodbFromTarGz() handles USTAR, macOS PAX + AppleDouble, GNU longname, PAX deletion, non-payload typeflags, and rejects invalid/malicious archives", async () => {
   const binBytes = Buffer.from("#!/bin/sh\necho bloodb-test\n", "utf8");
 
   // 1. Standard USTAR with LICENSE, README.md, bloodb
@@ -2061,6 +2155,83 @@ test("extractBloodbFromTarGz() handles USTAR, macOS PAX + AppleDouble, GNU longn
       gzipStream.end(Buffer.alloc(1024, 0));
     });
     await assert.rejects(() => extractBloodbFromTarGz(paddingBombBuf), /exceeds maximum uncompressed size/i);
+  }
+
+  // 9. Reject PAX GNU.sparse.* entries fail-closed (in both 'x' and 'g' headers)
+  for (const [metaType, sparsePairs] of [
+    ["x", [["GNU.sparse.major", "1"], ["GNU.sparse.minor", "0"], ["GNU.sparse.name", "bloodb"], ["GNU.sparse.realsize", String(binBytes.length)]]],
+    ["g", [["GNU.sparse.map", "0,512"]]],
+  ]) {
+    const paxPayload = buildPaxPayload(sparsePairs);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "PaxHeader/bloodb", typeflag: metaType, mode: 0o644 }, paxPayload),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /Unsupported PAX sparse entry/i);
+  }
+
+  // 10. Handle non-payload typeflags ('1'-'6') without skipping entrySize blocks
+  {
+    // 10a. Hardlink ('1') with non-zero header size=4 before 'bloodb' extracts cleanly
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "LICENSE.link", typeflag: "1", linkname: "LICENSE", size: 4, mode: 0o644 }),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+  {
+    // 10b. Directory ('5') with size=1024 followed by two 'bloodb' entries catches the duplicate instead of smuggling the second
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "docs", typeflag: "5", size: 1024, mode: 0o755 }),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, Buffer.from("second-bloodb")),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /found multiple/i);
+  }
+
+  // 11. Handle POSIX PAX empty keyword deletion (path= and size= in 'g' and 'x' headers)
+  {
+    const gSet = buildPaxPayload([
+      ["path", "wrong-global-path"],
+      ["size", "9999"],
+    ]);
+    const gDelete = buildPaxPayload([
+      ["path", ""],
+      ["size", ""],
+    ]);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "pax_global_header", typeflag: "g", mode: 0o644 }, gSet),
+      buildTarRecord({ name: "pax_global_header", typeflag: "g", mode: 0o644 }, gDelete),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+  {
+    const gSet = buildPaxPayload([
+      ["path", "wrong-global-path"],
+      ["size", "9999"],
+    ]);
+    const xDelete = buildPaxPayload([
+      ["path", ""],
+      ["size", ""],
+    ]);
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "pax_global_header", typeflag: "g", mode: 0o644 }, gSet),
+      buildTarRecord({ name: "PaxHeader/bloodb", typeflag: "x", mode: 0o644 }, xDelete),
+      buildTarRecord({ name: "bloodb", mode: 0o755 }, binBytes),
+    ]);
+    const extracted = await extractBloodbFromTarGz(tgz);
+    assert.deepEqual(extracted, binBytes);
+  }
+
+  // 12. Reject 0-byte 'bloodb' entry fail-closed
+  {
+    const tgz = finalizeTarGz([
+      buildTarRecord({ name: "bloodb", size: 0, mode: 0o755 }, Buffer.alloc(0)),
+    ]);
+    await assert.rejects(() => extractBloodbFromTarGz(tgz), /empty \(0 bytes\)/i);
   }
 });
 

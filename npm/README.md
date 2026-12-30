@@ -98,7 +98,7 @@ Publish npm only **after** the GitHub Release assets are live and verified:
    ```bash
    python3 scripts/verify_release.py verify-assets --version X.Y.Z --check-git-tag
    ```
-3. Publish from `npm/` (from the exact tagged commit so npm `gitHead` matches the Git tag commit):
+3. Publish from `npm/` (from the exact tagged commit so npm `gitHead` matches the Git tag commit). `npm/package.json` defines a `prepublishOnly` hook (`python3 ../scripts/verify_release.py prepublish-gate`) that automatically enforces a clean working tree, Git tag == `HEAD`, and live GitHub Release asset verification before `npm publish` uploads anything:
    ```bash
    cd npm && npm publish --access public
    ```

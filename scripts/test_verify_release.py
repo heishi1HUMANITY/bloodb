@@ -6,6 +6,7 @@ import gzip
 import http.server
 import io
 import json
+import os
 from pathlib import Path
 import socketserver
 import subprocess
@@ -14,6 +15,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -258,21 +260,201 @@ class VerifyReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     vr.verify_assets(version="0.3.1", base_url=f"{base}/bad-host")
 
-                # HTTPS -> HTTP downgrade redirect rejected by _SafeRedirectHandler
-                handler = vr._SafeRedirectHandler(initial_https=True)
-                req = urllib.request.Request("https://github.com/heishi1HUMANITY/bloodb/releases/download/v0.3.1/SHA256SUMS.txt")
-                with self.assertRaises(ValueError):
-                    handler.redirect_request(
-                        req,
-                        io.BytesIO(b""),
-                        302,
-                        "Found",
-                        {},
-                        "http://127.0.0.1:8080/SHA256SUMS.txt",
-                    )
+                # HTTPS -> HTTP downgrade redirect rejected by validate_release_url
+                with self.assertRaisesRegex(ValueError, "downgrade"):
+                    vr.validate_release_url("http://127.0.0.1:8080/SHA256SUMS.txt", saw_https=True)
+
+                # Missing hostname rejected (e.g. https://:443/foo)
+                with self.assertRaisesRegex(ValueError, "missing host"):
+                    vr.validate_release_url("https://:443/foo")
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_verify_tag_rejects_untracked_file_under_npm(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(repo, pkg_ver="0.3.1", npm_ver="0.3.1")
+            subprocess.run(["git", "tag", "v0.3.1"], cwd=str(repo), check=True)
+
+            # Untracked file outside npm/ is ignored by --require-clean
+            (repo / "notes.txt").write_text("ok\n", encoding="utf-8")
+            vr.verify_tag(tag="v0.3.1", require_clean=True, require_tag_commit=True, repo_root=repo)
+
+            # Untracked file inside npm/ MUST fail --require-clean (npm publish could pack it)
+            (repo / "npm" / "lib").mkdir(parents=True)
+            (repo / "npm" / "lib" / "stray.cjs").write_text("console.log('stray');\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "npm/"):
+                vr.verify_tag(tag="v0.3.1", require_clean=True, require_tag_commit=True, repo_root=repo)
+
+    def test_parse_strict_sha256sums_rejects_non_canonical_formats(self):
+        h = "a" * 64
+        fname = "bloodb-v0.3.1-linux-x64.tar.gz"
+        expected = {fname}
+
+        # Valid canonical line
+        self.assertEqual(vr.parse_strict_sha256sums(f"{h}  {fname}\n", expected), {fname: h})
+
+        bad_inputs = [
+            f"{h}  {fname}\r\n",           # CRLF
+            f"{h} {fname}\n",              # 1 space
+            f"{h}\t{fname}\n",             # tab
+            f"{h}  *{fname}\n",            # binary asterisk
+            f"{h}   {fname}\n",            # 3 spaces
+            f"{h}\u00a0 {fname}\n",        # NBSP
+            f"{h}  {fname}\u2028\n",       # U+2028 line separator
+            f"{h}  {fname}",               # missing trailing newline
+            f"{h.upper()}  {fname}\n",     # uppercase hex
+        ]
+        for bad in bad_inputs:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    vr.parse_strict_sha256sums(bad, expected)
+
+    def test_verify_assets_sha_before_decompress_strict_dir_and_expected_sums(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_dir = root / "release"
+            _build_full_release_dir(rel_dir, version="0.3.1")
+
+            sums_path = rel_dir / "SHA256SUMS.txt"
+            expected_sums_copy = root / "expected_SHA256SUMS.txt"
+            expected_sums_copy.write_bytes(sums_path.read_bytes())
+
+            # --expected-sums byte-for-byte match passes
+            res = vr.verify_assets(
+                version="0.3.1",
+                release_dir=rel_dir,
+                expected_sums_path=expected_sums_copy,
+            )
+            self.assertEqual(len(res["assets"]), 3)
+
+            # --expected-sums mismatch fails
+            bad_expected = root / "bad_expected_SHA256SUMS.txt"
+            bad_expected.write_bytes(sums_path.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "byte-for-byte"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir, expected_sums_path=bad_expected)
+
+            # Unexpected file / symlink in --release-dir rejected
+            stray = rel_dir / "extra.txt"
+            stray.write_text("stray", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+            stray.unlink()
+
+            stray_link = rel_dir / "extra_link"
+            stray_link.symlink_to(sums_path)
+            with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+            stray_link.unlink()
+
+            # Corrupt/non-gzip tarball with wrong SHA raises SHA-256 mismatch BEFORE tar/gzip read
+            linux_tgz = rel_dir / "bloodb-v0.3.1-linux-x64.tar.gz"
+            saved_bytes = linux_tgz.read_bytes()
+            linux_tgz.write_bytes(b"NOT_GZIP_CORRUPT_DATA")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+            # Also verify SHA-256-first and --expected-sums in --base-url mode
+            routes: dict[str, tuple[int, bytes, dict[str, str]]] = {
+                "/bad/SHA256SUMS.txt": (200, sums_path.read_bytes(), {}),
+                "/good/SHA256SUMS.txt": (200, sums_path.read_bytes(), {}),
+            }
+            for plat in pr.SUPPORTED_PLATFORMS:
+                name = f"bloodb-v0.3.1-{plat}.tar.gz"
+                routes[f"/bad/{name}"] = (200, (rel_dir / name).read_bytes(), {})
+                routes[f"/good/{name}"] = (
+                    200,
+                    saved_bytes if plat == "linux-x64" else (rel_dir / name).read_bytes(),
+                    {},
+                )
+            linux_tgz.write_bytes(saved_bytes)
+
+            class Handler(_QuietHandler):
+                pass
+
+            Handler.routes = routes
+            server = _ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    vr.verify_assets(version="0.3.1", base_url=f"{base}/bad")
+
+                ok_res = vr.verify_assets(
+                    version="0.3.1",
+                    base_url=f"{base}/good",
+                    expected_sums_path=expected_sums_copy,
+                )
+                self.assertEqual(len(ok_res["assets"]), 3)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_fetch_url_bytes_no_redirect_body_drain_and_status_200_enforcement(self):
+        redirect_bytes_sent = 0
+
+        class _RedirectProbeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                nonlocal redirect_bytes_sent
+                if self.path == "/huge-redir":
+                    total_len = 20 * 1024 * 1024
+                    self.send_response(302)
+                    self.send_header("Location", "/final")
+                    self.send_header("Content-Length", str(total_len))
+                    self.end_headers()
+                    chunk = b"R" * 65536
+                    for _ in range(total_len // len(chunk)):
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                            redirect_bytes_sent += len(chunk)
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            break
+                    return
+                if self.path == "/final":
+                    body = b"ok-payload"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/no-content":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path == "/partial":
+                    body = b"part"
+                    self.send_response(206)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = _ThreadingTCPServer(("127.0.0.1", 0), _RedirectProbeHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            data = vr.fetch_url_bytes(f"{base}/huge-redir", max_bytes=1024)
+            self.assertEqual(data, b"ok-payload")
+            self.assertLess(redirect_bytes_sent, 2 * 1024 * 1024)
+
+            with self.assertRaisesRegex(ValueError, "Unexpected HTTP status 204"):
+                vr.fetch_url_bytes(f"{base}/no-content", max_bytes=1024)
+            with self.assertRaisesRegex(ValueError, "Unexpected HTTP status 206"):
+                vr.fetch_url_bytes(f"{base}/partial", max_bytes=1024)
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_verify_npm_metadata(self):
         head = "a" * 40
@@ -291,6 +473,172 @@ class VerifyReleaseTests(unittest.TestCase):
         # Version mismatch fails
         with self.assertRaises(ValueError):
             vr.verify_npm_metadata({"version": "0.3.0", "gitHead": head}, "0.3.1", head)
+
+    def test_verify_npm_conflict_checks_empty_view_vendor_binary_and_skip_download(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_tgz = root / "bloodb.tgz"
+            fake_tgz.write_bytes(b"tgz")
+
+            # Conflict checks for --expected-git-head
+            with self.assertRaisesRegex(ValueError, "npm-tarball"):
+                vr.verify_npm(version="0.3.1", expected_git_head="a" * 40, npm_tarball=fake_tgz)
+            with self.assertRaisesRegex(ValueError, "skip-git-head-check"):
+                vr.verify_npm(version="0.3.1", expected_git_head="a" * 40, skip_git_head_check=True)
+
+            host_plat = pr.detect_host_platform()
+            head = "a" * 40
+            recorded_calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def make_fake_run(empty_view: bool = False, create_vendor: bool = True, latest_tag: str = "0.3.1"):
+                def fake_run(cmd, cwd=None, env=None, text=None, capture_output=None, check=False):
+                    recorded_calls.append((list(cmd), dict(env or {})))
+                    if cmd[:2] == ["npm", "view"] and "dist-tags" not in cmd:
+                        if empty_view:
+                            return subprocess.CompletedProcess(cmd, 0, stdout="   \n", stderr="")
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"name": "@bloodb/bloodb", "version": "0.3.1", "gitHead": head}),
+                            stderr="",
+                        )
+                    if cmd[:2] == ["npm", "view"] and "dist-tags" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"latest": latest_tag}),
+                            stderr="",
+                        )
+                    if cmd[:2] == ["npm", "install"]:
+                        pkg_dir = Path(cwd) / "node_modules" / "@bloodb" / "bloodb"
+                        pkg_dir.mkdir(parents=True, exist_ok=True)
+                        (pkg_dir / "package.json").write_text(
+                            json.dumps({"name": "@bloodb/bloodb", "version": "0.3.1"}),
+                            encoding="utf-8",
+                        )
+                        if create_vendor:
+                            vendor_dir = pkg_dir / "vendor"
+                            vendor_dir.mkdir(parents=True, exist_ok=True)
+                            vb = vendor_dir / f"bloodb-{host_plat}"
+                            vb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                            vb.chmod(0o755)
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if cmd[:2] == ["npx", "--no-install"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="bloodb 0.3.1\n", stderr="")
+                    if cmd[0] == "node":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"ok": True, "engine": "BlooDB 0.3.1", "httpUrl": "http://127.0.0.1:12345"}) + "\n",
+                            stderr="",
+                        )
+                    raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+                return fake_run
+
+            # Empty npm view stdout produces descriptive RuntimeError (not raw JSONDecodeError)
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run(empty_view=True)):
+                with self.assertRaisesRegex(RuntimeError, "empty/invalid JSON"):
+                    vr.verify_npm(version="0.3.1", expected_git_head=head)
+
+            # Non-latest dist-tag rejected unless allow_non_latest=True
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run(latest_tag="0.3.0")):
+                with self.assertRaisesRegex(ValueError, "dist-tag 'latest'"):
+                    vr.verify_npm(version="0.3.1", expected_git_head=head)
+
+            # Missing vendor/bloodb-<host> fails even if npx/node would otherwise lazy-download
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run(create_vendor=False)):
+                with self.assertRaisesRegex(RuntimeError, "postinstall did not install executable vendor binary"):
+                    vr.verify_npm(version="0.3.1", expected_git_head=head)
+
+            # Happy path: unversioned install, vendor binary checked, BLOODB_SKIP_DOWNLOAD=1 set on npx & node
+            recorded_calls.clear()
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run()):
+                summary = vr.verify_npm(
+                    version="0.3.1",
+                    expected_git_head=head,
+                    download_base_url="http://127.0.0.1:9999",
+                )
+            self.assertEqual(summary["vendor_binary"], f"vendor/bloodb-{host_plat}")
+            install_calls = [c for c, _ in recorded_calls if c[:2] == ["npm", "install"]]
+            self.assertEqual(install_calls[0][-1], "@bloodb/bloodb")
+            npx_envs = [e for c, e in recorded_calls if c[:2] == ["npx", "--no-install"]]
+            node_envs = [e for c, e in recorded_calls if c[0] == "node"]
+            self.assertEqual(npx_envs[0].get("BLOODB_SKIP_DOWNLOAD"), "1")
+            self.assertNotIn("BLOODB_DOWNLOAD_BASE_URL", npx_envs[0])
+            self.assertEqual(node_envs[0].get("BLOODB_SKIP_DOWNLOAD"), "1")
+            self.assertNotIn("BLOODB_DOWNLOAD_BASE_URL", node_envs[0])
+
+    def test_prepublish_gate_dry_run_and_publish_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            rel_dir = root / "release"
+            _init_temp_git_repo(repo, pkg_ver="0.3.1", npm_ver="0.3.1")
+            subprocess.run(["git", "tag", "v0.3.1"], cwd=str(repo), check=True)
+            _build_full_release_dir(rel_dir, version="0.3.1")
+
+            # 1. Dry-run offline mode passes even without release server or tag commit
+            dry_env = dict(os.environ, npm_config_dry_run="true")
+            dry_out = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "verify_release.py"),
+                    "prepublish-gate",
+                    "--repo-root",
+                    str(repo),
+                ],
+                env=dry_env,
+                text=True,
+            )
+            dry_summary = json.loads(dry_out)
+            self.assertEqual(dry_summary["mode"], "dry-run")
+            self.assertEqual(dry_summary["tag"], "v0.3.1")
+
+            # 2. Real publish mode (no npm_config_dry_run) enforces tag + clean + live assets
+            routes: dict[str, tuple[int, bytes, dict[str, str]]] = {
+                "/rel/SHA256SUMS.txt": (200, (rel_dir / "SHA256SUMS.txt").read_bytes(), {}),
+            }
+            for plat in pr.SUPPORTED_PLATFORMS:
+                name = f"bloodb-v0.3.1-{plat}.tar.gz"
+                routes[f"/rel/{name}"] = (200, (rel_dir / name).read_bytes(), {})
+
+            class Handler(_QuietHandler):
+                pass
+
+            Handler.routes = routes
+            server = _ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                pub_env = {k: v for k, v in os.environ.items() if k.lower() != "npm_config_dry_run"}
+                base_url = f"http://127.0.0.1:{port}/rel"
+                pub_out = subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(SCRIPTS_DIR / "verify_release.py"),
+                        "prepublish-gate",
+                        "--repo-root",
+                        str(repo),
+                        "--base-url",
+                        base_url,
+                    ],
+                    env=pub_env,
+                    text=True,
+                )
+                pub_summary = json.loads(pub_out)
+                self.assertEqual(pub_summary["mode"], "publish")
+                self.assertEqual(len(pub_summary["assets"]), 3)
+
+                # Untracked file inside npm/ fails publish gate
+                (repo / "npm" / "stray.js").write_text("x\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "npm/"):
+                    with mock.patch.dict(os.environ, pub_env, clear=True):
+                        vr.prepublish_gate(repo_root=repo, base_url=base_url)
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

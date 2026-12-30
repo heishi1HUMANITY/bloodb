@@ -325,6 +325,106 @@ class PackageReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pr.inspect_release_tarball(sym_tgz, expected_platform="linux-x64")
 
+    def test_java_class_rejected_on_custom_platform(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            # Java .class magic 0xCAFEBABE + minor=0, major=61 (Java 17)
+            java_class = root / "Foo.class"
+            java_class.write_bytes(b"\xca\xfe\xba\xbe\x00\x00\x00\x3d" + b"\x00" * 64)
+            java_class.chmod(0o755)
+            with self.assertRaises(ValueError):
+                pr.package_release(java_class, "0.3.1", "freebsd-x64", out_dir)
+
+            # Valid Fat Mach-O still accepted on custom platform
+            fat_arm = _make_fake_binary(root / "fat_arm", "darwin-fat-arm64")
+            res = pr.package_release(fat_arm, "0.3.1", "freebsd-x64", out_dir)
+            self.assertEqual(res["platform"], "freebsd-x64")
+
+    def test_inspect_release_tarball_rejects_decompressed_bomb_trailing_nonzero_and_bad_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_elf = _make_fake_binary(root / "bloodb_elf", "linux-x64").read_bytes()
+
+            # 1. 100 MiB LICENSE tarball bomb rejected before full decompression
+            bomb_tgz = root / "bomb.tar.gz"
+            bomb_size = 100 * 1024 * 1024
+            ti = tarfile.TarInfo("LICENSE")
+            ti.size = bomb_size
+            ti.mode = 0o644
+            with gzip.open(bomb_tgz, "wb", compresslevel=1) as gz:
+                gz.write(ti.tobuf(format=tarfile.USTAR_FORMAT))
+                zero_mb = b"\x00" * (1024 * 1024)
+                for _ in range(100):
+                    gz.write(zero_mb)
+                gz.write(b"\x00" * 1024)
+            with self.assertRaisesRegex(ValueError, "exceeds maximum decompressed size"):
+                pr.inspect_release_tarball(bomb_tgz, expected_platform="linux-x64")
+
+            # 2. Trailing non-zero block after EOF zero blocks (smuggled entry)
+            raw_tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=raw_tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                for name, data, mode in [
+                    ("LICENSE", b"MIT\n", 0o644),
+                    ("README.md", b"# Hi\n", 0o644),
+                    ("bloodb", valid_elf, 0o755),
+                ]:
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    entry.mode = mode
+                    tf.addfile(entry, io.BytesIO(data))
+            smuggled_block = b"SMUGGLED" + b"\x00" * (512 - len(b"SMUGGLED"))
+            smuggled_tgz = root / "smuggled.tar.gz"
+            with gzip.open(smuggled_tgz, "wb") as gz:
+                gz.write(raw_tar_buf.getvalue() + smuggled_block)
+            with self.assertRaisesRegex(ValueError, "trailing non-zero data"):
+                pr.inspect_release_tarball(smuggled_tgz, expected_platform="linux-x64")
+
+            # 3. mode=0o001 (missing owner r+x 0o500) and SUID 0o4755 / SGID 0o2644 rejected
+            for bad_lic_mode, bad_bin_mode, expected_msg in [
+                (0o644, 0o001, "owner-readable and owner-executable"),
+                (0o644, 0o4755, "forbidden special mode bits"),
+                (0o2644, 0o755, "forbidden special mode bits"),
+            ]:
+                mode_tgz = root / f"mode-{bad_lic_mode:o}-{bad_bin_mode:o}.tar.gz"
+                with tarfile.open(mode_tgz, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                    for name, data, mode in [
+                        ("LICENSE", b"MIT\n", bad_lic_mode),
+                        ("README.md", b"# Hi\n", 0o644),
+                        ("bloodb", valid_elf, bad_bin_mode),
+                    ]:
+                        entry = tarfile.TarInfo(name)
+                        entry.size = len(data)
+                        entry.mode = mode
+                        tf.addfile(entry, io.BytesIO(data))
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    pr.inspect_release_tarball(mode_tgz, expected_platform="linux-x64")
+
+    def test_aggregate_release_checksums_rejects_unexpected_non_tarball_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_dir = root / "release"
+            for plat in pr.SUPPORTED_PLATFORMS:
+                b = _make_fake_binary(root / f"b-{plat}", plat)
+                pr.package_release(b, "0.3.1", plat, rel_dir)
+
+            stray_file = rel_dir / "notes.txt"
+            stray_file.write_text("stray\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                pr.aggregate_release_checksums(rel_dir, "0.3.1")
+            stray_file.unlink()
+
+            stray_link = rel_dir / "stray_link"
+            stray_link.symlink_to(rel_dir / "SHA256SUMS.txt")
+            with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                pr.aggregate_release_checksums(rel_dir, "0.3.1")
+            stray_link.unlink()
+
+            stray_dir = rel_dir / "subdir"
+            stray_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                pr.aggregate_release_checksums(rel_dir, "0.3.1")
+
 
 if __name__ == "__main__":
     unittest.main()

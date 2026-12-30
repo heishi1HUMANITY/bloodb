@@ -24,6 +24,7 @@ SUM_LINE_RE = re.compile(r"^([a-fA-F0-9]{64})\s+\*?([^\s/\\]+)$")
 
 SUPPORTED_PLATFORMS = ("linux-x64", "linux-arm64", "darwin-arm64")
 MAX_EXTRACTED_BINARY_BYTES = 64 * 1024 * 1024
+MAX_DECOMPRESSED_TAR_BYTES = MAX_EXTRACTED_BINARY_BYTES + 2 * 1024 * 1024
 HEADER_READ_BYTES = 4096
 
 ELF_MACHINE_X86_64 = 62
@@ -91,6 +92,14 @@ def _validate_elf64_le(header: bytes, expected_machine: int, label: str, platfor
         )
 
 
+def _is_valid_fat_macho(header: bytes) -> bool:
+    if len(header) < 8 or header[:4] not in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+        return False
+    stride = 20 if header[:4] == b"\xca\xfe\xba\xbe" else 32
+    nfat_arch = struct.unpack_from(">I", header, 4)[0]
+    return 1 <= nfat_arch <= 16 and 8 + nfat_arch * stride <= len(header)
+
+
 def _validate_darwin_arm64(header: bytes, label: str) -> None:
     if len(header) >= 8 and header[:4] == b"\xcf\xfa\xed\xfe":
         cputype = struct.unpack_from("<I", header, 4)[0]
@@ -100,9 +109,9 @@ def _validate_darwin_arm64(header: bytes, label: str) -> None:
             f"Release binary '{label}' for platform 'darwin-arm64' has Mach-O cputype=0x{cputype:08x}, expected 0x{MACHO_CPU_TYPE_ARM64:08x}"
         )
     if len(header) >= 8 and header[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
-        stride = 20 if header[:4] == b"\xca\xfe\xba\xbe" else 32
-        nfat_arch = struct.unpack_from(">I", header, 4)[0]
-        if 1 <= nfat_arch <= 16 and 8 + nfat_arch * stride <= len(header):
+        if _is_valid_fat_macho(header):
+            stride = 20 if header[:4] == b"\xca\xfe\xba\xbe" else 32
+            nfat_arch = struct.unpack_from(">I", header, 4)[0]
             for idx in range(nfat_arch):
                 cputype = struct.unpack_from(">I", header, 8 + idx * stride)[0]
                 if cputype == MACHO_CPU_TYPE_ARM64:
@@ -127,6 +136,8 @@ def validate_executable_header(header: bytes, label: str, platform: str | None =
         return
     if len(header) < 4 or header[:4] not in VALID_EXEC_MAGICS:
         raise ValueError(f"Release binary lacks a valid ELF or Mach-O executable header: {label}")
+    if header[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and not _is_valid_fat_macho(header):
+        raise ValueError(f"Release binary has invalid Fat Mach-O header (or Java .class file): {label}")
 
 
 def validate_release_binary(binary_path: Path, platform: str | None = None) -> None:
@@ -212,7 +223,29 @@ def inspect_release_tarball(tarball_path: Path, expected_platform: str | None = 
     if not tarball_path.is_file():
         raise ValueError(f"Release tarball is not a regular file: {tarball_path}")
 
-    with tarfile.open(tarball_path, "r:gz") as tf:
+    chunks: list[bytes] = []
+    total_decompressed = 0
+    with tarball_path.open("rb") as raw_in:
+        with gzip.GzipFile(fileobj=raw_in, mode="rb") as gz_in:
+            while True:
+                chunk = gz_in.read(65536)
+                if not chunk:
+                    break
+                total_decompressed += len(chunk)
+                if total_decompressed > MAX_DECOMPRESSED_TAR_BYTES:
+                    raise ValueError(
+                        f"Release tarball {tarball_path.name} exceeds maximum decompressed size ({MAX_DECOMPRESSED_TAR_BYTES} bytes)"
+                    )
+                chunks.append(chunk)
+    tar_bytes = b"".join(chunks)
+    if not tar_bytes:
+        raise ValueError(f"Release tarball is empty: {tarball_path}")
+    if len(tar_bytes) % 512 != 0:
+        raise ValueError(
+            f"Release tarball {tarball_path.name} decompressed size ({len(tar_bytes)}) is not a multiple of 512 bytes"
+        )
+
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r") as tf:
         members = tf.getmembers()
         if not members:
             raise ValueError(f"Release tarball is empty: {tarball_path}")
@@ -221,6 +254,10 @@ def inspect_release_tarball(tarball_path: Path, expected_platform: str | None = 
         for m in members:
             if not m.isfile():
                 raise ValueError(f"Release tarball {tarball_path.name} contains non-regular entry: {m.name!r}")
+            if (m.mode & 0o7000) != 0:
+                raise ValueError(
+                    f"Release tarball {tarball_path.name} entry {m.name!r} has forbidden special mode bits (mode=0o{m.mode:o})"
+                )
             if not m.name or "/" in m.name or "\\" in m.name or ".." in m.name:
                 raise ValueError(f"Release tarball {tarball_path.name} contains unsafe entry name: {m.name!r}")
             names.append(m.name)
@@ -234,8 +271,10 @@ def inspect_release_tarball(tarball_path: Path, expected_platform: str | None = 
                 f"Release tarball {tarball_path.name} must contain exactly ['LICENSE', 'README.md', 'bloodb'], got {sorted(names)!r}"
             )
         assert bloodb_member is not None
-        if (bloodb_member.mode & 0o111) == 0:
-            raise ValueError(f"Release tarball {tarball_path.name} entry 'bloodb' is not executable (mode=0o{bloodb_member.mode:o})")
+        if (bloodb_member.mode & 0o500) != 0o500:
+            raise ValueError(
+                f"Release tarball {tarball_path.name} entry 'bloodb' must be owner-readable and owner-executable (mode=0o{bloodb_member.mode:o})"
+            )
         if bloodb_member.size <= 0 or bloodb_member.size > MAX_EXTRACTED_BINARY_BYTES:
             raise ValueError(
                 f"Release tarball {tarball_path.name} entry 'bloodb' has invalid size {bloodb_member.size} (expected 1..{MAX_EXTRACTED_BINARY_BYTES})"
@@ -245,6 +284,15 @@ def inspect_release_tarball(tarball_path: Path, expected_platform: str | None = 
             raise ValueError(f"Failed to read 'bloodb' from release tarball {tarball_path.name}")
         header = extracted.read(HEADER_READ_BYTES)
         validate_executable_header(header, f"{tarball_path.name}:bloodb", platform=expected_platform)
+
+    end_offset = max(m.offset_data + ((m.size + 511) // 512) * 512 for m in members)
+    if end_offset > len(tar_bytes):
+        raise ValueError(f"Release tarball {tarball_path.name} is truncated")
+    trailing = tar_bytes[end_offset:]
+    if trailing.count(0) != len(trailing):
+        raise ValueError(
+            f"Release tarball {tarball_path.name} contains trailing non-zero data after end-of-archive"
+        )
 
     return {
         "tarball_name": tarball_path.name,
@@ -299,10 +347,10 @@ def aggregate_release_checksums(
         raise ValueError(f"Existing SHA256SUMS.txt is not a regular file: {sums_path}")
 
     expected_names = {f"bloodb-v{clean_version}-{p}.tar.gz": p for p in valid_platforms}
+    allowed_names = set(expected_names.keys()) | {"SHA256SUMS.txt"}
     for entry in release_dir.iterdir():
-        if entry.name.startswith("bloodb-") and entry.name.endswith(".tar.gz"):
-            if entry.name not in expected_names:
-                raise ValueError(f"Unexpected release tarball in {release_dir}: {entry.name}")
+        if entry.name not in allowed_names:
+            raise ValueError(f"Unexpected entry in release directory {release_dir}: {entry.name}")
 
     sum_entries: dict[str, str] = {}
     assets: list[dict[str, object]] = []

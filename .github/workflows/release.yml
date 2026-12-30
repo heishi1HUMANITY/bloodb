@@ -30,7 +30,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ github.ref_type == 'tag' && 0 || 1 }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Resolve and validate release tag
@@ -164,6 +164,17 @@ jobs:
           set -euo pipefail
           ldd dist/bloodb.cgi
           readelf -V dist/bloodb.cgi | awk '/Version needs/,0'
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "-V", "dist/bloodb.cgi"], text=True)
+          versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)]
+          highest = max(versions) if versions else (0, 0)
+          highest_str = ".".join(map(str, highest))
+          print(f"Highest GLIBC symbol version: GLIBC_{highest_str}")
+          if highest > (2, 36):
+              print(f"ERROR: GLIBC_{highest_str} exceeds maximum allowed 2.36", file=sys.stderr)
+              sys.exit(1)
+          PY
 
       - name: Inspect binary linkage (macOS)
         if: runner.os == 'macOS'
@@ -367,10 +378,20 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          python3 scripts/verify_release.py verify-assets \
-            --version "$VERSION" \
-            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
-            --platforms linux-x64,linux-arm64,darwin-arm64
+          for attempt in 1 2 3; do
+            if python3 scripts/verify_release.py verify-assets \
+              --version "$VERSION" \
+              --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+              --expected-sums dist/release/SHA256SUMS.txt \
+              --platforms linux-x64,linux-arm64,darwin-arm64; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then
+              exit 1
+            fi
+            echo "Attempt ${attempt} failed; retrying in 5s for GitHub Release CDN propagation..." >&2
+            sleep 5
+          done
 
 # Manual release publish order (never run npm publish before GitHub Release assets are live):
 #   1. Run `python3 scripts/verify_release.py verify-tag --require-clean --require-tag-commit` before/after tagging vX.Y.Z.
