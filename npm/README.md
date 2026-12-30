@@ -68,9 +68,29 @@ npx bloodb serve --in-memory --port 0 --mongo-port 0 --ready-json
 - `BLOODB_DOWNLOAD_BASE_URL` — Override release download base URL (HTTPS required except `127.0.0.1`/`localhost`).
 - `BLOODB_ALLOW_INSECURE_DOWNLOAD=1` — Allow non-loopback HTTP download URLs (not recommended).
 
+## Caveats
+
+- **Node.js `worker_threads`**: When running inside `worker_threads`, explicitly call `await db.stop()` in your teardown hook because worker threads do not receive main-process POSIX signals or run `process.on("exit")` on `worker.terminate()`.
+
 ## Non-Production Disclaimer
 
 BlooDB v0.3 is **not recommended for production** yet. Blood `0.0.25` is pre-alpha, its TLS/crypto packages are unaudited, and bulk-ingest RSS / 50k checkpoint scaling improvements are planned for v0.4.
+
+## Release Checklist (Maintainers)
+
+Publish npm only **after** the GitHub Release assets are live and verified:
+
+1. Push tag `vX.Y.Z` so `.github/workflows/release.yml` builds and publishes `bloodb-vX.Y.Z-linux-x64.tar.gz` and `SHA256SUMS.txt` on GitHub Releases.
+2. Verify the published GitHub Release assets download cleanly with `curl -fsSLI`:
+   ```bash
+   curl -fsSLI "https://github.com/heishi1HUMANITY/bloodb/releases/download/vX.Y.Z/bloodb-vX.Y.Z-linux-x64.tar.gz"
+   curl -fsSLI "https://github.com/heishi1HUMANITY/bloodb/releases/download/vX.Y.Z/SHA256SUMS.txt"
+   ```
+3. Publish from `npm/`:
+   ```bash
+   cd npm && npm publish
+   ```
+4. Verify `npm install -D bloodb` in a fresh empty directory.
 
 ## License
 

@@ -618,3 +618,1051 @@ test("null/empty binaryPath is rejected and index.d.ts declares private construc
   assert.match(dts, /export default _default;/);
 });
 
+const INDEX_CJS_PATH = path.join(NPM_DIR, "lib", "index.cjs");
+const NATIVE_BINARY = path.join(REPO_ROOT, "dist", "bloodb");
+
+function spawnIsolatedParent(scriptCode, envExtra = {}) {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", scriptCode], {
+    cwd: REPO_ROOT,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, ...envExtra },
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+  return {
+    child,
+    getStderr: () => stderr,
+  };
+}
+
+function waitForJsonLine(child, getStderr, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stdout.off("data", onData);
+      child.off("exit", onExit);
+      child.off("error", onError);
+    };
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error(`Timed out waiting for JSON line from parent\nstderr: ${getStderr()}`));
+      }
+    }, timeoutMs);
+    const onData = (chunk) => {
+      if (settled) return;
+      buf += chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        settled = true;
+        cleanup();
+        try {
+          resolve(JSON.parse(line));
+        } catch (err) {
+          reject(new Error(`Invalid JSON line '${line}': ${err.message}\nstderr: ${getStderr()}`));
+        }
+      }
+    };
+    const onExit = (code, signal) => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error(`Parent exited early (code=${code}, signal=${signal})\nstderr: ${getStderr()}`));
+      }
+    };
+    const onError = (err) => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    };
+    child.stdout.on("data", onData);
+    child.on("exit", onExit);
+    child.on("error", onError);
+  });
+}
+
+function waitForChildExit(child, timeoutMs = 5000) {
+  const startedAt = Date.now();
+  return new Promise((resolve, reject) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve({
+        code: child.exitCode,
+        signal: child.signalCode,
+        elapsedMs: Date.now() - startedAt,
+      });
+      return;
+    }
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for parent exit after ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, elapsedMs: Date.now() - startedAt });
+    });
+  });
+}
+
+function assertPidDead(pid) {
+  assert.throws(
+    () => process.kill(pid, 0),
+    (err) => err && err.code === "ESRCH",
+    `Expected PID ${pid} to be dead (ESRCH)`
+  );
+}
+
+async function waitForPidDead(pid, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err && err.code === "ESRCH") {
+        return;
+      }
+      throw err;
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assertPidDead(pid);
+}
+
+function assertPortUnreachable(host, port) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host, port });
+    sock.setTimeout(1000);
+    sock.on("connect", () => {
+      sock.destroy();
+      reject(new Error(`Expected ${host}:${port} to be unreachable, but connection succeeded`));
+    });
+    sock.on("timeout", () => {
+      sock.destroy();
+      reject(new Error(`Timed out connecting to ${host}:${port}`));
+    });
+    sock.on("error", () => {
+      sock.destroy();
+      resolve();
+    });
+  });
+}
+
+async function waitForCondition(fn, timeoutMs = 5000, desc = "condition") {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = fn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out waiting for ${desc}`);
+}
+
+function cleanupChildForce(child, bloodbPid) {
+  if (child && child.exitCode === null && child.signalCode === null) {
+    try {
+      process.kill(child.pid, "SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+  if (bloodbPid) {
+    try {
+      process.kill(bloodbPid, "SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+test("Test A: SIGTERM on parent PID in disk mode kills bloodb, closes ports, deletes auto dataDir, and exits with SIGTERM", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-sig-a-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+  let parent;
+  let bloodbPid;
+  try {
+    const script = `
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+      const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+      console.log(JSON.stringify({
+        bloodbPid: db.pid,
+        host: db.host,
+        httpPort: db.httpPort,
+        mongoPort: db.mongoPort,
+        dataDir: db.dataDir,
+      }));
+      setInterval(() => {}, 1000);
+    `;
+    const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+    parent = proc.child;
+    const info = await waitForJsonLine(parent, proc.getStderr);
+    bloodbPid = info.bloodbPid;
+    assert.ok(fs.existsSync(info.dataDir), "Expected auto dataDir to exist before SIGTERM");
+
+    process.kill(parent.pid, "SIGTERM");
+    const res = await waitForChildExit(parent, 2000);
+    assert.equal(res.code, null);
+    assert.equal(res.signal, "SIGTERM");
+    assert.ok(res.elapsedMs < 2000, `Expected exit <2s, took ${res.elapsedMs}ms`);
+    assert.equal(proc.getStderr().trim(), "");
+
+    assertPidDead(bloodbPid);
+    await assertPortUnreachable(info.host, info.httpPort);
+    await assertPortUnreachable(info.host, info.mongoPort);
+    assert.equal(fs.existsSync(info.dataDir), false, "Auto-created dataDir must be deleted");
+  } finally {
+    cleanupChildForce(parent, bloodbPid);
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Test B: SIGINT on parent PID in in-memory mode kills bloodb, closes ports, and exits with SIGINT", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  let parent;
+  let bloodbPid;
+  try {
+    const script = `
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+      const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: true });
+      console.log(JSON.stringify({
+        bloodbPid: db.pid,
+        host: db.host,
+        httpPort: db.httpPort,
+        mongoPort: db.mongoPort,
+      }));
+      setInterval(() => {}, 1000);
+    `;
+    const proc = spawnIsolatedParent(script);
+    parent = proc.child;
+    const info = await waitForJsonLine(parent, proc.getStderr);
+    bloodbPid = info.bloodbPid;
+
+    process.kill(parent.pid, "SIGINT");
+    const res = await waitForChildExit(parent, 2000);
+    assert.equal(res.code, null);
+    assert.equal(res.signal, "SIGINT");
+    assert.equal(proc.getStderr().trim(), "");
+
+    assertPidDead(bloodbPid);
+    await assertPortUnreachable(info.host, info.httpPort);
+    await assertPortUnreachable(info.host, info.mongoPort);
+  } finally {
+    cleanupChildForce(parent, bloodbPid);
+  }
+});
+
+test("Test C: Pre-ready child is killed and auto temp dir is deleted when parent receives SIGTERM during startup", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-sig-c-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+
+  try {
+    for (const ignoreSigterm of [false, true]) {
+      const pidFile = path.join(workRoot, `fake-${ignoreSigterm ? "stubborn" : "normal"}.pid`);
+      const fakeBin = path.join(workRoot, `fake-slow-${ignoreSigterm ? "stubborn" : "normal"}`);
+      fs.writeFileSync(
+        fakeBin,
+        [
+          "#!/usr/bin/env node",
+          `const fs = require("node:fs");`,
+          ignoreSigterm ? `process.on("SIGTERM", () => {});` : "",
+          `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+          `setInterval(() => {}, 30000);`,
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+
+      let parent;
+      let fakePid;
+      try {
+        const script = `
+          import { createRequire } from "node:module";
+          const req = createRequire(import.meta.url);
+          const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+          await start({ binaryPath: ${JSON.stringify(fakeBin)}, inMemory: false, startupTimeoutMs: 30000 });
+        `;
+        const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+        parent = proc.child;
+
+        fakePid = await waitForCondition(() => {
+          if (!fs.existsSync(pidFile)) return null;
+          const txt = fs.readFileSync(pidFile, "utf8").trim();
+          return txt ? Number(txt) : null;
+        }, 5000, "fake child PID file");
+
+        const createdDirs = await waitForCondition(() => {
+          const dirs = fs.readdirSync(parentTmp).filter((n) => n.startsWith("bloodb-"));
+          return dirs.length > 0 ? dirs : null;
+        }, 2000, "auto temp dir creation");
+        assert.equal(createdDirs.length, 1);
+
+        process.kill(parent.pid, "SIGTERM");
+        const res = await waitForChildExit(parent, 3000);
+        assert.equal(res.code, null);
+        assert.equal(res.signal, "SIGTERM");
+        assert.equal(proc.getStderr().trim(), "", `Unexpected stderr (e.g. UnhandledPromiseRejection): ${proc.getStderr()}`);
+
+        assertPidDead(fakePid);
+        const leftover = fs.readdirSync(parentTmp).filter((n) => n.startsWith("bloodb-"));
+        assert.deepEqual(leftover, [], `Expected auto bloodb-* temp dir to be deleted, found ${leftover.join(", ")}`);
+      } finally {
+        cleanupChildForce(parent, fakePid);
+      }
+    }
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Test D: Preserves existing app SIGTERM handlers (on, once, no-stop exit) and leaks zero listeners after stop()", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-sig-d-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+
+  try {
+    // Subcase D1: process.on("SIGTERM", async () => { await db.stop(); process.exit(42); })
+    {
+      let parent;
+      let bloodbPid;
+      try {
+        const script = `
+          import { createRequire } from "node:module";
+          const req = createRequire(import.meta.url);
+          const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+          let db;
+          process.on("SIGTERM", async () => {
+            await db.stop();
+            process.exit(42);
+          });
+          db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+          console.log(JSON.stringify({ bloodbPid: db.pid, dataDir: db.dataDir }));
+          setInterval(() => {}, 1000);
+        `;
+        const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+        parent = proc.child;
+        const info = await waitForJsonLine(parent, proc.getStderr);
+        bloodbPid = info.bloodbPid;
+
+        process.kill(parent.pid, "SIGTERM");
+        const res = await waitForChildExit(parent, 3000);
+        assert.equal(res.code, 42);
+        assert.equal(res.signal, null);
+        assertPidDead(bloodbPid);
+        assert.equal(fs.existsSync(info.dataDir), false);
+      } finally {
+        cleanupChildForce(parent, bloodbPid);
+      }
+    }
+
+    // Subcase D2: process.once("SIGTERM", async () => { await delay(50); await db.stop(); process.exit(43); })
+    {
+      let parent;
+      let bloodbPid;
+      try {
+        const script = `
+          import { createRequire } from "node:module";
+          const req = createRequire(import.meta.url);
+          const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+          let db;
+          process.once("SIGTERM", async () => {
+            await new Promise((r) => setTimeout(r, 50));
+            await db.stop();
+            process.exit(43);
+          });
+          db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+          console.log(JSON.stringify({ bloodbPid: db.pid, dataDir: db.dataDir }));
+          setInterval(() => {}, 1000);
+        `;
+        const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+        parent = proc.child;
+        const info = await waitForJsonLine(parent, proc.getStderr);
+        bloodbPid = info.bloodbPid;
+
+        process.kill(parent.pid, "SIGTERM");
+        const res = await waitForChildExit(parent, 3000);
+        assert.equal(res.code, 43);
+        assert.equal(res.signal, null);
+        assertPidDead(bloodbPid);
+        assert.equal(fs.existsSync(info.dataDir), false);
+      } finally {
+        cleanupChildForce(parent, bloodbPid);
+      }
+    }
+
+    // Subcase D3: process.on("SIGTERM", () => { process.exit(44); }) without calling db.stop()
+    {
+      let parent;
+      let bloodbPid;
+      try {
+        const script = `
+          import { createRequire } from "node:module";
+          const req = createRequire(import.meta.url);
+          const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+          process.on("SIGTERM", () => {
+            process.exit(44);
+          });
+          const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+          console.log(JSON.stringify({ bloodbPid: db.pid, dataDir: db.dataDir }));
+          setInterval(() => {}, 1000);
+        `;
+        const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+        parent = proc.child;
+        const info = await waitForJsonLine(parent, proc.getStderr);
+        bloodbPid = info.bloodbPid;
+
+        process.kill(parent.pid, "SIGTERM");
+        const res = await waitForChildExit(parent, 3000);
+        assert.equal(res.code, 44);
+        assert.equal(res.signal, null);
+        await waitForPidDead(bloodbPid);
+        assert.equal(fs.existsSync(info.dataDir), false, "onProcessExit must clean auto dataDir");
+      } finally {
+        cleanupChildForce(parent, bloodbPid);
+      }
+    }
+
+    // Subcase D4: Zero leaked SIGINT / SIGTERM / SIGHUP / exit / newListener listeners after db.stop()
+    {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+            import assert from "node:assert/strict";
+            import { createRequire } from "node:module";
+            const req = createRequire(import.meta.url);
+            const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+            const baseNewListenerCount = process.listenerCount("newListener");
+            const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: true });
+            const reg = globalThis[Symbol.for("bloodb.processRegistry.v1")];
+            assert.equal(process.listenerCount("SIGINT"), 1);
+            assert.equal(process.listenerCount("SIGTERM"), 1);
+            assert.equal(process.listenerCount("newListener"), baseNewListenerCount + 1);
+            assert.equal(process.listeners("newListener").includes(reg.onNewListener), true);
+            await db.stop();
+            assert.equal(process.listenerCount("SIGINT"), 0);
+            assert.equal(process.listenerCount("SIGTERM"), 0);
+            assert.equal(process.listenerCount("SIGHUP"), 0);
+            assert.equal(process.listenerCount("exit"), 0);
+            assert.equal(process.listenerCount("newListener"), baseNewListenerCount);
+            assert.equal(process.listeners("newListener").includes(reg.onNewListener), false);
+            console.log("OK");
+          `,
+        ],
+        { cwd: REPO_ROOT, encoding: "utf8" }
+      );
+      assert.equal(stdout.trim(), "OK");
+    }
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Test E: User-provided dataDir and its persisted data survive parent SIGTERM", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-sig-e-"));
+  const userDir = path.join(workRoot, "user-data");
+  fs.mkdirSync(userDir, { recursive: true });
+  let parent;
+  let bloodbPid;
+  try {
+    const script = `
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+      const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, dataDir: ${JSON.stringify(userDir)} });
+      const res = await fetch(db.httpUrl + "/api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "insertOne",
+          collection: "items",
+          document: { _id: "keep1", v: "intact" },
+        }),
+      }).then((r) => r.json());
+      if (!res.ok) {
+        throw new Error("insertOne failed: " + JSON.stringify(res));
+      }
+      console.log(JSON.stringify({ bloodbPid: db.pid, dataDir: db.dataDir }));
+      setInterval(() => {}, 1000);
+    `;
+    const proc = spawnIsolatedParent(script);
+    parent = proc.child;
+    const info = await waitForJsonLine(parent, proc.getStderr);
+    bloodbPid = info.bloodbPid;
+    assert.equal(info.dataDir, userDir);
+
+    process.kill(parent.pid, "SIGTERM");
+    const res = await waitForChildExit(parent, 2000);
+    assert.equal(res.code, null);
+    assert.equal(res.signal, "SIGTERM");
+    assert.equal(proc.getStderr().trim(), "");
+
+    assertPidDead(bloodbPid);
+    assert.equal(fs.existsSync(userDir), true, "User-provided dataDir must survive parent SIGTERM");
+
+    // Verify persisted data inside userDir is intact
+    const verifyDb = await start({ binaryPath: NATIVE_BINARY, dataDir: userDir });
+    try {
+      const findRes = await fetch(`${verifyDb.httpUrl}/api`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "find",
+          collection: "items",
+          filter: { _id: "keep1" },
+        }),
+      }).then((r) => r.json());
+      assert.equal(findRes.ok, true);
+      assert.equal(findRes.result.documents.length, 1);
+      assert.equal(findRes.result.documents[0].v, "intact");
+    } finally {
+      await verifyDb.stop();
+    }
+  } finally {
+    cleanupChildForce(parent, bloodbPid);
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+function findPidsByCmdlineSubstring(substr) {
+  const pids = [];
+  for (const entry of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, "utf8");
+      if (cmdline.includes(substr)) {
+        pids.push(Number(entry));
+      }
+    } catch {
+      // process may have exited
+    }
+  }
+  return pids;
+}
+
+function findDirectChildPid(parentPid) {
+  for (const entry of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const status = fs.readFileSync(`/proc/${entry}/status`, "utf8");
+      const m = status.match(/^PPid:\s+(\d+)/m);
+      if (m && Number(m[1]) === parentPid) {
+        return Number(entry);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+test("Finding 1: process.prependOnceListener('SIGTERM') registered AFTER start() preserves custom exit code", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-f1-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+  let parent;
+  let bloodbPid;
+  try {
+    const script = `
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+      const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+      process.prependOnceListener("SIGTERM", async () => {
+        await new Promise((r) => setTimeout(r, 60));
+        await db.stop();
+        process.exit(43);
+      });
+      // Yield once so queueMicrotask re-prepends bloodb's handler
+      await new Promise((r) => setTimeout(r, 10));
+      console.log(JSON.stringify({ bloodbPid: db.pid, dataDir: db.dataDir }));
+      setInterval(() => {}, 1000);
+    `;
+    const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+    parent = proc.child;
+    const info = await waitForJsonLine(parent, proc.getStderr);
+    bloodbPid = info.bloodbPid;
+
+    process.kill(parent.pid, "SIGTERM");
+    const res = await waitForChildExit(parent, 3000);
+    assert.equal(res.code, 43);
+    assert.equal(res.signal, null);
+    assert.equal(proc.getStderr().trim(), "");
+    assertPidDead(bloodbPid);
+    assert.equal(fs.existsSync(info.dataDir), false);
+  } finally {
+    cleanupChildForce(parent, bloodbPid);
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Finding 2: Dual-loaded core.cjs shares one process registry and cleans both instances on SIGTERM", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-f2-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+  const corePath = path.join(NPM_DIR, "lib", "core.cjs");
+  let parent;
+  let pid1;
+  let pid2;
+  try {
+    const script = `
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const corePath = ${JSON.stringify(corePath)};
+      const c1 = req(corePath);
+      delete req.cache[corePath];
+      const c2 = req(corePath);
+      const [db1, db2] = await Promise.all([
+        c1.start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false }),
+        c2.start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false }),
+      ]);
+      console.log(JSON.stringify({
+        pid1: db1.pid,
+        dir1: db1.dataDir,
+        pid2: db2.pid,
+        dir2: db2.dataDir,
+      }));
+      setInterval(() => {}, 1000);
+    `;
+    const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+    parent = proc.child;
+    const info = await waitForJsonLine(parent, proc.getStderr);
+    pid1 = info.pid1;
+    pid2 = info.pid2;
+    assert.ok(fs.existsSync(info.dir1) && fs.existsSync(info.dir2));
+
+    process.kill(parent.pid, "SIGTERM");
+    const res = await waitForChildExit(parent, 2500);
+    assert.equal(res.code, null);
+    assert.equal(res.signal, "SIGTERM");
+    assert.equal(proc.getStderr().trim(), "");
+
+    assertPidDead(pid1);
+    assertPidDead(pid2);
+    assert.equal(fs.existsSync(info.dir1), false);
+    assert.equal(fs.existsSync(info.dir2), false);
+  } finally {
+    cleanupChildForce(parent, pid1);
+    cleanupChildForce(null, pid2);
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Finding 3: 20 rapid-fire SIGTERM iterations across start() launch window leak 0 temp dirs and 0 orphan processes", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-f3-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+  try {
+    for (let i = 0; i < 20; i++) {
+      let parent;
+      try {
+        const script = `
+          import { createRequire } from "node:module";
+          const req = createRequire(import.meta.url);
+          const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+          process.stdout.write("LAUNCHING\\n");
+          const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+          setInterval(() => {}, 1000);
+        `;
+        const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+        parent = proc.child;
+        await new Promise((resolve, reject) => {
+          let buf = "";
+          const timer = setTimeout(() => reject(new Error(`Iter ${i} timed out waiting for LAUNCHING`)), 3000);
+          parent.stdout.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("LAUNCHING")) {
+              clearTimeout(timer);
+              resolve();
+            }
+          });
+          parent.once("exit", (code, signal) => {
+            clearTimeout(timer);
+            reject(new Error(`Iter ${i} exited early (${code}, ${signal}): ${proc.getStderr()}`));
+          });
+        });
+
+        const delayMs = (i % 5) * 6;
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        process.kill(parent.pid, "SIGTERM");
+        const res = await waitForChildExit(parent, 3000);
+        assert.equal(res.code, null, `Iter ${i} stderr: ${proc.getStderr()}`);
+        assert.equal(res.signal, "SIGTERM");
+        assert.equal(proc.getStderr().trim(), "", `Iter ${i} unexpected stderr: ${proc.getStderr()}`);
+      } finally {
+        cleanupChildForce(parent, null);
+      }
+    }
+
+    const leakedDirs = fs.readdirSync(parentTmp).filter((n) => n.startsWith("bloodb-"));
+    assert.deepEqual(leakedDirs, [], `Leaked temp dirs: ${leakedDirs.join(", ")}`);
+    const leakedPids = findPidsByCmdlineSubstring(parentTmp);
+    assert.deepEqual(leakedPids, [], `Leaked orphan bloodb PIDs: ${leakedPids.join(", ")}`);
+  } finally {
+    for (const pid of findPidsByCmdlineSubstring(parentTmp)) {
+      cleanupChildForce(null, pid);
+    }
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Finding 4: startupTimeoutMs during active SIGTERM drain and second start() mid-drain leak 0 errors or temp dirs", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-f4-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+
+  try {
+    // Part 4a: short startupTimeoutMs (250ms) < SIGNAL_GRACE_MS (1000ms) on SIGTERM-ignoring fake child
+    {
+      const pidFile = path.join(workRoot, "f4a.pid");
+      const fakeBin = path.join(workRoot, "f4a-fake");
+      fs.writeFileSync(
+        fakeBin,
+        [
+          "#!/usr/bin/env node",
+          `const fs = require("node:fs");`,
+          `process.on("SIGTERM", () => {});`,
+          `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+          `setInterval(() => {}, 30000);`,
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+      let parent;
+      let fakePid;
+      try {
+        const script = `
+          import { createRequire } from "node:module";
+          const req = createRequire(import.meta.url);
+          const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+          await start({ binaryPath: ${JSON.stringify(fakeBin)}, inMemory: false, startupTimeoutMs: 250 });
+        `;
+        const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+        parent = proc.child;
+        fakePid = await waitForCondition(() => {
+          if (!fs.existsSync(pidFile)) return null;
+          const t = fs.readFileSync(pidFile, "utf8").trim();
+          return t ? Number(t) : null;
+        }, 5000, "f4a fake PID");
+
+        process.kill(parent.pid, "SIGTERM");
+        const res = await waitForChildExit(parent, 3000);
+        assert.equal(res.code, null);
+        assert.equal(res.signal, "SIGTERM");
+        assert.equal(proc.getStderr().trim(), "");
+        assertPidDead(fakePid);
+        assert.deepEqual(fs.readdirSync(parentTmp).filter((n) => n.startsWith("bloodb-")), []);
+      } finally {
+        cleanupChildForce(parent, fakePid);
+      }
+    }
+
+    // Part 4b: second start() invoked during active SIGTERM drain leaks 0 temp dirs
+    {
+      const pidFile = path.join(workRoot, "f4b.pid");
+      const fakeBin = path.join(workRoot, "f4b-fake");
+      fs.writeFileSync(
+        fakeBin,
+        [
+          "#!/usr/bin/env node",
+          `const fs = require("node:fs");`,
+          `process.on("SIGTERM", () => {});`,
+          `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+          `console.log(JSON.stringify({ ready: true, host: "127.0.0.1", httpPort: 0, mongoPort: 0, httpUrl: "http://127.0.0.1:0", mongoUri: "mongodb://127.0.0.1:0", storageMode: "disk" }));`,
+          `setInterval(() => {}, 30000);`,
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+      let parent;
+      let fakePid;
+      try {
+        const script = `
+          import { createRequire } from "node:module";
+          const req = createRequire(import.meta.url);
+          const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+          const db1 = await start({ binaryPath: ${JSON.stringify(fakeBin)}, inMemory: false });
+          setTimeout(() => {
+            void start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+          }, 150);
+          console.log(JSON.stringify({ fakePid: db1.pid }));
+          setInterval(() => {}, 1000);
+        `;
+        const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+        parent = proc.child;
+        const info = await waitForJsonLine(parent, proc.getStderr);
+        fakePid = info.fakePid;
+
+        process.kill(parent.pid, "SIGTERM");
+        const res = await waitForChildExit(parent, 3000);
+        assert.equal(res.code, null);
+        assert.equal(res.signal, "SIGTERM");
+        assert.equal(proc.getStderr().trim(), "");
+        assertPidDead(fakePid);
+        assert.deepEqual(fs.readdirSync(parentTmp).filter((n) => n.startsWith("bloodb-")), []);
+        assert.deepEqual(findPidsByCmdlineSubstring(parentTmp), []);
+      } finally {
+        cleanupChildForce(parent, fakePid);
+      }
+    }
+  } finally {
+    for (const pid of findPidsByCmdlineSubstring(parentTmp)) {
+      cleanupChildForce(null, pid);
+    }
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Finding 5: External SIGKILL of bloodb child followed by parent process.exit(0) cleans autoTempDir", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-f5-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+  let parent;
+  let bloodbPid;
+  try {
+    const script = `
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+      const db = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+      console.log(JSON.stringify({ bloodbPid: db.pid, dataDir: db.dataDir }));
+      const timer = setInterval(() => {
+        try {
+          process.kill(db.pid, 0);
+        } catch {
+          clearInterval(timer);
+          setTimeout(() => process.exit(0), 50);
+        }
+      }, 20);
+    `;
+    const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+    parent = proc.child;
+    const info = await waitForJsonLine(parent, proc.getStderr);
+    bloodbPid = info.bloodbPid;
+    assert.ok(fs.existsSync(info.dataDir));
+
+    process.kill(bloodbPid, "SIGKILL");
+    const res = await waitForChildExit(parent, 3000);
+    assert.equal(res.code, 0);
+    assert.equal(res.signal, null);
+    assert.equal(proc.getStderr().trim(), "");
+    assertPidDead(bloodbPid);
+    assert.equal(fs.existsSync(info.dataDir), false, "autoTempDir must be deleted after external child SIGKILL");
+  } finally {
+    cleanupChildForce(parent, bloodbPid);
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("Finding 6: bin/bloodb.cjs forwards SIGHUP to real dist/bloodb and preserves SIGHUP exit status", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  let cliChild;
+  let bloodbPid;
+  try {
+    cliChild = spawn(
+      process.execPath,
+      [path.join(NPM_DIR, "bin", "bloodb.cjs"), "serve", "--in-memory", "--port", "0", "--mongo-port", "0", "--ready-json"],
+      {
+        cwd: REPO_ROOT,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, BLOODB_BIN: NATIVE_BINARY },
+      }
+    );
+    let stderr = "";
+    cliChild.stderr.on("data", (c) => {
+      stderr += c.toString("utf8");
+    });
+
+    const ready = await waitForJsonLine(cliChild, () => stderr);
+    assert.equal(ready.ready, true);
+    bloodbPid = await waitForCondition(() => findDirectChildPid(cliChild.pid), 2000, "child bloodb PID");
+
+    process.kill(cliChild.pid, "SIGHUP");
+    const res = await waitForChildExit(cliChild, 3000);
+    assert.equal(res.code, null);
+    assert.equal(res.signal, "SIGHUP");
+    await waitForPidDead(bloodbPid);
+  } finally {
+    cleanupChildForce(cliChild, bloodbPid);
+  }
+});
+
+test("Finding 7: db.stop(200) does not hang when a grandchild inherits stdio and still cleans autoTempDir", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-f7-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+  const grandchildPidFile = path.join(workRoot, "grandchild.pid");
+  const wrapperBin = path.join(workRoot, "wrapper-bin");
+  fs.writeFileSync(
+    wrapperBin,
+    [
+      "#!/usr/bin/env node",
+      `const { spawn } = require("node:child_process");`,
+      `const fs = require("node:fs");`,
+      `process.on("SIGTERM", () => {});`,
+      `const gc = spawn(process.execPath, ["-e", ${JSON.stringify(
+        `require("node:fs").writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid)); setTimeout(() => process.exit(0), 10000);`
+      )}], { detached: true, stdio: "inherit" });`,
+      `gc.unref();`,
+      `console.log(JSON.stringify({ ready: true, host: "127.0.0.1", httpPort: 0, mongoPort: 0, httpUrl: "http://127.0.0.1:0", mongoUri: "mongodb://127.0.0.1:0", storageMode: "disk" }));`,
+      `setInterval(() => {}, 30000);`,
+    ].join("\n"),
+    { mode: 0o755 }
+  );
+
+  let grandchildPid;
+  let parent;
+  try {
+    const script = `
+      import assert from "node:assert/strict";
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+      const db = await start({ binaryPath: ${JSON.stringify(wrapperBin)}, inMemory: false });
+      console.log(JSON.stringify({ wrapperPid: db.pid }));
+      const t0 = Date.now();
+      await db.stop(200);
+      const elapsedMs = Date.now() - t0;
+      console.log(JSON.stringify({ stopped: true, elapsedMs }));
+    `;
+    const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+    parent = proc.child;
+
+    const lines = [];
+    await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for stop()\nstderr: ${proc.getStderr()}`)), 3000);
+      parent.stdout.on("data", (c) => {
+        buf += c.toString("utf8");
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) lines.push(JSON.parse(line));
+        }
+        if (lines.length >= 2) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      parent.once("exit", (code, signal) => {
+        if (lines.length < 2) {
+          clearTimeout(timer);
+          reject(new Error(`Parent exited early (${code}, ${signal})\nstderr: ${proc.getStderr()}`));
+        }
+      });
+    });
+
+    grandchildPid = await waitForCondition(() => {
+      if (!fs.existsSync(grandchildPidFile)) return null;
+      const t = fs.readFileSync(grandchildPidFile, "utf8").trim();
+      return t ? Number(t) : null;
+    }, 2000, "grandchild PID");
+
+    const stopInfo = lines[1];
+    assert.equal(stopInfo.stopped, true);
+    assert.ok(stopInfo.elapsedMs < 1000, `Expected db.stop(200) < 1000ms, took ${stopInfo.elapsedMs}ms`);
+    const res = await waitForChildExit(parent, 2000);
+    assert.equal(res.code, 0);
+    assert.equal(proc.getStderr().trim(), "");
+    assertPidDead(lines[0].wrapperPid);
+    assert.deepEqual(fs.readdirSync(parentTmp).filter((n) => n.startsWith("bloodb-")), []);
+  } finally {
+    if (!grandchildPid && fs.existsSync(grandchildPidFile)) {
+      const txt = fs.readFileSync(grandchildPidFile, "utf8").trim();
+      if (txt) grandchildPid = Number(txt);
+    }
+    cleanupChildForce(parent, grandchildPid);
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("R2-1: 20 concurrent fast-failing start() calls all preserve stderr diagnostics", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const results = await Promise.allSettled(
+    Array.from({ length: 20 }, () =>
+      start({
+        binaryPath: NATIVE_BINARY,
+        inMemory: true,
+        extraArgs: ["--bogus-flag-999"],
+      })
+    )
+  );
+  assert.equal(results.length, 20);
+  for (let i = 0; i < results.length; i++) {
+    assert.equal(results[i].status, "rejected", `Expected call ${i} to reject`);
+    assert.match(results[i].reason.message, /unknown option/, `Call ${i} lost stderr: ${results[i].reason.message}`);
+  }
+});
+
+test("R2-2: Starting db2 heals SIGTERM listener removed via process.removeAllListeners('SIGTERM') while db1 is running", async () => {
+  assert.ok(fs.existsSync(NATIVE_BINARY), `Missing ${NATIVE_BINARY}`);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-r2-2-"));
+  const parentTmp = path.join(workRoot, "tmp");
+  fs.mkdirSync(parentTmp, { recursive: true });
+  let parent;
+  let pid1;
+  let pid2;
+  try {
+    const script = `
+      import assert from "node:assert/strict";
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const { start } = req(${JSON.stringify(INDEX_CJS_PATH)});
+      const db1 = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+      process.removeAllListeners("SIGTERM");
+      assert.equal(process.listenerCount("SIGTERM"), 0);
+      const db2 = await start({ binaryPath: ${JSON.stringify(NATIVE_BINARY)}, inMemory: false });
+      assert.equal(process.listenerCount("SIGTERM"), 1);
+      console.log(JSON.stringify({
+        pid1: db1.pid,
+        dir1: db1.dataDir,
+        pid2: db2.pid,
+        dir2: db2.dataDir,
+      }));
+      setInterval(() => {}, 1000);
+    `;
+    const proc = spawnIsolatedParent(script, { TMPDIR: parentTmp });
+    parent = proc.child;
+    const info = await waitForJsonLine(parent, proc.getStderr);
+    pid1 = info.pid1;
+    pid2 = info.pid2;
+    assert.ok(fs.existsSync(info.dir1) && fs.existsSync(info.dir2));
+
+    process.kill(parent.pid, "SIGTERM");
+    const res = await waitForChildExit(parent, 2500);
+    assert.equal(res.code, null);
+    assert.equal(res.signal, "SIGTERM");
+    assert.equal(proc.getStderr().trim(), "");
+
+    assertPidDead(pid1);
+    assertPidDead(pid2);
+    assert.equal(fs.existsSync(info.dir1), false);
+    assert.equal(fs.existsSync(info.dir2), false);
+  } finally {
+    cleanupChildForce(parent, pid1);
+    cleanupChildForce(null, pid2);
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});

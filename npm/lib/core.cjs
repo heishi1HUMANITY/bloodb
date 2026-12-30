@@ -22,29 +22,271 @@ const ALLOWED_OPTION_KEYS = new Set([
 ]);
 const MAX_STDERR_CAPTURE = 64 * 1024;
 
-const activeServers = new Set();
-let exitHookRegistered = false;
+const MANAGED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+const SIGNAL_GRACE_MS = 1000;
+const SIGNAL_KILL_CAP_MS = 250;
+const PROCESS_REGISTRY_KEY = Symbol.for("bloodb.processRegistry.v1");
 
-function onProcessExit() {
-  for (const srv of activeServers) {
-    srv._forceKillSync();
+function cleanupTempDirPath(dir) {
+  if (!dir) {
+    return;
+  }
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+  } catch {
+    // best-effort cleanup
   }
 }
 
-function registerActiveServer(srv) {
-  activeServers.add(srv);
-  if (!exitHookRegistered) {
-    process.on("exit", onProcessExit);
-    exitHookRegistered = true;
+function getProcessRegistry() {
+  let registry = globalThis[PROCESS_REGISTRY_KEY];
+  if (registry) {
+    return registry;
   }
-}
 
-function unregisterActiveServer(srv) {
-  activeServers.delete(srv);
-  if (activeServers.size === 0 && exitHookRegistered) {
+  const signalHandlers = Object.create(null);
+
+  const onProcessExit = () => {
+    for (const m of registry.drainingEntries) {
+      m.forceKillSync();
+    }
+    for (const m of Array.from(registry.activeChildren)) {
+      m.forceKillSync();
+    }
+    registry.activeChildren.clear();
+    registry.drainingEntries = [];
+  };
+
+  const onNewListener = (event, listener) => {
+    if (!MANAGED_SIGNALS.includes(event) || listener === signalHandlers[event] || registry.reprepending) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (!registry.hooksRegistered || registry.reprepending) {
+        return;
+      }
+      const cur = process.rawListeners(event);
+      if (cur.length > 0 && cur[0] !== signalHandlers[event] && cur.includes(signalHandlers[event])) {
+        registry.reprepending = true;
+        try {
+          process.removeListener(event, signalHandlers[event]);
+          process.prependListener(event, signalHandlers[event]);
+        } finally {
+          registry.reprepending = false;
+        }
+      }
+    });
+  };
+
+  const registerHooks = () => {
+    if (!process.rawListeners("exit").includes(onProcessExit)) {
+      process.on("exit", onProcessExit);
+    }
+    if (!process.rawListeners("newListener").includes(onNewListener)) {
+      process.on("newListener", onNewListener);
+    }
+    for (const sig of MANAGED_SIGNALS) {
+      if (!process.rawListeners(sig).includes(signalHandlers[sig])) {
+        process.prependListener(sig, signalHandlers[sig]);
+      }
+    }
+    registry.hooksRegistered = true;
+  };
+
+  const unregisterAllHooks = () => {
+    if (!registry.hooksRegistered) {
+      return;
+    }
     process.removeListener("exit", onProcessExit);
-    exitHookRegistered = false;
+    process.removeListener("newListener", onNewListener);
+    for (const sig of MANAGED_SIGNALS) {
+      process.removeListener(sig, signalHandlers[sig]);
+    }
+    registry.hooksRegistered = false;
+  };
+
+  const onProcessSignal = async (sig) => {
+    const otherListeners = process.rawListeners(sig).filter((fn) => fn !== signalHandlers[sig]);
+    if (otherListeners.length > 0) {
+      return;
+    }
+
+    if (registry.drainingSignal !== null) {
+      for (const m of registry.drainingEntries) {
+        m.forceKillSync();
+      }
+      for (const m of Array.from(registry.activeChildren)) {
+        m.forceKillSync();
+      }
+      registry.activeChildren.clear();
+      registry.drainingEntries = [];
+      registry.drainingSignal = null;
+      unregisterAllHooks();
+      process.kill(process.pid, sig);
+      return;
+    }
+
+    registry.drainingSignal = sig;
+    const entries = Array.from(registry.activeChildren);
+    registry.drainingEntries = entries;
+
+    for (const m of entries) {
+      m.sendSignal("SIGTERM");
+    }
+
+    let graceTimer;
+    await Promise.race([
+      Promise.all(entries.map((m) => m.exitPromise)),
+      new Promise((resolve) => {
+        graceTimer = setTimeout(resolve, SIGNAL_GRACE_MS);
+      }),
+    ]);
+    clearTimeout(graceTimer);
+
+    const remaining = entries.filter((m) => !m.exited);
+    if (remaining.length > 0) {
+      for (const m of remaining) {
+        m.sendSignal("SIGKILL");
+      }
+      let killTimer;
+      await Promise.race([
+        Promise.all(remaining.map((m) => m.exitPromise)),
+        new Promise((resolve) => {
+          killTimer = setTimeout(resolve, SIGNAL_KILL_CAP_MS);
+        }),
+      ]);
+      clearTimeout(killTimer);
+    }
+
+    for (const m of entries) {
+      m.destroyStreams();
+      m.cleanupTempDir();
+    }
+    for (const m of Array.from(registry.activeChildren)) {
+      if (!entries.includes(m)) {
+        m.forceKillSync();
+      }
+    }
+    registry.activeChildren.clear();
+    registry.drainingEntries = [];
+    unregisterAllHooks();
+    registry.drainingSignal = null;
+    process.kill(process.pid, sig);
+  };
+
+  for (const sig of MANAGED_SIGNALS) {
+    signalHandlers[sig] = () => {
+      void onProcessSignal(sig);
+    };
   }
+
+  const maybeUnregisterHooks = () => {
+    if (
+      registry.activeChildren.size === 0 &&
+      registry.pendingStarts === 0 &&
+      registry.drainingSignal === null
+    ) {
+      unregisterAllHooks();
+    }
+  };
+
+  registry = {
+    activeChildren: new Set(),
+    hooksRegistered: false,
+    pendingStarts: 0,
+    drainingSignal: null,
+    drainingEntries: [],
+    reprepending: false,
+    signalHandlers,
+    onProcessExit,
+    onNewListener,
+    registerHooks,
+    unregisterAllHooks,
+    beginStartup() {
+      registry.pendingStarts += 1;
+      registerHooks();
+    },
+    endStartup() {
+      if (registry.pendingStarts > 0) {
+        registry.pendingStarts -= 1;
+      }
+      maybeUnregisterHooks();
+    },
+    registerManagedChild(managed) {
+      registry.activeChildren.add(managed);
+      registerHooks();
+    },
+    unregisterManagedChild(managed) {
+      registry.activeChildren.delete(managed);
+      maybeUnregisterHooks();
+    },
+  };
+
+  globalThis[PROCESS_REGISTRY_KEY] = registry;
+  return registry;
+}
+
+function createManagedChild(child, autoTempDir, registry) {
+  let exitResolved = false;
+  let resolveExit;
+  const exitPromise = new Promise((resolve) => {
+    resolveExit = resolve;
+  });
+
+  const managed = {
+    child,
+    autoTempDir,
+    exited: false,
+    exitPromise,
+    cleanupTempDir() {
+      if (managed.autoTempDir) {
+        const dir = managed.autoTempDir;
+        managed.autoTempDir = null;
+        cleanupTempDirPath(dir);
+      }
+    },
+    destroyStreams() {
+      for (const stream of [child.stdout, child.stderr]) {
+        if (stream && !stream.destroyed) {
+          try {
+            stream.destroy();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    },
+    sendSignal(sig) {
+      if (!managed.exited && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore if already exited
+        }
+      }
+    },
+    forceKillSync() {
+      managed.sendSignal("SIGKILL");
+      managed.destroyStreams();
+      managed.cleanupTempDir();
+    },
+  };
+
+  const finishExit = () => {
+    managed.exited = true;
+    registry.unregisterManagedChild(managed);
+    managed.cleanupTempDir();
+    if (!exitResolved) {
+      exitResolved = true;
+      resolveExit();
+    }
+  };
+
+  child.once("exit", finishExit);
+  child.once("close", finishExit);
+  child.once("error", finishExit);
+
+  return managed;
 }
 
 function validateDbName(dbName) {
@@ -173,21 +415,12 @@ function validateOptions(rawOptions) {
 
 class BloodbMemoryServer {
   constructor(state) {
-    this._child = state.child;
+    this._managed = state.managed;
+    this._registry = state.registry;
     this._ready = state.ready;
     this._defaultDbName = state.defaultDbName;
-    this._autoTempDir = state.autoTempDir;
     this._stopped = false;
     this._stopPromise = null;
-    this._exited = false;
-    this._exitPromise = new Promise((resolve) => {
-      state.child.once("close", () => {
-        this._exited = true;
-        unregisterActiveServer(this);
-        resolve();
-      });
-    });
-    registerActiveServer(this);
   }
 
   static async create(options) {
@@ -219,7 +452,7 @@ class BloodbMemoryServer {
   }
 
   get pid() {
-    return this._child.pid;
+    return this._managed.child.pid;
   }
 
   get storageMode() {
@@ -239,28 +472,6 @@ class BloodbMemoryServer {
     return this._ready.mongoUri;
   }
 
-  _cleanupAutoTempDir() {
-    if (this._autoTempDir) {
-      try {
-        fs.rmSync(this._autoTempDir, { recursive: true, force: true });
-      } catch {
-        // best-effort cleanup
-      }
-      this._autoTempDir = null;
-    }
-  }
-
-  _forceKillSync() {
-    if (!this._exited && this._child.exitCode === null && this._child.signalCode === null) {
-      try {
-        this._child.kill("SIGKILL");
-      } catch {
-        // ignore if already exited
-      }
-    }
-    this._cleanupAutoTempDir();
-  }
-
   async stop(timeoutMs = 5000) {
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
       throw new Error(`Invalid stop timeoutMs: ${String(timeoutMs)}`);
@@ -272,37 +483,38 @@ class BloodbMemoryServer {
       return this._stopPromise;
     }
 
+    const managed = this._managed;
+    const child = managed.child;
+    const registry = this._registry;
     this._stopPromise = (async () => {
       try {
-        if (!this._exited && this._child.exitCode === null && this._child.signalCode === null) {
-          try {
-            this._child.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
+        const waitWithCap = async (ms) => {
           let timer;
           const timedOut = await Promise.race([
-            this._exitPromise.then(() => false),
+            managed.exitPromise.then(() => false),
             new Promise((resolve) => {
-              timer = setTimeout(() => resolve(true), timeoutMs);
+              timer = setTimeout(() => resolve(true), ms);
               timer.unref();
             }),
           ]);
           clearTimeout(timer);
-          if (timedOut && !this._exited) {
-            try {
-              this._child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-            await this._exitPromise;
+          return timedOut;
+        };
+
+        if (!managed.exited && child.exitCode === null && child.signalCode === null) {
+          managed.sendSignal("SIGTERM");
+          const timedOut = await waitWithCap(timeoutMs);
+          if (timedOut && !managed.exited) {
+            managed.sendSignal("SIGKILL");
+            await waitWithCap(SIGNAL_KILL_CAP_MS);
           }
-        } else {
-          await this._exitPromise;
+        } else if (!managed.exited) {
+          await waitWithCap(SIGNAL_KILL_CAP_MS);
         }
       } finally {
-        unregisterActiveServer(this);
-        this._cleanupAutoTempDir();
+        managed.destroyStreams();
+        registry.unregisterManagedChild(managed);
+        managed.cleanupTempDir();
         this._stopped = true;
       }
     })();
@@ -313,114 +525,181 @@ class BloodbMemoryServer {
 
 async function start(rawOptions) {
   const opts = validateOptions(rawOptions);
-  const binPath = await ensureBinary(opts.binaryPath);
-
-  let autoTempDir = null;
-  let effectiveDataDir = opts.dataDir;
-  if (!opts.inMemory && !effectiveDataDir) {
-    autoTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-"));
-    effectiveDataDir = autoTempDir;
+  const registry = getProcessRegistry();
+  if (registry.drainingSignal !== null) {
+    return new Promise(() => {});
   }
 
-  const args = [
-    "serve",
-    "--host",
-    opts.host,
-    "--port",
-    String(opts.httpPort),
-    "--mongo-port",
-    String(opts.mongoPort),
-    "--ready-json",
-  ];
-  if (opts.inMemory) {
-    args.push("--in-memory");
-  } else {
-    args.push("--data", effectiveDataDir);
-  }
-  if (opts.apiKey !== undefined) {
-    args.push("--api-key", opts.apiKey);
-  }
-  if (opts.mongoMaxConns !== undefined) {
-    args.push("--mongo-max-conns", String(opts.mongoMaxConns));
-  }
-  args.push(...opts.extraArgs);
-
-  let child;
+  let binPath;
   try {
-    child = spawn(binPath, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    binPath = await ensureBinary(opts.binaryPath);
   } catch (err) {
-    if (autoTempDir) {
-      fs.rmSync(autoTempDir, { recursive: true, force: true });
+    if (registry.drainingSignal !== null) {
+      return new Promise(() => {});
     }
     throw err;
   }
 
+  if (registry.drainingSignal !== null) {
+    return new Promise(() => {});
+  }
+
+  let autoTempDir = null;
+  let child = null;
+  let managed = null;
+
+  registry.beginStartup();
+  try {
+    if (registry.drainingSignal !== null) {
+      return new Promise(() => {});
+    }
+
+    let effectiveDataDir = opts.dataDir;
+    if (!opts.inMemory && !effectiveDataDir) {
+      autoTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodb-"));
+      effectiveDataDir = autoTempDir;
+    }
+
+    const args = [
+      "serve",
+      "--host",
+      opts.host,
+      "--port",
+      String(opts.httpPort),
+      "--mongo-port",
+      String(opts.mongoPort),
+      "--ready-json",
+    ];
+    if (opts.inMemory) {
+      args.push("--in-memory");
+    } else {
+      args.push("--data", effectiveDataDir);
+    }
+    if (opts.apiKey !== undefined) {
+      args.push("--api-key", opts.apiKey);
+    }
+    if (opts.mongoMaxConns !== undefined) {
+      args.push("--mongo-max-conns", String(opts.mongoMaxConns));
+    }
+    args.push(...opts.extraArgs);
+
+    child = spawn(binPath, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    managed = createManagedChild(child, autoTempDir, registry);
+    autoTempDir = null;
+    registry.registerManagedChild(managed);
+  } catch (err) {
+    cleanupTempDirPath(autoTempDir);
+    throw err;
+  } finally {
+    registry.endStartup();
+  }
+
   let stderrBuf = "";
-  child.stderr.on("data", (chunk) => {
+  const onStderrData = (chunk) => {
     if (stderrBuf.length < MAX_STDERR_CAPTURE) {
       stderrBuf += chunk.toString("utf8").slice(0, MAX_STDERR_CAPTURE - stderrBuf.length);
     }
-  });
-
-  const killAndCleanup = () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
-    if (autoTempDir) {
-      try {
-        fs.rmSync(autoTempDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-      autoTempDir = null;
-    }
   };
+  child.stderr.on("data", onStderrData);
 
   let ready;
   try {
     ready = await new Promise((resolve, reject) => {
       let settled = false;
       let stdoutBuf = "";
+      let timer;
+      let exitInfo = null;
+      let exitFlushTimer = null;
+
+      const cleanupStartup = () => {
+        clearTimeout(timer);
+        clearTimeout(exitFlushTimer);
+        child.removeListener("error", onStartError);
+        child.removeListener("exit", onStartExit);
+        child.removeListener("close", onStartClose);
+        child.stdout.removeListener("data", onStdoutData);
+      };
 
       const finishErr = (err) => {
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
+          cleanupStartup();
           reject(err);
         }
       };
 
-      const timer = setTimeout(() => {
-        finishErr(
-          new Error(
-            `Timed out after ${opts.startupTimeoutMs}ms waiting for bloodb --ready-json` +
-              (stderrBuf.trim() ? `\nstderr: ${stderrBuf.trim()}` : "")
-          )
-        );
-      }, opts.startupTimeoutMs);
-      timer.unref();
-
-      child.on("error", (err) => {
-        finishErr(new Error(`Failed to start bloodb (${binPath}): ${err.message}`));
-      });
-
-      child.on("exit", (code, signal) => {
-        const detail = signal ? `signal ${signal}` : `exit code ${code}`;
+      const emitExitError = () => {
+        if (!exitInfo) {
+          return;
+        }
+        const detail = exitInfo.signal ? `signal ${exitInfo.signal}` : `exit code ${exitInfo.code}`;
         finishErr(
           new Error(
             `bloodb exited before becoming ready (${detail})` +
               (stderrBuf.trim() ? `\nstderr: ${stderrBuf.trim()}` : "")
           )
         );
-      });
+      };
 
-      child.stdout.on("data", (chunk) => {
+      const onStartError = (err) => {
+        if (registry.drainingSignal !== null) {
+          if (!settled) {
+            settled = true;
+            cleanupStartup();
+          }
+          return;
+        }
+        finishErr(new Error(`Failed to start bloodb (${binPath}): ${err.message}`));
+      };
+
+      const onStartExit = (code, signal) => {
+        if (registry.drainingSignal !== null) {
+          if (!settled) {
+            settled = true;
+            cleanupStartup();
+          }
+          return;
+        }
+        if (settled) {
+          return;
+        }
+        exitInfo = { code, signal };
+        exitFlushTimer = setTimeout(() => {
+          if (registry.drainingSignal !== null) {
+            if (!settled) {
+              settled = true;
+              cleanupStartup();
+            }
+            return;
+          }
+          emitExitError();
+        }, 100);
+        exitFlushTimer.unref();
+      };
+
+      const onStartClose = () => {
+        if (registry.drainingSignal !== null) {
+          if (!settled) {
+            settled = true;
+            cleanupStartup();
+          }
+          return;
+        }
+        if (exitInfo !== null) {
+          emitExitError();
+        }
+      };
+
+      const onStdoutData = (chunk) => {
+        if (registry.drainingSignal !== null) {
+          if (!settled) {
+            settled = true;
+            cleanupStartup();
+          }
+          return;
+        }
         if (settled) return;
         stdoutBuf += chunk.toString("utf8");
         let nlIdx;
@@ -442,26 +721,67 @@ async function start(rawOptions) {
           }
           if (parsed && parsed.ready === true) {
             settled = true;
-            clearTimeout(timer);
+            cleanupStartup();
             resolve(parsed);
             return;
           }
         }
-      });
+      };
+
+      timer = setTimeout(() => {
+        if (registry.drainingSignal !== null) {
+          if (!settled) {
+            settled = true;
+            cleanupStartup();
+          }
+          return;
+        }
+        finishErr(
+          new Error(
+            `Timed out after ${opts.startupTimeoutMs}ms waiting for bloodb --ready-json` +
+              (stderrBuf.trim() ? `\nstderr: ${stderrBuf.trim()}` : "")
+          )
+        );
+      }, opts.startupTimeoutMs);
+      timer.unref();
+
+      child.on("error", onStartError);
+      child.on("exit", onStartExit);
+      child.on("close", onStartClose);
+      child.stdout.on("data", onStdoutData);
     });
   } catch (err) {
-    killAndCleanup();
+    if (registry.drainingSignal !== null) {
+      return new Promise(() => {});
+    }
+    managed.sendSignal("SIGKILL");
+    managed.destroyStreams();
+    if (!managed.exited) {
+      let killTimer;
+      await Promise.race([
+        managed.exitPromise,
+        new Promise((resolve) => {
+          killTimer = setTimeout(resolve, SIGNAL_KILL_CAP_MS);
+          killTimer.unref();
+        }),
+      ]);
+      clearTimeout(killTimer);
+    }
+    registry.unregisterManagedChild(managed);
+    managed.cleanupTempDir();
     throw err;
   }
 
-  // Drain stdout after startup so pipe never fills
+  // Drain stdout and stderr after startup so pipes never fill
   child.stdout.resume();
+  child.stderr.removeListener("data", onStderrData);
+  child.stderr.resume();
 
   return new BloodbMemoryServer({
-    child,
+    managed,
+    registry,
     ready,
     defaultDbName: opts.dbName,
-    autoTempDir,
   });
 }
 
