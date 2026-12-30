@@ -532,17 +532,19 @@ async function runSuite(uri, timeoutMs) {
       await makeCase('aggregate_pipeline', 'crud', async () => {
         const col = await freshCol('node_agg');
         await col.insertMany([
-          { _id: 1, dept: 'eng', sal: 100 },
-          { _id: 2, dept: 'eng', sal: 200 },
-          { _id: 3, dept: 'sales', sal: 150 },
-          { _id: 4, dept: 'ops', sal: 50 },
+          { _id: 1, dept: 'hr', sal: 120 },
+          { _id: 2, dept: 'sales', sal: 150 },
+          { _id: 3, dept: 'eng', sal: 100 },
+          { _id: 4, dept: 'eng', sal: 200 },
+          { _id: 5, dept: 'eng', sal: 50 },
+          { _id: 6, dept: 'ops', sal: 50 },
         ]);
         const rows = await col
           .aggregate([
             { $match: { sal: { $gte: 100 } } },
             { $group: { _id: '$dept', total: { $sum: '$sal' }, cnt: { $sum: 1 } } },
             { $sort: { total: -1, _id: 1 } },
-            { $project: { _id: 1, total: 1, cnt: 1 } },
+            { $project: { _id: 1, total: 1 } },
             { $limit: 2 },
           ])
           .toArray();

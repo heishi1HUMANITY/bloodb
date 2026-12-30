@@ -405,17 +405,19 @@ def run_suite(uri: str, timeout_ms: int) -> dict[str, Any]:
         def c_aggregate_pipeline():
             col = fresh_col("py_agg")
             col.insert_many([
-                {"_id": 1, "dept": "eng", "sal": 100},
-                {"_id": 2, "dept": "eng", "sal": 200},
-                {"_id": 3, "dept": "sales", "sal": 150},
-                {"_id": 4, "dept": "ops", "sal": 50},
+                {"_id": 1, "dept": "hr", "sal": 120},
+                {"_id": 2, "dept": "sales", "sal": 150},
+                {"_id": 3, "dept": "eng", "sal": 100},
+                {"_id": 4, "dept": "eng", "sal": 200},
+                {"_id": 5, "dept": "eng", "sal": 50},
+                {"_id": 6, "dept": "ops", "sal": 50},
             ])
             out = list(
                 col.aggregate([
                     {"$match": {"sal": {"$gte": 100}}},
                     {"$group": {"_id": "$dept", "total": {"$sum": "$sal"}, "cnt": {"$sum": 1}}},
                     {"$sort": {"total": -1, "_id": 1}},
-                    {"$project": {"_id": 1, "total": 1, "cnt": 1}},
+                    {"$project": {"_id": 1, "total": 1}},
                     {"$limit": 2},
                 ])
             )

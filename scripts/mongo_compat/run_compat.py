@@ -383,6 +383,31 @@ def _check_bloodb_sources_clean(repo_root: Path | None = None) -> list[str]:
     return [ln for ln in res.stdout.splitlines() if ln.strip()]
 
 
+def _rebuild_bloodb_from_head(repo_root: Path | None = None) -> None:
+    root = repo_root or REPO_ROOT
+    env = os.environ.copy()
+    if shutil.which("blood", path=env.get("PATH")) is None:
+        blood_bin_dir = str(Path.home() / ".blood" / "bin")
+        current_path = env.get("PATH", "")
+        path_parts = [p for p in current_path.split(os.pathsep) if p]
+        if blood_bin_dir not in path_parts:
+            env["PATH"] = os.pathsep.join([blood_bin_dir, *path_parts]) if path_parts else blood_bin_dir
+    res = subprocess.run(
+        ["blood", "run", "scripts/build.blood"],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(
+            f"Failed to rebuild dist/bloodb from HEAD via 'blood run scripts/build.blood' (rc={res.returncode})"
+            + (f": {detail}" if detail else "")
+        )
+
+
 def _detect_bloodb_binary_version(bloodb_bin: Path) -> str:
     res = subprocess.run(
         [str(bloodb_bin), "--version"],
@@ -432,12 +457,36 @@ def main() -> int:
         if set(suites) != {"pymongo", "node_driver", "mongoose_app"}:
             parser.error("--update-scorecard requires all suites: pymongo,node_driver,mongoose_app")
         if not args.allow_dirty:
+            default_bloodb_bin = (REPO_ROOT / "dist" / "bloodb").resolve()
+            if bloodb_bin.resolve() != default_bloodb_bin:
+                print(
+                    f"ERROR: Refusing --update-scorecard with custom --bloodb-bin ({args.bloodb_bin!r}); "
+                    "custom binaries cannot be combined with --update-scorecard without --allow-dirty.",
+                    file=sys.stderr,
+                )
+                return 2
             dirty_lines = _check_bloodb_sources_clean()
             if dirty_lines:
                 print(
                     "ERROR: Refusing --update-scorecard while BlooDB source files have uncommitted changes "
                     "(commit BlooDB source edits first so bloodb_commit matches the tested binary, or pass --allow-dirty for local dry-runs):\n  "
                     + "\n  ".join(dirty_lines),
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                _rebuild_bloodb_from_head(REPO_ROOT)
+            except (FileNotFoundError, subprocess.CalledProcessError, RuntimeError) as exc:
+                print(
+                    f"ERROR: Failed to rebuild dist/bloodb from clean HEAD before --update-scorecard: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            post_build_dirty = _check_bloodb_sources_clean()
+            if post_build_dirty:
+                print(
+                    "ERROR: Refusing --update-scorecard because rebuilding dist/bloodb modified tracked files:\n  "
+                    + "\n  ".join(post_build_dirty),
                     file=sys.stderr,
                 )
                 return 2

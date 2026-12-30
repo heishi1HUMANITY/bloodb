@@ -551,25 +551,44 @@ class CompatCoverageTests(unittest.TestCase):
                 {"suite": "mongoose_app", "id": "c_col", "category": "unsupported_errors", "kind": "unsupported_must_error", "status": "match"},
             ],
             "raw": {
-                "bloodb": {
+                "real": {
                     "pymongo": {
                         "driver_version": "4.20.3",
                         "cases": [
-                            {"id": "c_insert", "kind": "parity", "ok": True, "error": None},
-                            {"id": "c_tx", "kind": "unsupported_must_error", "ok": False, "error": {"code": 20, "codeName": "IllegalOperation"}},
+                            {"id": "c_insert", "kind": "parity", "ok": True, "result": {"insertedId": "1"}, "error": None},
+                            {"id": "c_tx", "kind": "unsupported_must_error", "ok": True, "result": {"ok": 1}, "error": None},
                         ],
                     },
                     "node_driver": {
                         "driver_version": "7.10.1",
-                        "cases": [{"id": "c_proj", "kind": "parity", "ok": True, "error": None}],
+                        "cases": [{"id": "c_proj", "kind": "parity", "ok": True, "result": {"docs": [{"_id": 1}]}, "error": None}],
                     },
                     "mongoose_app": {
                         "driver_version": "9.13.7",
                         "cases": [
-                            {"id": "c_col", "kind": "unsupported_must_error", "ok": False, "error": {"code": 2, "codeName": "INVALID_QUERY"}},
+                            {"id": "c_col", "kind": "unsupported_must_error", "ok": True, "result": {"docs": []}, "error": None},
                         ],
                     },
-                }
+                },
+                "bloodb": {
+                    "pymongo": {
+                        "driver_version": "4.20.3",
+                        "cases": [
+                            {"id": "c_insert", "kind": "parity", "ok": True, "result": {"insertedId": "1"}, "error": None},
+                            {"id": "c_tx", "kind": "unsupported_must_error", "ok": False, "error": {"code": 20, "codeName": "IllegalOperation", "message": "Transactions unsupported over Wire"}},
+                        ],
+                    },
+                    "node_driver": {
+                        "driver_version": "7.10.1",
+                        "cases": [{"id": "c_proj", "kind": "parity", "ok": True, "result": {"docs": [{"_id": 1}]}, "error": None}],
+                    },
+                    "mongoose_app": {
+                        "driver_version": "9.13.7",
+                        "cases": [
+                            {"id": "c_col", "kind": "unsupported_must_error", "ok": False, "error": {"code": 2, "codeName": "INVALID_QUERY", "message": "Collation unsupported"}},
+                        ],
+                    },
+                },
             },
         }
         return catalog, report
@@ -689,8 +708,11 @@ class CompatCoverageTests(unittest.TestCase):
         cat_ep, rep_ep = self._sample_catalog_and_report()
         cat_ep["features"][0]["evidence_cases"] = ["pymongo/c_insert", "pymongo/c_ep"]
         rep_ep["cases"].append({"suite": "pymongo", "id": "c_ep", "category": "error_parity", "kind": "error_parity", "status": "match"})
+        rep_ep["raw"]["real"]["pymongo"]["cases"].append(
+            {"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound", "message": "no such cmd"}}
+        )
         rep_ep["raw"]["bloodb"]["pymongo"]["cases"].append(
-            {"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound"}}
+            {"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound", "message": "unknown cmd"}}
         )
         cov_ep = cc.evaluate_catalog(
             cat_ep,
@@ -921,6 +943,7 @@ class CompatCoverageTests(unittest.TestCase):
         def add_sv_ep(c, r, err_obj):
             c["features"][0]["evidence_cases"].append("pymongo/c_ep")
             r["cases"].append({"suite": "pymongo", "id": "c_ep", "category": "error_parity", "kind": "error_parity", "status": "match"})
+            r["raw"]["real"]["pymongo"]["cases"].append({"id": "c_ep", "kind": "error_parity", "ok": False, "error": {"code": 59, "codeName": "CommandNotFound", "message": "no cmd"}})
             r["raw"]["bloodb"]["pymongo"]["cases"].append({"id": "c_ep", "kind": "error_parity", "ok": False, "error": err_obj})
 
         expect_eval_err(lambda c, r: add_sv_ep(c, r, {"code": 0, "codeName": "Zero"}))
@@ -1350,6 +1373,8 @@ class CompatCoverageTests(unittest.TestCase):
 
         # Binary version mismatch fails fast with rc 2
         with patch.object(rc_mod, "_check_bloodb_sources_clean", return_value=[]), patch.object(
+            rc_mod, "_rebuild_bloodb_from_head", return_value=None
+        ), patch.object(
             rc_mod.Path, "is_file", return_value=True
         ), patch.object(rc_mod, "_detect_bloodb_binary_version", return_value="0.2.0"), patch.object(
             rc_mod, "read_bloodb_package_version", return_value="0.3.0"
@@ -1394,12 +1419,8 @@ class CompatCoverageTests(unittest.TestCase):
             fake_bin.parent.mkdir(parents=True)
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
 
-            real_runs = {
-                "pymongo": {"driver_version": "4.20.3", "cases": [{"id": "c_insert", "kind": "parity", "ok": True}, {"id": "c_tx", "kind": "unsupported_must_error", "ok": True}]},
-                "node_driver": {"driver_version": "7.10.1", "cases": [{"id": "c_proj", "kind": "parity", "ok": True}]},
-                "mongoose_app": {"driver_version": "9.13.7", "cases": [{"id": "c_col", "kind": "unsupported_must_error", "ok": True}]},
-            }
-            bloodb_runs = rep["raw"]["bloodb"]
+            real_runs = copy.deepcopy(rep["raw"]["real"])
+            bloodb_runs = copy.deepcopy(rep["raw"]["bloodb"])
             custom_cov = root / "tmp_cov.json"
 
             with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
@@ -1495,6 +1516,195 @@ class CompatCoverageTests(unittest.TestCase):
             ) as err_buf:
                 self.assertEqual(rc_mod.main(), 1)
                 self.assertIn("ERROR:", err_buf.getvalue())
+
+    def test_raw_real_missing_and_forged_status_rejected(self):
+        import copy
+
+        cat, rep = self._sample_catalog_and_report()
+
+        def expect_err(mutator):
+            c, r = copy.deepcopy(cat), copy.deepcopy(rep)
+            mutator(c, r)
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.evaluate_catalog(
+                    c,
+                    r,
+                    bloodb_version="0.3.0",
+                    bloodb_commit="abcdef1234567",
+                    last_verified_date="2026-12-30",
+                    strict=True,
+                )
+
+        # Missing raw.real entirely
+        expect_err(lambda c, r: r["raw"].pop("real"))
+        expect_err(lambda c, r: r.pop("raw"))
+        # Missing single case in raw.real
+        expect_err(lambda c, r: r["raw"]["real"]["pymongo"]["cases"].pop(0))
+        # Forged status='match' when raw.real vs raw.bloodb disagree on parity value
+        expect_err(lambda c, r: r["raw"]["bloodb"]["pymongo"]["cases"][0].update({"result": {"insertedId": "999"}}))
+        # Forged status='match' when raw.bloodb silently ignores an unsupported_must_error case
+        expect_err(lambda c, r: r["raw"]["bloodb"]["mongoose_app"]["cases"][0].update({"ok": True, "result": {"docs": []}, "error": None}))
+
+    def test_update_scorecard_rejects_custom_bin_and_rebuilds_from_head(self):
+        import copy
+        import io
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc = root / "scripts" / "mongo_compat"
+            mc.mkdir(parents=True)
+            cat, rep = self._sample_catalog_and_report()
+            (mc / "compat_catalog.json").write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            fake_bin = root / "dist" / "bloodb"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            custom_bin = root / "custom_bloodb"
+            custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # 1. Custom --bloodb-bin rejected without --allow-dirty (rc=2)
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "_rebuild_bloodb_from_head"
+            ) as mock_rebuild, patch.object(
+                sys,
+                "argv",
+                ["run_compat.py", "--target", "both", "--update-scorecard", "--bloodb-bin", str(custom_bin)],
+            ), patch.object(
+                sys, "stderr", new_callable=io.StringIO
+            ) as err_buf:
+                self.assertEqual(rc_mod.main(), 2)
+                self.assertIn("ERROR:", err_buf.getvalue())
+                self.assertIn("--bloodb-bin", err_buf.getvalue())
+                mock_rebuild.assert_not_called()
+
+            # 2. Post-rebuild dirty tracked files fail closed with rc=2
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "_check_bloodb_sources_clean", side_effect=[[], [" M package.lock"]]
+            ), patch.object(
+                rc_mod, "_rebuild_bloodb_from_head", return_value=None
+            ) as mock_rebuild, patch.object(
+                sys,
+                "argv",
+                ["run_compat.py", "--target", "both", "--update-scorecard"],
+            ), patch.object(
+                sys, "stderr", new_callable=io.StringIO
+            ) as err_buf:
+                self.assertEqual(rc_mod.main(), 2)
+                self.assertIn("package.lock", err_buf.getvalue())
+                mock_rebuild.assert_called_once_with(root)
+
+            # 3. Clean rebuild runs _rebuild_bloodb_from_head BEFORE running suites
+            call_order: list[str] = []
+            real_runs = copy.deepcopy(rep["raw"]["real"])
+            bloodb_runs = copy.deepcopy(rep["raw"]["bloodb"])
+
+            def rec_rebuild(r_arg):
+                call_order.append("rebuild")
+
+            def rec_suites(target_name, *args, **kwargs):
+                call_order.append(f"suites:{target_name}")
+                return real_runs if target_name == "real" else bloodb_runs
+
+            with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                rc_mod, "_check_bloodb_sources_clean", side_effect=[[], []]
+            ), patch.object(
+                rc_mod, "_rebuild_bloodb_from_head", side_effect=rec_rebuild
+            ), patch.object(
+                rc_mod, "_detect_bloodb_binary_version", return_value="0.3.0"
+            ), patch.object(
+                rc_mod, "start_mongoms", return_value=(None, {"uri": "mongodb://127.0.0.1:27017", "mongoVersion": "8.3.16"})
+            ), patch.object(rc_mod, "stop_mongoms", return_value=1.0), patch.object(
+                rc_mod, "start_bloodb", return_value=(None, None, 7654, 27018, 1.0)
+            ), patch.object(rc_mod, "stop_bloodb", return_value=(1.0, "")), patch.object(
+                rc_mod, "_detect_git_commit", return_value="abcdef1234567"
+            ), patch.object(
+                rc_mod, "run_target_suites", side_effect=rec_suites
+            ), patch.object(
+                sys,
+                "argv",
+                [
+                    "run_compat.py",
+                    "--target", "both",
+                    "--strict",
+                    "--update-scorecard",
+                    "--no-write-docs",
+                    "--coverage-out", str(root / "cov.json"),
+                    "--out-dir", str(root / "out"),
+                ],
+            ):
+                self.assertEqual(rc_mod.main(), 0)
+            self.assertEqual(call_order, ["rebuild", "suites:real", "suites:bloodb"])
+
+            # 4. _rebuild_bloodb_from_head adds ~/.blood/bin when blood not on PATH and raises RuntimeError on failure
+            with patch.object(rc_mod.shutil, "which", return_value=None), patch.dict(
+                rc_mod.os.environ, {"PATH": "/usr/bin"}, clear=True
+            ), patch.object(rc_mod.subprocess, "run") as mock_run:
+                mock_run.return_value.returncode = 0
+                rc_mod._rebuild_bloodb_from_head(root)
+                call_cmd = mock_run.call_args[0][0]
+                call_env = mock_run.call_args[1]["env"]
+                self.assertEqual(call_cmd, ["blood", "run", "scripts/build.blood"])
+                self.assertEqual(mock_run.call_args[1]["cwd"], str(root))
+                self.assertIn(str(Path.home() / ".blood" / "bin"), call_env["PATH"].split(rc_mod.os.pathsep))
+
+                mock_run.return_value.returncode = 1
+                mock_run.return_value.stderr = "build failed"
+                mock_run.return_value.stdout = ""
+                with self.assertRaises(RuntimeError):
+                    rc_mod._rebuild_bloodb_from_head(root)
+
+    def test_aggregate_pipeline_stage_ablation_all_five_stages_observable(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        py_src = (repo_root / "scripts" / "mongo_compat" / "pymongo_suite.py").read_text(encoding="utf-8")
+        nd_src = (repo_root / "scripts" / "mongo_compat" / "node_driver_suite.mjs").read_text(encoding="utf-8")
+        for marker in ('"hr"', '"sales"', '"eng"', '"ops"', '"$match"', '"$group"', '"$sort"', '"$project"', '"$limit"'):
+            self.assertIn(marker, py_src)
+        for marker in ("'hr'", "'sales'", "'eng'", "'ops'", "$match", "$group", "$sort", "$project", "$limit"):
+            self.assertIn(marker, nd_src)
+        self.assertNotIn('{"$project": {"_id": 1, "total": 1, "cnt": 1}}', py_src)
+        self.assertNotIn("{ $project: { _id: 1, total: 1, cnt: 1 } }", nd_src)
+
+        docs = [
+            {"_id": 1, "dept": "hr", "sal": 120},
+            {"_id": 2, "dept": "sales", "sal": 150},
+            {"_id": 3, "dept": "eng", "sal": 100},
+            {"_id": 4, "dept": "eng", "sal": 200},
+            {"_id": 5, "dept": "eng", "sal": 50},
+            {"_id": 6, "dept": "ops", "sal": 50},
+        ]
+
+        def eval_pipeline(omit_stage: str | None = None) -> list[dict[str, object]]:
+            rows = [dict(d) for d in docs]
+            if omit_stage != "$match":
+                rows = [d for d in rows if d["sal"] >= 100]
+            if omit_stage != "$group":
+                grouped: dict[object, dict[str, object]] = {}
+                for d in rows:
+                    k = d["dept"]
+                    if k not in grouped:
+                        grouped[k] = {"_id": k, "total": 0, "cnt": 0}
+                    grouped[k]["total"] += d["sal"]
+                    grouped[k]["cnt"] += 1
+                rows = list(grouped.values())
+            if omit_stage != "$sort":
+                # Sort by (total desc, _id asc); missing total sorts before numbers as None/0
+                rows = sorted(rows, key=lambda d: (-(d["total"]) if "total" in d else 1, str(d["_id"])))
+            if omit_stage != "$project":
+                rows = [{k: d[k] for k in ("_id", "total") if k in d} for d in rows]
+            if omit_stage != "$limit":
+                rows = rows[:2]
+            return rows
+
+        full = eval_pipeline()
+        self.assertEqual(full, [{"_id": "eng", "total": 300}, {"_id": "sales", "total": 150}])
+        for stage in ("$match", "$group", "$sort", "$project", "$limit"):
+            ablated = eval_pipeline(omit_stage=stage)
+            self.assertNotEqual(ablated, full, msg=f"Omitting {stage} did not change aggregate_pipeline output")
 
     def test_live_repo_compat_catalog_structure_and_classifications(self):
         import json

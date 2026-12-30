@@ -12,6 +12,14 @@ import re
 import sys
 from typing import Any
 
+try:
+    from .normalizer import build_diff_report
+except ImportError:
+    _COMPAT_DIR = str(Path(__file__).resolve().parent)
+    if _COMPAT_DIR not in sys.path:
+        sys.path.insert(0, _COMPAT_DIR)
+    from normalizer import build_diff_report
+
 SCHEMA_VERSION = "1.0.0"
 CATALOG_NAME = "MongoDB Compatibility Catalog"
 
@@ -960,42 +968,96 @@ def _validate_feature_rules(
     return wire_rejection_verified
 
 
+def _index_raw_suite_cases(
+    raw_runs: dict[str, Any], target_label: str
+) -> dict[str, dict[str, dict[str, Any]]]:
+    indexed: dict[str, dict[str, dict[str, Any]]] = {}
+    for sname, sres in raw_runs.items():
+        if not isinstance(sname, str) or not sname:
+            raise CoverageValidationError(f"Malformed suite name in {target_label}: {sname!r}")
+        if not isinstance(sres, dict):
+            raise CoverageValidationError(f"Malformed {target_label}[{sname!r}] entry")
+        rc_list = sres.get("cases")
+        if not isinstance(rc_list, list) or not rc_list:
+            raise CoverageValidationError(
+                f"{target_label}[{sname!r}].cases must be a non-empty list"
+            )
+        smap: dict[str, dict[str, Any]] = {}
+        for rc in rc_list:
+            if not isinstance(rc, dict):
+                raise CoverageValidationError(f"Malformed case entry in {target_label}[{sname!r}]")
+            cid = rc.get("id")
+            if not isinstance(cid, str) or not cid:
+                raise CoverageValidationError(f"Invalid case id in {target_label}[{sname!r}]: {cid!r}")
+            kind = rc.get("kind", "parity")
+            if kind not in CASE_KINDS:
+                raise CoverageValidationError(
+                    f"Invalid kind {kind!r} in {target_label}[{sname!r}] case {cid!r}"
+                )
+            if cid in smap:
+                raise CoverageValidationError(f"Duplicate {target_label} case {sname}/{cid}")
+            smap[cid] = rc
+        indexed[sname] = smap
+    return indexed
+
+
 def _build_driver_compatibility(compat_report: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, dict[str, Any]]]]:
     if not isinstance(compat_report, dict):
         raise CoverageValidationError("compat_report must be a JSON object")
     cases = compat_report.get("cases") if compat_report.get("cases") is not None else []
     suites_raw = compat_report.get("suites") if compat_report.get("suites") is not None else {}
     meta = compat_report.get("meta") if compat_report.get("meta") is not None else {}
-    raw_obj = compat_report.get("raw") if compat_report.get("raw") is not None else {}
+    raw_obj = compat_report.get("raw")
     if not isinstance(cases, list) or not isinstance(suites_raw, dict) or not isinstance(meta, dict) or not isinstance(raw_obj, dict):
         raise CoverageValidationError("Malformed top-level fields in compat_report")
-    raw_bloodb = raw_obj.get("bloodb") if raw_obj.get("bloodb") is not None else {}
-    raw_real = raw_obj.get("real") if raw_obj.get("real") is not None else {}
+    raw_bloodb = raw_obj.get("bloodb")
+    raw_real = raw_obj.get("real")
     meta_versions = meta.get("driver_versions") if meta.get("driver_versions") is not None else {}
     if not isinstance(raw_bloodb, dict) or not isinstance(raw_real, dict) or not isinstance(meta_versions, dict):
-        raise CoverageValidationError("Malformed raw/driver_versions in compat_report")
+        raise CoverageValidationError("Malformed raw.real/raw.bloodb/driver_versions in compat_report")
 
-    raw_bloodb_index: dict[str, dict[str, dict[str, Any]]] = {}
-    for sname, sres in raw_bloodb.items():
-        if sres is not None and not isinstance(sres, dict):
-            raise CoverageValidationError(f"Malformed raw.bloodb[{sname!r}] entry")
-        smap: dict[str, dict[str, Any]] = {}
-        rc_list = (sres or {}).get("cases") or []
-        if not isinstance(rc_list, list):
-            raise CoverageValidationError(f"Malformed raw.bloodb[{sname!r}].cases")
-        for rc in rc_list:
-            if not isinstance(rc, dict):
-                raise CoverageValidationError(f"Malformed case entry in raw.bloodb[{sname!r}]")
-            cid = rc.get("id")
-            if not isinstance(cid, str) or not cid:
-                raise CoverageValidationError(f"Invalid case id in raw.bloodb[{sname!r}]: {cid!r}")
-            if cid in smap:
-                raise CoverageValidationError(f"Duplicate raw.bloodb case {sname}/{cid}")
-            smap[cid] = rc
-        raw_bloodb_index[sname] = smap
+    raw_real_index = _index_raw_suite_cases(raw_real, "raw.real")
+    raw_bloodb_index = _index_raw_suite_cases(raw_bloodb, "raw.bloodb")
+    if not raw_real_index or set(raw_real_index.keys()) != set(raw_bloodb_index.keys()):
+        raise CoverageValidationError(
+            f"raw.real suites {sorted(raw_real_index.keys())} must be non-empty and match raw.bloodb suites {sorted(raw_bloodb_index.keys())}"
+        )
+    for sname in raw_real_index:
+        r_keys = set(raw_real_index[sname].keys())
+        b_keys = set(raw_bloodb_index[sname].keys())
+        if r_keys != b_keys:
+            raise CoverageValidationError(
+                f"Suite {sname!r} raw.real cases {sorted(r_keys)} != raw.bloodb cases {sorted(b_keys)}"
+            )
+        for cid in r_keys:
+            rk = raw_real_index[sname][cid].get("kind", "parity")
+            bk = raw_bloodb_index[sname][cid].get("kind", "parity")
+            if rk != bk:
+                raise CoverageValidationError(
+                    f"Case {sname}/{cid} kind mismatch between raw.real ({rk!r}) and raw.bloodb ({bk!r})"
+                )
+
+    try:
+        recomputed = build_diff_report(raw_real, raw_bloodb, meta)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CoverageValidationError(f"Failed to recompute diff report from raw.real and raw.bloodb: {exc}") from exc
+
+    recomp_by_ref = {(c["suite"], c["id"]): c for c in recomputed["cases"]}
+    if not all(isinstance(c, dict) for c in cases):
+        raise CoverageValidationError("Each compat_report case entry must be an object")
+    report_refs = [(c.get("suite"), c.get("id")) for c in cases]
+    if len(cases) != len(recomputed["cases"]) or set(report_refs) != set(recomp_by_ref.keys()):
+        raise CoverageValidationError(
+            "compat_report['cases'] does not match recomputed cases from raw.real and raw.bloodb"
+        )
+
+    if suites_raw and set(suites_raw.keys()) != set(raw_real_index.keys()):
+        raise CoverageValidationError(
+            f"compat_report['suites'] keys {sorted(suites_raw.keys())} != raw suites {sorted(raw_real_index.keys())}"
+        )
 
     driver_versions: dict[str, str] = {}
-    suite_order = list(suites_raw.keys()) or ["pymongo", "node_driver", "mongoose_app"]
+    suite_order = list(suites_raw.keys()) or list(raw_real_index.keys())
     for s in suite_order:
         v = (
             meta_versions.get(s)
@@ -1007,8 +1069,6 @@ def _build_driver_compatibility(compat_report: dict[str, Any]) -> tuple[dict[str
 
     by_suite: dict[str, list[dict[str, Any]]] = {s: [] for s in suite_order}
     for c in cases:
-        if not isinstance(c, dict):
-            raise CoverageValidationError("Each compat_report case entry must be an object")
         s = c.get("suite")
         cid = c.get("id")
         if not isinstance(s, str) or not s or not isinstance(cid, str) or not cid:
@@ -1016,6 +1076,13 @@ def _build_driver_compatibility(compat_report: dict[str, Any]) -> tuple[dict[str
         kind = c.get("kind")
         if kind not in CASE_KINDS:
             raise CoverageValidationError(f"Case {s}/{cid} has invalid kind {kind!r}")
+        rc_cmp = recomp_by_ref[(s, cid)]
+        if kind != rc_cmp["kind"] or c.get("status") != rc_cmp["status"]:
+            raise CoverageValidationError(
+                f"Case {s}/{cid} contradicts recomputed comparison: "
+                f"report=(kind={kind!r}, status={c.get('status')!r}), "
+                f"recomputed=(kind={rc_cmp['kind']!r}, status={rc_cmp['status']!r})"
+            )
         if s not in raw_bloodb_index or cid not in raw_bloodb_index[s]:
             raise CoverageValidationError(f"Case {s}/{cid} missing from compat_report['raw']['bloodb']")
         rc = raw_bloodb_index[s][cid]
