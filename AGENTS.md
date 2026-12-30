@@ -56,3 +56,13 @@ Match verification depth to the change's risk (see `.agents/skills/verify-bloodb
 - `blast-radius`: Find non-obvious cross-subsystem breakage and prove the key safety fact by running code.
 - `interrogate`: Spawn adversarial subagents to break a diff or design; keep only run-proven findings.
 - `benchmark-checklist`: Vet any performance or memory measurement before reporting or committing to it.
+
+## Git & OSS Contribution Policy
+
+- **Branch & PR Flow**: Never push directly to `main`; land all changes via a dedicated feature branch and Pull Request using **Squash Merge** after required CI checks (`Quality V3 Zero-Gate, 6-Gate Verify & E2E`) pass.
+- **Protected History & Tags**: Never force-push or delete `main`, and never modify or delete published release tags (`v*`).
+- **No Gate Bypassing**: Never bypass repository rulesets, disable branch protection, or weaken/disable quality gates to make CI pass. If a protection rule blocks work, stop and report the cause instead of disabling it.
+- **Working Tree & Lockfiles**: Preserve any existing uncommitted user changes, and keep `package.lock` untouched unless intentionally upgrading the toolchain or dependencies with explicit approval.
+- **OSS De-duplication**: Check existing open Issues and Pull Requests before starting work to avoid duplicating or conflicting with external contributors.
+- **Maintainer Approval Required**: Never post public replies to external contributors, close/merge/approve external Pull Requests, grant repository permissions to external contributors, push release tags, or publish packages (`npm publish`) without explicit maintainer approval.
+- **CI Least Privilege**: Keep default GitHub Actions workflow permissions read-only (`contents: read`), declaring write permissions explicitly only on workflows/jobs that require them.
