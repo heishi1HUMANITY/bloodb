@@ -1,6 +1,6 @@
 namespace bloodb
 
-/// Server launch configuration for BlooDB v0.3.0.
+/// Server launch configuration for BlooDB v0.3.1.
 pub struct ServeOpts {
     pub data_dir: str,
     pub host: str,
@@ -206,7 +206,7 @@ priv fn server_state_is_memory(rt: view std.sync.Shared<BloodbServerState>) -> b
 priv fn health_json_reply(rt: view std.sync.Shared<BloodbServerState>) -> http.Response {
     let role = if server_state_is_replica(rt) { "replica" } else { "primary" }
     let mode = if server_state_is_memory(rt) { "memory" } else { "disk" }
-    json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.3.0\",\"role\":\"${role}\",\"storageMode\":\"${mode}\"}}")
+    json_response(200u16, "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.3.1\",\"role\":\"${role}\",\"storageMode\":\"${mode}\"}}")
 }
 
 priv fn server_state_set_replica(rt: view std.sync.Shared<BloodbServerState>, val: bool) {
@@ -1288,7 +1288,7 @@ priv fn build_ready_json_line(opts: ServeOpts, use_tls: bool) -> str {
     let smode = if opts.in_memory { "memory" } else { "disk" }
     let doc = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut doc, "ready", bloodb.doc.DocValue.Bool(true))
-    bloodb.doc.set_field(mut doc, "version", bloodb.doc.DocValue.Str("0.3.0"))
+    bloodb.doc.set_field(mut doc, "version", bloodb.doc.DocValue.Str("0.3.1"))
     bloodb.doc.set_field(mut doc, "host", bloodb.doc.DocValue.Str(opts.host.clone()))
     bloodb.doc.set_field(mut doc, "httpPort", bloodb.doc.DocValue.Int(opts.port.to_i64()))
     bloodb.doc.set_field(mut doc, "httpUrl", bloodb.doc.DocValue.Str("${scheme}://${connect_host}:${opts.port}"))
@@ -1311,7 +1311,7 @@ priv fn emit_server_startup_banners(opts: ServeOpts, use_tls: bool) needs { std.
     }
     let scheme = if use_tls { "https" } else { "http" }
     let storage_label = if opts.in_memory { "storage: in-memory" } else { "data: ${opts.data_dir}" }
-    server_write_banner("BlooDB 0.3.0 listening on ${scheme}://${opts.host}:${opts.port}/ (${storage_label})\n")
+    server_write_banner("BlooDB 0.3.1 listening on ${scheme}://${opts.host}:${opts.port}/ (${storage_label})\n")
     if opts.mongo_port is .Some(mp) {
         server_write_banner("BlooDB MongoDB wire gateway listening on tcp://${opts.host}:${mp}\n")
     }
