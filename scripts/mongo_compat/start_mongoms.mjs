@@ -47,10 +47,13 @@ const mongoVersion =
   mongod.instanceInfo?.instance?.binaryOpts?.version ||
   (versionMatch ? versionMatch[1] : 'unknown');
 
+const mongodPid = mongod.instanceInfo?.instance?.mongodProcess?.pid ?? null;
+
 process.stdout.write(
   JSON.stringify({
     uri,
     port,
+    mongodPid,
     binaryPath,
     binarySizeBytes,
     downloadCacheSizeBytes,

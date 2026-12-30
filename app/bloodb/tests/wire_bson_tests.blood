@@ -515,14 +515,7 @@ priv fn wbt_ok_is(doc: bloodb.doc.DocValue, want: f64) -> bool {
 }
 
 priv fn wbt_start_loop_host() -> (std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>, std.os.Fd, u16) needs { std.sys.Fs, std.sys.Net } fails { bloodb.doc.DbError, std.sys.IoError } {
-    let listener = bind_mongo_listener(parse_bind_addr("127.0.0.1")?, 0u16)?
-    let port = match (try { std.sys.Net.local_port(listener)? }) {
-        .Ok(p) => p
-        .Err(e) => {
-            std.sys.Net.close_quiet(move listener)
-            fail e
-        }
-    }
+    let (listener, port) = bind_mongo_listener(parse_bind_addr("127.0.0.1")?, 0u16)?
     let eng = bloodb.engine.Engine.new_in_memory(.None)
     if (try { bloodb.engine.ensure_data_dir(eng)? }) is .Err(e) {
         std.sys.Net.close_quiet(move listener)

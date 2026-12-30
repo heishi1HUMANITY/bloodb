@@ -40,4 +40,4 @@ Vet every throughput, latency, disk-size, or memory (RSS) number with run eviden
 
 - **Verdict**: `faster` | `slower` | `lower RSS` | `no measurable difference` | `inconclusive` (mark `inconclusive` whenever the limiter is unknown or Q4/Q7 were unchecked).
 - **Headline Figure**: Metric + unit + median of $N$ runs + min–max range + primary limiter (e.g., *"50k checkpoint: 24.8 s → 1.12 s (median of 5 interleaved runs, range 1.09–1.16 s), now bound by Zstd page compression on 1 core"*).
-- **Charts**: Only update [`scripts/gen_bench_charts.blood`](../../../scripts/gen_bench_charts.blood) and [`README.md`](../../../README.md) benchmark tables when explicitly requested and backed by full vetted runs.
+- **Tables**: Only update [`README.md`](../../../README.md) benchmark tables when explicitly requested and backed by full vetted runs.

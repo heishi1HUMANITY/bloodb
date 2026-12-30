@@ -65,7 +65,7 @@ pub fn build_stats_doc(eng: Engine) -> bloodb.doc.DocValue needs { std.sys.Fs } 
     let (ph, pm, pe) = aggregate_page_cache_stats(eng.state)
     let (arch_segs, arch_bytes) = wal_archive_stats(eng.data_dir)
     let db_id = db_id_or_empty(eng.data_dir)
-    bloodb.doc.set_field(mut out, "engine", bloodb.doc.DocValue.Str("BlooDB 0.2.1"))
+    bloodb.doc.set_field(mut out, "engine", bloodb.doc.DocValue.Str("BlooDB 0.3.0"))
     bloodb.doc.set_field(mut out, "storageMode", bloodb.doc.DocValue.Str(eng.storage_mode.as_str()))
     bloodb.doc.set_field(mut out, "dataDir", bloodb.doc.DocValue.Str(eng.data_dir.clone()))
     if !db_id.is_empty() {

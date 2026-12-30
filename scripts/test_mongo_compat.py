@@ -332,6 +332,44 @@ class OrchestrationAndBenchmarkHelpersTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rc_mod.stop_bloodb(None, dirty_dir, verify_empty=True)
 
+    def test_verify_mongoose_suite_cases_and_measure_npm_dep_tree(self):
+        import json
+        import tempfile
+
+        good_cases = [{"kind": "parity", "ok": True} for _ in range(12)] + [
+            {"kind": "error_parity", "ok": False}
+        ]
+        self.assertEqual(bc.verify_mongoose_suite_cases({"cases": good_cases}, "bloodb", 0), (13, 12, 1))
+
+        bad_parity = [{"kind": "parity", "ok": False}] + good_cases[1:]
+        with self.assertRaises(RuntimeError):
+            bc.verify_mongoose_suite_cases({"cases": bad_parity}, "bloodb", 0)
+
+        with self.assertRaises(RuntimeError):
+            bc.verify_mongoose_suite_cases({"cases": good_cases[:12]}, "bloodb", 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            nm = Path(td) / "node_modules"
+            (nm / "root-pkg").mkdir(parents=True)
+            (nm / "dep-a").mkdir(parents=True)
+            (nm / "unrelated-pkg").mkdir(parents=True)
+            (nm / "root-pkg" / "package.json").write_text(
+                json.dumps({"name": "root-pkg", "dependencies": {"dep-a": "1.0.0"}}),
+                encoding="utf-8",
+            )
+            (nm / "dep-a" / "package.json").write_text(
+                json.dumps({"name": "dep-a"}),
+                encoding="utf-8",
+            )
+            (nm / "unrelated-pkg" / "package.json").write_text(
+                json.dumps({"name": "unrelated-pkg"}),
+                encoding="utf-8",
+            )
+            (nm / "unrelated-pkg" / "big.bin").write_bytes(b"x" * 1000)
+            info = bc.measure_npm_dep_tree_bytes(nm, "root-pkg")
+            self.assertEqual(info["packages"], 2)
+            self.assertLess(info["bytes"], 1000)
+
 
 class WireFramingTests(unittest.TestCase):
     def test_header_and_op_msg_roundtrip_and_checksum_bounds(self):
