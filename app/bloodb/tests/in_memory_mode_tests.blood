@@ -375,7 +375,7 @@ priv fn run_inmem_test_servers_inner(
                 pool.close()
             }
             let t_mongo = fork {
-                run_mongo_wire_task(host_shared, mongo_h, mfd_box, ready_flag)
+                run_mongo_wire_task(host_shared, mongo_h, mfd_box, ready_flag, bloodb.wire.DEFAULT_MAX_WIRE_CONNS)
             }
             let _ = ready_flag.wait_timeout(5_000_000_000u64)
 
