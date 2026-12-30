@@ -620,8 +620,15 @@ test("downloadBinary rejects >64 MiB gzip bombs & non-regular tarball entries wi
   fs.mkdirSync(payloadDir, { recursive: true });
   const bigBin = path.join(payloadDir, "bloodb");
   const fd = fs.openSync(bigBin, "w");
-  fs.ftruncateSync(fd, 65 * 1024 * 1024);
-  fs.closeSync(fd);
+  try {
+    // Write real non-zero bytes so macOS APFS / bsdtar does not convert a sparse hole into a PAX GNU.sparse.* entry.
+    const oneMiB = Buffer.alloc(1024 * 1024, 0x41);
+    for (let i = 0; i < 65; i++) {
+      fs.writeSync(fd, oneMiB);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.chmodSync(bigBin, 0o755);
   const bombTgz = path.join(workRoot, tarBombName);
   const bombTarRes = spawnSync("tar", ["-czf", bombTgz, "-C", payloadDir, "bloodb"], { encoding: "utf8" });
