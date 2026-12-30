@@ -24,7 +24,7 @@ blood run .agents/skills/verify-bloodb/scripts/doctor.blood -- --build
 
 What [`scripts/doctor.blood`](./scripts/doctor.blood) verifies:
 - `blood` toolchain is reachable on `PATH`.
-- `dist/bloodb` and `dist/bloodb.cgi` exist, are executable, are newer than all `*.blood` and `package.blood` files, and report `bloodb 0.3.0`.
+- `dist/bloodb` and `dist/bloodb.cgi` exist, are executable, are newer than all `*.blood` and `package.blood` files, and report `bloodb 0.3.1`.
 - An isolated temp-dir `insertOne` + `stats` smoke roundtrip succeeds with stripped environment variables.
 
 ## 2. Verification Ladder (Pick the Right Gate)

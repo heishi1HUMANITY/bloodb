@@ -3,7 +3,7 @@
   "catalog_name": "MongoDB Compatibility Catalog",
   "catalog_version": "1.0.0",
   "target_mongodb_version": "8.3.16",
-  "bloodb_version": "0.3.0",
+  "bloodb_version": "0.3.1",
   "bloodb_commit": "3b743fb4f0660749a5ce0930af16381b08d94715",
   "total_catalog_features": 127,
   "last_verified_date": "2026-12-30",
