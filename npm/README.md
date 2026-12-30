@@ -8,7 +8,20 @@ Standalone ~6.7 MB MongoDB-compatible database written in pure safe [Blood](http
 npm install -D @bloodb/bloodb
 ```
 
-On install, `@bloodb/bloodb` downloads the prebuilt standalone binary (`linux-x64`) from GitHub Releases and verifies its SHA-256 checksum against `SHA256SUMS.txt` before extracting.
+On install, `@bloodb/bloodb` downloads the prebuilt standalone binary for your platform (`linux-x64`, `linux-arm64`, or `darwin-arm64`) from GitHub Releases and verifies its SHA-256 checksum against `SHA256SUMS.txt` before extracting.
+
+## Supported Platforms & libc Boundaries
+
+Prebuilt binaries are published for:
+
+- **`linux-x64`** (glibc)
+- **`linux-arm64`** (glibc, `v0.3.1+`)
+- **`darwin-arm64`** (Apple Silicon, `v0.3.1+`)
+
+Important platform boundaries:
+
+- **Linux glibc vs. musl**: Prebuilt Linux binaries are built on Ubuntu 24.04 and require **glibc >= 2.36** (`GLIBC_ABI_DT_RELR`, e.g., Ubuntu 24.04+, Debian 12+, Fedora 37+). **musl Linux (such as Alpine)** is not supported by prebuilt binaries — use a glibc-based Linux image, or build `bloodb` from source and set `BLOODB_BIN=/path/to/bloodb` (with `BLOODB_SKIP_DOWNLOAD=1` during `npm install`).
+- **Intel macOS (`darwin-x64`) and Windows (`win32`)**: Not supported by prebuilt binaries. On Apple Silicon, ensure you are running an `arm64` Node.js runtime; otherwise build `bloodb` from source and set `BLOODB_BIN=/path/to/bloodb` (`BLOODB_SKIP_DOWNLOAD=1` during `npm install`).
 
 ## Usage
 
@@ -80,17 +93,19 @@ BlooDB v0.3 is **not recommended for production** yet. Blood `0.0.27` is pre-alp
 
 Publish npm only **after** the GitHub Release assets are live and verified:
 
-1. Push tag `vX.Y.Z` so `.github/workflows/release.yml` builds and publishes `bloodb-vX.Y.Z-linux-x64.tar.gz` and `SHA256SUMS.txt` on GitHub Releases.
-2. Verify the published GitHub Release assets download cleanly with `curl -fsSLI`:
+1. Push tag `vX.Y.Z` (matching `npm/package.json` and `app/bloodb/package.blood`) so `.github/workflows/release.yml` builds and publishes `bloodb-vX.Y.Z-linux-x64.tar.gz`, `bloodb-vX.Y.Z-linux-arm64.tar.gz`, `bloodb-vX.Y.Z-darwin-arm64.tar.gz`, and a unified `SHA256SUMS.txt` on GitHub Releases.
+2. Verify all published GitHub Release assets, checksums, and Git tag provenance before publishing to npm:
    ```bash
-   curl -fsSLI "https://github.com/heishi1HUMANITY/bloodb/releases/download/vX.Y.Z/bloodb-vX.Y.Z-linux-x64.tar.gz"
-   curl -fsSLI "https://github.com/heishi1HUMANITY/bloodb/releases/download/vX.Y.Z/SHA256SUMS.txt"
+   python3 scripts/verify_release.py verify-assets --version X.Y.Z --check-git-tag
    ```
-3. Publish from `npm/`:
+3. Publish from `npm/` (from the exact tagged commit so npm `gitHead` matches the Git tag commit). `npm/package.json` defines a `prepublishOnly` hook (`python3 ../scripts/verify_release.py prepublish-gate`) that automatically enforces a clean working tree, Git tag == `HEAD`, and live GitHub Release asset verification before `npm publish` uploads anything:
    ```bash
    cd npm && npm publish --access public
    ```
-4. Verify `npm install -D @bloodb/bloodb` in a fresh empty directory.
+4. Verify the published npm package tarball, `gitHead` == Git tag commit, and fresh install:
+   ```bash
+   python3 scripts/verify_release.py verify-npm --version X.Y.Z
+   ```
 
 ## License
 

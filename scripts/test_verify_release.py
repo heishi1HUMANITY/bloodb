@@ -1,0 +1,645 @@
+"""Unit tests for scripts/verify_release.py."""
+
+from __future__ import annotations
+
+import gzip
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import urllib.request
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import package_release as pr  # noqa: E402
+import test_package_release as tpr  # noqa: E402
+import verify_release as vr  # noqa: E402
+
+
+def _init_temp_git_repo(root: Path, pkg_ver: str = "0.3.1", npm_ver: str = "0.3.1") -> str:
+    (root / "app" / "bloodb").mkdir(parents=True)
+    (root / "npm").mkdir(parents=True)
+    (root / "app" / "bloodb" / "package.blood").write_text(
+        f'Package {{\n    name: "bloodb"\n    version: "{pkg_ver}"\n}}\n',
+        encoding="utf-8",
+    )
+    (root / "npm" / "package.json").write_text(
+        json.dumps({"name": "@bloodb/bloodb", "version": npm_ver}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init"], cwd=str(root), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(root), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(root), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, stdout=subprocess.DEVNULL)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(root), text=True).strip()
+
+
+def _build_full_release_dir(rel_dir: Path, version: str = "0.3.1") -> dict[str, Path]:
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    bins_dir = rel_dir.parent / "bins"
+    bins_dir.mkdir(parents=True, exist_ok=True)
+    bins: dict[str, Path] = {}
+    for plat in pr.SUPPORTED_PLATFORMS:
+        b = tpr._make_fake_binary(bins_dir / f"bloodb-{plat}", plat)
+        bins[plat] = b
+        pr.package_release(b, version, plat, rel_dir)
+    pr.aggregate_release_checksums(rel_dir, version, pr.SUPPORTED_PLATFORMS)
+    return bins
+
+
+class _QuietHandler(http.server.BaseHTTPRequestHandler):
+    routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path in self.routes:
+            status, body, headers = self.routes[path]
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+class _ThreadingTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class VerifyReleaseTests(unittest.TestCase):
+    def test_verify_tag_happy_mismatch_dirty_and_version_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            head1 = _init_temp_git_repo(repo, pkg_ver="0.3.1", npm_ver="0.3.1")
+            subprocess.run(["git", "tag", "v0.3.1"], cwd=str(repo), check=True)
+
+            # Happy path via CLI
+            out = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "verify_release.py"),
+                    "verify-tag",
+                    "--tag",
+                    "v0.3.1",
+                    "--require-clean",
+                    "--require-tag-commit",
+                    "--repo-root",
+                    str(repo),
+                ],
+                text=True,
+            )
+            info = json.loads(out)
+            self.assertEqual(info["tag"], "v0.3.1")
+            self.assertEqual(info["version"], "0.3.1")
+            self.assertEqual(info["head_commit"], head1)
+            self.assertEqual(info["tag_commit"], head1)
+
+            # Dirty tracked file rejection
+            (repo / "npm" / "package.json").write_text('{"name":"@bloodb/bloodb","version":"0.3.1","x":1}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_tag(tag="v0.3.1", require_clean=True, require_tag_commit=True, repo_root=repo)
+
+            # Commit second commit so tag != HEAD
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-m", "second"], cwd=str(repo), check=True, stdout=subprocess.DEVNULL)
+            with self.assertRaises(ValueError):
+                vr.verify_tag(tag="v0.3.1", require_clean=True, require_tag_commit=True, repo_root=repo)
+
+            # Tag mismatch with package version
+            with self.assertRaises(ValueError):
+                vr.verify_tag(tag="v0.3.2", repo_root=repo)
+
+            # Missing tag with require_tag_commit
+            subprocess.run(["git", "tag", "-d", "v0.3.1"], cwd=str(repo), check=True, stdout=subprocess.DEVNULL)
+            with self.assertRaises(ValueError):
+                vr.verify_tag(tag="v0.3.1", require_tag_commit=True, repo_root=repo)
+
+            # package.blood vs npm/package.json mismatch
+            (repo / "npm" / "package.json").write_text('{"name":"@bloodb/bloodb","version":"0.3.2"}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_tag(repo_root=repo)
+
+    def test_verify_assets_release_dir_and_manifest_failures(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_dir = root / "release"
+            bins = _build_full_release_dir(rel_dir, version="0.3.1")
+
+            # Happy path via --release-dir
+            res = vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+            self.assertEqual(res["version"], "0.3.1")
+            self.assertEqual(len(res["assets"]), 3)
+
+            sums_path = rel_dir / "SHA256SUMS.txt"
+            orig_sums = sums_path.read_text(encoding="utf-8")
+
+            # 1. Tampered checksum
+            sums_path.write_text(orig_sums.replace(orig_sums[:64], "0" * 64, 1), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+            # 2. Missing platform entry in SHA256SUMS.txt
+            sums_lines = orig_sums.splitlines()
+            sums_path.write_text("\n".join(sums_lines[:2]) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+            # 3. Extra entry in SHA256SUMS.txt
+            sums_path.write_text(orig_sums + ("a" * 64) + "  bloodb-v0.3.1-freebsd-x64.tar.gz\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+            # 4. Duplicate entry in SHA256SUMS.txt
+            sums_path.write_text(orig_sums + sums_lines[0] + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+            # 5. Empty line in SHA256SUMS.txt
+            sums_path.write_text(sums_lines[0] + "\n\n" + "\n".join(sums_lines[1:]) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+            sums_path.write_text(orig_sums, encoding="utf-8")
+
+            # 6. Wrong-arch binary inside tarball even when SHA256SUMS.txt matches!
+            darwin_tgz = rel_dir / "bloodb-v0.3.1-darwin-arm64.tar.gz"
+            with darwin_tgz.open("wb") as raw_out:
+                with gzip.GzipFile(filename="", mode="wb", compresslevel=9, mtime=0, fileobj=raw_out) as gz:
+                    with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                        for arc, src, mode in [
+                            ("LICENSE", pr.REPO_ROOT / "LICENSE", 0o644),
+                            ("README.md", pr.REPO_ROOT / "README.md", 0o644),
+                            ("bloodb", bins["linux-x64"], 0o755),
+                        ]:
+                            pr.add_regular_file_to_tar(tf, src, arc, mode)
+            new_sha = pr.sha256_file(darwin_tgz)
+            updated_lines = []
+            for line in sums_lines:
+                if line.endswith("bloodb-v0.3.1-darwin-arm64.tar.gz"):
+                    updated_lines.append(f"{new_sha}  bloodb-v0.3.1-darwin-arm64.tar.gz")
+                else:
+                    updated_lines.append(line)
+            sums_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+    def test_verify_assets_over_http_and_url_security(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_dir = root / "release"
+            _build_full_release_dir(rel_dir, version="0.3.1")
+
+            routes: dict[str, tuple[int, bytes, dict[str, str]]] = {
+                "/ok/SHA256SUMS.txt": (200, (rel_dir / "SHA256SUMS.txt").read_bytes(), {}),
+                "/redir/SHA256SUMS.txt": (302, b"", {"Location": "/ok/SHA256SUMS.txt"}),
+                "/bad-scheme/SHA256SUMS.txt": (302, b"", {"Location": "file:///etc/passwd"}),
+                "/bad-host/SHA256SUMS.txt": (302, b"", {"Location": "http://example.com/SHA256SUMS.txt"}),
+            }
+            for plat in pr.SUPPORTED_PLATFORMS:
+                name = f"bloodb-v0.3.1-{plat}.tar.gz"
+                data = (rel_dir / name).read_bytes()
+                routes[f"/ok/{name}"] = (200, data, {})
+                routes[f"/redir/{name}"] = (302, b"", {"Location": f"/ok/{name}"})
+
+            class Handler(_QuietHandler):
+                pass
+
+            Handler.routes = routes
+            server = _ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Happy path via local HTTP server (including 302 redirect)
+                out = subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(SCRIPTS_DIR / "verify_release.py"),
+                        "verify-assets",
+                        "--version",
+                        "0.3.1",
+                        "--base-url",
+                        f"{base}/redir",
+                    ],
+                    text=True,
+                )
+                summary = json.loads(out)
+                self.assertEqual(summary["version"], "0.3.1")
+                self.assertEqual(len(summary["assets"]), 3)
+
+                # Non-loopback http:// rejected
+                with self.assertRaises(ValueError):
+                    vr.verify_assets(version="0.3.1", base_url="http://example.com/releases")
+                with self.assertRaises(ValueError):
+                    vr.verify_assets(version="0.3.1", base_url="http://127.0.0.1.attacker.test/releases")
+
+                # Non-HTTP(S) redirect rejected
+                with self.assertRaises(ValueError):
+                    vr.verify_assets(version="0.3.1", base_url=f"{base}/bad-scheme")
+
+                # Redirect to non-loopback HTTP rejected
+                with self.assertRaises(ValueError):
+                    vr.verify_assets(version="0.3.1", base_url=f"{base}/bad-host")
+
+                # HTTPS -> HTTP downgrade redirect rejected by validate_release_url
+                with self.assertRaisesRegex(ValueError, "downgrade"):
+                    vr.validate_release_url("http://127.0.0.1:8080/SHA256SUMS.txt", saw_https=True)
+
+                # Missing hostname rejected (e.g. https://:443/foo)
+                with self.assertRaisesRegex(ValueError, "missing host"):
+                    vr.validate_release_url("https://:443/foo")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_verify_tag_rejects_untracked_file_under_npm(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(repo, pkg_ver="0.3.1", npm_ver="0.3.1")
+            subprocess.run(["git", "tag", "v0.3.1"], cwd=str(repo), check=True)
+
+            # Untracked file outside npm/ is ignored by --require-clean
+            (repo / "notes.txt").write_text("ok\n", encoding="utf-8")
+            vr.verify_tag(tag="v0.3.1", require_clean=True, require_tag_commit=True, repo_root=repo)
+
+            # Untracked file inside npm/ MUST fail --require-clean (npm publish could pack it)
+            (repo / "npm" / "lib").mkdir(parents=True)
+            (repo / "npm" / "lib" / "stray.cjs").write_text("console.log('stray');\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "npm/"):
+                vr.verify_tag(tag="v0.3.1", require_clean=True, require_tag_commit=True, repo_root=repo)
+
+    def test_parse_strict_sha256sums_rejects_non_canonical_formats(self):
+        h = "a" * 64
+        fname = "bloodb-v0.3.1-linux-x64.tar.gz"
+        expected = {fname}
+
+        # Valid canonical line
+        self.assertEqual(vr.parse_strict_sha256sums(f"{h}  {fname}\n", expected), {fname: h})
+
+        bad_inputs = [
+            f"{h}  {fname}\r\n",           # CRLF
+            f"{h} {fname}\n",              # 1 space
+            f"{h}\t{fname}\n",             # tab
+            f"{h}  *{fname}\n",            # binary asterisk
+            f"{h}   {fname}\n",            # 3 spaces
+            f"{h}\u00a0 {fname}\n",        # NBSP
+            f"{h}  {fname}\u2028\n",       # U+2028 line separator
+            f"{h}  {fname}",               # missing trailing newline
+            f"{h.upper()}  {fname}\n",     # uppercase hex
+        ]
+        for bad in bad_inputs:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    vr.parse_strict_sha256sums(bad, expected)
+
+    def test_verify_assets_sha_before_decompress_strict_dir_and_expected_sums(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_dir = root / "release"
+            _build_full_release_dir(rel_dir, version="0.3.1")
+
+            sums_path = rel_dir / "SHA256SUMS.txt"
+            expected_sums_copy = root / "expected_SHA256SUMS.txt"
+            expected_sums_copy.write_bytes(sums_path.read_bytes())
+
+            # --expected-sums byte-for-byte match passes
+            res = vr.verify_assets(
+                version="0.3.1",
+                release_dir=rel_dir,
+                expected_sums_path=expected_sums_copy,
+            )
+            self.assertEqual(len(res["assets"]), 3)
+
+            # --expected-sums mismatch fails
+            bad_expected = root / "bad_expected_SHA256SUMS.txt"
+            bad_expected.write_bytes(sums_path.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "byte-for-byte"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir, expected_sums_path=bad_expected)
+
+            # Unexpected file / symlink in --release-dir rejected
+            stray = rel_dir / "extra.txt"
+            stray.write_text("stray", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+            stray.unlink()
+
+            stray_link = rel_dir / "extra_link"
+            stray_link.symlink_to(sums_path)
+            with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+            stray_link.unlink()
+
+            # Corrupt/non-gzip tarball with wrong SHA raises SHA-256 mismatch BEFORE tar/gzip read
+            linux_tgz = rel_dir / "bloodb-v0.3.1-linux-x64.tar.gz"
+            saved_bytes = linux_tgz.read_bytes()
+            linux_tgz.write_bytes(b"NOT_GZIP_CORRUPT_DATA")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                vr.verify_assets(version="0.3.1", release_dir=rel_dir)
+
+            # Also verify SHA-256-first and --expected-sums in --base-url mode
+            routes: dict[str, tuple[int, bytes, dict[str, str]]] = {
+                "/bad/SHA256SUMS.txt": (200, sums_path.read_bytes(), {}),
+                "/good/SHA256SUMS.txt": (200, sums_path.read_bytes(), {}),
+            }
+            for plat in pr.SUPPORTED_PLATFORMS:
+                name = f"bloodb-v0.3.1-{plat}.tar.gz"
+                routes[f"/bad/{name}"] = (200, (rel_dir / name).read_bytes(), {})
+                routes[f"/good/{name}"] = (
+                    200,
+                    saved_bytes if plat == "linux-x64" else (rel_dir / name).read_bytes(),
+                    {},
+                )
+            linux_tgz.write_bytes(saved_bytes)
+
+            class Handler(_QuietHandler):
+                pass
+
+            Handler.routes = routes
+            server = _ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    vr.verify_assets(version="0.3.1", base_url=f"{base}/bad")
+
+                ok_res = vr.verify_assets(
+                    version="0.3.1",
+                    base_url=f"{base}/good",
+                    expected_sums_path=expected_sums_copy,
+                )
+                self.assertEqual(len(ok_res["assets"]), 3)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_fetch_url_bytes_no_redirect_body_drain_and_status_200_enforcement(self):
+        redirect_bytes_sent = 0
+
+        class _RedirectProbeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                nonlocal redirect_bytes_sent
+                if self.path == "/huge-redir":
+                    total_len = 20 * 1024 * 1024
+                    self.send_response(302)
+                    self.send_header("Location", "/final")
+                    self.send_header("Content-Length", str(total_len))
+                    self.end_headers()
+                    chunk = b"R" * 65536
+                    for _ in range(total_len // len(chunk)):
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                            redirect_bytes_sent += len(chunk)
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            break
+                    return
+                if self.path == "/final":
+                    body = b"ok-payload"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/no-content":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path == "/partial":
+                    body = b"part"
+                    self.send_response(206)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = _ThreadingTCPServer(("127.0.0.1", 0), _RedirectProbeHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            data = vr.fetch_url_bytes(f"{base}/huge-redir", max_bytes=1024)
+            self.assertEqual(data, b"ok-payload")
+            self.assertLess(redirect_bytes_sent, 2 * 1024 * 1024)
+
+            with self.assertRaisesRegex(ValueError, "Unexpected HTTP status 204"):
+                vr.fetch_url_bytes(f"{base}/no-content", max_bytes=1024)
+            with self.assertRaisesRegex(ValueError, "Unexpected HTTP status 206"):
+                vr.fetch_url_bytes(f"{base}/partial", max_bytes=1024)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_verify_npm_metadata(self):
+        head = "a" * 40
+        good_meta = {"name": "@bloodb/bloodb", "version": "0.3.1", "gitHead": head}
+        self.assertEqual(vr.verify_npm_metadata(good_meta, "0.3.1", head)["version"], "0.3.1")
+        self.assertEqual(vr.verify_npm_metadata({"version": "0.3.1"}, "0.3.1", None)["version"], "0.3.1")
+
+        # Missing gitHead fails
+        with self.assertRaises(ValueError):
+            vr.verify_npm_metadata({"name": "@bloodb/bloodb", "version": "0.3.1"}, "0.3.1", head)
+
+        # Mismatched gitHead fails
+        with self.assertRaises(ValueError):
+            vr.verify_npm_metadata({"version": "0.3.1", "gitHead": "b" * 40}, "0.3.1", head)
+
+        # Version mismatch fails
+        with self.assertRaises(ValueError):
+            vr.verify_npm_metadata({"version": "0.3.0", "gitHead": head}, "0.3.1", head)
+
+    def test_verify_npm_conflict_checks_empty_view_vendor_binary_and_skip_download(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_tgz = root / "bloodb.tgz"
+            fake_tgz.write_bytes(b"tgz")
+
+            # Conflict checks for --expected-git-head
+            with self.assertRaisesRegex(ValueError, "npm-tarball"):
+                vr.verify_npm(version="0.3.1", expected_git_head="a" * 40, npm_tarball=fake_tgz)
+            with self.assertRaisesRegex(ValueError, "skip-git-head-check"):
+                vr.verify_npm(version="0.3.1", expected_git_head="a" * 40, skip_git_head_check=True)
+
+            host_plat = pr.detect_host_platform()
+            head = "a" * 40
+            recorded_calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def make_fake_run(empty_view: bool = False, create_vendor: bool = True, latest_tag: str = "0.3.1"):
+                def fake_run(cmd, cwd=None, env=None, text=None, capture_output=None, check=False):
+                    recorded_calls.append((list(cmd), dict(env or {})))
+                    if cmd[:2] == ["npm", "view"] and "dist-tags" not in cmd:
+                        if empty_view:
+                            return subprocess.CompletedProcess(cmd, 0, stdout="   \n", stderr="")
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"name": "@bloodb/bloodb", "version": "0.3.1", "gitHead": head}),
+                            stderr="",
+                        )
+                    if cmd[:2] == ["npm", "view"] and "dist-tags" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"latest": latest_tag}),
+                            stderr="",
+                        )
+                    if cmd[:2] == ["npm", "install"]:
+                        pkg_dir = Path(cwd) / "node_modules" / "@bloodb" / "bloodb"
+                        pkg_dir.mkdir(parents=True, exist_ok=True)
+                        (pkg_dir / "package.json").write_text(
+                            json.dumps({"name": "@bloodb/bloodb", "version": "0.3.1"}),
+                            encoding="utf-8",
+                        )
+                        if create_vendor:
+                            vendor_dir = pkg_dir / "vendor"
+                            vendor_dir.mkdir(parents=True, exist_ok=True)
+                            vb = vendor_dir / f"bloodb-{host_plat}"
+                            vb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                            vb.chmod(0o755)
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if cmd[:2] == ["npx", "--no-install"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="bloodb 0.3.1\n", stderr="")
+                    if cmd[0] == "node":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"ok": True, "engine": "BlooDB 0.3.1", "httpUrl": "http://127.0.0.1:12345"}) + "\n",
+                            stderr="",
+                        )
+                    raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+                return fake_run
+
+            # Empty npm view stdout produces descriptive RuntimeError (not raw JSONDecodeError)
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run(empty_view=True)):
+                with self.assertRaisesRegex(RuntimeError, "empty/invalid JSON"):
+                    vr.verify_npm(version="0.3.1", expected_git_head=head)
+
+            # Non-latest dist-tag rejected unless allow_non_latest=True
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run(latest_tag="0.3.0")):
+                with self.assertRaisesRegex(ValueError, "dist-tag 'latest'"):
+                    vr.verify_npm(version="0.3.1", expected_git_head=head)
+
+            # Missing vendor/bloodb-<host> fails even if npx/node would otherwise lazy-download
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run(create_vendor=False)):
+                with self.assertRaisesRegex(RuntimeError, "postinstall did not install executable vendor binary"):
+                    vr.verify_npm(version="0.3.1", expected_git_head=head)
+
+            # Happy path: unversioned install, vendor binary checked, BLOODB_SKIP_DOWNLOAD=1 set on npx & node
+            recorded_calls.clear()
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run()):
+                summary = vr.verify_npm(
+                    version="0.3.1",
+                    expected_git_head=head,
+                    download_base_url="http://127.0.0.1:9999",
+                )
+            self.assertEqual(summary["vendor_binary"], f"vendor/bloodb-{host_plat}")
+            install_calls = [c for c, _ in recorded_calls if c[:2] == ["npm", "install"]]
+            self.assertEqual(install_calls[0][-1], "@bloodb/bloodb")
+            npx_envs = [e for c, e in recorded_calls if c[:2] == ["npx", "--no-install"]]
+            node_envs = [e for c, e in recorded_calls if c[0] == "node"]
+            self.assertEqual(npx_envs[0].get("BLOODB_SKIP_DOWNLOAD"), "1")
+            self.assertNotIn("BLOODB_DOWNLOAD_BASE_URL", npx_envs[0])
+            self.assertEqual(node_envs[0].get("BLOODB_SKIP_DOWNLOAD"), "1")
+            self.assertNotIn("BLOODB_DOWNLOAD_BASE_URL", node_envs[0])
+
+    def test_prepublish_gate_dry_run_and_publish_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            rel_dir = root / "release"
+            _init_temp_git_repo(repo, pkg_ver="0.3.1", npm_ver="0.3.1")
+            subprocess.run(["git", "tag", "v0.3.1"], cwd=str(repo), check=True)
+            _build_full_release_dir(rel_dir, version="0.3.1")
+
+            # 1. Dry-run offline mode passes even without release server or tag commit
+            dry_env = dict(os.environ, npm_config_dry_run="true")
+            dry_out = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "verify_release.py"),
+                    "prepublish-gate",
+                    "--repo-root",
+                    str(repo),
+                ],
+                env=dry_env,
+                text=True,
+            )
+            dry_summary = json.loads(dry_out)
+            self.assertEqual(dry_summary["mode"], "dry-run")
+            self.assertEqual(dry_summary["tag"], "v0.3.1")
+
+            # 2. Real publish mode (no npm_config_dry_run) enforces tag + clean + live assets
+            routes: dict[str, tuple[int, bytes, dict[str, str]]] = {
+                "/rel/SHA256SUMS.txt": (200, (rel_dir / "SHA256SUMS.txt").read_bytes(), {}),
+            }
+            for plat in pr.SUPPORTED_PLATFORMS:
+                name = f"bloodb-v0.3.1-{plat}.tar.gz"
+                routes[f"/rel/{name}"] = (200, (rel_dir / name).read_bytes(), {})
+
+            class Handler(_QuietHandler):
+                pass
+
+            Handler.routes = routes
+            server = _ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                pub_env = {k: v for k, v in os.environ.items() if k.lower() != "npm_config_dry_run"}
+                base_url = f"http://127.0.0.1:{port}/rel"
+                pub_out = subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(SCRIPTS_DIR / "verify_release.py"),
+                        "prepublish-gate",
+                        "--repo-root",
+                        str(repo),
+                        "--base-url",
+                        base_url,
+                    ],
+                    env=pub_env,
+                    text=True,
+                )
+                pub_summary = json.loads(pub_out)
+                self.assertEqual(pub_summary["mode"], "publish")
+                self.assertEqual(len(pub_summary["assets"]), 3)
+
+                # Untracked file inside npm/ fails publish gate
+                (repo / "npm" / "stray.js").write_text("x\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "npm/"):
+                    with mock.patch.dict(os.environ, pub_env, clear=True):
+                        vr.prepublish_gate(repo_root=repo, base_url=base_url)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

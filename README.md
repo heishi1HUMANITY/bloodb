@@ -40,7 +40,7 @@ await mongoose.disconnect();
 await db.stop();
 ```
 
-Or use the `BloodbMemoryServer` drop-in API (`linux-x64` prebuilt binary verified by SHA-256 on install; zero Blood toolchain required):
+Or use the `BloodbMemoryServer` drop-in API (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` Apple Silicon prebuilt binaries verified by SHA-256 on install; ARM64 tarballs ship from `v0.3.1+`, and musl/Alpine is not supported by prebuilt binaries; zero Blood toolchain required):
 
 ```js
 import { BloodbMemoryServer } from "@bloodb/bloodb";
@@ -150,7 +150,7 @@ blood pkg fetch
 blood check --all-errors && blood test
 blood run scripts/build.blood          # outputs dist/bloodb (native) and dist/bloodb.cgi (portable generic CPU)
 blood run scripts/verify.blood         # runs 6-gate unit, DST, CLI, CGI, HTTP/TLS, Wire & replication suite
-python3 scripts/package_release.py     # outputs dist/release/bloodb-v0.3.0-linux-x64.tar.gz + SHA256SUMS.txt
+python3 scripts/package_release.py     # auto-detects host platform (or pass --platform) -> dist/release/bloodb-v0.3.0-<platform>.tar.gz + SHA256SUMS.txt
 ```
 
 ### Server & CLI Quick Reference

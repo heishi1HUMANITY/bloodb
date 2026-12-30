@@ -12,24 +12,80 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Verify, Package & Publish Release
+  prepare:
+    name: Validate Tag & Versions
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            if [[ -n "${INPUT_TAG}" && "${INPUT_TAG}" != "${GITHUB_REF_NAME}" ]]; then
+              echo "ERROR: workflow input tag '${INPUT_TAG}' conflicts with git tag '${GITHUB_REF_NAME}'" >&2
+              exit 1
+            fi
+            TARGET_TAG="${GITHUB_REF_NAME}"
+            EXTRA_ARGS+=(--require-tag-commit)
+          else
+            TARGET_TAG="${INPUT_TAG}"
+          fi
+
+          ARGS=(verify-tag)
+          if [[ -n "$TARGET_TAG" ]]; then
+            ARGS+=(--tag "$TARGET_TAG")
+          fi
+
+          RESULT_JSON="$(python3 scripts/verify_release.py "${ARGS[@]}" "${EXTRA_ARGS[@]}")"
+          echo "$RESULT_JSON"
+          TAG="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$RESULT_JSON")"
+          VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$RESULT_JSON")"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & Package (${{ matrix.platform }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Ensure required system tools
+      - name: Ensure required system tools (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           missing=()
@@ -43,6 +99,35 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${missing[@]}"
           fi
+          clang --version | head -n 1
+          openssl version
+          node --version
+          python3 --version
+
+      - name: Ensure required system tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if [[ -d /opt/homebrew/opt/openssl@3/bin ]]; then
+            echo "/opt/homebrew/opt/openssl@3/bin" >> "$GITHUB_PATH"
+            export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
+          elif command -v brew >/dev/null 2>&1; then
+            OSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
+            if [[ -n "$OSSL_PREFIX" && -d "$OSSL_PREFIX/bin" ]]; then
+              echo "$OSSL_PREFIX/bin" >> "$GITHUB_PATH"
+              export PATH="$OSSL_PREFIX/bin:$PATH"
+            fi
+          fi
+          for cmd in clang openssl node python3 curl tar; do
+            command -v "$cmd" >/dev/null 2>&1 || {
+              echo "ERROR: missing required tool '$cmd' on macOS runner" >&2
+              exit 1
+            }
+          done
+          clang --version | head -n 1
+          openssl version
+          node --version
+          python3 --version
 
       - name: Cache verified Blood release archive
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -67,56 +152,47 @@ jobs:
             exit 1
           fi
 
-      - name: Resolve and validate release tag
-        id: meta
-        env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
-        run: |
-          set -euo pipefail
-          PKG_VER="$(python3 -c 'import pathlib,re; m=re.search(r"(?m)^\s*version:\s*\"([^\"]+)\"", pathlib.Path("app/bloodb/package.blood").read_text()); print(m.group(1))')"
-          NPM_VER="$(python3 -c 'import json,pathlib; print(json.loads(pathlib.Path("npm/package.json").read_text())["version"])')"
-          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
-          if [[ ! "$PKG_VER" =~ $SEMVER_RE ]]; then
-            echo "ERROR: invalid app/bloodb/package.blood version '$PKG_VER'" >&2
-            exit 1
-          fi
-          if [[ "$PKG_VER" != "$NPM_VER" ]]; then
-            echo "ERROR: app/bloodb/package.blood ($PKG_VER) != npm/package.json ($NPM_VER)" >&2
-            exit 1
-          fi
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
-            if [[ -n "${INPUT_TAG}" && "${INPUT_TAG}" != "${GITHUB_REF_NAME}" ]]; then
-              echo "ERROR: workflow input tag '${INPUT_TAG}' conflicts with git tag '${GITHUB_REF_NAME}'" >&2
-              exit 1
-            fi
-            TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            TAG="${INPUT_TAG}"
-          else
-            TAG="v${PKG_VER}"
-          fi
-          if [[ "$TAG" != "v${PKG_VER}" ]]; then
-            echo "ERROR: release tag '$TAG' does not match package version 'v${PKG_VER}'" >&2
-            exit 1
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
-
       - name: Run 6-Gate verification & release binary build (verify.blood)
         run: blood run scripts/verify.blood
 
       - name: Run toolchain & artifact doctor
         run: blood run .agents/skills/verify-bloodb/scripts/doctor.blood
 
-      - name: Package portable release tarball & SHA256SUMS.txt
+      - name: Inspect binary linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          ldd dist/bloodb.cgi
+          readelf -V dist/bloodb.cgi | awk '/Version needs/,0'
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "-V", "dist/bloodb.cgi"], text=True)
+          versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)]
+          highest = max(versions) if versions else (0, 0)
+          highest_str = ".".join(map(str, highest))
+          print(f"Highest GLIBC symbol version: GLIBC_{highest_str}")
+          if highest > (2, 36):
+              print(f"ERROR: GLIBC_{highest_str} exceeds maximum allowed 2.36", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Inspect binary linkage (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          file dist/bloodb.cgi
+          otool -L dist/bloodb.cgi
+
+      - name: Package portable release tarball
         env:
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           python3 scripts/package_release.py \
             --binary dist/bloodb.cgi \
             --version "$RELEASE_VERSION" \
-            --platform linux-x64 \
+            --platform "$TARGET_PLATFORM" \
             --out-dir dist/release
 
       - name: Verify npm package install against packaged release artifact
@@ -124,32 +200,202 @@ jobs:
           BLOODB_TEST_RELEASE_DIR: dist/release
         run: node --test npm/test/bloodb.test.mjs
 
-      - name: Upload release artifacts (dry-run / non-tag)
-        if: "!startsWith(github.ref, 'refs/tags/v')"
+      - name: Upload platform release tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bloodb-release-${{ steps.meta.outputs.tag }}
-          path: dist/release/*
+          name: release-tarball-${{ matrix.platform }}
+          path: dist/release/bloodb-v${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
 
-      - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  assemble:
+    name: Assemble & Sign Unified Release Bundle
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download platform release tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-tarball-*
+          merge-multiple: true
+          path: dist/release
+
+      - name: Aggregate unified SHA256SUMS.txt
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          TARBALL: dist/release/bloodb-${{ steps.meta.outputs.tag }}-linux-x64.tar.gz
-          SUMS: dist/release/SHA256SUMS.txt
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
+          python3 scripts/package_release.py \
+            --aggregate-dir dist/release \
+            --version "$RELEASE_VERSION" \
+            --platforms linux-x64,linux-arm64,darwin-arm64
+
+      - name: Verify unified release assets
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release.py verify-assets \
+            --version "$RELEASE_VERSION" \
+            --release-dir dist/release \
+            --platforms linux-x64,linux-arm64,darwin-arm64
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bloodb-release-${{ needs.prepare.outputs.tag }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  verify-release:
+    name: Verify Consumer Bundle (${{ matrix.platform }})
+    needs: [prepare, assemble]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download unified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodb-release-${{ needs.prepare.outputs.tag }}
+          path: dist/release
+
+      - name: Verify unified SHA256SUMS.txt natively (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Verify unified SHA256SUMS.txt natively (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          (cd dist/release && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Verify all release assets structure & architecture
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release.py verify-assets \
+            --version "$RELEASE_VERSION" \
+            --release-dir dist/release \
+            --platforms linux-x64,linux-arm64,darwin-arm64
+
+      - name: Extract and smoke-test target binary via npm suite (zero Blood toolchain)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-bin"
+          tar -xzf "dist/release/bloodb-v${RELEASE_VERSION}-${TARGET_PLATFORM}.tar.gz" \
+            -C "$RUNNER_TEMP/release-bin" bloodb
+          GOT_VER="$("$RUNNER_TEMP/release-bin/bloodb" --version)"
+          if [[ "$GOT_VER" != "bloodb ${RELEASE_VERSION}" ]]; then
+            echo "ERROR: extracted binary --version '$GOT_VER' != 'bloodb ${RELEASE_VERSION}'" >&2
+            exit 1
+          fi
+          BLOODB_TEST_RELEASE_DIR=dist/release \
+            BLOODB_TEST_BIN="$RUNNER_TEMP/release-bin/bloodb" \
+            node --test npm/test/bloodb.test.mjs
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, assemble, verify-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download unified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bloodb-release-${{ needs.prepare.outputs.tag }}
+          path: dist/release
+
+      - name: Re-verify tag commit parity & local release bundle
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release.py verify-assets \
+            --version "$RELEASE_VERSION" \
+            --release-dir dist/release \
+            --platforms linux-x64,linux-arm64,darwin-arm64 \
+            --check-git-tag
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/release/bloodb-v${VERSION}-linux-x64.tar.gz"
+            "dist/release/bloodb-v${VERSION}-linux-arm64.tar.gz"
+            "dist/release/bloodb-v${VERSION}-darwin-arm64.tar.gz"
+            "dist/release/SHA256SUMS.txt"
+          )
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TARBALL" "$SUMS" --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" "$TARBALL" "$SUMS" \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "BlooDB ${TAG}" \
               --generate-notes
           fi
 
+      - name: Verify live published GitHub Release assets
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if python3 scripts/verify_release.py verify-assets \
+              --version "$VERSION" \
+              --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+              --expected-sums dist/release/SHA256SUMS.txt \
+              --platforms linux-x64,linux-arm64,darwin-arm64; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then
+              exit 1
+            fi
+            echo "Attempt ${attempt} failed; retrying in 5s for GitHub Release CDN propagation..." >&2
+            sleep 5
+          done
+
 # Manual release publish order (never run npm publish before GitHub Release assets are live):
-#   1. Push tag vX.Y.Z so this workflow builds & publishes bloodb-vX.Y.Z-linux-x64.tar.gz and SHA256SUMS.txt on GitHub Releases.
-#   2. Verify the published GitHub Release assets download cleanly with `curl -fsSLI`.
-#   3. Publish from npm/: `cd npm && npm publish --access public`.
-#   4. Verify `npm install -D @bloodb/bloodb` in a fresh empty directory.
+#   1. Run `python3 scripts/verify_release.py verify-tag --require-clean --require-tag-commit` before/after tagging vX.Y.Z.
+#   2. Push tag vX.Y.Z so this workflow builds, verifies, and publishes linux-x64, linux-arm64, darwin-arm64 tarballs + SHA256SUMS.txt.
+#   3. Verify live GitHub Release assets: `python3 scripts/verify_release.py verify-assets --version X.Y.Z`.
+#   4. Publish from npm/: `cd npm && npm publish --access public`.
+#   5. Verify published npm package end-to-end: `python3 scripts/verify_release.py verify-npm --version X.Y.Z`.

@@ -49,6 +49,7 @@
   },
   "scripts": {
     "postinstall": "node ./scripts/postinstall.cjs",
+    "prepublishOnly": "python3 ../scripts/verify_release.py prepublish-gate",
     "test": "node --test ./test/*.test.mjs"
   }
 }
