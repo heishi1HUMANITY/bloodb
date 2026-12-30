@@ -207,7 +207,7 @@ test "in_memory watch fails closed when evicted from change ring" {
             let r0 = mem_test_exec(mut eng, r#"{"action":"insertOne","collection":"c","document":{"_id":"seed","v":1}}"#)?
             assert r0.status == 200u16
             let covered_evs = bloodb.engine.load_change_events_hot(
-                eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, .None, 100u64,
+                eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, bloodb.engine.ChangeFilter.All, 100u64,
             )?
             assert covered_evs.len() == 1u64
             let r_w0 = mem_test_exec(mut eng, r#"{"action":"watch","sinceLsn":0}"#)?
@@ -229,7 +229,7 @@ test "in_memory watch fails closed when evicted from change ring" {
             // Non-empty wal.log case: evicted sinceLsn=0 must fail with ValidationFailed, never Corrupt or silent skip.
             let res_ev_wal = try {
                 bloodb.engine.load_change_events_hot(
-                    eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, .None, 100u64,
+                    eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, bloodb.engine.ChangeFilter.All, 100u64,
                 )?
             }
             let is_val_wal = match res_ev_wal {
@@ -244,7 +244,7 @@ test "in_memory watch fails closed when evicted from change ring" {
             let _ = bloodb.engine.checkpoint_locked(mut eng)?
             let res_ev_empty = try {
                 bloodb.engine.load_change_events_hot(
-                    eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, .None, 100u64,
+                    eng.state, eng.data_dir, eng.storage_mode, 0u64, .None, bloodb.engine.ChangeFilter.All, 100u64,
                 )?
             }
             let is_val_empty = match res_ev_empty {

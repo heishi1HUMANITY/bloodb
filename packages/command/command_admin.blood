@@ -161,13 +161,26 @@ priv fn parse_watch_cursor_params(req: bloodb.doc.DocValue) -> (u64, Option<u64>
 
 priv fn exec_watch_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let (since_lsn, since_op) = parse_watch_cursor_params(req)?
-    let col_filter: Option<str> = match req.get("collection") {
+    let db_opt = opt_req_db(req)?
+    let col_opt: Option<str> = match req.get("collection") {
         .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s) }
-        _ => .None
+        .Some(.Null) => .None
+        .None => .None
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "'collection' must be a string" }
+    }
+    let filter = match col_opt {
+        .Some(c) => {
+            let ns = bloodb.engine.Namespace.new(db_opt ?? bloodb.engine.DEFAULT_DB_NAME, c)?
+            bloodb.engine.ChangeFilter.Collection { storage_key: ns.storage_key() }
+        }
+        .None => match db_opt {
+            .Some(db) => bloodb.engine.ChangeFilter.Db { db }
+            .None => bloodb.engine.ChangeFilter.All
+        }
     }
     let limit_i = (req.get("limit") ?? bloodb.doc.DocValue.Int(100i64)).as_i64() ?? 100i64
     let limit = if limit_i < 0i64 { 0u64 } else { limit_i.to_u64() }
-    let events = bloodb.engine.load_change_events_hot(eng.state, eng.data_dir, eng.storage_mode, since_lsn, since_op, col_filter, limit)?
+    let events = bloodb.engine.load_change_events_hot(eng.state, eng.data_dir, eng.storage_mode, since_lsn, since_op, filter, limit)?
     let arr: Vec<bloodb.doc.DocValue> = Vec.with_capacity<bloodb.doc.DocValue>(events.len())
     let i: u64 = 0u64
     while i < events.len() {

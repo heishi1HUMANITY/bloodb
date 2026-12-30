@@ -155,6 +155,9 @@ pub fn decode_tx_ops(v: bloodb.doc.DocValue) -> Vec<TxOp> fails { bloodb.doc.DbE
                     .Some(.Str(s)) => s
                     _ => fail bloodb.doc.DbError.Corrupt { msg: "WAL op missing string 'col'" }
                 }
+                if Namespace.parse_storage_key(col) is .None {
+                    fail bloodb.doc.DbError.Corrupt { msg: "WAL op has invalid or non-canonical collection key '${col}'" }
+                }
                 if kind == "putDoc" {
                     out.push(decode_wal_put_doc_op(move col, it)?)
                 } else if kind == "delDoc" {
@@ -255,6 +258,10 @@ pub fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { bloodb.doc.DbErro
 pub fn verify_tx_ops_strict_for_write(ops: Vec<TxOp>) fails { bloodb.doc.DbError } {
     let i: u64 = 0u64
     while i < ops.len() {
+        let col = extract_tx_op_col(ops[i])
+        if Namespace.parse_storage_key(col) is .None {
+            fail bloodb.doc.DbError.ValidationFailed { msg: "Refusing unreadable WAL frame: invalid or non-canonical collection key '${col}'" }
+        }
         match ops[i] {
             .PutDoc { id_key, doc, .. } => {
                 try { bloodb.doc.verify_stored_doc_id_key(id_key, doc, "WAL putDoc")? } catch {

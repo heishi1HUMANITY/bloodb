@@ -145,10 +145,18 @@ pub fn record_change_event_with_budget(
     }
 }
 
-priv fn change_event_matches_col_filter(ev_col: str, col_filter: Option<str>) -> bool {
-    match col_filter {
-        .Some(cf) => cf.is_empty() || ev_col == cf
-        .None => true
+/// Filter scope for change stream queries (`All`, `Db`, or `Collection`).
+pub enum ChangeFilter {
+    All,
+    Db { db: str },
+    Collection { storage_key: str },
+}
+
+priv fn change_event_matches_filter(ev_col: str, filter: ChangeFilter) -> bool {
+    match filter {
+        .All => true
+        .Db { db } => Namespace.col_in_db(ev_col, db).is_some()
+        .Collection { storage_key } => storage_key.is_empty() || ev_col == storage_key
     }
 }
 
@@ -157,7 +165,7 @@ pub fn read_change_events_from_ring(
     ring: Vec<ChangeEvent>,
     since_lsn: u64,
     since_op: Option<u64>,
-    col_filter: Option<str>,
+    filter: ChangeFilter,
     limit: u64,
 ) -> Vec<ChangeEvent> {
     let out: Vec<ChangeEvent> = []
@@ -165,7 +173,7 @@ pub fn read_change_events_from_ring(
     while i < ring.len() {
         let ev = ring[i]
         if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op)
-            && change_event_matches_col_filter(ev.collection, col_filter)
+            && change_event_matches_filter(ev.collection, filter)
         {
             out.push(ev.clone())
             if limit > 0u64 && out.len() >= limit {
@@ -235,7 +243,7 @@ priv fn append_frame_change_events(
     frame: WalFrame,
     since_lsn: u64,
     since_op: Option<u64>,
-    col_filter: Option<str>,
+    filter: ChangeFilter,
     limit: u64,
     mut out: Vec<ChangeEvent>,
 ) -> bool {
@@ -245,7 +253,7 @@ priv fn append_frame_change_events(
         if tx_op_to_change_event(frame.ops[j], frame.lsn, ev_idx, frame.timestamp_ms) is .Some(ev) {
             ev_idx = ev_idx + 1u64
             if event_is_after(ev.lsn, ev.op_index, since_lsn, since_op)
-                && change_event_matches_col_filter(ev.collection, col_filter)
+                && change_event_matches_filter(ev.collection, filter)
             {
                 out.push(move ev)
                 if limit > 0u64 && out.len() >= limit {
@@ -277,7 +285,7 @@ priv fn scan_seg_change_events(
     seg: (str, bool),
     since_lsn: u64,
     since_op: Option<u64>,
-    col_filter: Option<str>,
+    filter: ChangeFilter,
     limit: u64,
     mut last_seen: u64,
     mut seen_digests: std.Map<u64, Vec<u8>>,
@@ -294,7 +302,7 @@ priv fn scan_seg_change_events(
                 verify_change_seg_frame_seq(frame.lsn, conflict_digest, seg_name, mut file_prev_lsn, mut seen_digests)?
                 validate_global_next_lsn(frame.lsn, last_seen, seg_name)?
                 last_seen = frame.lsn
-                if append_frame_change_events(frame, since_lsn, since_op, col_filter, limit, mut out) {
+                if append_frame_change_events(frame, since_lsn, since_op, filter, limit, mut out) {
                     return true
                 }
                 pos = next_off
@@ -325,7 +333,7 @@ pub fn load_change_events_from_wal_at(
     data_dir: str,
     since_lsn: u64,
     since_op: Option<u64>,
-    col_filter: Option<str>,
+    filter: ChangeFilter,
     limit: u64,
 ) -> Vec<ChangeEvent> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let out: Vec<ChangeEvent> = []
@@ -337,7 +345,7 @@ pub fn load_change_events_from_wal_at(
     let s: u64 = 0u64
     while s < segs.len() {
         if read_optional_wal_segment(data_dir, arch_dir, segs[s])? is .Some(raw) {
-            if scan_seg_change_events(raw.view_of(), segs[s], since_lsn, since_op, col_filter, limit, mut last_seen, mut seen_digests, mut out)? {
+            if scan_seg_change_events(raw.view_of(), segs[s], since_lsn, since_op, filter, limit, mut last_seen, mut seen_digests, mut out)? {
                 return out
             }
         }

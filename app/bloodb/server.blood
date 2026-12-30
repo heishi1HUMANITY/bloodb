@@ -614,18 +614,33 @@ priv fn handle_changes_req(
         .Ok(t) => t
         .Err(e) => return json_response(e.http_status(), e.to_json())
     }
-    let col_filter = query_param(q, "collection")
+    let db_opt = query_param(q, "db")
+    let col_opt = query_param(q, "collection")
     let (st, payload) = std.sync.Shared.with_mutex<bloodb.command.CommandHost, (u16, str)>(host_shared, { mut host =>
         try {
+            if db_opt is .Some(db) {
+                bloodb.engine.validate_db_name(db)?
+            }
+            let (filter, perm_col) = match col_opt {
+                .Some(col) => {
+                    let ns = bloodb.engine.Namespace.new(db_opt ?? bloodb.engine.DEFAULT_DB_NAME, col)?
+                    let ckey = ns.storage_key()
+                    (bloodb.engine.ChangeFilter.Collection { storage_key: ckey.clone() }, Option<str>.Some(ckey))
+                }
+                .None => match db_opt {
+                    .Some(db) => (bloodb.engine.ChangeFilter.Db { db }, Option<str>.None)
+                    .None => (bloodb.engine.ChangeFilter.All, Option<str>.None)
+                }
+            }
             let lock_fd = bloodb.engine.acquire_lock(host.eng, false)?
             defer std.sys.Fs.close_quiet(move lock_fd)
             bloodb.engine.sync_state_locked(mut host.eng, false)?
             let cred = key ?? ""
             let p = bloodb.engine.authenticate_request(host.eng.api_key, host.eng.state.auth, cred, bloodb.engine.wall_now_ms())?
-            if !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.Read, col_filter) {
+            if !bloodb.engine.principal_allows(p, bloodb.engine.PermKind.Read, perm_col) {
                 fail bloodb.doc.DbError.Forbidden { msg: "Permission denied for /changes" }
             }
-            let events = bloodb.engine.load_change_events_hot(host.eng.state, host.eng.data_dir, host.eng.storage_mode, since_lsn, since_op, col_filter, limit)?
+            let events = bloodb.engine.load_change_events_hot(host.eng.state, host.eng.data_dir, host.eng.storage_mode, since_lsn, since_op, filter, limit)?
             let (r_lsn, r_op) = bloodb.engine.compute_change_resume(events, since_lsn, since_op, host.eng.state.last_lsn, limit)
             (200u16, format_change_stream_sse_token(events, r_lsn, r_op))
         } catch {

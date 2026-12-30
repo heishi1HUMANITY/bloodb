@@ -79,6 +79,17 @@ priv fn bidx_validate_filename(filename: str, col_name: str, kind_ch: str) -> bo
     }
 }
 
+priv fn bidx_validated_save_filename(col_name: str, gen: u64, kind_ch: str, slot: u64) -> str fails { bloodb.doc.DbError } {
+    if Namespace.parse_storage_key(col_name) is .None {
+        fail bloodb.doc.DbError.Corrupt { msg: "Invalid or non-canonical collection key '${col_name}' for BIDX sidecar" }
+    }
+    let fname = index_sidecar_filename(col_name, gen, kind_ch, slot)
+    if !bidx_validate_filename(fname, col_name, kind_ch) {
+        fail bloodb.doc.DbError.Corrupt { msg: "Invalid BIDX sidecar filename '${fname}'" }
+    }
+    fname
+}
+
 priv fn bidx_read_u16_le(data: [u8], off: u64) -> u16 fails { bloodb.doc.DbError } {
     if off > data.len || data.len - off < 2u64 {
         fail bloodb.doc.DbError.Corrupt { msg: "Truncated u16 in BIDX sidecar" }
@@ -429,6 +440,7 @@ pub fn save_btree_index_sidecar(
     lsn: u64,
     idx: MemIndex,
 ) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let fname = bidx_validated_save_filename(col_name, gen, "b", slot)?
     let meta = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut meta, "col", bloodb.doc.DocValue.Str(col_name.clone()))
     bloodb.doc.set_field(mut meta, "slot", bloodb.doc.DocValue.Int(slot.to_i64()))
@@ -490,7 +502,6 @@ pub fn save_btree_index_sidecar(
     if chunk_count > 0u64 {
         bidx_push_compressed_chunk(mut payload, chunk.view_of())?
     }
-    let fname = index_sidecar_filename(col_name, gen, "b", slot)
     write_bidx_file(data_dir, fname, BIDX_KIND_BTREE, gen, lsn, payload.view_of())?
     fname
 }
@@ -714,6 +725,7 @@ pub fn save_text_index_sidecar(
     lsn: u64,
     idx: TextIndex,
 ) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let fname = bidx_validated_save_filename(col_name, gen, "t", slot)?
     let meta = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut meta, "col", bloodb.doc.DocValue.Str(col_name.clone()))
     bloodb.doc.set_field(mut meta, "slot", bloodb.doc.DocValue.Int(slot.to_i64()))
@@ -751,7 +763,6 @@ pub fn save_text_index_sidecar(
     if ccount > 0u64 {
         bidx_push_tagged_chunk(mut payload, BIDX_TEXT_TAG_POSTINGS, chunk.view_of())?
     }
-    let fname = index_sidecar_filename(col_name, gen, "t", slot)
     write_bidx_file(data_dir, fname, BIDX_KIND_TEXT, gen, lsn, payload.view_of())?
     fname
 }
@@ -883,6 +894,7 @@ pub fn save_vector_index_sidecar(
     lsn: u64,
     idx: VectorIndex,
 ) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let fname = bidx_validated_save_filename(col_name, gen, "v", slot)?
     let meta = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut meta, "col", bloodb.doc.DocValue.Str(col_name.clone()))
     bloodb.doc.set_field(mut meta, "slot", bloodb.doc.DocValue.Int(slot.to_i64()))
@@ -930,7 +942,6 @@ pub fn save_vector_index_sidecar(
         }
         i = i + 1u64
     }
-    let fname = index_sidecar_filename(col_name, gen, "v", slot)
     write_bidx_file(data_dir, fname, BIDX_KIND_VECTOR, gen, lsn, payload.view_of())?
     fname
 }
