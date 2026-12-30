@@ -133,6 +133,9 @@ jobs:
       - name: Run hermetic E2E review suite
         run: python3 scripts/e2e_review_suite.py dist/bloodb
 
+      - name: Run npm package E2E tests
+        run: node --test npm/test/bloodb.test.mjs
+
       - name: Upload Quality V3 CC & Lint reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

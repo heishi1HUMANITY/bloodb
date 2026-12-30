@@ -8,3 +8,6 @@ __pycache__/
 .cache/
 scripts/mongo_compat/node_modules/
 scripts/mongo_compat/reports/
+npm/vendor/
+npm/node_modules/
+npm/*.tgz

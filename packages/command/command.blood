@@ -234,7 +234,7 @@ priv fn dispatch_locked_command(
 priv fn build_ping_health_envelope(is_replica: bool, storage_mode: bloodb.engine.StorageMode) -> bloodb.doc.DocValue {
     let r = bloodb.doc.doc_empty_obj()
     bloodb.doc.set_field(mut r, "status", bloodb.doc.DocValue.Str("ok"))
-    bloodb.doc.set_field(mut r, "engine", bloodb.doc.DocValue.Str("BlooDB 0.2.1"))
+    bloodb.doc.set_field(mut r, "engine", bloodb.doc.DocValue.Str("BlooDB 0.3.0"))
     bloodb.doc.set_field(mut r, "role", bloodb.doc.DocValue.Str(if is_replica { "replica" } else { "primary" }))
     bloodb.doc.set_field(mut r, "storageMode", bloodb.doc.DocValue.Str(storage_mode.as_str()))
     ok_envelope(move r)

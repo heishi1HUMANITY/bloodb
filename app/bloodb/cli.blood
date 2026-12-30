@@ -1,7 +1,7 @@
 namespace bloodb
 
 /// CLI usage banner.
-pub const CLI_HELP: str = "BlooDB 0.2.1 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654] [--data ./bloodb_data | --in-memory] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017] [--mongo-max-conns N] [--replica-of http://host:port]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR | --in-memory] [--api-key KEY]            (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
+pub const CLI_HELP: str = "BlooDB 0.3.0 — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654|0] [--data ./bloodb_data | --in-memory] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017|0] [--mongo-max-conns N] [--replica-of http://host:port] [--ready-json]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR | --in-memory] [--api-key KEY]            (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
 
 /// Write raw bytes to stdout, ignoring broken-pipe / stdout I/O errors.
 priv fn write_stdout_quiet(bytes: [u8]) needs { std.sys.Stdio } {
@@ -188,14 +188,14 @@ priv fn run_shell_loop(mut eng: bloodb.engine.Engine, api_key: Option<str>) -> u
 /// Interactive REPL shell supporting raw MQL JSON plus convenience shorthands.
 priv fn run_shell(data_dir: str, api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let eng = bloodb.engine.Engine.new(data_dir, .None)
-    println_out("BlooDB 0.2.1 interactive shell (data: ${data_dir}). Type 'help' or JSON command, 'exit' to quit.")
+    println_out("BlooDB 0.3.0 interactive shell (data: ${data_dir}). Type 'help' or JSON command, 'exit' to quit.")
     run_shell_loop(mut eng, api_key)
 }
 
 /// Interactive ephemeral REPL shell backed by `std.sys.MemFs`.
 priv fn run_shell_in_memory(api_key: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let eng = bloodb.engine.Engine.new_in_memory(.None)
-    println_out("BlooDB 0.2.1 interactive shell (storage: in-memory). Type 'help' or JSON command, 'exit' to quit.")
+    println_out("BlooDB 0.3.0 interactive shell (storage: in-memory). Type 'help' or JSON command, 'exit' to quit.")
     run_shell_loop(mut eng, api_key)
 }
 
@@ -218,6 +218,7 @@ priv struct CliParsedOpts {
     pretty: bool,
     dry_run: bool,
     allow_interior: bool,
+    ready_json: bool,
     keep_segments: u64,
     positionals: Vec<str>,
 }
@@ -247,6 +248,7 @@ priv fn default_cli_opts() -> CliParsedOpts needs { std.sys.Env } {
         pretty: false,
         dry_run: false,
         allow_interior: false,
+        ready_json: false,
         keep_segments: 0u64,
         positionals: [],
     }
@@ -271,7 +273,11 @@ priv fn run_cli_cgi_subcmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs
     0u8
 }
 
-priv fn parse_cli_port_value(raw: str, flag: str) -> Option<u16> needs { std.sys.Stdio } {
+priv fn parse_cli_port_value(raw: str, flag: str, allow_zero: bool) -> Option<u16> needs { std.sys.Stdio } {
+    if !is_canonical_ascii_uint(raw) {
+        std.sys.Stdio.eprintln("error: invalid ${flag}")
+        return .None
+    }
     let p_opt: Option<u64> = try std.num.parse_u64(raw)
     let p = match p_opt {
         .Some(v) => v
@@ -280,8 +286,9 @@ priv fn parse_cli_port_value(raw: str, flag: str) -> Option<u16> needs { std.sys
             return .None
         }
     }
-    if p == 0u64 || p > 65535u64 {
-        std.sys.Stdio.eprintln("error: ${flag} must be 1..65535")
+    if (!allow_zero && p == 0u64) || p > 65535u64 {
+        let range_label = if allow_zero { "0..65535" } else { "1..65535" }
+        std.sys.Stdio.eprintln("error: ${flag} must be ${range_label}")
         return .None
     }
     .Some(p.to_u16())
@@ -326,19 +333,19 @@ priv fn apply_cli_str_option(mut opts: CliParsedOpts, flag: str, val: str) -> bo
 
 priv fn apply_cli_num_option(mut opts: CliParsedOpts, flag: str, val: str) -> Option<bool> needs { std.sys.Stdio } {
     if flag == "--port" {
-        return match parse_cli_port_value(val, "--port") {
+        return match parse_cli_port_value(val, "--port", true) {
             .Some(p) => { opts.port = p; .Some(true) }
             .None => .Some(false)
         }
     }
     if flag == "--mongo-port" {
-        return match parse_cli_port_value(val, "--mongo-port") {
+        return match parse_cli_port_value(val, "--mongo-port", true) {
             .Some(mp) => { opts.mongo_port = .Some(mp); .Some(true) }
             .None => .Some(false)
         }
     }
     if flag == "--mongo-max-conns" {
-        return match parse_cli_port_value(val, "--mongo-max-conns") {
+        return match parse_cli_port_value(val, "--mongo-max-conns", false) {
             .Some(mc) => { opts.mongo_max_conns = mc.to_u64(); .Some(true) }
             .None => .Some(false)
         }
@@ -391,6 +398,10 @@ priv fn apply_cli_bool_flag(mut opts: CliParsedOpts, flag: str) -> bool {
     }
     if flag == "--allow-interior" {
         opts.allow_interior = true
+        return true
+    }
+    if flag == "--ready-json" {
+        opts.ready_json = true
         return true
     }
     false
@@ -457,6 +468,7 @@ priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Cl
         mongo_max_conns: opts.mongo_max_conns,
         replica_of: opts.replica_of.clone(),
         in_memory: opts.in_memory,
+        ready_json: opts.ready_json,
     }
     try {
         run_http_server_opts(sopts)?
@@ -625,6 +637,10 @@ priv fn validate_cli_in_memory_opts(sub: str, opts: CliParsedOpts) -> Option<u8>
 
 priv fn dispatch_parsed_cli_subcmd(sub: str, opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     if validate_cli_in_memory_opts(sub, opts) is .Some(code) { return code }
+    if opts.ready_json && sub != "serve" {
+        std.sys.Stdio.eprintln("error: --ready-json is only supported for 'serve'")
+        return 2u8
+    }
     if sub == "serve" { return exec_cli_serve(opts) }
     if sub == "shell" {
         if opts.in_memory {
@@ -656,7 +672,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Cl
         return 0u8
     }
     if sub == "--version" || sub == "-V" || sub == "version" {
-        println_out("bloodb 0.2.1")
+        println_out("bloodb 0.3.0")
         return 0u8
     }
     if sub == "cgi" {

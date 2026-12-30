@@ -1,0 +1,51 @@
+{
+  "name": "bloodb",
+  "version": "0.3.0",
+  "description": "Fast ~6.7 MB standalone MongoDB-compatible database in pure safe Blood for tests & local dev",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/heishi1HUMANITY/bloodb.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/heishi1HUMANITY/bloodb#readme",
+  "bugs": {
+    "url": "https://github.com/heishi1HUMANITY/bloodb/issues"
+  },
+  "keywords": [
+    "bloodb",
+    "mongodb",
+    "mongodb-memory-server",
+    "in-memory",
+    "database",
+    "testing",
+    "mongoose"
+  ],
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "dependencies": {},
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.mjs",
+      "require": "./lib/index.cjs"
+    }
+  },
+  "main": "./lib/index.cjs",
+  "types": "./lib/index.d.ts",
+  "bin": {
+    "bloodb": "./bin/bloodb.cjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "postinstall": "node ./scripts/postinstall.cjs",
+    "test": "node --test ./test/*.test.mjs"
+  }
+}

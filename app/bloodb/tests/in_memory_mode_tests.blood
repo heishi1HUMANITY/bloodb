@@ -538,20 +538,11 @@ test "in_memory server HTTP Wire health repl rejection and TLS host PEM pre-read
         let h_tls_cli = bound_tls.handle()
         defer h_tls_cli.release()
 
-        let mongo_fd = try {
+        let (mongo_fd, mongo_port) = try {
             bind_mongo_listener(addr, 0u16)?
         } catch {
             e => {
                 cleanup_bound_server_resources(move bound_http, move tls_srv_opt, .None)
-                bound_tls.close()
-                fail e
-            }
-        }
-        let mongo_port = try {
-            std.sys.Net.local_port(mongo_fd)?
-        } catch {
-            e => {
-                cleanup_bound_server_resources(move bound_http, move tls_srv_opt, .Some(move mongo_fd))
                 bound_tls.close()
                 fail e
             }
