@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Runnable examples, migration guide & architecture docs ([#21](https://github.com/heishi1HUMANITY/bloodb/issues/21)):** Added standalone example suites under `examples/{mongoose,vitest,jest,pymongo,github-actions}`, [`scripts/verify_examples.py`](scripts/verify_examples.py) with CI and post-release npm smoke checks, [`docs/migration.md`](docs/migration.md) for migrating from `mongodb-memory-server`, and [`docs/architecture.md`](docs/architecture.md) covering BlooDB internals.
+
 ## [0.3.1] - 2026-12-30
 
 ### Added

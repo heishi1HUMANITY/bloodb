@@ -156,6 +156,9 @@ jobs:
       - name: Run npm package E2E tests
         run: node --test npm/test/bloodb.test.mjs
 
+      - name: Run CI-verified runnable examples (local-pack parity)
+        run: python3 scripts/verify_examples.py --mode local-pack --binary dist/bloodb.cgi
+
       - name: Upload Quality V3 CC & Lint reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

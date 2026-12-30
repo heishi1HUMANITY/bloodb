@@ -1,0 +1,58 @@
+name: Examples Smoke (Published npm)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published @bloodb/bloodb version to verify (defaults to npm/package.json)"
+        required: false
+        default: ""
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: examples-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Verify Runnable Examples Against Published npm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Ensure required system tools
+        run: |
+          set -euo pipefail
+          missing=()
+          command -v node >/dev/null 2>&1 || missing+=(nodejs)
+          command -v npm >/dev/null 2>&1 || missing+=(npm)
+          command -v python3 >/dev/null 2>&1 || missing+=(python3)
+          if ! python3 -m venv --help >/dev/null 2>&1; then
+            missing+=(python3-venv)
+          fi
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+          node --version
+          npm --version
+          python3 --version
+
+      - name: Run published-package smoke checks for all runnable examples
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          ARGS=(--mode published)
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            ARGS+=(--version "${INPUT_VERSION}")
+          fi
+          python3 scripts/verify_examples.py "${ARGS[@]}"

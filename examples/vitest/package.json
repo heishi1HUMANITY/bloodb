@@ -1,0 +1,17 @@
+{
+  "name": "bloodb-example-vitest",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Runnable Vitest (threads + forks) example using @bloodb/bloodb and Mongoose",
+  "scripts": {
+    "test": "vitest run",
+    "test:threads": "vitest run --config vitest.config.mjs",
+    "test:forks": "vitest run --config vitest.forks.config.mjs"
+  },
+  "devDependencies": {
+    "@bloodb/bloodb": "^0.3.1",
+    "mongoose": "^9.13.0",
+    "vitest": "^3.2.4"
+  }
+}
