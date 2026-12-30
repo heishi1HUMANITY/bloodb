@@ -3,6 +3,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -612,6 +613,55 @@ class QualityChecks(unittest.TestCase):
             stray_errs = cc.check_package_dag({"deps": [], "cycles": []}, root=root)
             self.assertEqual(len(stray_errs), 1)
             self.assertIn("Malformed manifest dependency section in packages/wire/package.blood", stray_errs[0])
+
+    def test_blood_test_filenames_are_domain_based(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        legacy_re = re.compile(
+            r"(?:^|_)(?:step\d+|pr\d+[a-z]*|p\d+_p\d+|refactor_stage\d+|v\d+_features|review_regression)(?:_|$)",
+            re.IGNORECASE,
+        )
+        renamed_files = [
+            "app/bloodb/tests/server_index_durability_tests.blood",
+            "app/bloodb/tests/protocol_cli_cgi_tests.blood",
+            "app/bloodb/tests/command_auth_schema_tests.blood",
+            "app/bloodb/tests/codec_wal_streaming_tests.blood",
+            "app/bloodb/tests/storage_pager_checkpoint_tests.blood",
+            "app/bloodb/tests/id_parity_compat_tests.blood",
+            "app/bloodb/tests/feature_integration_tests.blood",
+            "app/bloodb/tests/storage_fault_replication_tests.blood",
+            "app/bloodb/tests/command_engine_lifecycle_tests.blood",
+            "app/bloodb/tests/engine_capabilities_tests.blood",
+            "app/bloodb/tests/differential_security_regression_tests.blood",
+            "packages/engine/query_index_parity_tests.blood",
+            "packages/engine/search_agg_unit_tests.blood",
+        ]
+        for rel in renamed_files:
+            self.assertTrue((repo_root / rel).is_file(), f"Missing renamed test file: {rel}")
+            self.assertTrue(cc.test_path(rel), f"test_path() did not classify {rel} as a test file")
+
+        app_tests = sorted((repo_root / "app" / "bloodb" / "tests").glob("*.blood"))
+        self.assertGreaterEqual(len(app_tests), 18)
+        for p in app_tests:
+            rel = p.relative_to(repo_root).as_posix()
+            self.assertTrue(cc.test_path(rel), f"test_path() returned False for {rel}")
+
+        engine_tests = sorted((repo_root / "packages" / "engine").glob("*_tests.blood"))
+        self.assertGreaterEqual(len(engine_tests), 5)
+        for p in engine_tests:
+            rel = p.relative_to(repo_root).as_posix()
+            self.assertTrue(cc.test_path(rel), f"test_path() returned False for {rel}")
+
+        test_files = []
+        for root_dir in ("app", "packages"):
+            for p in sorted((repo_root / root_dir).rglob("*.blood")):
+                rel = p.relative_to(repo_root).as_posix()
+                if cc.test_path(rel):
+                    test_files.append(rel)
+                    self.assertIsNone(
+                        legacy_re.search(p.stem),
+                        f"Legacy development-history test filename must not exist: {rel}",
+                    )
+        self.assertGreaterEqual(len(test_files), 25)
 
 
 if __name__ == "__main__":

@@ -4302,10 +4302,10 @@ def t2_review_wire_p1_17_tx_moretocome_regex_ordered(ctx: TestContext) -> None:
 def t2_review_p1_5_fsync_eio_rollback(ctx: TestContext) -> None:
     strace = shutil.which("strace")
     if not strace:
-        raise SkipTest("strace unavailable; deterministic Fs fault-injection covered by storage_p1_p2_tests.blood")
+        raise SkipTest("strace unavailable; deterministic Fs fault-injection covered by storage_fault_replication_tests.blood")
     probe = subprocess.run([strace, "-e", "trace=none", str(ctx.binary), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if probe.returncode != 0:
-        raise SkipTest("strace/ptrace not permitted in sandbox; deterministic Fs fault-injection covered by storage_p1_p2_tests.blood")
+        raise SkipTest("strace/ptrace not permitted in sandbox; deterministic Fs fault-injection covered by storage_fault_replication_tests.blood")
     db = ctx.root / "fsync_db"
     ctx.q("insertOne", col="acct", document={"_id": "a1", "bal": 100}, db=db)
     dec_cmd = json.dumps({"action": "updateOne", "collection": "acct", "filter": {"_id": "a1"}, "update": {"$inc": {"bal": -10}}})
