@@ -15,7 +15,7 @@
       "bloodb_memory": "--in-memory (std.sys.MemFs, 0 host disk files, 0 sync calls)",
       "bloodb_disk": "disk (SyncMode.Stable per-append WAL fsync)",
       "mongoms_default": "WiredTiger {w:1, j:false}",
-      "mongoms_j_true": "WiredTiger {w:1, j:true} per-write journal fdatasync"
+      "mongoms_j_true": "WiredTiger with {w:1, j:true} write concern requested on CRUD writes (drop uses default write concern; strace profiled on bloodb only)"
     },
     "pairs": 5,
     "reproduction_command": "blood run scripts/build.blood && bash scripts/mongo_compat/setup.sh && .cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs 5 && python3 scripts/render_benchmarks.py import --report .cache/mongo_compat/reports/bench_report.json --write"

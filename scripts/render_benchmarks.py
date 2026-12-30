@@ -323,24 +323,52 @@ def _parse_raw_strace_c_table(raw_text: str, label: str) -> tuple[list[dict[str,
         parts = s.split()
         if len(parts) >= 5 and parts[-1] == "total":
             try:
-                total_row = {
-                    "pct_time": float(parts[0]),
-                    "seconds": float(parts[1]),
-                    "calls": int(parts[3]),
-                }
+                tot_pct = float(parts[0])
+                tot_sec = float(parts[1])
+                tot_usecs = float(parts[2])
+                tot_calls = int(parts[3])
+                tot_errors = int(parts[4]) if len(parts) >= 6 else 0
             except ValueError as exc:
                 raise BenchValidationError(f"{label}.raw_strace_c invalid total row: {s!r}") from exc
+            if not (
+                math.isfinite(tot_pct)
+                and tot_pct >= 0.0
+                and math.isfinite(tot_sec)
+                and tot_sec >= 0.0
+                and math.isfinite(tot_usecs)
+                and tot_usecs >= 0.0
+                and tot_calls >= 0
+                and tot_errors >= 0
+            ):
+                raise BenchValidationError(f"{label}.raw_strace_c non-finite or negative total row: {s!r}")
+            total_row = {
+                "pct_time": tot_pct,
+                "seconds": tot_sec,
+                "calls": tot_calls,
+            }
             continue
         if len(parts) >= 5 and _STRACE_PCT_RE.fullmatch(parts[0]):
             syscall = parts[-1]
             try:
                 pct_time = float(parts[0])
                 seconds = float(parts[1])
-                usecs_per_call = int(float(parts[2]))
+                usecs_f = float(parts[2])
                 calls = int(parts[3])
                 errors = int(parts[4]) if len(parts) >= 6 else 0
             except ValueError as exc:
                 raise BenchValidationError(f"{label}.raw_strace_c invalid syscall row: {s!r}") from exc
+            if not (
+                math.isfinite(pct_time)
+                and pct_time >= 0.0
+                and math.isfinite(seconds)
+                and seconds >= 0.0
+                and math.isfinite(usecs_f)
+                and usecs_f >= 0.0
+                and calls >= 0
+                and errors >= 0
+            ):
+                raise BenchValidationError(f"{label}.raw_strace_c non-finite or negative syscall row: {s!r}")
+            usecs_per_call = int(usecs_f)
             rows.append(
                 {
                     "syscall": syscall,
@@ -405,24 +433,30 @@ def _validate_profiler_block(prof: Any, label: str, *, expect_in_memory: bool) -
         sd = _require_dict(st_by.get(sname), f"{label}.strace.by_syscall.{sname}")
         if sd.get("syscall") != sname:
             raise BenchValidationError(f"{label}.strace.by_syscall.{sname}.syscall mismatch")
-        if not _is_exact_int(sd.get("calls")) or sd["calls"] != exp_r["calls"]:
-            raise BenchValidationError(
-                f"{label}.strace.by_syscall.{sname}.calls={sd.get('calls')!r} != {exp_r['calls']!r}"
-            )
-        if not _is_exact_number(sd.get("seconds")) or abs(float(sd["seconds"]) - exp_r["seconds"]) > 1e-6:
-            raise BenchValidationError(
-                f"{label}.strace.by_syscall.{sname}.seconds={sd.get('seconds')!r} != {exp_r['seconds']!r}"
-            )
+        for int_k in ("calls", "errors", "usecs_per_call"):
+            gv = sd.get(int_k)
+            if not _is_exact_int(gv) or gv != exp_r[int_k]:
+                raise BenchValidationError(
+                    f"{label}.strace.by_syscall.{sname}.{int_k}={gv!r} != {exp_r[int_k]!r}"
+                )
+        for num_k in ("pct_time", "seconds"):
+            gv = sd.get(num_k)
+            if not _is_exact_number(gv) or abs(float(gv) - exp_r[num_k]) > 1e-6:
+                raise BenchValidationError(
+                    f"{label}.strace.by_syscall.{sname}.{num_k}={gv!r} != {exp_r[num_k]!r}"
+                )
 
     st_total = _require_dict(st.get("total"), f"{label}.strace.total")
     if not _is_exact_int(st_total.get("calls")) or st_total["calls"] != parsed_total["calls"]:
         raise BenchValidationError(
             f"{label}.strace.total.calls={st_total.get('calls')!r} != raw_strace_c {parsed_total['calls']!r}"
         )
-    if not _is_exact_number(st_total.get("seconds")) or abs(float(st_total["seconds"]) - parsed_total["seconds"]) > 1e-6:
-        raise BenchValidationError(
-            f"{label}.strace.total.seconds={st_total.get('seconds')!r} != raw_strace_c {parsed_total['seconds']!r}"
-        )
+    for num_k in ("pct_time", "seconds"):
+        gv = st_total.get(num_k)
+        if not _is_exact_number(gv) or abs(float(gv) - parsed_total[num_k]) > 1e-6:
+            raise BenchValidationError(
+                f"{label}.strace.total.{num_k}={gv!r} != raw_strace_c {parsed_total[num_k]!r}"
+            )
 
     fsync_calls = _require_nonneg_int(st, "fsync_calls", f"{label}.strace")
     fdatasync_calls = _require_nonneg_int(st, "fdatasync_calls", f"{label}.strace")
@@ -555,6 +589,15 @@ def validate_bench_data(data: Any, repo_root: Path, raw_text: str | None = None)
     if sys_info.get("kernel") != prov["kernel"]:
         raise BenchValidationError(
             f"system.kernel={sys_info.get('kernel')!r} != provenance.kernel={prov['kernel']!r}"
+        )
+    loadavg = sys_info.get("loadavg_1_5_15")
+    if (
+        not isinstance(loadavg, list)
+        or len(loadavg) != 3
+        or not all(_is_exact_number(v) and float(v) >= 0.0 for v in loadavg)
+    ):
+        raise BenchValidationError(
+            f"system.loadavg_1_5_15 must be a list of 3 finite non-negative numbers, got {loadavg!r}"
         )
 
     pkg = _require_dict(sys_info.get("bloodb_packaging"), "system.bloodb_packaging")
@@ -961,6 +1004,31 @@ def render_lifecycle_svg(data: dict[str, Any], theme: str) -> str:
     return "\n".join(parts) + "\n"
 
 
+def _fmt_footprint_ratio(
+    baseline_val: float,
+    bloodb_val: float,
+    *,
+    less_word: str = "less",
+    more_word: str = "more",
+) -> str:
+    """Format baseline/bloodb memory or size ratio without ever emitting `~0× less`."""
+    if baseline_val <= 0 or bloodb_val <= 0:
+        raise BenchValidationError(
+            f"Footprint ratio inputs must be positive, got baseline={baseline_val!r}, bloodb={bloodb_val!r}"
+        )
+    ratio = baseline_val / bloodb_val
+    if abs(ratio - 1.0) < 0.005:
+        return "~1× (equal)"
+    if ratio > 1.0:
+        if ratio >= 10.0:
+            return f"~{round(ratio)}× {less_word}"
+        return f"{ratio:.1f}× {less_word}"
+    inv = bloodb_val / baseline_val
+    if inv >= 10.0:
+        return f"~{round(inv)}× {more_word}"
+    return f"{inv:.1f}× {more_word}"
+
+
 def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
     if theme not in THEMES:
         raise ValueError(f"Unknown theme: {theme}")
@@ -1055,7 +1123,7 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
     if rss_identical:
         _svg_bar_row(
             parts, y=113, label="BlooDB (--in-memory / disk)", value_label=f"{rss_mem_mib:.1f} MiB",
-            ratio_label=f"~{round(rss_m_kib / rss_mem_kib)}× less",
+            ratio_label=_fmt_footprint_ratio(rss_m_kib, rss_mem_kib, less_word="less", more_word="more"),
             bar_x=bar_x, max_bar_w=max_bar_w, value_x=value_x, frac=rss_mem_mib / axis_max,
             bar_color=c["memory"], track_color=c["track"], ink_color=c["ink"], muted_color=c["muted"], accent_color=c["accent_text"],
             bold_value=True,
@@ -1063,14 +1131,14 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
     else:
         _svg_bar_row(
             parts, y=113, label="BlooDB (disk)", value_label=f"{rss_d_mib:.1f} MiB",
-            ratio_label=f"~{round(rss_m_kib / rss_d_kib)}× less",
+            ratio_label=_fmt_footprint_ratio(rss_m_kib, rss_d_kib, less_word="less", more_word="more"),
             bar_x=bar_x, max_bar_w=max_bar_w, value_x=value_x, frac=rss_d_mib / axis_max,
             bar_color=c["disk"], track_color=c["track"], ink_color=c["ink"], muted_color=c["muted"], accent_color=c["accent_text"],
             bold_value=True,
         )
         _svg_bar_row(
             parts, y=128, label="BlooDB (--in-memory)", value_label=f"{rss_mem_mib:.1f} MiB",
-            ratio_label=f"~{round(rss_m_kib / rss_mem_kib)}× less",
+            ratio_label=_fmt_footprint_ratio(rss_m_kib, rss_mem_kib, less_word="less", more_word="more"),
             bar_x=bar_x, max_bar_w=max_bar_w, value_x=value_x, frac=rss_mem_mib / axis_max,
             bar_color=c["memory"], track_color=c["track"], ink_color=c["ink"], muted_color=c["muted"], accent_color=c["accent_text"],
             bold_value=True,
@@ -1087,7 +1155,7 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
     )
     _svg_bar_row(
         parts, y=164 + extra_y, label="BlooDB portable (npm)", value_label=f"{bin_b_mib:.1f} MiB",
-        ratio_label=f"~{round(bin_m_bytes / bin_b_bytes)}× smaller",
+        ratio_label=_fmt_footprint_ratio(bin_m_bytes, bin_b_bytes, less_word="smaller", more_word="larger"),
         bar_x=bar_x, max_bar_w=max_bar_w, value_x=value_x, frac=bin_b_mib / axis_max,
         bar_color=c["memory"], track_color=c["track"], ink_color=c["ink"], muted_color=c["muted"], accent_color=c["accent_text"],
         bold_value=True,
@@ -1104,7 +1172,7 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
     )
     _svg_bar_row(
         parts, y=215 + extra_y, label="@bloodb/bloodb (0 deps)", value_label=f"{npm_b_kib:.1f} KiB",
-        ratio_label=f"~{round(npm_m_bytes / npm_b_bytes)}× smaller",
+        ratio_label=_fmt_footprint_ratio(npm_m_bytes, npm_b_bytes, less_word="smaller", more_word="larger"),
         bar_x=bar_x, max_bar_w=max_bar_w, value_x=value_x, frac=npm_b_mib / axis_max,
         bar_color=c["memory"], track_color=c["track"], ink_color=c["ink"], muted_color=c["muted"], accent_color=c["accent_text"],
         bold_value=True,
@@ -1178,8 +1246,14 @@ def render_benchmarks_md(data: dict[str, Any]) -> str:
     b3_rss_m = float(b3s["mongoms"]["vm_hwm_kb"]["median"])
     b3_rss_d = float(b3s["bloodb_disk"]["vm_hwm_kb"]["median"])
     b3_rss_mem = float(b3s["bloodb_memory"]["vm_hwm_kb"]["median"])
-    rss_d_ratio = round(b3_rss_m / b3_rss_d)
-    rss_m_ratio = round(b3_rss_m / b3_rss_mem)
+    rss_d_ratio_txt = _fmt_footprint_ratio(b3_rss_m, b3_rss_d, less_word="less", more_word="more")
+    rss_m_ratio_txt = _fmt_footprint_ratio(b3_rss_m, b3_rss_mem, less_word="less", more_word="more")
+    bin_ratio_txt = _fmt_footprint_ratio(
+        sys_info["mongod_size_bytes"], pkg["portable_binary_bytes"], less_word="smaller", more_word="larger"
+    )
+    npm_ratio_txt = _fmt_footprint_ratio(
+        sys_info["mongoms_node_modules_bytes"], pkg["npm_unpacked_bytes"], less_word="smaller", more_word="larger"
+    )
     rss_identical = abs(b3_rss_d - b3_rss_mem) < 1e-6
 
     d_st = p_disk["strace"]
@@ -1197,23 +1271,23 @@ def render_benchmarks_md(data: dict[str, Any]) -> str:
 
     if rss_identical:
         rss_summary_line = (
-            f"- **Peak RSS (`VmHWM`) reduction:** `{b3_rss_mem / 1024.0:.2f} MiB` (`{b3_rss_mem:,.0f} KiB`, "
+            f"- **Peak RSS (`VmHWM`):** `{b3_rss_mem / 1024.0:.2f} MiB` (`{b3_rss_mem:,.0f} KiB`, "
             f"identical median for `--in-memory` and `disk` `{b3_rss_d:,.0f} KiB`) vs `{b3_rss_m / 1024.0:.2f} MiB` "
-            f"(`{b3_rss_m:,.0f} KiB`) for `mongod` — **~{rss_m_ratio}×** less memory."
+            f"(`{b3_rss_m:,.0f} KiB`) for `mongod` (**{rss_m_ratio_txt}**)."
         )
         rss_table_cell = f"**{b3_rss_mem / 1024.0:.2f} MiB** (`{b3_rss_mem:,.0f} KiB`)"
-        rss_ratio_cell = f"**~{rss_m_ratio}×** less"
+        rss_ratio_cell = f"**{rss_m_ratio_txt}**"
     else:
         rss_summary_line = (
-            f"- **Peak RSS (`VmHWM`) reduction:** `--in-memory` `{b3_rss_mem / 1024.0:.2f} MiB` (`{b3_rss_mem:,.0f} KiB`, "
-            f"**~{rss_m_ratio}×** less) and `disk` `{b3_rss_d / 1024.0:.2f} MiB` (`{b3_rss_d:,.0f} KiB`, "
-            f"**~{rss_d_ratio}×** less) vs `{b3_rss_m / 1024.0:.2f} MiB` (`{b3_rss_m:,.0f} KiB`) for `mongod`."
+            f"- **Peak RSS (`VmHWM`):** `--in-memory` `{b3_rss_mem / 1024.0:.2f} MiB` (`{b3_rss_mem:,.0f} KiB`, "
+            f"**{rss_m_ratio_txt}**) and `disk` `{b3_rss_d / 1024.0:.2f} MiB` (`{b3_rss_d:,.0f} KiB`, "
+            f"**{rss_d_ratio_txt}**) vs `{b3_rss_m / 1024.0:.2f} MiB` (`{b3_rss_m:,.0f} KiB`) for `mongod`."
         )
         rss_table_cell = (
             f"**--in-memory {b3_rss_mem / 1024.0:.2f} MiB** (`{b3_rss_mem:,.0f} KiB`) / "
             f"**disk {b3_rss_d / 1024.0:.2f} MiB** (`{b3_rss_d:,.0f} KiB`)"
         )
-        rss_ratio_cell = f"**~{rss_m_ratio}×** / **~{rss_d_ratio}×** less"
+        rss_ratio_cell = f"**{rss_m_ratio_txt}** / **{rss_d_ratio_txt}**"
 
     lines: list[str] = [
         f"# BlooDB `v{prov['bloodb_version']}` vs `mongodb-memory-server` Benchmarks",
@@ -1297,8 +1371,8 @@ def render_benchmarks_md(data: dict[str, Any]) -> str:
         "| Artifact | `mongodb-memory-server` (`mongod` " + prov["mongo_version"] + ") | BlooDB `v" + prov["bloodb_version"] + "` | Ratio |",
         "| :--- | ---: | ---: | ---: |",
         f"| **Release Archive (Compressed)** | *(downloads official MongoDB `.tgz` on first run; extracted cache is `{sys_info['mongoms_extracted_cache_bytes'] / (1024*1024):.2f} MiB`)* | **{pkg['release_tarball_bytes'] / (1024*1024):.2f} MiB** (`{pkg['release_tarball_name']}`, `{pkg['release_tarball_bytes']:,}` B) | — |",
-        f"| **Executable Binary (Uncompressed)** | `{sys_info['mongod_size_bytes'] / (1024*1024):.2f} MiB` (`{sys_info['mongod_size_bytes']:,}` B) | **{pkg['portable_binary_bytes'] / (1024*1024):.2f} MiB** portable (`{pkg['portable_binary_bytes']:,}` B) / **{sys_info['bloodb_size_bytes'] / (1024*1024):.2f} MiB** native (`{sys_info['bloodb_size_bytes']:,}` B) | **~{round(sys_info['mongod_size_bytes'] / pkg['portable_binary_bytes'])}×** smaller |",
-        f"| **npm Package + Transitive Deps** | `{sys_info['mongoms_node_modules_bytes'] / (1024*1024):.2f} MiB` (`{sys_info['mongoms_node_modules_packages']}` packages in `node_modules`) | **{pkg['npm_unpacked_bytes'] / 1024.0:.2f} KiB** unpacked (`{pkg['npm_pack_tgz_bytes'] / 1024.0:.2f} KiB` `.tgz`, **{pkg['npm_dependencies_count']} dependencies**) | **~{round(sys_info['mongoms_node_modules_bytes'] / pkg['npm_unpacked_bytes'])}×** smaller |",
+        f"| **Executable Binary (Uncompressed)** | `{sys_info['mongod_size_bytes'] / (1024*1024):.2f} MiB` (`{sys_info['mongod_size_bytes']:,}` B) | **{pkg['portable_binary_bytes'] / (1024*1024):.2f} MiB** portable (`{pkg['portable_binary_bytes']:,}` B) / **{sys_info['bloodb_size_bytes'] / (1024*1024):.2f} MiB** native (`{sys_info['bloodb_size_bytes']:,}` B) | **{bin_ratio_txt}** |",
+        f"| **npm Package + Transitive Deps** | `{sys_info['mongoms_node_modules_bytes'] / (1024*1024):.2f} MiB` (`{sys_info['mongoms_node_modules_packages']}` packages in `node_modules`) | **{pkg['npm_unpacked_bytes'] / 1024.0:.2f} KiB** unpacked (`{pkg['npm_pack_tgz_bytes'] / 1024.0:.2f} KiB` `.tgz`, **{pkg['npm_dependencies_count']} dependencies**) | **{npm_ratio_txt}** |",
         f"| **Peak RSS (`VmHWM`, Mongoose Suite)** | `{b3_rss_m / 1024.0:.2f} MiB` (`{b3_rss_m:,.0f} KiB`) | {rss_table_cell} | {rss_ratio_cell} |",
         "",
         "## Primary-Limiter Analysis (`strace -c -w -f` during Bench 2)",
@@ -1380,8 +1454,8 @@ def render_readme_benchmark_block(data: dict[str, Any]) -> str:
     rss_m_mib = rss_m_kib / 1024.0
     rss_d_mib = rss_d_kib / 1024.0
     rss_mem_mib = rss_mem_kib / 1024.0
-    rss_d_ratio = round(rss_m_kib / rss_d_kib)
-    rss_m_ratio = round(rss_m_kib / rss_mem_kib)
+    rss_d_ratio_txt = _fmt_footprint_ratio(rss_m_kib, rss_d_kib, less_word="less", more_word="more")
+    rss_m_ratio_txt = _fmt_footprint_ratio(rss_m_kib, rss_mem_kib, less_word="less", more_word="more")
 
     bin_m_mib = int(sys_info["mongod_size_bytes"]) / (1024.0 * 1024.0)
     bin_b_mib = int(pkg["portable_binary_bytes"]) / (1024.0 * 1024.0)
@@ -1421,7 +1495,7 @@ def render_readme_benchmark_block(data: dict[str, Any]) -> str:
         f"| **Startup + Ping + Stop** *(median of {prov['pairs']})* | {b1_m:.1f} ms | {b1_d:.1f} ms (**{b1_m / b1_d:.1f}×**) | **{b1_mem:.1f} ms** (**{b1_m / b1_mem:.1f}×**) |",
         f"| **140-op `OP_MSG` CRUD Total** *(median of {prov['pairs']})* | {b2_jt:.1f} ms *(`j:true`)* / {b2_def:.1f} ms *(`j:false`)* | {b2_d:.1f} ms (**{b2_jt / b2_d:.1f}× vs `j:true` · {b2_def / b2_d:.1f}× vs `j:false`**) | **{b2_mem:.1f} ms** (**{b2_def / b2_mem:.1f}× vs `j:false`**) |",
         f"| **Mongoose v9 Suite (13 cases) Total** *(median of {prov['pairs']})* | {b3_m:.1f} ms | {b3_d:.1f} ms (**{b3_m / b3_d:.1f}×**) | **{b3_mem:.1f} ms** (**{b3_m / b3_mem:.1f}×**) |",
-        f"| **Peak RSS (`VmHWM`, Mongoose Suite)** | {rss_m_mib:.1f} MiB | **{rss_d_mib:.1f} MiB** (**~{rss_d_ratio}× less**) | **{rss_mem_mib:.1f} MiB** (**~{rss_m_ratio}× less**) |",
+        f"| **Peak RSS (`VmHWM`, Mongoose Suite)** | {rss_m_mib:.1f} MiB | **{rss_d_mib:.1f} MiB** (**{rss_d_ratio_txt}**) | **{rss_mem_mib:.1f} MiB** (**{rss_m_ratio_txt}**) |",
         f"| **Binary / npm Footprint** | {bin_m_mib:.1f} MiB `mongod` / {npm_m_mib:.1f} MiB npm ({npm_m_pkgs} pkgs) | **{bin_b_mib:.2f} MiB** portable ({bin_native_mib:.2f} MiB native, {tarball_mib:.2f} MiB `.tar.gz`) / **{npm_b_kib:.1f} KiB** npm (0 deps) | **{bin_b_mib:.2f} MiB** portable ({bin_native_mib:.2f} MiB native, {tarball_mib:.2f} MiB `.tar.gz`) / **{npm_b_kib:.1f} KiB** npm (0 deps) |",
         "",
         (
@@ -1644,7 +1718,7 @@ def import_bench_report(
             "bloodb_memory": "--in-memory (std.sys.MemFs, 0 host disk files, 0 sync calls)",
             "bloodb_disk": "disk (SyncMode.Stable per-append WAL fsync)",
             "mongoms_default": "WiredTiger {w:1, j:false}",
-            "mongoms_j_true": "WiredTiger {w:1, j:true} per-write journal fdatasync",
+            "mongoms_j_true": "WiredTiger with {w:1, j:true} write concern requested on CRUD writes (drop uses default write concern; strace profiled on bloodb only)",
         },
         "pairs": pairs,
         "reproduction_command": (

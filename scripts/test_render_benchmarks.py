@@ -194,7 +194,7 @@ class RenderBenchmarksTests(unittest.TestCase):
                 self.assertNotIn("mongod 8.3.16", fp_svg)
                 self.assertIn("BlooDB (disk)", fp_svg)
                 self.assertIn("73.4 MiB", fp_svg)
-                self.assertIn("~3× less", fp_svg)
+                self.assertIn("2.5× less", fp_svg)
                 self.assertIn("~25× less", fp_svg)
 
             docs_md = (root / rb.DOCS_BENCH_REL).read_text(encoding="utf-8")
@@ -202,8 +202,8 @@ class RenderBenchmarksTests(unittest.TestCase):
             self.assertIn("`0.50×` vs `j:false`", docs_md)
             self.assertNotIn("`0.83×` vs `j:false`", docs_md)
             self.assertIn("75,120", docs_md)
-            self.assertIn("~3×", docs_md)
-            self.assertIn("**73.4 MiB** (**~3× less**)", readme_md)
+            self.assertIn("2.5× less", docs_md)
+            self.assertIn("**73.4 MiB** (**2.5× less**)", readme_md)
             self.assertIn("**7.3 MiB** (**~25× less**)", readme_md)
             self.assertIn("while total suite time is `slower` vs `j:false`", readme_md)
 
@@ -466,6 +466,103 @@ class RenderBenchmarksTests(unittest.TestCase):
                     self.assertIn("ERROR:", err.getvalue())
                     # Ensure render --write did not overwrite README on marker error
                     self.assertEqual(rdm.read_text(encoding="utf-8"), mutated)
+
+    def test_round2_strace_and_loadavg_tampering_rejected(self) -> None:
+        def _set_strace_nan_row(d: dict[str, Any]) -> None:
+            d["profiler_strace"]["raw_strace_c"] = d["profiler_strace"]["raw_strace_c"].replace(
+                "0.407171", "NaN", 1
+            )
+
+        def _set_strace_nan_total(d: dict[str, Any]) -> None:
+            lines = d["profiler_strace"]["raw_strace_c"].splitlines()
+            for i, ln in enumerate(lines):
+                if ln.strip().endswith("total"):
+                    parts = ln.split()
+                    parts[2] = "NaN"
+                    lines[i] = " ".join(parts)
+                    break
+            d["profiler_strace"]["raw_strace_c"] = "\n".join(lines)
+
+        def _null_by_syscall_field(field: str):
+            def _mut(d: dict[str, Any]) -> None:
+                d["profiler_strace"]["strace"]["by_syscall"]["fsync"][field] = None
+            return _mut
+
+        def _null_total_pct(d: dict[str, Any]) -> None:
+            d["profiler_strace"]["strace"]["total"]["pct_time"] = None
+
+        def _bad_loadavg(val: Any):
+            def _mut(d: dict[str, Any]) -> None:
+                d["system"]["loadavg_1_5_15"] = val
+            return _mut
+
+        cases = [
+            ("strace_nan_row", _set_strace_nan_row),
+            ("strace_nan_total", _set_strace_nan_total),
+            ("by_syscall_errors_none", _null_by_syscall_field("errors")),
+            ("by_syscall_usecs_none", _null_by_syscall_field("usecs_per_call")),
+            ("by_syscall_pct_none", _null_by_syscall_field("pct_time")),
+            ("total_pct_none", _null_total_pct),
+            ("loadavg_contains_none", _bad_loadavg([0.1, None, 0.2])),
+            ("loadavg_wrong_len", _bad_loadavg([0.1, 0.2])),
+            ("loadavg_negative", _bad_loadavg([0.1, -0.5, 0.2])),
+            ("loadavg_bool", _bad_loadavg([True, 0.1, 0.2])),
+        ]
+        for name, mut in cases:
+            with self.subTest(name=name), TemporaryDirectory() as tmp:
+                root = _stage_temp_repo(Path(tmp))
+                d = _load_bench_json(root)
+                mut(d)
+                _write_bench_json(root, d)
+                with self.assertRaises(rb.BenchValidationError):
+                    rb.check_repo(root)
+
+    def test_footprint_ratio_handles_larger_and_equal_rss(self) -> None:
+        self.assertEqual(rb._fmt_footprint_ratio(189964, 7488), "~25× less")
+        self.assertEqual(rb._fmt_footprint_ratio(189964, 500000), "2.6× more")
+        self.assertEqual(rb._fmt_footprint_ratio(189964, 189964), "~1× (equal)")
+        self.assertEqual(
+            rb._fmt_footprint_ratio(100, 1200, less_word="smaller", more_word="larger"),
+            "~12× larger",
+        )
+
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            d = _load_bench_json(root)
+            baseline_rss = float(d["bench3"]["summary"]["mongoms"]["vm_hwm_kb"]["median"])
+            # Make disk RSS 500000 KiB (> baseline) and memory RSS equal to baseline.
+            for r in d["bench3"]["runs"]["bloodb_disk"]:
+                r["vm_hwm_kb"] = 500000
+            d["bench3"]["summary"]["bloodb_disk"]["vm_hwm_kb"] = {
+                "min": 500000.0,
+                "median": 500000.0,
+                "max": 500000.0,
+            }
+            for r in d["bench3"]["runs"]["bloodb_memory"]:
+                r["vm_hwm_kb"] = int(baseline_rss)
+            d["bench3"]["summary"]["bloodb_memory"]["vm_hwm_kb"] = {
+                "min": float(int(baseline_rss)),
+                "median": float(int(baseline_rss)),
+                "max": float(int(baseline_rss)),
+            }
+            _write_bench_json(root, d)
+            rb.render_all(root, write=True)
+            rb.check_repo(root)
+
+            for theme in ("dark", "light"):
+                fp_svg = (root / rb.SVG_FILES[f"footprint_{theme}"]).read_text(encoding="utf-8")
+                self.assertIn("2.6× more", fp_svg)
+                self.assertIn("~1× (equal)", fp_svg)
+                self.assertNotIn("~0× less", fp_svg)
+
+            docs_md = (root / rb.DOCS_BENCH_REL).read_text(encoding="utf-8")
+            readme_md = (root / rb.README_REL).read_text(encoding="utf-8")
+            self.assertIn("2.6× more", docs_md)
+            self.assertIn("~1× (equal)", docs_md)
+            self.assertNotIn("~0× less", docs_md)
+            self.assertIn("2.6× more", readme_md)
+            self.assertIn("~1× (equal)", readme_md)
+            self.assertNotIn("~0× less", readme_md)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ Generated deterministically from [`benchmarks/results/bench_compare.json`](../be
 | **Durability (`bloodb_memory`)** | `--in-memory (std.sys.MemFs, 0 host disk files, 0 sync calls)` |
 | **Durability (`bloodb_disk`)** | `disk (SyncMode.Stable per-append WAL fsync)` |
 | **Durability (`mongoms_default`)** | `WiredTiger {w:1, j:false}` |
-| **Durability (`mongoms_j_true`)** | `WiredTiger {w:1, j:true} per-write journal fdatasync` |
+| **Durability (`mongoms_j_true`)** | `WiredTiger with {w:1, j:true} write concern requested on CRUD writes (drop uses default write concern; strace profiled on bloodb only)` |
 | **Interleaved Sample Size** | `5` interleaved triplets / quadruplets |
 | **Measured Date** | `2026-12-30` |
 
@@ -72,16 +72,16 @@ Runs the full 13-case Mongoose v9 ODM compatibility suite (`12` parity + `1` err
 | `dist/bloodb` (`disk`, `--ready-json`) | 20.44 ms *(min–max 19.29–22.43 ms)* | 173.80 ms *(min–max 167.56–181.66 ms)* | 18.14 ms *(min–max 17.19–19.59 ms)* | 213.05 ms *(min–max 208.89–220.24 ms)* | 7.34 MiB *(7,512 KiB; 7,444–7,708 KiB)* | `13/13 × 5` | **3.38×** (`faster`) |
 | `dist/bloodb --in-memory` (`--ready-json`) | 1.82 ms *(min–max 1.77–2.01 ms)* | 81.40 ms *(min–max 79.03–90.07 ms)* | 18.92 ms *(min–max 17.40–19.01 ms)* | 102.18 ms *(min–max 99.72–109.30 ms)* | 7.34 MiB *(7,512 KiB; 7,428–7,660 KiB)* | `13/13 × 5` | **7.04×** (`faster`) |
 
-- **Peak RSS (`VmHWM`) reduction:** `7.34 MiB` (`7,512 KiB`, identical median for `--in-memory` and `disk` `7,512 KiB`) vs `185.51 MiB` (`189,964 KiB`) for `mongod` — **~25×** less memory.
+- **Peak RSS (`VmHWM`):** `7.34 MiB` (`7,512 KiB`, identical median for `--in-memory` and `disk` `7,512 KiB`) vs `185.51 MiB` (`189,964 KiB`) for `mongod` (**~25× less**).
 
 ## Binary, Archive & npm Distribution Footprint
 
 | Artifact | `mongodb-memory-server` (`mongod` 8.3.16) | BlooDB `v0.3.1` | Ratio |
 | :--- | ---: | ---: | ---: |
 | **Release Archive (Compressed)** | *(downloads official MongoDB `.tgz` on first run; extracted cache is `161.43 MiB`)* | **3.10 MiB** (`bloodb-v0.3.1-linux-x64.tar.gz`, `3,249,378` B) | — |
-| **Executable Binary (Uncompressed)** | `161.43 MiB` (`169,266,528` B) | **6.53 MiB** portable (`6,842,784` B) / **6.28 MiB** native (`6,588,832` B) | **~25×** smaller |
-| **npm Package + Transitive Deps** | `13.86 MiB` (`50` packages in `node_modules`) | **66.66 KiB** unpacked (`17.61 KiB` `.tgz`, **0 dependencies**) | **~213×** smaller |
-| **Peak RSS (`VmHWM`, Mongoose Suite)** | `185.51 MiB` (`189,964 KiB`) | **7.34 MiB** (`7,512 KiB`) | **~25×** less |
+| **Executable Binary (Uncompressed)** | `161.43 MiB` (`169,266,528` B) | **6.53 MiB** portable (`6,842,784` B) / **6.28 MiB** native (`6,588,832` B) | **~25× smaller** |
+| **npm Package + Transitive Deps** | `13.86 MiB` (`50` packages in `node_modules`) | **66.66 KiB** unpacked (`17.61 KiB` `.tgz`, **0 dependencies**) | **~213× smaller** |
+| **Peak RSS (`VmHWM`, Mongoose Suite)** | `185.51 MiB` (`189,964 KiB`) | **7.34 MiB** (`7,512 KiB`) | **~25× less** |
 
 ## Primary-Limiter Analysis (`strace -c -w -f` during Bench 2)
 
