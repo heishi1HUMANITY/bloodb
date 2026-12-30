@@ -13,7 +13,7 @@
 
 **BlooDB `0.3.x` is NOT recommended for production deployments.**
 
-- **Pre-alpha toolchain & unaudited cryptography:** BlooDB is written in Blood (`0.0.27`), which is itself pre-alpha. Blood's `tls` and `std.crypto` packages have **not** undergone an independent security audit. On untrusted networks, terminate TLS in front of BlooDB using a battle-tested reverse proxy (such as Caddy, nginx, or HAProxy).
+- **Pre-alpha toolchain & unaudited cryptography:** BlooDB is written in Blood (`0.0.28`), which is itself pre-alpha. Blood's `tls` and `std.crypto` packages have **not** undergone an independent security audit. On untrusted networks, terminate TLS in front of BlooDB using a battle-tested reverse proxy (such as Caddy, nginx, or HAProxy).
 - **Filesystem permissions:** Always keep persistent `--data` directories restricted (`chmod 700`) and owned by the dedicated OS user running `bloodb`.
 - **Isolation semantics:** Multi-document transactions implement Optimistic Snapshot Isolation with scan/DDL conflict detection, not full Serializable Snapshot Isolation (SSI) for range phantoms.
 

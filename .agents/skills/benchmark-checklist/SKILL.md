@@ -24,7 +24,7 @@ Vet every throughput, latency, disk-size, or memory (RSS) number with run eviden
 1. **Why not double? (Name the Limiter)**
    Profile in a separate non-reported run (`perf`, `/usr/bin/time -v`, `strace -c` for `fsync`/`flock` counts, `/proc/<pid>/status` `VmRSS`/`VmHWM`). Identify whether the ceiling is `fsync` latency, `Mutex<Engine>` contention, `c.to_owned()` cloning, `PoolTasks` 16-worker arena retention, single-core JSON/BSON parsing, or the load generator saturating first.
 2. **Was both sides tuned identically?**
-   Same compiler (`0.0.27`), release binary (`scripts/build.blood`), page cache warmth (cold restart vs warmed LRU), index presence, batch size, and dataset seed.
+   Same compiler (`0.0.28`), release binary (`scripts/build.blood`), page cache warmth (cold restart vs warmed LRU), index presence, batch size, and dataset seed.
 3. **Did it break physical limits? (Do the Arithmetic)**
    Check ops/s × syscalls against `fsync` IOPS, bytes/s against disk/loopback bandwidth, and speedup against Amdahl's law. Any result exceeding physical limits measured a no-op, cached response, error short-circuit, or skipped `fsync`.
 4. **Did it error or silently degrade?**

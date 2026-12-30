@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- **Blood toolchain upgrade (`0.0.27` -> `0.0.28`):** Updated the pinned Blood toolchain in [`workspace.blood`](workspace.blood), refreshed [`package.lock`](package.lock) to `v0.0.28`, updated the fail-closed SHA-256 table in [`scripts/install_blood_ci.sh`](scripts/install_blood_ci.sh), and updated toolchain version references across documentation and skills.
 - **npm package scope & CLI bin:** Scoped the npm package to `@bloodb/bloodb` and normalized the `bin.bloodb` executable entry in [`npm/package.json`](npm/package.json).
 - **Blood toolchain upgrade (`0.0.25` -> `0.0.27`):** Updated the pinned Blood toolchain in [`workspace.blood`](workspace.blood) and [`scripts/install_blood_ci.sh`](scripts/install_blood_ci.sh), adopted explicit `tls.Tls` capability handling, and separated `deps` vs. `test_deps` in [`app/bloodb/package.blood`](app/bloodb/package.blood) and [`scripts/bloodb_cc.py`](scripts/bloodb_cc.py).
 - **OSS governance & contributor docs:** Added Git & OSS contribution policies to [`AGENTS.md`](AGENTS.md), along with [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md), issue forms, and a pull request template.
