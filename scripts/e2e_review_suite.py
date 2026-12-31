@@ -4580,6 +4580,139 @@ def t2_review_p1_9_preauth_dos_and_login_concurrency_ratelimit(ctx: TestContext)
         ctx.assert_true(got_429, "expected 429 RATE_LIMITED after repeated failed logins")
 
 
+@register(2, "http_auth_dos_hardening", [9, 19], "Issue #63: Bounded pre-parse auth gate, unified off-lock login/user-mgmt, isolated rate limits, and trusted-proxy headers")
+def t2_http_auth_dos_hardening(ctx: TestContext) -> None:
+    db = ctx.root / "auth_hardening_db"
+    with ctx.server(db=db, api_key="rootkey") as srv:
+        st, sa = srv.api({"action": "setupAuth", "username": "admin", "password": "strongpassword"}, key="rootkey")
+        ctx.assert_eq(st, 200)
+        admin_tok = sa["result"]["token"]
+
+        # 1. Large (>64 KiB) unauthenticated payload containing literal "apiKey" & "token" substrings rejected 401 on /api, /db/{col}/{op}, /api/stream
+        pad_str = "x" * 70_000
+        spoofed_body = json.dumps({"apiKey": "bogus_key", "token": "bogus_tok", "pad": pad_str}).encode("utf-8")
+        raw_sub_body = ('{"pad":"' + pad_str + '","apiKey":"late","token":"late"}').encode("utf-8")
+        for path in ("/api", "/db/items/find", "/api/stream"):
+            for payload in (spoofed_body, raw_sub_body):
+                req = urllib.request.Request(
+                    f"{srv.base_url}{path}",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    urllib.request.urlopen(req, timeout=5.0)
+                    raise AssertionFailure(f"expected 401 for unauth large body on {path}")
+                except urllib.error.HTTPError as e:
+                    ctx.assert_eq(e.code, 401, f"expected 401 on {path}")
+
+        # 2. Large (>64 KiB) body with valid leading apiKey passes pre-parse gate
+        valid_big = json.dumps({"action": "count", "collection": "items", "apiKey": admin_tok, "pad": pad_str}).encode("utf-8")
+        req_ok = urllib.request.Request(
+            f"{srv.base_url}/api",
+            data=valid_big,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ok, timeout=5.0) as resp:
+            ctx.assert_eq(resp.status, 200)
+            ctx.assert_eq(json.loads(resp.read().decode("utf-8"))["result"]["count"], 0)
+
+        # 3. Nonexistent-username flood (70 attempts with spoofed forwarding headers) must NEVER lock out valid admin login
+        for i in range(70):
+            ghost_body = json.dumps({"action": "login", "username": f"ghost_{i}", "password": "wrong"}).encode("utf-8")
+            req_g = urllib.request.Request(
+                f"{srv.base_url}/api",
+                data=ghost_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Forwarded-For": f"198.51.100.{i % 200 + 1}",
+                    "X-Real-IP": f"203.0.113.{i % 200 + 1}",
+                },
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_g, timeout=5.0)
+                raise AssertionFailure("ghost login should not succeed")
+            except urllib.error.HTTPError as e:
+                ctx.assert_eq(e.code, 401, f"ghost_{i} should return 401, not {e.code}")
+
+        # Valid admin login still succeeds (no global 60-fail lockout) across JSON, NDJSON, /api/stream, and REST /db/{col}/login
+        st_j, j_lg = srv.api({"action": "login", "username": "admin", "password": "strongpassword"})
+        ctx.assert_eq(st_j, 200)
+        ctx.assert_true(j_lg["result"]["token"].startswith("bdb_tok_"))
+
+        lg_bytes = json.dumps({"action": "login", "username": "admin", "password": "strongpassword"}).encode("utf-8")
+        for url, hdrs in (
+            (f"{srv.base_url}/api", {"Content-Type": "application/json", "Accept": "application/x-ndjson"}),
+            (f"{srv.base_url}/api/stream", {"Content-Type": "application/json"}),
+        ):
+            r = urllib.request.Request(url, data=lg_bytes, headers=hdrs, method="POST")
+            with urllib.request.urlopen(r, timeout=5.0) as resp:
+                ctx.assert_eq(resp.status, 200)
+                ctx.assert_true("application/x-ndjson" in (resp.headers.get("Content-Type") or ""))
+                line_doc = json.loads(resp.read().decode("utf-8").strip())
+                ctx.assert_true(line_doc["result"]["token"].startswith("bdb_tok_"))
+
+        rest_lg = json.dumps({"username": "admin", "password": "strongpassword"}).encode("utf-8")
+        r_rest = urllib.request.Request(
+            f"{srv.base_url}/db/items/login",
+            data=rest_lg,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(r_rest, timeout=5.0) as resp:
+            ctx.assert_eq(resp.status, 200)
+            ctx.assert_true(json.loads(resp.read().decode("utf-8"))["result"]["token"].startswith("bdb_tok_"))
+
+        # 4. Alternate login routes enforce LoginRateLimiter (429 + Retry-After)
+        got_429_rest = False
+        for i in range(12):
+            bad_rest = json.dumps({"username": "alt_victim", "password": "wrong"}).encode("utf-8")
+            req_r = urllib.request.Request(
+                f"{srv.base_url}/db/items/login",
+                data=bad_rest,
+                headers={"Content-Type": "application/json", "X-Forwarded-For": f"10.9.0.{i + 1}"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_r, timeout=5.0)
+                raise AssertionFailure("expected 401/429 on REST login")
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    got_429_rest = True
+                    ctx.assert_true(e.headers.get("Retry-After") is not None)
+                    break
+                ctx.assert_eq(e.code, 401)
+        ctx.assert_true(got_429_rest, "expected 429 on REST /db/items/login")
+
+        # 5. AuthCache invalidation across NDJSON /api and /api/stream for createUser / updateUser / revokeApiKey
+        cu_bytes = json.dumps({
+            "action": "createUser", "username": "stream_user", "password": "password1", "roles": ["read"],
+        }).encode("utf-8")
+        req_cu = urllib.request.Request(
+            f"{srv.base_url}/api/stream",
+            data=cu_bytes,
+            headers={"Content-Type": "application/json", "X-API-Key": admin_tok},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cu, timeout=5.0) as resp:
+            ctx.assert_eq(resp.status, 200)
+            su_ak = json.loads(resp.read().decode("utf-8").strip())["result"]["apiKey"]
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=su_ak)[0], 200)
+
+        rev_bytes = json.dumps({"action": "revokeApiKey", "username": "stream_user"}).encode("utf-8")
+        req_rev = urllib.request.Request(
+            f"{srv.base_url}/api",
+            data=rev_bytes,
+            headers={"Content-Type": "application/json", "Accept": "application/x-ndjson", "X-API-Key": admin_tok},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_rev, timeout=5.0) as resp:
+            ctx.assert_eq(resp.status, 200)
+        ctx.assert_eq(srv.api({"action": "whoami"}, key=su_ak)[0], 401)
+
+
 @register(2, "review_p1_10_rbac", [9], "P1 #10: Scoped root rejected, session invalidation, ttlMs bound, API key rotate/revoke, listCollections scoped")
 def t2_review_p1_10_rbac_sessions_ttl_apikeys_listcol(ctx: TestContext) -> None:
     db = ctx.root / "rbac10_db"

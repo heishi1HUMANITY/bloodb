@@ -13,6 +13,7 @@ pub struct ServeOpts {
     pub replica_of: Option<str>,
     pub in_memory: bool = false,
     pub ready_json: bool = false,
+    pub trusted_proxies: Vec<str> = [],
 }
 
 /// Return true iff `raw` is a non-empty canonical ASCII decimal integer (no sign, whitespace, or leading zero when length > 1).
@@ -139,12 +140,14 @@ priv fn rest_op_to_action(op: str) -> str {
 
 priv const MAX_UNAUTH_BODY_BYTES: u64 = 65_536u64
 priv const MAX_LOGIN_FALLBACK_BODY_BYTES: u64 = 4_096u64
+priv const MAX_AUTH_ENVELOPE_SCAN_BYTES: u64 = 4_096u64
 
 /// Shared off-lock HTTP server runtime state (lock-free replica flag, cached `AuthStore`,
-/// bounded login rate limiter, and Argon2id concurrency permit channel).
+/// bounded login rate limiter, trusted proxy allowlist, and Argon2id concurrency permit channel).
 pub struct BloodbServerState {
     priv is_replica: std.sync.Atomic<u8>,
     priv storage_mode: bloodb.engine.StorageMode,
+    priv trusted_proxies: Vec<str>,
     priv auth_cache: std.sync.Mutex<bloodb.engine.AuthCache>,
     priv rate_limiter: std.sync.Mutex<bloodb.engine.LoginRateLimiter>,
     priv argon2_permits: std.sync.Channel<u8>,
@@ -157,6 +160,7 @@ pub fn bloodb_server_state_new(
     is_replica: bool,
     storage_mode: bloodb.engine.StorageMode,
     max_argon2: u64,
+    trusted_proxies: Vec<str> = [],
 ) -> std.sync.Shared<BloodbServerState> {
     let permits = if max_argon2 == 0u64 { 1u64 } else { max_argon2 }
     let ch = std.sync.Channel.new<u8>(permits)
@@ -168,6 +172,7 @@ pub fn bloodb_server_state_new(
     std.sync.Shared.new<BloodbServerState>(BloodbServerState {
         is_replica: std.sync.Atomic.new<u8>(if is_replica { 1u8 } else { 0u8 }),
         storage_mode,
+        trusted_proxies: trusted_proxies.clone(),
         auth_cache: std.sync.Mutex.new<bloodb.engine.AuthCache>(bloodb.engine.AuthCache.new(data_dir, api_key)),
         rate_limiter: std.sync.Mutex.new<bloodb.engine.LoginRateLimiter>(bloodb.engine.LoginRateLimiter.new()),
         argon2_permits: ch,
@@ -184,7 +189,7 @@ pub fn bloodb_server_state_close_permits(rt: view std.sync.Shared<BloodbServerSt
 /// Release a `Shared<BloodbServerState>` handle, dropping linear synchronization primitives when last.
 pub fn bloodb_server_state_release(move rt: std.sync.Shared<BloodbServerState>) {
     std.sync.Shared.release_with<BloodbServerState>(move rt, |move st: BloodbServerState| {
-        let BloodbServerState { is_replica: _, storage_mode: _, auth_cache, rate_limiter, argon2_permits } = move st
+        let BloodbServerState { is_replica: _, storage_mode: _, trusted_proxies: _, auth_cache, rate_limiter, argon2_permits } = move st
         let _ = std.sync.Mutex.into_inner<bloodb.engine.AuthCache>(move auth_cache)
         let _ = std.sync.Mutex.into_inner<bloodb.engine.LoginRateLimiter>(move rate_limiter)
         std.sync.Channel.release<u8>(move argon2_permits)
@@ -325,9 +330,18 @@ priv fn server_state_release_argon2(rt: view std.sync.Shared<BloodbServerState>)
     })
 }
 
-/// Extract optional client IP hint from proxy headers (`X-Forwarded-For` first hop or `X-Real-IP`).
-/// Additive only: `LoginRateLimiter` always enforces per-username and global limits regardless of headers.
-priv fn extract_http_client_ip(req: http.Request) -> Option<str> {
+priv fn is_trusted_proxy_peer(peer: str, trusted_proxies: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < trusted_proxies.len() {
+        if trusted_proxies[i].trim() == peer {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn extract_forwarded_header_ip(req: http.Request) -> Option<str> {
     if req.header("x-forwarded-for") is .Some(xff) {
         let end = xff.len()
         let ci: u64 = 0u64
@@ -352,30 +366,192 @@ priv fn extract_http_client_ip(req: http.Request) -> Option<str> {
     .None
 }
 
-/// Fast ASCII substring check on raw request bytes (zero allocation, used to reject large headerless unauth bodies).
-priv fn body_contains_ascii(hay: [u8], needle: str) -> bool {
-    let n = needle.len()
-    if n == 0u64 { return true }
-    if hay.len < n { return false }
-    let first = needle.byte(0u64)
-    let limit = hay.len - n
-    let i: u64 = 0u64
-    while i <= limit {
-        if hay[i] == first {
-            let j: u64 = 1u64
-            let ok = true
-            while j < n {
-                if hay[i + j] != needle.byte(j) {
-                    ok = false
-                    break
-                }
-                j = j + 1u64
+/// Extract client IP for login rate limiting.
+/// Defaults to the direct socket `peer_ip`, and honors `X-Forwarded-For` (first hop) or `X-Real-IP`
+/// only when `peer_ip` matches an explicitly configured entry in `trusted_proxies`.
+priv fn extract_http_client_ip(
+    req: http.Request,
+    peer_ip: Option<str>,
+    trusted_proxies: [str],
+) -> Option<str> {
+    let peer = match peer_ip {
+        .Some(p) => {
+            let t = p.trim().clone()
+            if t.is_empty() { return .None }
+            t
+        }
+        .None => return .None
+    }
+    if is_trusted_proxy_peer(peer, trusted_proxies) {
+        if extract_forwarded_header_ip(req) is .Some(fwd) {
+            return .Some(fwd)
+        }
+    }
+    .Some(peer)
+}
+
+priv fn server_state_extract_client_ip(
+    rt: view std.sync.Shared<BloodbServerState>,
+    req: http.Request,
+    peer_ip: Option<str>,
+) -> Option<str> {
+    std.sync.Shared.with<BloodbServerState, Option<str>>(rt, |st: BloodbServerState| -> Option<str> {
+        extract_http_client_ip(req, peer_ip, st.trusted_proxies.view_of())
+    })
+}
+
+priv fn skip_json_ws(body: [u8], pos: u64, limit: u64) -> u64 {
+    let i = pos
+    while i < limit {
+        let b = body[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn decode_json_escape_byte(esc: u8) -> Option<u8> {
+    if esc == 34u8 { .Some(34u8) }
+    else if esc == 92u8 { .Some(92u8) }
+    else if esc == 47u8 { .Some(47u8) }
+    else if esc == 98u8 { .Some(8u8) }
+    else if esc == 102u8 { .Some(12u8) }
+    else if esc == 110u8 { .Some(10u8) }
+    else if esc == 114u8 { .Some(13u8) }
+    else if esc == 116u8 { .Some(9u8) }
+    else { .None }
+}
+
+priv fn read_bounded_json_str(body: [u8], pos: u64, limit: u64) -> Option<(str, u64)> {
+    if pos >= limit || body[pos] != 34u8 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = pos + 1u64
+    while i < limit {
+        let b = body[i]
+        if b == 34u8 {
+            let s = match (try out.to_str()) {
+                .Ok(v) => v
+                .Err(_) => return .None
             }
-            if ok { return true }
+            return .Some((s, i + 1u64))
+        }
+        if b == 92u8 {
+            if i + 1u64 >= limit { return .None }
+            let unesc = match decode_json_escape_byte(body[i + 1u64]) {
+                .Some(c) => c
+                .None => return .None
+            }
+            out.push_byte(unesc)
+            i = i + 2u64
+            continue
+        }
+        if b < 0x20u8 { return .None }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn skip_bounded_json_string(body: [u8], pos: u64, limit: u64) -> Option<u64> {
+    if pos >= limit || body[pos] != 34u8 { return .None }
+    let i = pos + 1u64
+    while i < limit {
+        let b = body[i]
+        if b == 34u8 { return .Some(i + 1u64) }
+        if b == 92u8 {
+            if i + 1u64 >= limit { return .None }
+            i = i + 2u64
+            continue
+        }
+        if b < 0x20u8 { return .None }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn skip_bounded_json_compound(body: [u8], pos: u64, limit: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i = pos
+    while i < limit {
+        let b = body[i]
+        if b == 34u8 {
+            i = match skip_bounded_json_string(body, i, limit) {
+                .Some(nxt) => nxt
+                .None => return .None
+            }
+            continue
+        }
+        if b == 123u8 || b == 91u8 {
+            depth = depth + 1u64
+        } else if b == 125u8 || b == 93u8 {
+            if depth == 0u64 { return .None }
+            depth = depth - 1u64
+            if depth == 0u64 { return .Some(i + 1u64) }
         }
         i = i + 1u64
     }
-    false
+    .None
+}
+
+priv fn skip_bounded_json_val(body: [u8], pos: u64, limit: u64) -> Option<u64> {
+    let i = skip_json_ws(body, pos, limit)
+    if i >= limit { return .None }
+    let b = body[i]
+    if b == 34u8 { return skip_bounded_json_string(body, i, limit) }
+    if b == 123u8 || b == 91u8 { return skip_bounded_json_compound(body, i, limit) }
+    while i < limit {
+        let c = body[i]
+        if c == 44u8 || c == 125u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    if i == pos { .None } else { .Some(i) }
+}
+
+/// Strictly bounded leading JSON auth-envelope extractor (scans at most `MAX_AUTH_ENVELOPE_SCAN_BYTES`
+/// of top-level keys without invoking `parse_doc_bytes`).
+priv fn extract_leading_body_cred(body: [u8]) -> Option<str> {
+    let limit = if body.len < MAX_AUTH_ENVELOPE_SCAN_BYTES { body.len } else { MAX_AUTH_ENVELOPE_SCAN_BYTES }
+    let i = skip_json_ws(body, 0u64, limit)
+    if i >= limit || body[i] != 123u8 { return .None }
+    i = skip_json_ws(body, i + 1u64, limit)
+    while i < limit {
+        if body[i] == 125u8 { return .None }
+        let (key, after_k) = match read_bounded_json_str(body, i, limit) {
+            .Some(pair) => pair
+            .None => return .None
+        }
+        let colon = skip_json_ws(body, after_k, limit)
+        if colon >= limit || body[colon] != 58u8 { return .None }
+        let vstart = skip_json_ws(body, colon + 1u64, limit)
+        if vstart >= limit { return .None }
+        let after_v: u64 = if (key == "apiKey" || key == "token") && body[vstart] == 34u8 {
+            match read_bounded_json_str(body, vstart, limit) {
+                .Some((val, nxt)) => {
+                    if !val.is_empty() { return .Some(val) }
+                    nxt
+                }
+                .None => return .None
+            }
+        } else {
+            match skip_bounded_json_val(body, vstart, limit) {
+                .Some(nxt) => nxt
+                .None => return .None
+            }
+        }
+        let sep = skip_json_ws(body, after_v, limit)
+        if sep >= limit { return .None }
+        if body[sep] == 44u8 {
+            i = skip_json_ws(body, sep + 1u64, limit)
+        } else {
+            return .None
+        }
+    }
+    .None
 }
 
 /// Pre-parse auth gate executed on worker threads strictly BEFORE `parse_doc_bytes` or acquiring `Engine`.
@@ -405,9 +581,15 @@ priv fn precheck_http_body_auth(
         }
     }
     if body.len > MAX_UNAUTH_BODY_BYTES {
-        if !body_contains_ascii(body, "\"apiKey\"") && !body_contains_ascii(body, "\"token\"") {
-            let err = bloodb.doc.DbError.Unauthorized { msg: "Missing authentication credential" }
-            return .Some(bloodb.command.CommandReply { status: err.http_status(), body_json: err.to_json() })
+        let body_cred = match extract_leading_body_cred(body) {
+            .Some(c) => c
+            .None => {
+                let err = bloodb.doc.DbError.Unauthorized { msg: "Missing authentication credential" }
+                return .Some(bloodb.command.CommandReply { status: err.http_status(), body_json: err.to_json() })
+            }
+        }
+        if (try { bloodb.engine.authenticate_request(legacy_key, store, body_cred, now_ms)? }) is .Err(e) {
+            return .Some(bloodb.command.CommandReply { status: e.http_status(), body_json: e.to_json() })
         }
     }
     .None
@@ -437,39 +619,40 @@ priv fn handle_http_login(
     rt: view std.sync.Shared<BloodbServerState>,
     parsed: bloodb.doc.DocValue,
     client_ip: Option<str>,
+    wants_ndjson: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let tnow = bloodb.engine.wall_now_ms()
     let ttl = try {
         bloodb.engine.parse_login_ttl_ms(parsed)?
     } catch {
-        e => return json_response(e.http_status(), e.to_json())
+        e => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
     let uname = (parsed.get("username") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let pw = (parsed.get("password") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     if server_state_check_rate_limit(rt, uname, client_ip, tnow) is .Some(retry_secs) {
         let err = bloodb.doc.DbError.RateLimited { msg: "Too many failed login attempts; retry after ${retry_secs}s" }
-        return json_response(429u16, err.to_json()).with_header("Retry-After", "${retry_secs}")
+        return ndjson_or_json_response(429u16, err.to_json(), wants_ndjson).with_header("Retry-After", "${retry_secs}")
     }
     let (_, store, _) = match (try { server_state_auth_snapshot(rt)? }) {
         .Ok(snap) => snap
-        .Err(e) => return json_response(e.http_status(), e.to_json())
+        .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
     let ch_opt = try {
         bloodb.engine.auth_prepare_login(store, uname)?
     } catch {
-        e => return json_response(e.http_status(), e.to_json())
+        e => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
     let ch = match ch_opt {
         .Some(c) => c
         .None => {
             server_state_record_login_failure(rt, uname, client_ip, tnow)
             let err = bloodb.doc.DbError.Unauthorized { msg: "Invalid credentials" }
-            return json_response(err.http_status(), err.to_json())
+            return ndjson_or_json_response(err.http_status(), err.to_json(), wants_ndjson)
         }
     }
     if !server_state_acquire_argon2(rt) {
         let err = bloodb.doc.DbError.Io { msg: "Server is shutting down" }
-        return json_response(503u16, err.to_json()).with_header("Retry-After", "1")
+        return ndjson_or_json_response(503u16, err.to_json(), wants_ndjson).with_header("Retry-After", "1")
     }
     defer server_state_release_argon2(rt)
     let res = try {
@@ -479,16 +662,186 @@ priv fn handle_http_login(
             if e is bloodb.doc.DbError.Unauthorized { .. } {
                 server_state_record_login_failure(rt, uname, client_ip, tnow)
             }
-            return json_response(e.http_status(), e.to_json())
+            return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
         }
     }
     server_state_record_login_success(rt, uname)
     let body_json = try {
         bloodb.doc.encode_doc_checked(bloodb.command.ok_envelope(move res), bloodb.doc.MAX_RESPONSE_BYTES)?
     } catch {
-        e => return json_response(e.http_status(), e.to_json())
+        e => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
-    json_response(200u16, body_json)
+    ndjson_or_json_response(200u16, body_json, wants_ndjson)
+}
+
+priv fn hash_password_with_permit(
+    rt: view std.sync.Shared<BloodbServerState>,
+    password: str,
+    min_len_msg: str,
+    wants_ndjson: bool,
+) -> Result<bloodb.engine.HashedPassword, http.Response> needs { std.sys.Random } {
+    if !server_state_acquire_argon2(rt) {
+        let err = bloodb.doc.DbError.Io { msg: "Server is shutting down" }
+        return .Err(ndjson_or_json_response(503u16, err.to_json(), wants_ndjson).with_header("Retry-After", "1"))
+    }
+    defer server_state_release_argon2(rt)
+    match (try { bloodb.engine.auth_prepare_password_hash(password, min_len_msg)? }) {
+        .Ok(h) => .Ok(h)
+        .Err(e) => .Err(ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson))
+    }
+}
+
+priv fn verify_offlock_user_admin(
+    rt: view std.sync.Shared<BloodbServerState>,
+    parsed: bloodb.doc.DocValue,
+    key: Option<str>,
+    action: str,
+    now_ms: i64,
+) -> bloodb.engine.AuthStore needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let (legacy_key, store, _) = server_state_auth_snapshot(rt)?
+    let cred = extract_http_or_body_cred(parsed, key)
+    let principal = bloodb.engine.authenticate_request(legacy_key, store, cred, now_ms)?
+    if !bloodb.engine.principal_allows(principal, bloodb.engine.PermKind.UserAdmin, .None) {
+        fail bloodb.doc.DbError.Forbidden { msg: "Action '${action}' requires userAdmin or root role" }
+    }
+    if !store.initialized {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
+    }
+    store
+}
+
+priv fn handle_http_setup_auth(
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    parsed: bloodb.doc.DocValue,
+    key: Option<str>,
+    wants_ndjson: bool,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tnow = bloodb.engine.wall_now_ms()
+    let (legacy_key, store, _) = match (try { server_state_auth_snapshot(rt)? }) {
+        .Ok(snap) => snap
+        .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    if legacy_key is .Some(expected) && !expected.is_empty() {
+        let cred = extract_http_or_body_cred(parsed, key)
+        if !std.crypto.ct_eq(std.bytes.of_str(cred).view_of(), std.bytes.of_str(expected).view_of()) {
+            let err = bloodb.doc.DbError.Unauthorized { msg: "Invalid API key for setupAuth" }
+            return ndjson_or_json_response(err.http_status(), err.to_json(), wants_ndjson)
+        }
+    }
+    if store.initialized {
+        let err = bloodb.doc.DbError.Forbidden { msg: "Auth is already initialized" }
+        return ndjson_or_json_response(err.http_status(), err.to_json(), wants_ndjson)
+    }
+    let uname = (parsed.get("username") ?? bloodb.doc.DocValue.Str("root")).as_str() ?? "root"
+    let pw = (parsed.get("password") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+    if (try { bloodb.engine.auth_validate_username(uname)? }) is .Err(e) {
+        return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    let hashed = match hash_password_with_permit(rt, pw, "Username required and password must be at least 4 characters", wants_ndjson) {
+        .Ok(h) => h
+        .Err(resp) => return resp
+    }
+    let reply = std.sync.Shared.with_mutex<bloodb.command.CommandHost, bloodb.command.CommandReply>(host_shared, { mut host =>
+        bloodb.command.commit_setup_auth_hashed(mut host.eng, parsed, key, uname, hashed, tnow)
+    })
+    server_state_invalidate_auth(rt)
+    ndjson_or_json_response(reply.status, reply.body_json, wants_ndjson)
+}
+
+priv fn handle_http_create_user(
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    parsed: bloodb.doc.DocValue,
+    key: Option<str>,
+    wants_ndjson: bool,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tnow = bloodb.engine.wall_now_ms()
+    let store = match (try { verify_offlock_user_admin(rt, parsed, key, "createUser", tnow)? }) {
+        .Ok(s) => s
+        .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    let uname = (parsed.get("username") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+    let pw = (parsed.get("password") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
+    let roles = match (try {
+        let r = bloodb.engine.roles_from_doc(parsed.get("roles") ?? bloodb.doc.DocValue.Arr([]))?
+        bloodb.engine.auth_validate_username(uname)?
+        r
+    }) {
+        .Ok(r) => r
+        .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    if store.users.contains(uname) {
+        let err = bloodb.doc.DbError.DuplicateKey { msg: "User '${uname}' already exists" }
+        return ndjson_or_json_response(err.http_status(), err.to_json(), wants_ndjson)
+    }
+    let hashed = match hash_password_with_permit(rt, pw, "Username required and password must be at least 4 characters", wants_ndjson) {
+        .Ok(h) => h
+        .Err(resp) => return resp
+    }
+    let reply = std.sync.Shared.with_mutex<bloodb.command.CommandHost, bloodb.command.CommandReply>(host_shared, { mut host =>
+        bloodb.command.commit_create_user_hashed(mut host.eng, parsed, key, uname, hashed, roles, tnow)
+    })
+    server_state_invalidate_auth(rt)
+    ndjson_or_json_response(reply.status, reply.body_json, wants_ndjson)
+}
+
+priv fn handle_http_update_user(
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    parsed: bloodb.doc.DocValue,
+    key: Option<str>,
+    wants_ndjson: bool,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tnow = bloodb.engine.wall_now_ms()
+    let store = match (try { verify_offlock_user_admin(rt, parsed, key, "updateUser", tnow)? }) {
+        .Ok(s) => s
+        .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    let params = match (try { bloodb.command.parse_update_user_request(parsed)? }) {
+        .Ok(p) => p
+        .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    if !store.users.contains(params.username) {
+        let err = bloodb.doc.DbError.NotFound { msg: "User '${params.username}' not found" }
+        return ndjson_or_json_response(err.http_status(), err.to_json(), wants_ndjson)
+    }
+    let hashed_opt: Option<bloodb.engine.HashedPassword> = match params.new_password {
+        .Some(npw) => match hash_password_with_permit(rt, npw, "Password must be at least 4 characters", wants_ndjson) {
+            .Ok(h) => .Some(h)
+            .Err(resp) => return resp
+        }
+        .None => .None
+    }
+    let reply = std.sync.Shared.with_mutex<bloodb.command.CommandHost, bloodb.command.CommandReply>(host_shared, { mut host =>
+        bloodb.command.commit_update_user_hashed(mut host.eng, parsed, key, params, hashed_opt, tnow)
+    })
+    server_state_invalidate_auth(rt)
+    ndjson_or_json_response(reply.status, reply.body_json, wants_ndjson)
+}
+
+priv fn try_handle_offlock_auth_action(
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+    rt: view std.sync.Shared<BloodbServerState>,
+    parsed: bloodb.doc.DocValue,
+    action: str,
+    key: Option<str>,
+    client_ip: Option<str>,
+    wants_ndjson: bool,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if action == "login" {
+        return .Some(handle_http_login(rt, parsed, client_ip, wants_ndjson))
+    }
+    if action == "setupAuth" {
+        return .Some(handle_http_setup_auth(host_shared, rt, parsed, key, wants_ndjson))
+    }
+    if action == "createUser" {
+        return .Some(handle_http_create_user(host_shared, rt, parsed, key, wants_ndjson))
+    }
+    if action == "updateUser" {
+        return .Some(handle_http_update_user(host_shared, rt, parsed, key, wants_ndjson))
+    }
+    .None
 }
 
 priv fn handle_metrics_req(
@@ -776,14 +1129,15 @@ priv fn handle_api_rpc_req(
         .Some(.Str(s)) => s
         _ => ""
     }
-    if !wants_ndjson && action == "login" {
-        return handle_http_login(rt, parsed, extract_http_client_ip(req))
+    let client_ip = server_state_extract_client_ip(rt, req, .None)
+    if try_handle_offlock_auth_action(host_shared, rt, parsed, action, key, client_ip, wants_ndjson) is .Some(resp) {
+        return resp
     }
     if !wants_ndjson && (action == "ping" || action == "health") {
         return health_json_reply(rt)
     }
-    // Fast off-lock auth rejection for non-login/non-setup/non-health commands before touching Engine mutex
-    if action != "ping" && action != "health" && action != "login" && action != "setupAuth" {
+    // Fast off-lock auth rejection for non-health commands before touching Engine mutex
+    if action != "ping" && action != "health" {
         let cred = extract_http_or_body_cred(parsed, key)
         if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
             return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
@@ -804,6 +1158,12 @@ priv fn execute_parsed_api_rpc(
         let (st, ndjson) = std.sync.Shared.with_mutex<bloodb.command.CommandHost, (u16, str)>(host_shared, { mut host =>
             bloodb.command.execute_ndjson_stream(mut host.eng, parsed, key)
         })
+        if is_auth_mutating_action(action) {
+            server_state_invalidate_auth(rt)
+        }
+        if action == "replPromote" && st == 200u16 {
+            server_state_set_replica(rt, false)
+        }
         return http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
     }
     let reply = std.sync.Shared.with_mutex<bloodb.command.CommandHost, bloodb.command.CommandReply>(host_shared, { mut host =>
@@ -847,15 +1207,24 @@ priv fn handle_rest_db_req(
     let mapped_action = rest_op_to_action(op_name)
     bloodb.doc.set_field(mut parsed, "collection", bloodb.doc.DocValue.Str(col_name))
     bloodb.doc.set_field(mut parsed, "action", bloodb.doc.DocValue.Str(mapped_action.clone()))
-    let cred = extract_http_or_body_cred(parsed, key)
-    if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
-        return json_response(e.http_status(), e.to_json())
+    let client_ip = server_state_extract_client_ip(rt, req, .None)
+    if try_handle_offlock_auth_action(host_shared, rt, parsed, mapped_action, key, client_ip, false) is .Some(resp) {
+        return resp
+    }
+    if mapped_action != "ping" && mapped_action != "health" {
+        let cred = extract_http_or_body_cred(parsed, key)
+        if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
+            return json_response(e.http_status(), e.to_json())
+        }
     }
     let reply = std.sync.Shared.with_mutex<bloodb.command.CommandHost, bloodb.command.CommandReply>(host_shared, { mut host =>
         bloodb.command.execute_command(mut host.eng, parsed, key)
     })
     if is_auth_mutating_action(mapped_action) {
         server_state_invalidate_auth(rt)
+    }
+    if mapped_action == "replPromote" && reply.status == 200u16 {
+        server_state_set_replica(rt, false)
     }
     json_response(reply.status, reply.body_json)
 }
@@ -876,13 +1245,29 @@ priv fn handle_api_stream_req(
     } catch {
         e => return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
     }
-    let cred = extract_http_or_body_cred(parsed, key)
-    if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
-        return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
+    let action = match parsed.get("action") {
+        .Some(.Str(s)) => s
+        _ => ""
+    }
+    let client_ip = server_state_extract_client_ip(rt, req, .None)
+    if try_handle_offlock_auth_action(host_shared, rt, parsed, action, key, client_ip, true) is .Some(resp) {
+        return resp
+    }
+    if action != "ping" && action != "health" {
+        let cred = extract_http_or_body_cred(parsed, key)
+        if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {
+            return http.Response.text(e.http_status(), "${e.to_json()}\n").with_content_type("application/x-ndjson; charset=utf-8")
+        }
     }
     let (st, ndjson) = std.sync.Shared.with_mutex<bloodb.command.CommandHost, (u16, str)>(host_shared, { mut host =>
         bloodb.command.execute_ndjson_stream(mut host.eng, parsed, key)
     })
+    if is_auth_mutating_action(action) {
+        server_state_invalidate_auth(rt)
+    }
+    if action == "replPromote" && st == 200u16 {
+        server_state_set_replica(rt, false)
+    }
     http.Response.text(st, move ndjson).with_content_type("application/x-ndjson; charset=utf-8")
 }
 
@@ -1496,7 +1881,7 @@ priv fn run_bound_server_inner(
     let eff_dir = init_eng.data_dir.clone()
     let width = std.tasks.Tasks.width()
     let max_argon2 = if width / 2u64 < 1u64 { 1u64 } else { width / 2u64 }
-    let rt_shared = bloodb_server_state_new(eff_dir, opts.api_key, is_rep_init, smode, max_argon2)
+    let rt_shared = bloodb_server_state_new(eff_dir, opts.api_key, is_rep_init, smode, max_argon2, opts.trusted_proxies)
     defer bloodb_server_state_release(move rt_shared)
 
     let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
@@ -1541,6 +1926,7 @@ priv fn resolve_serve_opts(opts: ServeOpts, actual_http_port: u16, actual_mongo_
         replica_of: opts.replica_of.clone(),
         in_memory: opts.in_memory,
         ready_json: opts.ready_json,
+        trusted_proxies: opts.trusted_proxies.clone(),
     }
 }
 

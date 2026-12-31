@@ -577,11 +577,13 @@ priv fn exec_setup_auth_command(
     tnow: i64,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     let _ = precheck_auth_readonly(mut eng, "setupAuth", req, supplied_key, tnow)?
-    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
-    defer std.sys.Fs.close_quiet(move lock_fd)
     let uname = (req.get("username") ?? bloodb.doc.DocValue.Str("root")).as_str() ?? "root"
     let pw = (req.get("password") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
-    let (res, new_store) = bloodb.engine.auth_setup_root(eng.data_dir, uname, pw, tnow)?
+    bloodb.engine.auth_validate_username(uname)?
+    let hashed = bloodb.engine.auth_prepare_password_hash(pw, "Username required and password must be at least 4 characters")?
+    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let (res, new_store) = bloodb.engine.auth_setup_root_hashed(eng.data_dir, uname, hashed, tnow)?
     eng.state.auth = new_store
     ok_envelope(move res)
 }
@@ -603,19 +605,34 @@ priv fn exec_create_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.
     ok_envelope(move res)
 }
 
-priv fn exec_update_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
-    match req {
-        .Obj(fields) => {
-            let allowed: Vec<str> = ["action", "username", "password", "roles", "rotateApiKey", "revokeApiKey", "apiKey", "token"]
-            let fi: u64 = 0u64
-            while fi < fields.len() {
-                if !allowed.contains(fields[fi].key) {
-                    fail bloodb.doc.DbError.InvalidQuery { msg: "Unknown field '${fields[fi].key}' in updateUser request" }
-                }
-                fi = fi + 1u64
+/// Validated fields parsed from an `updateUser` command payload.
+pub struct UpdateUserParams {
+    pub username: str,
+    pub new_password: Option<str>,
+    pub new_roles: Option<Vec<bloodb.engine.RoleGrant>>,
+    pub key_action: bloodb.engine.ApiKeyAction,
+}
+
+priv fn parse_update_user_bool_flag(req: bloodb.doc.DocValue, field: str) -> bool fails { bloodb.doc.DbError } {
+    match req.get(field) {
+        .None => false
+        .Some(.Null) => false
+        .Some(.Bool(b)) => b
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "updateUser '${field}' must be a boolean" }
+    }
+}
+
+/// Parse and validate `updateUser` request fields (shared by off-lock HTTP and on-lock CLI/Wire paths).
+pub fn parse_update_user_request(req: bloodb.doc.DocValue) -> UpdateUserParams fails { bloodb.doc.DbError } {
+    if req is .Obj(fields) {
+        let allowed: Vec<str> = ["action", "username", "password", "roles", "rotateApiKey", "revokeApiKey", "apiKey", "token"]
+        let fi: u64 = 0u64
+        while fi < fields.len() {
+            if !allowed.contains(fields[fi].key) {
+                fail bloodb.doc.DbError.InvalidQuery { msg: "Unknown field '${fields[fi].key}' in updateUser request" }
             }
+            fi = fi + 1u64
         }
-        _ => {}
     }
     let uname = (req.get("username") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let new_pw: Option<str> = match req.get("password") {
@@ -629,18 +646,8 @@ priv fn exec_update_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.
         .Some(.Null) => .None
         .Some(rv) => .Some(bloodb.engine.roles_from_doc(rv)?)
     }
-    let rotate_key = match req.get("rotateApiKey") {
-        .None => false
-        .Some(.Null) => false
-        .Some(.Bool(b)) => b
-        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "updateUser 'rotateApiKey' must be a boolean" }
-    }
-    let revoke_key = match req.get("revokeApiKey") {
-        .None => false
-        .Some(.Null) => false
-        .Some(.Bool(b)) => b
-        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "updateUser 'revokeApiKey' must be a boolean" }
-    }
+    let rotate_key = parse_update_user_bool_flag(req, "rotateApiKey")?
+    let revoke_key = parse_update_user_bool_flag(req, "revokeApiKey")?
     let key_action = if rotate_key && revoke_key {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Cannot specify both rotateApiKey and revokeApiKey" }
     } else if revoke_key {
@@ -650,9 +657,105 @@ priv fn exec_update_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.
     } else {
         bloodb.engine.ApiKeyAction.Keep
     }
-    let (res, new_store) = bloodb.engine.auth_update_user(eng.data_dir, uname, new_pw, new_roles, key_action)?
+    UpdateUserParams { username: uname, new_password: new_pw, new_roles, key_action }
+}
+
+priv fn exec_update_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
+    let params = parse_update_user_request(req)?
+    let (res, new_store) = bloodb.engine.auth_update_user(eng.data_dir, params.username, params.new_password, params.new_roles, params.key_action)?
     eng.state.auth = new_store
     ok_envelope(move res)
+}
+
+priv fn commit_user_admin_lock_and_verify(
+    mut eng: bloodb.engine.Engine,
+    action: str,
+    req: bloodb.doc.DocValue,
+    supplied_key: Option<str>,
+    tnow: i64,
+) -> std.os.Fd needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    enforce_cgi_policy_pre(eng, action)?
+    let _ = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
+    let lock_fd = bloodb.engine.acquire_lock(eng, true)?
+    let sync_res = try {
+        bloodb.engine.sync_state_locked(mut eng, false)?
+        let cred = extract_credential(req, supplied_key)
+        let _ = reverify_synced_auth(mut eng, action, req, cred, tnow)?
+    }
+    if sync_res is .Err(e) {
+        std.sys.Fs.close_quiet(move lock_fd)
+        fail e
+    }
+    move lock_fd
+}
+
+/// Commit a pre-hashed `setupAuth` mutation under exclusive `flock` (zero Argon2id under lock).
+pub fn commit_setup_auth_hashed(
+    mut eng: bloodb.engine.Engine,
+    req: bloodb.doc.DocValue,
+    supplied_key: Option<str>,
+    username: str,
+    hashed: bloodb.engine.HashedPassword,
+    tnow: i64,
+) -> CommandReply needs { std.sys.Fs, std.sys.Random } {
+    eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+    try {
+        enforce_cgi_policy_pre(eng, "setupAuth")?
+        let _ = precheck_auth_readonly(mut eng, "setupAuth", req, supplied_key, tnow)?
+        let lock_fd = bloodb.engine.acquire_lock(eng, true)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        let (res, new_store) = bloodb.engine.auth_setup_root_hashed(eng.data_dir, username, hashed, tnow)?
+        eng.state.auth = new_store
+        let body_json = bloodb.doc.encode_doc_checked(ok_envelope(move res), bloodb.doc.MAX_RESPONSE_BYTES)?
+        CommandReply { status: 200u16, body_json }
+    } catch {
+        e => CommandReply { status: e.http_status(), body_json: e.to_json() }
+    }
+}
+
+/// Commit a pre-hashed `createUser` mutation under exclusive `flock` (zero Argon2id under lock).
+pub fn commit_create_user_hashed(
+    mut eng: bloodb.engine.Engine,
+    req: bloodb.doc.DocValue,
+    supplied_key: Option<str>,
+    username: str,
+    hashed: bloodb.engine.HashedPassword,
+    roles: Vec<bloodb.engine.RoleGrant>,
+    tnow: i64,
+) -> CommandReply needs { std.sys.Fs, std.sys.Random } {
+    eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+    try {
+        let lock_fd = commit_user_admin_lock_and_verify(mut eng, "createUser", req, supplied_key, tnow)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        let (res, new_store) = bloodb.engine.auth_create_user_hashed(eng.data_dir, username, hashed, roles)?
+        eng.state.auth = new_store
+        let body_json = bloodb.doc.encode_doc_checked(ok_envelope(move res), bloodb.doc.MAX_RESPONSE_BYTES)?
+        CommandReply { status: 200u16, body_json }
+    } catch {
+        e => CommandReply { status: e.http_status(), body_json: e.to_json() }
+    }
+}
+
+/// Commit a pre-hashed `updateUser` mutation under exclusive `flock` (zero Argon2id under lock).
+pub fn commit_update_user_hashed(
+    mut eng: bloodb.engine.Engine,
+    req: bloodb.doc.DocValue,
+    supplied_key: Option<str>,
+    params: UpdateUserParams,
+    hashed_opt: Option<bloodb.engine.HashedPassword>,
+    tnow: i64,
+) -> CommandReply needs { std.sys.Fs, std.sys.Random } {
+    eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
+    try {
+        let lock_fd = commit_user_admin_lock_and_verify(mut eng, "updateUser", req, supplied_key, tnow)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        let (res, new_store) = bloodb.engine.auth_update_user_hashed(eng.data_dir, params.username, hashed_opt, params.new_roles, params.key_action)?
+        eng.state.auth = new_store
+        let body_json = bloodb.doc.encode_doc_checked(ok_envelope(move res), bloodb.doc.MAX_RESPONSE_BYTES)?
+        CommandReply { status: 200u16, body_json }
+    } catch {
+        e => CommandReply { status: e.http_status(), body_json: e.to_json() }
+    }
 }
 
 priv fn exec_drop_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
