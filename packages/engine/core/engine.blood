@@ -260,6 +260,9 @@ pub struct Engine {
     pub state: DbState,
     pub cgi_mode: bool = false,
     pub storage_mode: StorageMode = StorageMode.Disk,
+    pub backup_confined: bool = false,
+    pub backup_root: Option<str> = Option<str>.None,
+    pub forbidden_backup_roots: Vec<str> = [],
 }
 
 /// Construct a new `Engine` bound to `data_dir`.
@@ -272,6 +275,9 @@ pub fn Engine.new(data_dir: str, api_key: Option<str>) -> Engine {
         state: DbState.new(),
         cgi_mode: false,
         storage_mode: StorageMode.Disk,
+        backup_confined: false,
+        backup_root: .None,
+        forbidden_backup_roots: [],
     }
 }
 
@@ -285,6 +291,9 @@ pub fn Engine.new_in_memory(api_key: Option<str>) -> Engine {
         state: DbState.new(),
         cgi_mode: false,
         storage_mode: StorageMode.Memory,
+        backup_confined: false,
+        backup_root: .None,
+        forbidden_backup_roots: [],
     }
 }
 

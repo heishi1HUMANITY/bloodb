@@ -193,6 +193,9 @@ priv struct GroupCommitCtx {
 
 priv fn GroupCommitCtx.new(eng: bloodb.engine.Engine) -> GroupCommitCtx {
     let gc_eng = bloodb.engine.Engine.new(eng.data_dir, eng.api_key)
+    gc_eng.backup_confined = eng.backup_confined
+    gc_eng.backup_root = eng.backup_root.clone()
+    gc_eng.forbidden_backup_roots = eng.forbidden_backup_roots.clone()
     gc_eng.state.last_lsn = eng.state.last_lsn
     gc_eng.state.next_tx_num = eng.state.next_tx_num
     gc_eng.state.oid_seq = eng.state.oid_seq

@@ -568,9 +568,96 @@ pub fn auth_login(
     auth_verify_login_challenge(ch, password, now_ms, effective_ttl)?
 }
 
+/// Return true if `roles` contains a global `root` grant (`collection: .None`).
+pub fn roles_has_global_root(roles: Vec<RoleGrant>) -> bool {
+    let i: u64 = 0u64
+    while i < roles.len() {
+        if roles[i].role == "root" && roles[i].collection is .None {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Return true if `roles` contains any `root` grant (global or legacy collection-scoped).
+pub fn roles_has_any_root(roles: Vec<RoleGrant>) -> bool {
+    let i: u64 = 0u64
+    while i < roles.len() {
+        if roles[i].role == "root" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Return true if `p` is an effective global `root` principal (open mode or global `root` grant).
+pub fn principal_is_root(p: Principal) -> bool {
+    p.is_open_mode || roles_has_global_root(p.roles)
+}
+
+priv fn count_global_root_users(store: view AuthStore) -> u64 {
+    let count: u64 = 0u64
+    let ukeys = store.users.keys_view()
+    let i: u64 = 0u64
+    while i < ukeys.len() {
+        if store.users.get_view(ukeys[i]) is .Some(u) {
+            if roles_has_global_root(u.roles) {
+                count = count + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// Verify that `caller` is permitted to create a user with `roles` (only `root` may grant `root`).
+pub fn auth_check_create_user_perm(caller: Principal, roles: Vec<RoleGrant>) fails { bloodb.doc.DbError } {
+    if !principal_is_root(caller) && roles_has_any_root(roles) {
+        fail bloodb.doc.DbError.Forbidden { msg: "Only root may create a user with the 'root' role" }
+    }
+}
+
+/// Verify that `caller` is permitted to update `username` with optional `new_roles` and that the last global `root` user is preserved.
+pub fn auth_check_update_user_perm(
+    caller: Principal,
+    store: view AuthStore,
+    username: str,
+    new_roles: Option<Vec<RoleGrant>>,
+) fails { bloodb.doc.DbError } {
+    let caller_root = principal_is_root(caller)
+    if !caller_root {
+        if new_roles is .Some(nr) && roles_has_any_root(nr) {
+            fail bloodb.doc.DbError.Forbidden { msg: "Only root may grant the 'root' role" }
+        }
+    }
+    if store.users.get_view(username) is .Some(target) {
+        if !caller_root && roles_has_any_root(target.roles) {
+            fail bloodb.doc.DbError.Forbidden { msg: "Only root may modify a root account" }
+        }
+        if store.initialized && new_roles is .Some(nr) {
+            if roles_has_global_root(target.roles) && !roles_has_global_root(nr) && count_global_root_users(store) <= 1u64 {
+                fail bloodb.doc.DbError.Forbidden { msg: "Cannot remove 'root' role from the last remaining root user" }
+            }
+        }
+    }
+}
+
+priv fn auth_check_target_not_root_for_non_root(
+    caller: Principal,
+    target_roles: Vec<RoleGrant>,
+    action_verb: str,
+) fails { bloodb.doc.DbError } {
+    if !principal_is_root(caller) && roles_has_any_root(target_roles) {
+        fail bloodb.doc.DbError.Forbidden { msg: "Only root may ${action_verb} a root account" }
+    }
+}
+
 /// Commit a new user in `auth.bdb` using a precomputed Argon2id hash (no Argon2id under lock).
 pub fn auth_create_user_hashed(
     data_dir: str,
+    caller: Principal,
     username: str,
     hashed: HashedPassword,
     roles: Vec<RoleGrant>,
@@ -579,6 +666,7 @@ pub fn auth_create_user_hashed(
     if !store.initialized {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
     }
+    auth_check_create_user_perm(caller, roles)?
     auth_validate_username(username)?
     if store.users.contains(username) {
         fail bloodb.doc.DbError.DuplicateKey { msg: "User '${username}' already exists" }
@@ -604,6 +692,7 @@ pub fn auth_create_user_hashed(
 /// Create a new user in `auth.bdb` and return its generated API key.
 pub fn auth_create_user(
     data_dir: str,
+    caller: Principal,
     username: str,
     password: str,
     roles: Vec<RoleGrant>,
@@ -612,12 +701,13 @@ pub fn auth_create_user(
     if !store.initialized {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
     }
+    auth_check_create_user_perm(caller, roles)?
     auth_validate_username(username)?
     if store.users.contains(username) {
         fail bloodb.doc.DbError.DuplicateKey { msg: "User '${username}' already exists" }
     }
     let hashed = auth_prepare_password_hash(password, "Username required and password must be at least 4 characters")?
-    auth_create_user_hashed(data_dir, username, hashed, roles)?
+    auth_create_user_hashed(data_dir, caller, username, hashed, roles)?
 }
 
 /// Requested API key update mode for `auth_update_user`.
@@ -631,6 +721,7 @@ pub enum ApiKeyAction {
 /// Commit a user update in `auth.bdb` using an optional precomputed Argon2id hash (no Argon2id under lock).
 pub fn auth_update_user_hashed(
     data_dir: str,
+    caller: Principal,
     username: str,
     new_password: Option<HashedPassword>,
     new_roles: Option<Vec<RoleGrant>>,
@@ -640,6 +731,7 @@ pub fn auth_update_user_hashed(
     if !store.initialized {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
     }
+    auth_check_update_user_perm(caller, store, username, new_roles)?
     let user = match store.users.lookup(username) {
         .Some(u) => u
         .None => fail bloodb.doc.DbError.NotFound { msg: "User '${username}' not found" }
@@ -691,6 +783,7 @@ pub fn auth_update_user_hashed(
 /// Bumps `token_gen` on password or role change, and rotates (or revokes) existing `api_key` on password change.
 pub fn auth_update_user(
     data_dir: str,
+    caller: Principal,
     username: str,
     new_password: Option<str>,
     new_roles: Option<Vec<RoleGrant>>,
@@ -700,6 +793,7 @@ pub fn auth_update_user(
     if !store.initialized {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
     }
+    auth_check_update_user_perm(caller, store, username, new_roles)?
     if !store.users.contains(username) {
         fail bloodb.doc.DbError.NotFound { msg: "User '${username}' not found" }
     }
@@ -707,15 +801,22 @@ pub fn auth_update_user(
         .Some(npw) => .Some(auth_prepare_password_hash(npw, "Password must be at least 4 characters")?)
         .None => .None
     }
-    auth_update_user_hashed(data_dir, username, hashed_opt, new_roles, key_action)?
+    auth_update_user_hashed(data_dir, caller, username, hashed_opt, new_roles, key_action)?
 }
 
 /// Drop a user from `auth.bdb` and bump `next_gen` so recreated users never inherit old session generations.
 pub fn auth_drop_user(
     data_dir: str,
+    caller: Principal,
     username: str,
 ) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let store = load_auth_store(data_dir)?
+    if store.users.get_view(username) is .Some(target) {
+        auth_check_target_not_root_for_non_root(caller, target.roles, "drop")?
+        if store.initialized && roles_has_global_root(target.roles) && count_global_root_users(store) <= 1u64 {
+            fail bloodb.doc.DbError.Forbidden { msg: "Cannot drop the last remaining root user" }
+        }
+    }
     let existed = store.users.remove(username) is .Some(_)
     if existed {
         let _ = auth_alloc_gen(mut store)
@@ -730,6 +831,7 @@ pub fn auth_drop_user(
 /// Rotate (or issue) a user's static API key in `auth.bdb`, immediately invalidating any prior key.
 pub fn rotate_user_api_key(
     data_dir: str,
+    caller: Principal,
     username: str,
 ) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     let store = load_auth_store(data_dir)?
@@ -740,6 +842,7 @@ pub fn rotate_user_api_key(
         .Some(u) => u
         .None => fail bloodb.doc.DbError.NotFound { msg: "User '${username}' not found" }
     }
+    auth_check_target_not_root_for_non_root(caller, user.roles, "rotate API key for")?
     let new_key = auth_generate_api_key()?
     user.api_key = .Some(new_key.clone())
     store.users.insert(username.clone(), move user)
@@ -753,6 +856,7 @@ pub fn rotate_user_api_key(
 /// Revoke a user's static API key in `auth.bdb`.
 pub fn revoke_user_api_key(
     data_dir: str,
+    caller: Principal,
     username: str,
 ) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let store = load_auth_store(data_dir)?
@@ -763,6 +867,7 @@ pub fn revoke_user_api_key(
         .Some(u) => u
         .None => fail bloodb.doc.DbError.NotFound { msg: "User '${username}' not found" }
     }
+    auth_check_target_not_root_for_non_root(caller, user.roles, "revoke API key for")?
     let had_key = user.api_key is .Some(_)
     user.api_key = .None
     store.users.insert(username.clone(), move user)
