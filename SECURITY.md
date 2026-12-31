@@ -57,6 +57,7 @@ We treat violations of BlooDB's documented fail-closed boundaries as security is
 - **Storage, Backup & PITR Integrity:**
   - Fail-closed verification of headers and SHA-256 checksums across `BLOODB03` snapshots, `BPAG` slotted pages, `BW4L` WAL frames, `BlooDB-Backup-1` manifests, and `.idx` sidecars.
   - OS-level symlink/`..` resolution and exclusive `flock` destination locking during online hot backups and Point-in-Time Recovery.
+  - Fail-closed backup/PITR root confinement (`--backup-dir` / `BLOODB_BACKUP_DIR`, `403 Forbidden` when unset or escaping canonical root / CGI webroots) and root-only `auth.bdb` inclusion (`authIncluded` reporting) across HTTP and CGI modes.
 
 ---
 

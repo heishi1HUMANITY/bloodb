@@ -2,7 +2,7 @@
 
 Generated deterministically from [`benchmarks/results/bench_compare.json`](../benchmarks/results/bench_compare.json) via [`scripts/render_benchmarks.py`](../scripts/render_benchmarks.py).
 
-> **Non-Production Scope Notice:** BlooDB `v0.3` is test-ready and **not recommended for production deployments yet** (Blood `0.0.27` is pre-alpha and its `tls`/crypto packages are unaudited). See the [Non-Production Notice](../README.md#non-production-notice) for details.
+> **Non-Production Scope Notice:** BlooDB `v0.3` is test-ready and **not recommended for production deployments yet** (benchmark measured on Blood `0.0.27`; Blood is pre-alpha and its `tls`/crypto packages are unaudited). See the [Non-Production Notice](../README.md#non-production-notice) for details.
 
 ## Environment & Provenance
 

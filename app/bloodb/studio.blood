@@ -41,7 +41,10 @@ pre{margin:0;padding:10px;background:#0a0c10;border:1px solid var(--line);border
 .doc-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-family:var(--mono);font-size:12px;color:var(--muted)}
 .hidden{display:none!important}
 .toast{position:fixed;bottom:16px;right:16px;padding:10px 14px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-size:13px;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
-.toast.err{border-color:var(--accent);color:var(--accent2)}.toast.ok{border-color:var(--ok);color:var(--ok)}
+.toast.err{border-color:var(--accent);color:var(--accent2)}.toast.ok{border-color:var(--ok);color:var(--ok)}.toast.warn{border-color:var(--warn);color:#f3cf7a}
+.notice{margin:0;padding:8px 11px;border-radius:6px;font-size:12px;line-height:1.45;background:var(--panel2);border:1px solid var(--line);color:var(--fg)}
+.notice code{font-family:var(--mono);font-size:11.5px;background:#0a0c10;padding:1px 4px;border-radius:4px}
+.notice.warn{background:#241c0f;border-color:var(--warn);color:#f3cf7a}
 label.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:700;display:block;margin-bottom:3px}
 </style>
 </head>
@@ -201,10 +204,8 @@ priv const STUDIO_HTML_TAIL: str = r#"</span></div>
       <div id="tab-ops" class="hidden">
         <div class="card">
           <div class="row">
-            <button class="primary sm" onclick="loadMetrics()">Refresh Metrics</button>
-            <button class="sm" onclick="loadChanges()">Watch Changes</button>
-            <button class="sm" onclick="runBackup()">Hot Backup</button>
-            <input id="bk-dest" placeholder="./backup_dir" style="width:180px">
+            <button type="button" class="primary sm" onclick="loadMetrics()">Refresh Metrics</button>
+            <button type="button" class="sm" onclick="loadChanges()">Watch Changes</button>
           </div>
           <div class="grid2">
             <div><label class="lbl">Metrics</label><pre id="ops-metrics">{}</pre></div>
@@ -212,12 +213,24 @@ priv const STUDIO_HTML_TAIL: str = r#"</span></div>
           </div>
         </div>
         <div class="card">
-          <label class="lbl">Point-in-Time Recovery (PITR)</label>
+          <label class="lbl">Hot Backup</label>
+          <p id="bk-root-hint" class="notice"><strong>Backup root required:</strong> HTTP/CGI <code>backup</code> fails with <code>403 Forbidden</code> unless configured via <code>bloodb serve --backup-dir DIR</code> or <code>BLOODB_BACKUP_DIR</code> (<code>--backup-dir</code> takes precedence; CGI requires <code>BLOODB_BACKUP_DIR</code> outside webroots). Relative paths resolve under the backup root; absolute paths outside it are rejected. Non-root callers (e.g. <code>dbAdmin</code>) omit <code>auth.bdb</code> (<code>authIncluded: false</code>).</p>
           <div class="row">
-            <input id="pitr-dest" placeholder="./restored_dir" style="width:180px">
-            <input id="pitr-lsn" type="number" placeholder="targetLsn" style="width:120px">
-            <button class="sm" onclick="runPitr()">Restore PITR</button>
+            <div><label for="bk-dest" class="lbl">Destination Path (under backup root)</label><input id="bk-dest" placeholder="nightly-backup" aria-describedby="bk-root-hint" style="width:220px"></div>
+            <button type="button" class="primary sm" style="align-self:flex-end" onclick="runBackup()">Hot Backup</button>
           </div>
+        </div>
+        <div class="card">
+          <label class="lbl">Point-in-Time Recovery (PITR)</label>
+          <p id="pitr-root-hint" class="notice"><strong>Backup root required:</strong> HTTP/CGI <code>restorePitr</code> fails with <code>403 Forbidden</code> unless <code>--backup-dir DIR</code> or <code>BLOODB_BACKUP_DIR</code> is configured (CGI requires a path outside webroots). Both <code>destDir</code> and any explicit <code>sourceDir</code> are confined to the backup root (leave <code>sourceDir</code> blank to restore from the server's active <code>--data</code> directory). Non-root restores omit <code>auth.bdb</code> (<code>authIncluded: false</code>).</p>
+          <div class="row">
+            <div><label for="pitr-src" class="lbl">Source Dir (optional, under backup root)</label><input id="pitr-src" placeholder="(active --data dir)" aria-describedby="pitr-root-hint" style="width:200px"></div>
+            <div><label for="pitr-dest" class="lbl">Destination Path (under backup root)</label><input id="pitr-dest" placeholder="restored-db" aria-describedby="pitr-root-hint" style="width:200px"></div>
+            <div><label for="pitr-lsn" class="lbl">Target LSN (optional)</label><input id="pitr-lsn" type="text" inputmode="numeric" placeholder="targetLsn" style="width:120px"></div>
+            <button type="button" class="sm" style="align-self:flex-end" onclick="runPitr()">Restore PITR</button>
+          </div>
+          <label class="lbl">Backup / PITR Output</label>
+          <div id="ops-auth-warn" class="notice warn hidden" role="alert"></div>
           <pre id="ops-pitr">{}</pre>
         </div>
       </div>
@@ -238,7 +251,7 @@ priv const STUDIO_HTML_TAIL: str = r#"</span></div>
     </div>
   </section>
 </div>
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script>
 const ENDPOINT = location.pathname.endsWith(".cgi") ? location.pathname : "/api";
 const MAX_SAFE_INT = 9007199254740991n;
@@ -317,12 +330,12 @@ function formatId(id) {
   return JSON.stringify(id);
 }
 
-function toast(msg, isErr) {
+function toast(msg, isErr, isWarn) {
   const el = document.getElementById("toast");
   el.textContent = msg;
-  el.className = "toast " + (isErr ? "err" : "ok");
+  el.className = "toast " + (isErr ? "err" : isWarn ? "warn" : "ok");
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.className = "toast hidden", 3400);
+  el._t = setTimeout(() => el.className = "toast hidden", isWarn ? 6000 : 3400);
 }
 
 async function rpc(payload, skipTx) {
@@ -645,24 +658,84 @@ async function loadChanges() {
     document.getElementById("ops-changes").textContent = JSON.stringify(r.events, null, 2);
   } catch (e) { toast(e.message, true); }
 }
+function clearBackupAuthNotice() {
+  const warnEl = document.getElementById("ops-auth-warn");
+  warnEl.textContent = "";
+  warnEl.classList.add("hidden");
+}
+function showBackupAuthNotice(opLabel, result) {
+  const warnEl = document.getElementById("ops-auth-warn");
+  if (result && result.authIncluded === true) {
+    clearBackupAuthNotice();
+    return "included";
+  }
+  if (result && result.authIncluded === false) {
+    warnEl.textContent =
+      opLabel +
+      " succeeded with authIncluded=false: auth.bdb (RBAC users, roles, and API keys) was NOT included. " +
+      "Re-initialize auth via CLI (setupAuth) or restore auth.bdb as root before exposing this directory.";
+    warnEl.classList.remove("hidden");
+    return "excluded";
+  }
+  warnEl.textContent =
+    opLabel +
+    " succeeded, but authIncluded was not confirmed (expected boolean true/false). " +
+    "Verify whether auth.bdb is present before exposing this directory.";
+  warnEl.classList.remove("hidden");
+  return "unknown";
+}
+function parseTargetLsn(raw) {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error("targetLsn must be a non-negative integer");
+  }
+  const big = BigInt(raw);
+  if (big > I64_MAX) {
+    throw new Error("targetLsn exceeds maximum signed 64-bit integer");
+  }
+  return big <= MAX_SAFE_INT ? Number(big) : {"$numberLong": big.toString()};
+}
 async function runBackup() {
   try {
     const destDir = document.getElementById("bk-dest").value.trim();
     const r = await rpc({action:"backup",destDir}, true);
     document.getElementById("ops-pitr").textContent = JSON.stringify(r, null, 2);
-    toast("Backup created", false);
-  } catch (e) { toast(e.message, true); }
+    const authState = showBackupAuthNotice("Hot backup", r);
+    const msg = authState === "included"
+      ? "Backup created (auth.bdb included)"
+      : authState === "excluded"
+        ? "Backup created (authIncluded=false: auth.bdb NOT included)"
+        : "Backup created (authIncluded unverified: check auth.bdb)";
+    toast(msg, false, authState !== "included");
+  } catch (e) {
+    clearBackupAuthNotice();
+    document.getElementById("ops-pitr").textContent = JSON.stringify({ok:false,error:e.message}, null, 2);
+    toast(e.message, true);
+  }
 }
 async function runPitr() {
   try {
+    const srcEl = document.getElementById("pitr-src");
+    const sourceDir = srcEl ? srcEl.value.trim() : "";
     const destDir = document.getElementById("pitr-dest").value.trim();
     const lv = document.getElementById("pitr-lsn").value.trim();
     const body = {action:"restorePitr",destDir};
-    if (lv) body.targetLsn = parseInt(lv, 10);
+    if (sourceDir) body.sourceDir = sourceDir;
+    if (lv) body.targetLsn = parseTargetLsn(lv);
     const r = await rpc(body, true);
     document.getElementById("ops-pitr").textContent = JSON.stringify(r, null, 2);
-    toast("PITR restored LSN " + r.restoredLsn, false);
-  } catch (e) { toast(e.message, true); }
+    const authState = showBackupAuthNotice("PITR restore", r);
+    const lsnLabel = r && r.restoredLsn !== undefined && r.restoredLsn !== null ? formatId(r.restoredLsn) : "?";
+    const msg = authState === "included"
+      ? "PITR restored LSN " + lsnLabel + " (auth.bdb included)"
+      : authState === "excluded"
+        ? "PITR restored LSN " + lsnLabel + " (authIncluded=false: auth.bdb NOT included)"
+        : "PITR restored LSN " + lsnLabel + " (authIncluded unverified: check auth.bdb)";
+    toast(msg, false, authState !== "included");
+  } catch (e) {
+    clearBackupAuthNotice();
+    document.getElementById("ops-pitr").textContent = JSON.stringify({ok:false,error:e.message}, null, 2);
+    toast(e.message, true);
+  }
 }
 
 refreshStats();

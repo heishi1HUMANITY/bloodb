@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 270" width="840" height="270" role="img" aria-labelledby="bench-footprint-title bench-footprint-desc">
   <title id="bench-footprint-title">BlooDB vs mongodb-memory-server Memory and Distribution Footprint</title>
-  <desc id="bench-footprint-desc">BlooDB v0.3.1 vs mongodb-memory-server (mongod 8.3.16). Peak RSS (Mongoose Suite): mongod 185.5 MiB, BlooDB 7.3 MiB (~25× less). Binary Size (Uncompressed): mongod 161.4 MiB, BlooDB portable 6.5 MiB (~25× smaller). npm Package + Deps: mongodb-memory-server 13.9 MiB (50 pkgs), @bloodb/bloodb 66.7 KiB (0 deps, ~213× smaller).</desc>
+  <desc id="bench-footprint-desc">BlooDB v0.3.1 (Blood 0.0.27) vs mongodb-memory-server (mongod 8.3.16). Peak RSS (Mongoose Suite): mongod 185.5 MiB, BlooDB 7.3 MiB (~25× less). Binary Size (Uncompressed): mongod 161.4 MiB, BlooDB portable 6.5 MiB (~25× smaller). npm Package + Deps: mongodb-memory-server 13.9 MiB (50 pkgs), @bloodb/bloodb 66.7 KiB (0 deps, ~213× smaller).</desc>
   <rect x="0.5" y="0.5" width="839" height="269" rx="12" fill="#090909" stroke="#384152"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <text x="24" y="28" font-size="16" font-weight="700" fill="#e3e1dd">Memory &amp; Distribution Footprint (lower is better)</text>
-    <text x="24" y="47" font-size="11.5" fill="#9aa2b1">Peak RSS (Mongoose Suite), Binary Size &amp; npm Install Footprint · BlooDB v0.3.1 vs mongodb-memory-server</text>
+    <text x="24" y="47" font-size="11.5" fill="#9aa2b1">Peak RSS, Binary Size &amp; npm Footprint · BlooDB v0.3.1 (Blood 0.0.27) vs mongodb-memory-server</text>
     <rect x="24" y="57" width="10" height="10" rx="2" fill="#7c8596"/>
     <text x="39" y="66" font-size="11" fill="#9aa2b1">mongodb-memory-server (mongod 8.3.16)</text>
     <rect x="320" y="57" width="10" height="10" rx="2" fill="#dc1f3a"/>
@@ -49,6 +49,6 @@
     <rect x="268" y="215" width="380" height="11" rx="3" fill="#10131b"/>
     <rect x="268" y="215" width="3.5" height="11" rx="3" fill="#dc1f3a"/>
     <text x="660" y="224" font-size="10.5" font-weight="700" fill="#e3e1dd">66.7 KiB <tspan fill="#ff6b7f" font-weight="700">· ~213× smaller</tspan></text>
-    <text x="24" y="259" font-size="10" fill="#9aa2b1">Compressed linux-x64 release archive: 3.10 MiB · Zero runtime dependencies · Source: benchmarks/results/bench_compare.json</text>
+    <text x="24" y="259" font-size="10" fill="#9aa2b1">Compressed linux-x64 release archive: 3.10 MiB · Blood 0.0.27 · Zero runtime deps · Source: benchmarks/results/bench_compare.json</text>
   </g>
 </svg>

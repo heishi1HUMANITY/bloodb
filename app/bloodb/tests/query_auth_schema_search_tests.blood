@@ -722,3 +722,29 @@ test "backup and pitr report authIncluded false when inclusion is allowed but so
     }
 }
 
+test "confined backup and pitr resolve relative paths under backup root and block relative traversal" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/int_rel_bk_db", .None)
+        eng.backup_confined = true
+        std.sys.Fs.make_dir_all("/rel_bk_root")?
+        eng.backup_root = .Some("/rel_bk_root")
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"r1","v":7}}"#, .None)?
+
+        // Relative destDir joins onto canonical backup_root
+        let bk_res = int_exec_ok(mut eng, r#"{"action":"backup","destDir":"nightly/snap1"}"#, .None)?
+        assert int_str(int_res(bk_res), "destDir") == "/rel_bk_root/nightly/snap1"
+        assert std.sys.Fs.exists("/rel_bk_root/nightly/snap1/backup_manifest.json")?
+        assert (int_res(bk_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
+
+        // Relative sourceDir and destDir in restorePitr both resolve under canonical backup_root
+        let pitr_res = int_exec_ok(mut eng, r#"{"action":"restorePitr","sourceDir":"nightly/snap1","destDir":"restored/r1"}"#, .None)?
+        assert int_str(int_res(pitr_res), "sourceDir") == "/rel_bk_root/nightly/snap1"
+        assert int_str(int_res(pitr_res), "destDir") == "/rel_bk_root/restored/r1"
+        assert std.sys.Fs.exists("/rel_bk_root/restored/r1/snapshot.bdb")?
+
+        // Relative .. traversal escaping backup_root must fail closed 403
+        assert int_exec_raw(mut eng, r#"{"action":"backup","destDir":"../escaped_rel"}"#, .None).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"restorePitr","sourceDir":"../int_rel_bk_db","destDir":"restored/r2"}"#, .None).status == 403u16
+    }
+}

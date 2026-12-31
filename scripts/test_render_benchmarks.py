@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -52,6 +53,22 @@ def _stage_temp_repo(tmp_dir: Path, *, include_compat: bool = False) -> Path:
     return tmp_dir
 
 
+def _set_pkg_version(root: Path, ver: str) -> None:
+    pkg_file = root / "app" / "bloodb" / "package.blood"
+    updated, n = re.subn(r'(?m)^(\s*version:\s*")[^"]+(")', rf"\g<1>{ver}\g<2>", pkg_file.read_text(encoding="utf-8"), count=1)
+    assert n == 1, f"Failed to update version in {pkg_file}"
+    pkg_file.write_text(updated, encoding="utf-8")
+    assert rb.read_bloodb_package_version(root) == ver
+
+
+def _set_workspace_toolchain(root: Path, tc: str) -> None:
+    ws_file = root / "workspace.blood"
+    updated, n = re.subn(r'(?m)^(\s*toolchain:\s*")[^"]+(")', rf"\g<1>{tc}\g<2>", ws_file.read_text(encoding="utf-8"), count=1)
+    assert n == 1, f"Failed to update toolchain in {ws_file}"
+    ws_file.write_text(updated, encoding="utf-8")
+    assert rb.read_blood_toolchain(root) == tc
+
+
 def _write_bench_json(root: Path, data: dict, *, allow_nan: bool = False) -> None:
     jp = root / rb.BENCH_JSON_REL
     jp.write_text(json.dumps(data, indent=2, allow_nan=allow_nan) + "\n", encoding="utf-8")
@@ -64,7 +81,12 @@ def _load_bench_json(root: Path) -> dict:
 class RenderBenchmarksTests(unittest.TestCase):
     def test_repo_freshness_check_passes(self) -> None:
         data = rb.check_repo(REPO_ROOT)
-        self.assertEqual(data["provenance"]["bloodb_version"], rb.read_bloodb_package_version(REPO_ROOT))
+        measured_ver = data["provenance"]["bloodb_version"]
+        self.assertEqual(measured_ver, data["system"]["bloodb_packaging"]["version"])
+        self.assertIn(
+            data["system"]["bloodb_packaging"]["release_tarball_name"],
+            {f"bloodb-v{measured_ver}-{plat}.tar.gz" for plat in rb.SUPPORTED_BENCH_PLATFORMS},
+        )
         self.assertGreaterEqual(data["provenance"]["pairs"], 5)
         readme_text = (REPO_ROOT / rb.README_REL).read_text(encoding="utf-8")
         self.assertIn("<strong>Drop-in MongoDB-compatible test database</strong>", readme_text)
@@ -215,8 +237,11 @@ class RenderBenchmarksTests(unittest.TestCase):
     def test_import_subcommand_sanitizes_paths_and_renders(self) -> None:
         with TemporaryDirectory() as tmp:
             root = _stage_temp_repo(Path(tmp))
+            cur_ver = rb.read_bloodb_package_version(root)
             raw_report = _load_bench_json(root)
             del raw_report["provenance"]
+            raw_report["system"]["bloodb_packaging"]["version"] = cur_ver
+            raw_report["system"]["bloodb_packaging"]["release_tarball_name"] = f"bloodb-v{cur_ver}-linux-x64.tar.gz"
             raw_report["system"]["bloodb_bin"] = "/home/runner/work/bloodb/dist/bloodb"
             raw_report["system"]["bloodb_packaging"]["portable_binary"] = "/home/runner/work/bloodb/dist/bloodb.cgi"
             raw_report["system"]["mongod_bin"] = "/home/runner/work/bloodb/.cache/mongo_compat/mongoms/mongod-x64-ubuntu-8.3.16"
@@ -234,6 +259,7 @@ class RenderBenchmarksTests(unittest.TestCase):
                     "--repo-root", str(root),
                     "import",
                     "--report", str(raw_report_path),
+                    "--blood-toolchain", rb.read_blood_toolchain(root),
                     "--bloodb-commit", COMMIT_TEST_SHA,
                     "--measured-date", "2026-12-30",
                     "--os", "Ubuntu 24.04",
@@ -255,9 +281,25 @@ class RenderBenchmarksTests(unittest.TestCase):
     def test_compat_and_bench_render_interoperate_in_both_orders(self) -> None:
         with TemporaryDirectory() as tmp:
             root = _stage_temp_repo(Path(tmp), include_compat=True)
-            orig_readme = (root / rb.README_REL).read_text(encoding="utf-8")
             compat_script = str(REPO_ROOT / "scripts/mongo_compat/compat_coverage.py")
             bench_script = str(REPO_ROOT / "scripts/render_benchmarks.py")
+
+            # Keep compat_coverage.json aligned with staged package.blood so isolated package.blood bumps
+            # still test marker interoperability cleanly without depending on compat_coverage version parity.
+            cur_pkg_ver = rb.read_bloodb_package_version(root)
+            compat_json_path = root / "benchmarks/results/compat_coverage.json"
+            compat_obj = json.loads(compat_json_path.read_text(encoding="utf-8"))
+            if compat_obj.get("bloodb_version") != cur_pkg_ver:
+                compat_obj["bloodb_version"] = cur_pkg_ver
+                compat_json_path.write_text(json.dumps(compat_obj, indent=2) + "\n", encoding="utf-8")
+                prep = subprocess.run(
+                    [sys.executable, compat_script, "--repo-root", str(root), "render", "--write"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(prep.returncode, 0, msg=prep.stderr)
+
+            orig_readme = (root / rb.README_REL).read_text(encoding="utf-8")
 
             for seq in (
                 [[compat_script, "render", "--write"], [bench_script, "render", "--write"]],
@@ -288,7 +330,10 @@ class RenderBenchmarksTests(unittest.TestCase):
 
             rb.render_all(root, write=True)
             data = rb.check_repo(root)
-            self.assertEqual(data["provenance"]["bloodb_version"], rb.read_bloodb_package_version(root))
+            self.assertEqual(
+                data["provenance"]["bloodb_version"],
+                data["system"]["bloodb_packaging"]["version"],
+            )
 
     def test_rejects_nan_infinity_null_bool_negative_zero(self) -> None:
         def _mutate_nan3(d: dict) -> None:
@@ -706,6 +751,458 @@ class RenderBenchmarksTests(unittest.TestCase):
             self.assertIn(f'alt="{rb._attr_esc(rb._footprint_img_alt(data))}"', md_text)
             self.assertIn(f"{b1_mem:.1f} ms in-memory", md_text)
             self.assertIn(f"Peak RSS {rss_mem_mib:.1f} MiB", md_text)
+
+    def test_product_0_3_2_with_measured_0_3_1_passes_without_rewriting_measurements(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            # Simulate bumping product version to 0.3.2 on Blood 0.0.29 while keeping 0.3.1 / 0.0.27 benchmark artifact intact.
+            _set_pkg_version(root, "0.3.2")
+            _set_workspace_toolchain(root, "0.0.29")
+
+            data = rb.check_repo(root)
+            prov = data["provenance"]
+            self.assertEqual(prov["bloodb_version"], "0.3.1")
+            self.assertEqual(prov["blood_toolchain"], "0.0.27")
+            self.assertEqual(prov["bloodb_commit"], COMMIT_TEST_SHA)
+            self.assertEqual(prov["measured_date"], "2026-12-30")
+
+            for argv in (["check"], ["render", "--check"]):
+                out = StringIO()
+                err = StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = rb.main(["--repo-root", str(root), *argv])
+                self.assertEqual(rc, 0, msg=f"{argv} failed under product 0.3.2: {err.getvalue()}")
+
+            # Re-rendering keeps measured 0.3.1 version & 0.0.27 toolchain across SVGs, docs/benchmarks.md, and README.md.
+            rb.render_all(root, write=True)
+            rb.check_repo(root)
+            for rel in (*rb.SVG_FILES.values(), rb.DOCS_BENCH_REL):
+                txt = (root / rel).read_text(encoding="utf-8")
+                self.assertIn("0.3.1", txt, msg=f"{rel} lost measured version 0.3.1")
+                self.assertIn("0.0.27", txt, msg=f"{rel} lost measured toolchain 0.0.27")
+                self.assertNotIn("0.3.2", txt, msg=f"{rel} falsely reported unmeasured product version 0.3.2")
+                self.assertNotIn("0.0.29", txt, msg=f"{rel} falsely reported unmeasured toolchain 0.0.29")
+            readme_txt = (root / rb.README_REL).read_text(encoding="utf-8")
+            b0 = readme_txt.index(rb.README_BENCH_BEGIN)
+            b1 = readme_txt.index(rb.README_BENCH_END)
+            bench_block = readme_txt[b0:b1]
+            self.assertIn("BlooDB `v0.3.1`", bench_block)
+            self.assertIn("Blood `0.0.27`", bench_block)
+            self.assertNotIn("0.3.2", bench_block)
+            self.assertNotIn("0.0.29", bench_block)
+
+            # Re-importing a 0.3.1 raw report inside a 0.3.2 repo preserves measured 0.3.1 version.
+            raw_report = _load_bench_json(root)
+            del raw_report["provenance"]
+            raw_path = root / "raw_031.json"
+            raw_path.write_text(json.dumps(raw_report, indent=2), encoding="utf-8")
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = rb.main([
+                    "--repo-root", str(root),
+                    "import",
+                    "--report", str(raw_path),
+                    "--bloodb-commit", COMMIT_TEST_SHA,
+                    "--blood-toolchain", "0.0.27",
+                    "--measured-date", "2026-12-30",
+                    "--os", "Ubuntu 24.04",
+                    "--write",
+                ])
+            self.assertEqual(rc, 0, msg=f"import failed under product 0.3.2: {err.getvalue()}")
+            reimported = _load_bench_json(root)
+            self.assertEqual(reimported["provenance"]["bloodb_version"], "0.3.1")
+            self.assertEqual(reimported["provenance"]["blood_toolchain"], "0.0.27")
+            rb.check_repo(root)
+
+    def test_rejects_internal_metadata_version_and_provenance_inconsistencies(self) -> None:
+        cases = [
+            (
+                "prov_ver_vs_pkg_ver",
+                lambda d: d["provenance"].__setitem__("bloodb_version", "0.3.2"),
+                r"system\.bloodb_packaging\.version='0\.3\.1' != provenance\.bloodb_version='0\.3\.2'",
+            ),
+            (
+                "pkg_ver_vs_prov_ver",
+                lambda d: d["system"]["bloodb_packaging"].__setitem__("version", "0.3.2"),
+                r"system\.bloodb_packaging\.version='0\.3\.2' != provenance\.bloodb_version='0\.3\.1'",
+            ),
+            (
+                "tarball_ver_mismatch",
+                lambda d: d["system"]["bloodb_packaging"].__setitem__(
+                    "release_tarball_name", "bloodb-v0.3.2-linux-x64.tar.gz"
+                ),
+                r"system\.bloodb_packaging\.release_tarball_name=.*must be one of",
+            ),
+            (
+                "prov_and_pkg_bumped_without_tarball",
+                lambda d: (
+                    d["provenance"].__setitem__("bloodb_version", "0.3.2"),
+                    d["system"]["bloodb_packaging"].__setitem__("version", "0.3.2"),
+                ),
+                r"system\.bloodb_packaging\.release_tarball_name='bloodb-v0\.3\.1-linux-x64\.tar\.gz' must be one of",
+            ),
+            (
+                "tarball_path_traversal",
+                lambda d: d["system"]["bloodb_packaging"].__setitem__(
+                    "release_tarball_name", "../bloodb-v0.3.1-linux-x64.tar.gz"
+                ),
+                r"system\.bloodb_packaging\.release_tarball_name=.*must be one of",
+            ),
+            (
+                "tarball_prerelease_spoof_dotted",
+                lambda d: d["system"]["bloodb_packaging"].__setitem__(
+                    "release_tarball_name", "bloodb-v0.3.1-rc.1-linux-x64.tar.gz"
+                ),
+                r"system\.bloodb_packaging\.release_tarball_name=.*must be one of",
+            ),
+            (
+                "tarball_prerelease_spoof_compact",
+                lambda d: d["system"]["bloodb_packaging"].__setitem__(
+                    "release_tarball_name", "bloodb-v0.3.1-rc1-linux-x64.tar.gz"
+                ),
+                r"system\.bloodb_packaging\.release_tarball_name=.*must be one of",
+            ),
+            (
+                "tarball_whitespace_platform",
+                lambda d: d["system"]["bloodb_packaging"].__setitem__(
+                    "release_tarball_name", "bloodb-v0.3.1-   .tar.gz"
+                ),
+                r"system\.bloodb_packaging\.release_tarball_name=.*must be one of",
+            ),
+            (
+                "tarball_markdown_injection",
+                lambda d: d["system"]["bloodb_packaging"].__setitem__(
+                    "release_tarball_name", "bloodb-v0.3.1-linux`|\n| **Injected** | x | `x.tar.gz"
+                ),
+                r"system\.bloodb_packaging\.release_tarball_name=.*must be one of",
+            ),
+            (
+                "invalid_bloodb_version_semver",
+                lambda d: d["provenance"].__setitem__("bloodb_version", "v0.3.1"),
+                r"provenance\.bloodb_version must be a valid semver string",
+            ),
+            (
+                "invalid_toolchain_semver",
+                lambda d: d["provenance"].__setitem__("blood_toolchain", "Blood 0.0.27"),
+                r"provenance\.blood_toolchain must be a valid semver string",
+            ),
+            (
+                "semver_leading_zero_major",
+                lambda d: d["provenance"].__setitem__("blood_toolchain", "00.0.27"),
+                r"provenance\.blood_toolchain must be a valid semver string",
+            ),
+            (
+                "semver_leading_zero_minor",
+                lambda d: d["provenance"].__setitem__("blood_toolchain", "0.03.1"),
+                r"provenance\.blood_toolchain must be a valid semver string",
+            ),
+            (
+                "semver_leading_zero_patch",
+                lambda d: d["provenance"].__setitem__("blood_toolchain", "0.3.01"),
+                r"provenance\.blood_toolchain must be a valid semver string",
+            ),
+            (
+                "semver_leading_zero_prerelease",
+                lambda d: d["provenance"].__setitem__("blood_toolchain", "0.0.27-01"),
+                r"provenance\.blood_toolchain must be a valid semver string",
+            ),
+            (
+                "metadata_readme_marker_injection",
+                lambda d: d["provenance"].__setitem__("os", "Ubuntu 24.04 <!-- END:BENCHMARK_SUMMARY -->"),
+                r"provenance\.os contains forbidden Markdown/HTML characters",
+            ),
+            (
+                "metadata_markdown_table_newline_injection",
+                lambda d: d["provenance"].__setitem__("os", "Ubuntu 24.04\n| fake | row |"),
+                r"provenance\.os must be a single-line string without control characters",
+            ),
+            (
+                "metadata_html_script_injection",
+                lambda d: d["provenance"].__setitem__("build_mode", "native <script>alert(1)</script>"),
+                r"provenance\.build_mode contains forbidden Markdown/HTML characters",
+            ),
+            (
+                "metadata_markdown_bold_injection",
+                lambda d: d["provenance"].__setitem__("os", "**Ubuntu 24.04**"),
+                r"provenance\.os contains forbidden Markdown/HTML characters",
+            ),
+            (
+                "metadata_markdown_link_injection",
+                lambda d: d["provenance"].__setitem__("build_mode", "native [click](https://example.com)"),
+                r"provenance\.build_mode contains forbidden Markdown/HTML characters",
+            ),
+            (
+                "invalid_commit_sha",
+                lambda d: d["provenance"].__setitem__("bloodb_commit", "f0b396f"),
+                r"provenance\.bloodb_commit must be 40-char lowercase hex SHA",
+            ),
+            (
+                "invalid_measured_date",
+                lambda d: d["provenance"].__setitem__("measured_date", "2026-02-30"),
+                r"Invalid calendar measured_date",
+            ),
+        ]
+        for name, mut, pattern in cases:
+            with self.subTest(name=name), TemporaryDirectory() as tmp:
+                root = _stage_temp_repo(Path(tmp))
+                _set_pkg_version(root, "0.3.2")
+                d = _load_bench_json(root)
+                mut(d)
+                with self.assertRaisesRegex(rb.BenchValidationError, pattern, msg=f"{name} did not match {pattern}"):
+                    rb.validate_bench_data(d, root)
+
+        # SemVer 2.0.0 valid hyphenated prereleases and build metadata must be accepted.
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            for tc in ("0.0.27-rc-1", "0.0.27+build.1", "0.0.27-alpha.1+exp.sha.5114f85"):
+                with self.subTest(valid_toolchain_semver=tc):
+                    d = _load_bench_json(root)
+                    d["provenance"]["blood_toolchain"] = tc
+                    rb.validate_bench_data(d, root)
+
+            d_pre = _load_bench_json(root)
+            d_pre["provenance"]["bloodb_version"] = "0.3.1-rc-1"
+            d_pre["system"]["bloodb_packaging"]["version"] = "0.3.1-rc-1"
+            d_pre["system"]["bloodb_packaging"]["release_tarball_name"] = "bloodb-v0.3.1-rc-1-linux-x64.tar.gz"
+            rb.validate_bench_data(d_pre, root)
+
+        # Explicitly passing a forged --bloodb-version during import must also fail closed.
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            raw_report = _load_bench_json(root)
+            del raw_report["provenance"]
+            raw_path = root / "raw.json"
+            raw_path.write_text(json.dumps(raw_report, indent=2), encoding="utf-8")
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = rb.main([
+                    "--repo-root", str(root),
+                    "import",
+                    "--report", str(raw_path),
+                    "--bloodb-version", "0.3.2",
+                    "--blood-toolchain", "0.0.27",
+                    "--bloodb-commit", COMMIT_TEST_SHA,
+                    "--measured-date", "2026-12-30",
+                    "--os", "Ubuntu 24.04",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertRegex(err.getvalue(), r"system\.bloodb_packaging\.version='0\.3\.1' != provenance\.bloodb_version='0\.3\.2'")
+
+    def test_import_preserves_existing_provenance_and_rejects_conflicts_under_product_0_3_2(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            _set_pkg_version(root, "0.3.2")
+            existing_report = _load_bench_json(root)
+            orig_prov = dict(existing_report["provenance"])
+            report_path = root / "already_imported_031.json"
+            report_path.write_text(json.dumps(existing_report, indent=2), encoding="utf-8")
+
+            # Re-importing an artifact that already has provenance preserves all recorded fields verbatim.
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = rb.main([
+                    "--repo-root", str(root),
+                    "import",
+                    "--report", str(report_path),
+                    "--write",
+                ])
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            reimported = _load_bench_json(root)
+            self.assertEqual(reimported["provenance"], orig_prov)
+            rb.check_repo(root)
+
+            # Matching explicit CLI overrides succeed.
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = rb.main([
+                    "--repo-root", str(root),
+                    "import",
+                    "--report", str(report_path),
+                    "--bloodb-version", orig_prov["bloodb_version"],
+                    "--blood-toolchain", orig_prov["blood_toolchain"],
+                    "--bloodb-commit", orig_prov["bloodb_commit"],
+                    "--measured-date", orig_prov["measured_date"],
+                    "--os", orig_prov["os"],
+                ])
+            self.assertEqual(rc, 0, msg=err.getvalue())
+
+            # Conflicting CLI overrides against existing provenance must fail closed.
+            for flag, bad_val, field in (
+                ("--bloodb-version", "0.3.2", "bloodb_version"),
+                ("--blood-toolchain", "0.0.28", "blood_toolchain"),
+                ("--bloodb-commit", "0" * 40, "bloodb_commit"),
+                ("--measured-date", "2026-12-31", "measured_date"),
+                ("--os", "Alpine 3.21", "os"),
+            ):
+                with self.subTest(conflict_flag=flag):
+                    out = StringIO()
+                    err = StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        rc = rb.main([
+                            "--repo-root", str(root),
+                            "import",
+                            "--report", str(report_path),
+                            flag, bad_val,
+                        ])
+                    self.assertEqual(rc, 1)
+                    self.assertIn(f"conflicts with existing raw_report.provenance.{field}", err.getvalue())
+
+    def test_import_rejects_partial_or_historical_raw_report_and_blank_flags(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            raw_report = _load_bench_json(root)
+            del raw_report["provenance"]
+            raw_path = root / "raw_031.json"
+            raw_path.write_text(json.dumps(raw_report, indent=2), encoding="utf-8")
+
+            base_flags = {
+                "--blood-toolchain": "0.0.27",
+                "--bloodb-commit": COMMIT_TEST_SHA,
+                "--measured-date": "2026-12-30",
+                "--os": "Ubuntu 24.04",
+            }
+            # Even when product version matches (0.3.1 == 0.3.1), partial explicit provenance must fail closed
+            # so workspace toolchain (0.0.28) or host metadata cannot mix with historical flags.
+            _set_pkg_version(root, "0.3.1")
+            _set_workspace_toolchain(root, "0.0.28")
+            for omitted_flag in base_flags:
+                with self.subTest(same_version_omitted=omitted_flag):
+                    argv = ["--repo-root", str(root), "import", "--report", str(raw_path)]
+                    for k, v in base_flags.items():
+                        if k != omitted_flag:
+                            argv.extend([k, v])
+                    out = StringIO()
+                    err = StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        rc = rb.main(argv)
+                    self.assertEqual(rc, 1)
+                    self.assertIn(omitted_flag, err.getvalue())
+                    self.assertIn("to avoid fabricating hybrid provenance", err.getvalue())
+
+            # Passing only --blood-toolchain 0.0.27 on a 0.3.1/0.0.28 repo must also fail closed.
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = rb.main([
+                    "--repo-root", str(root),
+                    "import",
+                    "--report", str(raw_path),
+                    "--blood-toolchain", "0.0.27",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("to avoid fabricating hybrid provenance", err.getvalue())
+
+            # Historical 0.3.1 raw report inside a 0.3.2 repo with NO provenance flags must fail closed.
+            _set_pkg_version(root, "0.3.2")
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = rb.main(["--repo-root", str(root), "import", "--report", str(raw_path)])
+            self.assertEqual(rc, 1)
+            self.assertIn("to avoid fabricating hybrid provenance", err.getvalue())
+
+            # --write combined with a custom --out path must fail closed to prevent stale doc rendering.
+            out = StringIO()
+            err = StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = rb.main([
+                    "--repo-root", str(root),
+                    "import",
+                    "--report", str(raw_path),
+                    "--out", str(root / "custom_bench.json"),
+                    "--blood-toolchain", "0.0.27",
+                    "--bloodb-commit", COMMIT_TEST_SHA,
+                    "--measured-date", "2026-12-30",
+                    "--os", "Ubuntu 24.04",
+                    "--write",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("--write cannot be combined with custom --out", err.getvalue())
+
+            # Blank or whitespace-only CLI overrides must fail closed rather than silently falling back.
+            for blank_flag in ("--bloodb-version", "--blood-toolchain", "--bloodb-commit", "--measured-date", "--os"):
+                for blank_val in ("", "   "):
+                    with self.subTest(blank_flag=blank_flag, blank_val=blank_val):
+                        out = StringIO()
+                        err = StringIO()
+                        with redirect_stdout(out), redirect_stderr(err):
+                            rc = rb.main([
+                                "--repo-root", str(root),
+                                "import",
+                                "--report", str(raw_path),
+                                blank_flag, blank_val,
+                            ])
+                        self.assertEqual(rc, 1)
+                        self.assertIn(f"{blank_flag} must be a non-empty string when provided", err.getvalue())
+
+    def test_blood_toolchain_and_platform_in_svgs_docs_and_readme_come_from_metadata(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            d = _load_bench_json(root)
+            d["provenance"]["blood_toolchain"] = "0.0.28"
+            d["system"]["bloodb_packaging"]["release_tarball_name"] = "bloodb-v0.3.1-darwin-arm64.tar.gz"
+            _write_bench_json(root, d)
+            rb.render_all(root, write=True)
+            rb.check_repo(root)
+
+            for key, rel in rb.SVG_FILES.items():
+                svg_txt = (root / rel).read_text(encoding="utf-8")
+                self.assertIn("Blood 0.0.28", svg_txt, msg=f"{key} SVG missing dynamic toolchain")
+                self.assertIn("darwin-arm64", svg_txt, msg=f"{key} SVG missing dynamic platform")
+                self.assertNotIn("0.0.27", svg_txt, msg=f"{key} SVG retained stale toolchain")
+                self.assertNotIn("linux-x64", svg_txt, msg=f"{key} SVG retained hardcoded linux-x64")
+                if key.startswith("footprint_"):
+                    self.assertIn("Compressed darwin-arm64 release archive", svg_txt)
+
+            docs_md = (root / rb.DOCS_BENCH_REL).read_text(encoding="utf-8")
+            readme_md = (root / rb.README_REL).read_text(encoding="utf-8")
+            self.assertIn("Blood `0.0.28`", docs_md)
+            self.assertIn("| **Blood Toolchain** | `Blood 0.0.28` |", docs_md)
+            self.assertIn("darwin-arm64", docs_md)
+            self.assertNotIn("0.0.27", docs_md)
+            b0 = readme_md.index(rb.README_BENCH_BEGIN)
+            b1 = readme_md.index(rb.README_BENCH_END)
+            bench_block = readme_md[b0:b1]
+            self.assertIn("Blood `0.0.28`", bench_block)
+            self.assertIn("`darwin-arm64`", bench_block)
+            self.assertNotIn("0.0.27", bench_block)
+            self.assertNotIn("linux-x64", bench_block)
+
+    def test_tampered_svg_readme_and_docs_detected_under_product_0_3_2(self) -> None:
+        targets = [
+            ("lifecycle_dark_svg_ver", rb.SVG_FILES["lifecycle_dark"], "BlooDB v0.3.1", "BlooDB v0.3.2"),
+            ("lifecycle_light_svg_ver", rb.SVG_FILES["lifecycle_light"], "BlooDB v0.3.1", "BlooDB v0.3.2"),
+            ("footprint_dark_svg_ver", rb.SVG_FILES["footprint_dark"], "BlooDB v0.3.1", "BlooDB v0.3.2"),
+            ("footprint_light_svg_ver", rb.SVG_FILES["footprint_light"], "BlooDB v0.3.1", "BlooDB v0.3.2"),
+            ("lifecycle_dark_svg_tc", rb.SVG_FILES["lifecycle_dark"], "Blood 0.0.27", "Blood 0.0.28"),
+            ("lifecycle_light_svg_tc", rb.SVG_FILES["lifecycle_light"], "Blood 0.0.27", "Blood 0.0.28"),
+            ("footprint_dark_svg_tc", rb.SVG_FILES["footprint_dark"], "Blood 0.0.27", "Blood 0.0.28"),
+            ("footprint_light_svg_tc", rb.SVG_FILES["footprint_light"], "Blood 0.0.27", "Blood 0.0.28"),
+            ("docs_benchmarks_md", rb.DOCS_BENCH_REL, "BlooDB `v0.3.1`", "BlooDB `v0.3.2`"),
+            ("docs_toolchain_tamper", rb.DOCS_BENCH_REL, "Blood `0.0.27`", "Blood `0.0.28`"),
+            ("readme_summary_tamper", rb.README_REL, "## BlooDB `v0.3.1`", "## BlooDB `v0.3.2`"),
+            ("readme_hero_tamper", rb.README_REL, "2.9 ms in-memory startup", "1.0 ms in-memory startup"),
+        ]
+        for name, rel_path, old_s, new_s in targets:
+            with self.subTest(name=name), TemporaryDirectory() as tmp:
+                root = _stage_temp_repo(Path(tmp))
+                _set_pkg_version(root, "0.3.2")
+                target = root / rel_path
+                orig = target.read_text(encoding="utf-8")
+                self.assertIn(old_s, orig, msg=f"{name}: expected {old_s!r} in {rel_path}")
+                target.write_text(orig.replace(old_s, new_s, 1), encoding="utf-8")
+                with self.assertRaises(rb.BenchValidationError, msg=f"{name} tamper not detected"):
+                    rb.check_repo(root)
+                out = StringIO()
+                err = StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = rb.main(["--repo-root", str(root), "check"])
+                self.assertEqual(rc, 1, msg=f"{name} CLI check unexpectedly passed")
+                self.assertIn("ERROR:", err.getvalue())
 
 
 if __name__ == "__main__":
