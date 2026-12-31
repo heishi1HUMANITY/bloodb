@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **Blood toolchain upgrade (`0.0.27` -> `0.0.28`):** Updated the pinned Blood toolchain in [`workspace.blood`](workspace.blood), refreshed [`package.lock`](package.lock) to `v0.0.28`, updated the fail-closed SHA-256 table in [`scripts/install_blood_ci.sh`](scripts/install_blood_ci.sh), and updated toolchain version references across documentation and skills.
+- **Node.js 26 Active LTS ([#46](https://github.com/heishi1HUMANITY/bloodb/issues/46)):** Pinned Node.js 26 across CI, release, and examples smoke workflows, and updated the GitHub Actions example and migration guide. The minimum supported Node.js version for `@bloodb/bloodb` remains `>=18.18.0`.
 - **README first-view overhaul, SVG comparison charts & benchmark report ([#20](https://github.com/heishi1HUMANITY/bloodb/issues/20)):** Sharpened [`README.md`](README.md) above-the-fold positioning and quick links, added sanitized reproducible benchmark data ([`benchmarks/results/bench_compare.json`](benchmarks/results/bench_compare.json)), added deterministic dark/light benchmark and compatibility scorecard SVG charts ([`assets/svg/`](assets/svg/)) and [`docs/benchmarks.md`](docs/benchmarks.md) rendered and CI-verified via [`scripts/render_benchmarks.py`](scripts/render_benchmarks.py), [`scripts/test_render_benchmarks.py`](scripts/test_render_benchmarks.py), and [`scripts/mongo_compat/compat_coverage.py`](scripts/mongo_compat/compat_coverage.py).
 
 ## [0.3.1] - 2026-12-30

@@ -276,7 +276,7 @@ Prebuilt binaries verified by SHA-256 against `SHA256SUMS.txt` ([`npm/lib/binary
 - **`darwin-arm64`** (Apple Silicon, `v0.3.1+`; requires an `arm64` Node.js runtime)
 
 **Unsupported by prebuilt downloads:**
-- **musl Linux (Alpine):** Prebuilt binaries require glibc >= 2.36 (`GLIBC_ABI_DT_RELR`) and fail fast with an actionable error on musl. Switch to a glibc-based image (e.g., `node:22-bookworm-slim` or `ubuntu:24.04`), or build from source.
+- **musl Linux (Alpine):** Prebuilt binaries require glibc >= 2.36 (`GLIBC_ABI_DT_RELR`) and fail fast with an actionable error on musl. Switch to a glibc-based image (e.g., `node:26-bookworm-slim` or `ubuntu:24.04`), or build from source.
 - **Intel macOS (`darwin-x64`) & Windows (`win32`):** Not shipped as prebuilt binaries.
 
 ### Custom Binary & Offline Escape Hatches

@@ -60,7 +60,7 @@ body:
     attributes:
       label: OS, Architecture & Driver Version
       description: Include OS, CPU architecture, and Node.js / Mongoose / Python driver versions if applicable.
-      placeholder: "e.g. Ubuntu 24.04 x86_64, Node 22.12.0, mongoose 9.x / pymongo 4.x"
+      placeholder: "e.g. Ubuntu 24.04 x86_64, Node 26.x, mongoose 9.x / pymongo 4.x"
     validations:
       required: true
 
