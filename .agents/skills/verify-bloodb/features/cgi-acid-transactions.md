@@ -3,7 +3,7 @@
 ## Sub-features
 
 - Zero-daemon CGI auto-detection via `GATEWAY_INTERFACE=CGI/1.1` or `*.cgi` `argv[0]` (`dist/bloodb.cgi`, built with `BLOOD_CPU=generic`).
-- Hardened CGI boundaries: refuses missing `BLOODB_DATA_DIR`, symlinked or webroot-overlapping `BLOODB_DATA_DIR`, unauthenticated writes (`403`), and `setupAuth` over CGI (`403`).
+- Hardened CGI boundaries: refuses missing `BLOODB_DATA_DIR`, root `/`, any `BLOODB_DATA_DIR` whose resolved target or unfollowed path prefix (including symlinks residing inside webroot or script directories) overlaps forbidden webroots (while permitting OS ancestor symlinks outside forbidden webroots such as `/tmp` -> `/private/tmp`), unauthenticated writes (`403`), and `setupAuth` over CGI (`403`).
 - `GET` with `HTTP_ACCEPT: text/html` serves BlooDB Studio; `POST` with `HTTP_X_API_KEY` executes MQL JSON from `stdin` and emits RFC 3875 `Status:` + headers + JSON body on `stdout`.
 - Stateless multi-process ACID transactions (`beginTransaction`, transactional reads/writes, `commitTransaction` / `abortTransaction`) coordinated via POSIX `flock` and WAL undo history, returning `409 TX_CONFLICT` on Snapshot Isolation conflicts.
 

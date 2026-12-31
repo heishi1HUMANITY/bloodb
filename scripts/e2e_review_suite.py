@@ -11,7 +11,7 @@ Requirements:
     - Isolated: every test runs inside a fresh tempfile.TemporaryDirectory and never
       touches existing databases.
     - Opaque-box: validates observable CLI, REPL shell, HTTP, SSE, CGI, replication,
-      backup/PITR, and documented on-disk contracts from PROJECT.md / ORIGINAL_REQUEST.md.
+      backup/PITR, and documented on-disk contracts from README.md, AGENTS.md, and SECURITY.md.
 
 Exit code:
     0 iff all executed tests pass (explicitly justified platform-only skips allowed).
@@ -4702,6 +4702,10 @@ def t2_review_p1_12_and_p2_23e_cgi_security_and_symlink_autodetect(ctx: TestCont
     os.symlink(ctx.binary, cgi_link)
     escape_link = ctx.root / "escape_to_www"
     os.symlink(www, escape_link)
+    webroot_link_out = www / "link_out"
+    os.symlink(outside, webroot_link_out)
+    outside_link_out = ctx.root / "outside_link"
+    os.symlink(outside, outside_link_out)
 
     def run_cgi_bin(extra_env: Dict[str, str], body: bytes = b"") -> Tuple[int, bytes]:
         env = dict(ctx.env)
@@ -4727,6 +4731,13 @@ def t2_review_p1_12_and_p2_23e_cgi_security_and_symlink_autodetect(ctx: TestCont
     ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(cgibin / "db"), "SCRIPT_FILENAME": str(cgi_link), "REQUEST_METHOD": "GET"})[0], 403)
     ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(www / "sub"), "SCRIPT_NAME": "/cgi-bin/bloodb.cgi", "REQUEST_METHOD": "GET"})[0], 403)
     ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(escape_link / "db"), "DOCUMENT_ROOT": str(www), "REQUEST_METHOD": "GET"})[0], 403)
+    # Symlink residing inside DOCUMENT_ROOT pointing outside webroot is refused 403 (directly and via nested subdir)
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(webroot_link_out), "DOCUMENT_ROOT": str(www), "REQUEST_METHOD": "GET"})[0], 403)
+    ctx.assert_eq(run_cgi_bin({"BLOODB_DATA_DIR": str(webroot_link_out / "sub"), "DOCUMENT_ROOT": str(www), "REQUEST_METHOD": "GET"})[0], 403)
+    # Symlink outside webroot pointing to a directory outside webroot succeeds 200
+    st_sym_ok, out_sym_ok = run_cgi_bin({"BLOODB_DATA_DIR": str(outside_link_out), "DOCUMENT_ROOT": str(www), "REQUEST_METHOD": "GET"})
+    ctx.assert_eq(st_sym_ok, 200)
+    ctx.assert_eq(json.loads(out_sym_ok)["result"]["mode"], "cgi")
 
     # P1 #12: unauth write and setupAuth refused 403; CLI setupAuth enables authenticated CGI writes
     ins_body = json.dumps(op("insertOne", document={"_id": "x1"})).encode("utf-8")

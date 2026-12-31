@@ -162,7 +162,7 @@ When `--mongo-port` is enabled, BlooDB runs a non-blocking TCP event loop via `s
 2. **MongoDB Wire Gateway (`--mongo-port`)**: Runs concurrently alongside the HTTP server, emitting single-line JSON readiness metadata (`--ready-json`) when bound (including ephemeral `--port 0` and `--mongo-port 0`).
 3. **CLI (`bloodb query | import | export | checkpoint | backup | pitr | repair-wal | prune-wal | stats`)**: One-shot operations using advisory `flock` on `<data_dir>/bloodb.lock`.
 4. **Interactive Shell (`bloodb shell`)**: Line-oriented REPL supporting `--data` or `--in-memory` with shorthand commands (`stats`, `metrics`, `collections`, `checkpoint`, `begin`, `commit`, `abort`).
-5. **RFC 3875 CGI (`bloodb.cgi` / `bloodb cgi`)**: Auto-detected via `GATEWAY_INTERFACE`, `SCRIPT_FILENAME`, or `*.cgi` `argv[0]` ([`app/bloodb/cgi.blood`](../app/bloodb/cgi.blood)). Enforces off-webroot symlink-resolved `BLOODB_DATA_DIR`, disables `setupAuth` over CGI, rejects unauthenticated write/DDL/admin/tx requests (`403 Forbidden`), and coordinates concurrent CGI workers via POSIX `flock`.
+5. **RFC 3875 CGI (`bloodb.cgi` / `bloodb cgi`)**: Auto-detected via `GATEWAY_INTERFACE`, `SCRIPT_FILENAME`, or `*.cgi` `argv[0]` ([`app/bloodb/cgi.blood`](../app/bloodb/cgi.blood)). Enforces off-webroot `BLOODB_DATA_DIR` (rejecting both resolved targets and unfollowed symlinks inside forbidden webroots while permitting OS ancestor symlinks outside webroots), disables `setupAuth` over CGI, rejects unauthenticated write/DDL/admin/tx requests (`403 Forbidden`), and coordinates concurrent CGI workers via POSIX `flock`.
 
 ---
 

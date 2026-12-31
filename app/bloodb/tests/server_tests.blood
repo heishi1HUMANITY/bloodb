@@ -164,6 +164,27 @@ test "p1_12 and p2_23e cgi path validation command policy and *.cgi detection" {
         assert (try { cgi_validate_data_dir(.Some(std.path.join(cgibin, "db")), .None, .None, .Some(script_path.clone()), .None, "")? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
         // Inside SCRIPT_NAME-derived webroot (even when DOCUMENT_ROOT and SCRIPT_FILENAME are unset, e.g. Python http.server --cgi)
         assert (try { cgi_validate_data_dir(.Some(std.path.join(docroot, "sub")), .None, .None, .None, .Some("/cgi-bin/bloodb.cgi"), script_path.clone())? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
+        // Symlink residing inside DOCUMENT_ROOT pointing outside fails closed (both directly and through nested subdirs)
+        let webroot_link_out = std.path.join(docroot, "link_out")
+        std.sys.Fs.symlink(outside.clone(), webroot_link_out.clone())?
+        assert (try { cgi_validate_data_dir(.Some(webroot_link_out.clone()), .Some(docroot.clone()), .None, .None, .None, "")? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
+        assert (try { cgi_validate_data_dir(.Some(std.path.join(webroot_link_out, "nested_db")), .Some(docroot.clone()), .None, .None, .None, "")? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
+        // Symlink residing inside SCRIPT_FILENAME directory pointing outside fails closed
+        let cgibin_link_out = std.path.join(cgibin, "cgi_link_out")
+        std.sys.Fs.symlink(outside.clone(), cgibin_link_out.clone())?
+        assert (try { cgi_validate_data_dir(.Some(cgibin_link_out), .None, .None, .Some(script_path.clone()), .None, "")? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
+        // Symlink outside webroot pointing inside DOCUMENT_ROOT fails closed
+        let outside_link_in = std.path.join(root, "link_into_www")
+        std.sys.Fs.symlink(docroot.clone(), outside_link_in.clone())?
+        assert (try { cgi_validate_data_dir(.Some(std.path.join(outside_link_in, "db")), .Some(docroot.clone()), .None, .None, .None, "")? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
+        // Symlink outside webroot pointing to another outside directory (analogous to OS /tmp -> /private/tmp) succeeds
+        let outside_link_out = std.path.join(root, "link_private")
+        std.sys.Fs.symlink(outside.clone(), outside_link_out.clone())?
+        let ok_sym_dir = cgi_validate_data_dir(.Some(outside_link_out), .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())?
+        assert !ok_sym_dir.is_empty()
+        // Non-existent leaf directory under valid outside parent succeeds (first-run CGI initialization)
+        let ok_new_dir = cgi_validate_data_dir(.Some(std.path.join(outside, "first_run_db")), .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())?
+        assert !ok_new_dir.is_empty()
         // Outside webroot succeeds and returns canonical resolved path
         let ok_dir = cgi_validate_data_dir(.Some(outside.clone()), .Some(docroot), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path)?
         assert !ok_dir.is_empty()
