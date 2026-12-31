@@ -547,3 +547,93 @@ test "int p2-23 same-array compound index 2dsphere dropIndex 404 and non-finite 
         assert big_rep.status == 200u16 && big_rep.body_json.contains(r#"{"$numberDouble":"Infinity"}"#)
     }
 }
+
+test "rbac root privilege hierarchy and last-root guard" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/int_root_hier", .None)
+        let _ = int_exec_ok(mut eng, r#"{"action":"setupAuth","username":"root","password":"rootpassword"}"#, .None)?
+        let l_root = int_exec_ok(mut eng, r#"{"action":"login","username":"root","password":"rootpassword"}"#, .None)?
+        let root_tok = int_str(int_res(l_root), "token")
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"createUser","username":"uadmin","password":"uapassword","roles":["userAdmin"]}"#, .Some(root_tok.clone()))?
+        let l_ua = int_exec_ok(mut eng, r#"{"action":"login","username":"uadmin","password":"uapassword"}"#, .None)?
+        let ua_tok = int_str(int_res(l_ua), "token")
+
+        // userAdmin can manage non-root accounts
+        let _ = int_exec_ok(mut eng, r#"{"action":"createUser","username":"reader","password":"readerpass","roles":["read"]}"#, .Some(ua_tok.clone()))?
+        let _ = int_exec_ok(mut eng, r#"{"action":"updateUser","username":"reader","roles":["readWrite"]}"#, .Some(ua_tok.clone()))?
+        let _ = int_exec_ok(mut eng, r#"{"action":"rotateApiKey","username":"reader"}"#, .Some(ua_tok.clone()))?
+
+        // userAdmin cannot escalate to root or mutate/drop/rotate/revoke root (all 403)
+        assert int_exec_raw(mut eng, r#"{"action":"createUser","username":"evil_root","password":"evilpassword","roles":["root"]}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"updateUser","username":"reader","roles":["root"]}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"updateUser","username":"root","password":"newpassword"}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"updateUser","username":"root","roles":["read"]}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"updateUser","username":"root","rotateApiKey":true}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"updateUser","username":"root","revokeApiKey":true}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"rotateApiKey","username":"root"}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"revokeApiKey","username":"root"}"#, .Some(ua_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"dropUser","username":"root"}"#, .Some(ua_tok)).status == 403u16
+
+        // Last-root guard: cannot demote or drop the only global root user
+        assert int_exec_raw(mut eng, r#"{"action":"updateUser","username":"root","roles":["dbAdmin"]}"#, .Some(root_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"dropUser","username":"root"}"#, .Some(root_tok.clone())).status == 403u16
+
+        // Adding a second root allows demoting/dropping one, then protects the remaining root
+        let _ = int_exec_ok(mut eng, r#"{"action":"createUser","username":"root2","password":"root2password","roles":["root"]}"#, .Some(root_tok.clone()))?
+        let _ = int_exec_ok(mut eng, r#"{"action":"updateUser","username":"root2","roles":["dbAdmin"]}"#, .Some(root_tok.clone()))?
+        assert int_exec_raw(mut eng, r#"{"action":"dropUser","username":"root"}"#, .Some(root_tok.clone())).status == 403u16
+        let _ = int_exec_ok(mut eng, r#"{"action":"updateUser","username":"root2","roles":["root"]}"#, .Some(root_tok.clone()))?
+        let _ = int_exec_ok(mut eng, r#"{"action":"dropUser","username":"root2"}"#, .Some(root_tok.clone()))?
+        assert int_exec_raw(mut eng, r#"{"action":"dropUser","username":"root"}"#, .Some(root_tok)).status == 403u16
+    }
+}
+
+test "confined backup and pitr fail-closed root enforcement and root-only auth.bdb" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/int_bk_conf_db", .None)
+        eng.backup_confined = true
+        let _ = int_exec_ok(mut eng, r#"{"action":"setupAuth","username":"root","password":"rootpassword"}"#, .None)?
+        let l_root = int_exec_ok(mut eng, r#"{"action":"login","username":"root","password":"rootpassword"}"#, .None)?
+        let root_tok = int_str(int_res(l_root), "token")
+        let _ = int_exec_ok(mut eng, r#"{"action":"createUser","username":"dba","password":"dbapassword","roles":["dbAdmin"]}"#, .Some(root_tok.clone()))?
+        let l_dba = int_exec_ok(mut eng, r#"{"action":"login","username":"dba","password":"dbapassword"}"#, .None)?
+        let dba_tok = int_str(int_res(l_dba), "token")
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"k1","v":42}}"#, .Some(root_tok.clone()))?
+
+        // Fail closed when backup_root is unset
+        assert int_exec_raw(mut eng, r#"{"action":"backup","destDir":"/bk_root/s1"}"#, .Some(root_tok.clone())).status == 403u16
+        assert int_exec_raw(mut eng, r#"{"action":"restorePitr","destDir":"/bk_root/p1"}"#, .Some(root_tok.clone())).status == 403u16
+
+        // Configure backup_root and forbidden webroot
+        std.sys.Fs.make_dir_all("/bk_root")?
+        std.sys.Fs.make_dir_all("/bk_root/www")?
+        std.sys.Fs.write_durable("/outside_file", std.bytes.of_str("secret").view_of(), std.os.SyncMode.Stable)?
+        eng.backup_root = .Some("/bk_root")
+        eng.forbidden_backup_roots = ["/bk_root/www"]
+
+        // Traversal, outside paths, and forbidden webroot fail 403 with sanitized identical errors
+        let r_trav = int_exec_raw(mut eng, r#"{"action":"backup","destDir":"/bk_root/../outside_trav"}"#, .Some(root_tok.clone()))
+        let r_exist = int_exec_raw(mut eng, r#"{"action":"backup","destDir":"/outside_file"}"#, .Some(root_tok.clone()))
+        let r_miss = int_exec_raw(mut eng, r#"{"action":"backup","destDir":"/no_such_host_path_xyz"}"#, .Some(root_tok.clone()))
+        let r_web = int_exec_raw(mut eng, r#"{"action":"backup","destDir":"/bk_root/www/leak"}"#, .Some(root_tok.clone()))
+        assert r_trav.status == 403u16 && r_exist.status == 403u16 && r_miss.status == 403u16 && r_web.status == 403u16
+        assert r_exist.body_json == r_miss.body_json
+
+        // Non-root dbAdmin backup succeeds inside root without auth.bdb
+        let _ = int_exec_ok(mut eng, r#"{"action":"backup","destDir":"/bk_root/dba_bk"}"#, .Some(dba_tok.clone()))?
+        assert !(std.sys.Fs.exists("/bk_root/dba_bk/auth.bdb")?)
+
+        // Root backup succeeds inside root with auth.bdb
+        let _ = int_exec_ok(mut eng, r#"{"action":"backup","destDir":"/bk_root/root_bk"}"#, .Some(root_tok.clone()))?
+        assert std.sys.Fs.exists("/bk_root/root_bk/auth.bdb")?
+
+        // restorePitr rejects outside sourceDir and enforces root-only auth.bdb
+        assert int_exec_raw(mut eng, r#"{"action":"restorePitr","sourceDir":"/int_bk_conf_db","destDir":"/bk_root/p_bad"}"#, .Some(root_tok.clone())).status == 403u16
+        let _ = int_exec_ok(mut eng, r#"{"action":"restorePitr","destDir":"/bk_root/dba_pitr"}"#, .Some(dba_tok))?
+        assert !(std.sys.Fs.exists("/bk_root/dba_pitr/auth.bdb")?)
+        let _ = int_exec_ok(mut eng, r#"{"action":"restorePitr","sourceDir":"/bk_root/root_bk","destDir":"/bk_root/root_pitr"}"#, .Some(root_tok))?
+        assert std.sys.Fs.exists("/bk_root/root_pitr/auth.bdb")?
+    }
+}
+

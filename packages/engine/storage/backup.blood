@@ -1,5 +1,118 @@
 namespace bloodb.engine
 
+/// Path confinement and credential inclusion policy applied to hot backup and PITR restore operations.
+pub struct BackupPathPolicy {
+    pub confined: bool,
+    pub backup_root: Option<str>,
+    pub forbidden_roots: Vec<str>,
+    pub include_auth: bool,
+}
+
+/// Unconfined local CLI policy (allows arbitrary host paths and includes `auth.bdb`).
+pub fn BackupPathPolicy.unconfined() -> BackupPathPolicy {
+    BackupPathPolicy {
+        confined: false,
+        backup_root: .None,
+        forbidden_roots: [],
+        include_auth: true,
+    }
+}
+
+priv fn path_is_same_or_under(candidate: str, root: str) -> bool {
+    let c = trim_trailing_slashes(candidate)
+    let r = trim_trailing_slashes(root)
+    if r.is_empty() { return false }
+    if r == "/" { return true }
+    c == r || c.starts_with("${r}/")
+}
+
+priv fn path_hits_forbidden_root(resolved: str, forbidden_roots: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < forbidden_roots.len() {
+        let fr = forbidden_roots[i]
+        if !fr.is_empty() && path_is_same_or_under(resolved, fr) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Canonicalize and validate an operator-configured backup root directory (`--backup-dir` / `BLOODB_BACKUP_DIR`).
+pub fn resolve_configured_backup_root(raw_dir: str) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let trimmed_raw = raw_dir.trim()
+    if trimmed_raw.is_empty() {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Backup root directory cannot be empty" }
+    }
+    let trimmed = trim_trailing_slashes(trimmed_raw)
+    let resolved = match (try { sio_resolve(trimmed)? }) {
+        .Ok(r) => trim_trailing_slashes(r)
+        .Err(e) => fail bloodb.doc.DbError.ValidationFailed { msg: "Invalid backup root directory: ${e.kind.message()}" }
+    }
+    if resolved.is_empty() || resolved == "/" {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Backup root directory cannot be filesystem root '/'" }
+    }
+    match (try { sio_lstat(resolved)? }) {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.Dir) {
+                fail bloodb.doc.DbError.ValidationFailed { msg: "Backup root directory exists and is not a directory" }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail bloodb.doc.io_err("stat backup root directory", e)
+            }
+        }
+    }
+    resolved
+}
+
+priv fn resolve_active_backup_root(policy: BackupPathPolicy, op_name: str) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let raw_root = match policy.backup_root {
+        .Some(r) => r
+        .None => fail bloodb.doc.DbError.Forbidden { msg: "Network ${op_name} is disabled because no backup root directory is configured" }
+    }
+    let resolved_root = match (try { resolve_configured_backup_root(raw_root)? }) {
+        .Ok(r) => r
+        .Err(_) => fail bloodb.doc.DbError.Forbidden { msg: "Network ${op_name} backup root configuration is invalid" }
+    }
+    if path_hits_forbidden_root(resolved_root, policy.forbidden_roots) {
+        fail bloodb.doc.DbError.Forbidden { msg: "Network ${op_name} backup root is not permitted" }
+    }
+    resolved_root
+}
+
+/// Enforce canonical OS-resolved backup root confinement when `policy.confined` is true.
+/// Returns a sanitized `DbError.Forbidden` on any outside-root, symlink-escape, webroot, or resolution failure
+/// so callers cannot probe arbitrary host filesystem paths.
+pub fn confine_backup_path(
+    raw_path: str,
+    policy: BackupPathPolicy,
+    op_name: str,
+    field_name: str,
+) -> str needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    if !policy.confined {
+        return raw_path.clone()
+    }
+    let canonical_root = resolve_active_backup_root(policy, op_name)?
+    if raw_path.trim().is_empty() {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "${op_name} ${field_name} cannot be empty" }
+    }
+    let candidate = if raw_path.starts_with("/") {
+        raw_path.clone()
+    } else {
+        std.path.join(canonical_root, raw_path)
+    }
+    let resolved = match (try { sio_resolve(trim_trailing_slashes(candidate))? }) {
+        .Ok(r) => trim_trailing_slashes(r)
+        .Err(_) => fail bloodb.doc.DbError.Forbidden { msg: "${op_name} ${field_name} is outside the configured backup root or invalid" }
+    }
+    if !path_is_same_or_under(resolved, canonical_root) || path_hits_forbidden_root(resolved, policy.forbidden_roots) {
+        fail bloodb.doc.DbError.Forbidden { msg: "${op_name} ${field_name} is outside the configured backup root or invalid" }
+    }
+    resolved
+}
+
 priv fn is_reserved_db_subpath(base: str, candidate: str) -> bool {
     let names: Vec<str> = ["pages", "wal_archive", "pitr_base", "tx_staging", "cursor_staging"]
     let i: u64 = 0u64
@@ -348,6 +461,24 @@ pub fn lock_and_validate_fresh_dest_dir(
     (fd, pre_resolved_dst)
 }
 
+/// Confine `dest_dir` under `policy`, acquire exclusive destination `flock`, and re-verify confinement under lock.
+pub fn lock_and_validate_fresh_dest_dir_confined(
+    source_dir: str,
+    dest_dir: str,
+    policy: BackupPathPolicy,
+    op_name: str,
+) -> (std.os.Fd, str) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let confined_dest = confine_backup_path(dest_dir, policy, op_name, "destDir")?
+    let (fd, validated_dest) = lock_and_validate_fresh_dest_dir(source_dir, confined_dest, op_name)?
+    if policy.confined {
+        if (try { let _ = confine_backup_path(validated_dest, policy, op_name, "destDir")? }) is .Err(e) {
+            sio_close_quiet(move fd)
+            fail e
+        }
+    }
+    (fd, validated_dest)
+}
+
 /// Copy one file if it exists (`NotFound` skipped; all other I/O errors fail closed),
 /// recording `(rel_path, size, sha256_hex)` into `manifest_files`.
 priv fn backup_copy_file(
@@ -448,6 +579,46 @@ priv fn backup_copy_tree(
     }
 }
 
+/// Execute an online hot backup honoring `BackupPathPolicy` (canonical backup root confinement and `auth.bdb` inclusion).
+pub fn perform_hot_backup_with_policy(
+    data_dir: str,
+    dest_dir: str,
+    last_lsn: u64,
+    checkpoint_gen: u64,
+    now_ms: i64,
+    policy: BackupPathPolicy,
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    let confined_dest = confine_backup_path(dest_dir, policy, "Backup", "destDir")?
+    validate_fresh_dest_dir(data_dir, confined_dest, "Backup")?
+    let (dest_lock_fd, validated_dest) = lock_and_validate_fresh_dest_dir_confined(data_dir, confined_dest, policy, "Backup")?
+    defer sio_close_quiet(move dest_lock_fd)
+    let files: Vec<bloodb.doc.DocValue> = []
+    backup_copy_file(std.path.join(data_dir, "snapshot.bdb"), std.path.join(validated_dest, "snapshot.bdb"), "snapshot.bdb", mut files)?
+    backup_copy_file(std.path.join(data_dir, "wal.log"), std.path.join(validated_dest, "wal.log"), "wal.log", mut files)?
+    if policy.include_auth {
+        backup_copy_file(std.path.join(data_dir, "auth.bdb"), std.path.join(validated_dest, "auth.bdb"), "auth.bdb", mut files)?
+    }
+    backup_copy_file(std.path.join(data_dir, "db_meta.json"), std.path.join(validated_dest, "db_meta.json"), "db_meta.json", mut files)?
+    backup_copy_subdir(data_dir, validated_dest, "pages", mut files)?
+    backup_copy_subdir(data_dir, validated_dest, "wal_archive", mut files)?
+    if policy.include_auth {
+        backup_copy_tree(data_dir, validated_dest, "pitr_base", 0u64, mut files)?
+    }
+    let manifest = bloodb.doc.doc_empty_obj()
+    bloodb.doc.set_field(mut manifest, "version", bloodb.doc.DocValue.Str("BlooDB-Backup-1"))
+    bloodb.doc.set_field(mut manifest, "destDir", bloodb.doc.DocValue.Str(validated_dest.clone()))
+    bloodb.doc.set_field(mut manifest, "lastLsn", bloodb.doc.DocValue.Int(last_lsn.to_i64()))
+    bloodb.doc.set_field(mut manifest, "checkpointGen", bloodb.doc.DocValue.Int(checkpoint_gen.to_i64()))
+    bloodb.doc.set_field(mut manifest, "timestampMs", bloodb.doc.DocValue.Int(now_ms))
+    bloodb.doc.set_field(mut manifest, "authIncluded", bloodb.doc.DocValue.Bool(policy.include_auth))
+    bloodb.doc.set_field(mut manifest, "files", bloodb.doc.DocValue.Arr(files))
+    let mbytes = std.bytes.of_str(bloodb.doc.encode_doc_pretty(manifest))
+    try { sio_write_durable(std.path.join(validated_dest, "backup_manifest.json"), mbytes.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail bloodb.doc.io_err("write backup_manifest.json", e)
+    }
+    manifest
+}
+
 /// Execute an online hot backup copying `snapshot.bdb`, `pages/`, `wal_archive/`, `pitr_base/`, `wal.log`, `db_meta.json`, and `auth.bdb`
 /// with a SHA-256 verified `backup_manifest.json` into a validated fresh or empty `dest_dir`.
 pub fn perform_hot_backup(
@@ -457,29 +628,7 @@ pub fn perform_hot_backup(
     checkpoint_gen: u64,
     now_ms: i64,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
-    validate_fresh_dest_dir(data_dir, dest_dir, "Backup")?
-    let (dest_lock_fd, validated_dest) = lock_and_validate_fresh_dest_dir(data_dir, dest_dir, "Backup")?
-    defer sio_close_quiet(move dest_lock_fd)
-    let files: Vec<bloodb.doc.DocValue> = []
-    backup_copy_file(std.path.join(data_dir, "snapshot.bdb"), std.path.join(validated_dest, "snapshot.bdb"), "snapshot.bdb", mut files)?
-    backup_copy_file(std.path.join(data_dir, "wal.log"), std.path.join(validated_dest, "wal.log"), "wal.log", mut files)?
-    backup_copy_file(std.path.join(data_dir, "auth.bdb"), std.path.join(validated_dest, "auth.bdb"), "auth.bdb", mut files)?
-    backup_copy_file(std.path.join(data_dir, "db_meta.json"), std.path.join(validated_dest, "db_meta.json"), "db_meta.json", mut files)?
-    backup_copy_subdir(data_dir, validated_dest, "pages", mut files)?
-    backup_copy_subdir(data_dir, validated_dest, "wal_archive", mut files)?
-    backup_copy_tree(data_dir, validated_dest, "pitr_base", 0u64, mut files)?
-    let manifest = bloodb.doc.doc_empty_obj()
-    bloodb.doc.set_field(mut manifest, "version", bloodb.doc.DocValue.Str("BlooDB-Backup-1"))
-    bloodb.doc.set_field(mut manifest, "destDir", bloodb.doc.DocValue.Str(validated_dest.clone()))
-    bloodb.doc.set_field(mut manifest, "lastLsn", bloodb.doc.DocValue.Int(last_lsn.to_i64()))
-    bloodb.doc.set_field(mut manifest, "checkpointGen", bloodb.doc.DocValue.Int(checkpoint_gen.to_i64()))
-    bloodb.doc.set_field(mut manifest, "timestampMs", bloodb.doc.DocValue.Int(now_ms))
-    bloodb.doc.set_field(mut manifest, "files", bloodb.doc.DocValue.Arr(files))
-    let mbytes = std.bytes.of_str(bloodb.doc.encode_doc_pretty(manifest))
-    try { sio_write_durable(std.path.join(validated_dest, "backup_manifest.json"), mbytes.view_of(), std.os.SyncMode.Stable)? } catch {
-        e => fail bloodb.doc.io_err("write backup_manifest.json", e)
-    }
-    manifest
+    perform_hot_backup_with_policy(data_dir, dest_dir, last_lsn, checkpoint_gen, now_ms, BackupPathPolicy.unconfined())?
 }
 
 /// Directory storing immutable PITR base snapshots (`pitr_base/current.json` + `pitr_base/gen_<pad12(gen)>/`).

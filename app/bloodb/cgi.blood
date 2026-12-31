@@ -99,6 +99,32 @@ priv fn cgi_push_script_roots(mut roots: Vec<(str, str)>, label: str, raw_script
     }
 }
 
+priv fn cgi_collect_forbidden_webroots(
+    document_root: Option<str>,
+    context_document_root: Option<str>,
+    script_filename: Option<str>,
+    script_name: Option<str>,
+    argv0: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let forbidden_roots: Vec<(str, str)> = []
+    if document_root is .Some(dr) {
+        let rdr = cgi_resolve_root_best_effort(dr)
+        if !rdr.is_empty() { forbidden_roots.push(("DOCUMENT_ROOT", rdr)) }
+    }
+    if context_document_root is .Some(cdr) {
+        let rcdr = cgi_resolve_root_best_effort(cdr)
+        if !rcdr.is_empty() { forbidden_roots.push(("CONTEXT_DOCUMENT_ROOT", rcdr)) }
+    }
+    if script_filename is .Some(sf) {
+        cgi_push_script_roots(mut forbidden_roots, "SCRIPT_FILENAME directory", sf, script_name)
+    }
+    let a0 = argv0.trim().clone()
+    if !a0.is_empty() && (a0.contains("/") || ((try std.sys.Fs.exists(a0)) is .Ok(true))) {
+        cgi_push_script_roots(mut forbidden_roots, "CGI script directory", a0, script_name)
+    }
+    forbidden_roots
+}
+
 /// Validate `BLOODB_DATA_DIR` for CGI execution: must be set, resolve cleanly via OS symlink/.. traversal,
 /// not be filesystem root `/`, and not reside inside `DOCUMENT_ROOT`, `CONTEXT_DOCUMENT_ROOT`,
 /// `SCRIPT_FILENAME` directory, CGI binary directory, or `SCRIPT_NAME`-derived webroot.
@@ -137,22 +163,13 @@ pub fn cgi_validate_data_dir(
             }
         }
     }
-    let forbidden_roots: Vec<(str, str)> = []
-    if document_root is .Some(dr) {
-        let rdr = cgi_resolve_root_best_effort(dr)
-        if !rdr.is_empty() { forbidden_roots.push(("DOCUMENT_ROOT", rdr)) }
-    }
-    if context_document_root is .Some(cdr) {
-        let rcdr = cgi_resolve_root_best_effort(cdr)
-        if !rcdr.is_empty() { forbidden_roots.push(("CONTEXT_DOCUMENT_ROOT", rcdr)) }
-    }
-    if script_filename is .Some(sf) {
-        cgi_push_script_roots(mut forbidden_roots, "SCRIPT_FILENAME directory", sf, script_name)
-    }
-    let a0 = argv0.trim().clone()
-    if !a0.is_empty() && (a0.contains("/") || ((try std.sys.Fs.exists(a0)) is .Ok(true))) {
-        cgi_push_script_roots(mut forbidden_roots, "CGI script directory", a0, script_name)
-    }
+    let forbidden_roots = cgi_collect_forbidden_webroots(
+        document_root,
+        context_document_root,
+        script_filename,
+        script_name,
+        argv0,
+    )
     let i: u64 = 0u64
     while i < forbidden_roots.len() {
         let (label, root_path) = forbidden_roots[i]
@@ -162,6 +179,44 @@ pub fn cgi_validate_data_dir(
         i = i + 1u64
     }
     resolved_data
+}
+
+priv fn cgi_env_forbidden_webroot_paths(argv0: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let pairs = cgi_collect_forbidden_webroots(
+        std.sys.Env.var("DOCUMENT_ROOT"),
+        std.sys.Env.var("CONTEXT_DOCUMENT_ROOT"),
+        std.sys.Env.var("SCRIPT_FILENAME"),
+        std.sys.Env.var("SCRIPT_NAME"),
+        argv0,
+    )
+    let out: Vec<str> = Vec.with_capacity<str>(pairs.len())
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (_, rp) = pairs[i]
+        out.push(rp.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn cgi_resolve_optional_backup_root(webroots: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match std.sys.Env.var("BLOODB_BACKUP_DIR") {
+        .Some(b) => b.trim().clone()
+        .None => return .None
+    }
+    if raw.is_empty() { return .None }
+    let canon = match (try { bloodb.engine.resolve_configured_backup_root(raw)? }) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let i: u64 = 0u64
+    while i < webroots.len() {
+        if cgi_path_is_same_or_under(canon, webroots[i]) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(canon)
 }
 
 /// Resolve and validate the required CGI data directory from environment variables and `argv0`.
@@ -360,6 +415,10 @@ pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.C
     }
     let eng = bloodb.engine.Engine.new(data_dir, api_key)
     eng.cgi_mode = true
+    eng.backup_confined = true
+    let webroots = cgi_env_forbidden_webroot_paths(argv0)
+    eng.backup_root = cgi_resolve_optional_backup_root(webroots)
+    eng.forbidden_backup_roots = webroots
     let supplied_key = extract_cgi_key()
     let reply = bloodb.command.execute_command(mut eng, req, supplied_key)
     write_cgi_response(reply.status, status_reason(reply.status), "application/json; charset=utf-8", reply.body_json)

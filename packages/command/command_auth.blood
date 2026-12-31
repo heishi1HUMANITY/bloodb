@@ -596,11 +596,15 @@ priv fn exec_whoami_command(principal: bloodb.engine.Principal) -> bloodb.doc.Do
     ok_envelope(move r)
 }
 
-priv fn exec_create_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
+priv fn exec_create_user_command(
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     let uname = (req.get("username") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let pw = (req.get("password") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let roles = bloodb.engine.roles_from_doc(req.get("roles") ?? bloodb.doc.DocValue.Arr([]))?
-    let (res, new_store) = bloodb.engine.auth_create_user(eng.data_dir, uname, pw, roles)?
+    let (res, new_store) = bloodb.engine.auth_create_user(eng.data_dir, principal, uname, pw, roles)?
     eng.state.auth = new_store
     ok_envelope(move res)
 }
@@ -660,9 +664,13 @@ pub fn parse_update_user_request(req: bloodb.doc.DocValue) -> UpdateUserParams f
     UpdateUserParams { username: uname, new_password: new_pw, new_roles, key_action }
 }
 
-priv fn exec_update_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
+priv fn exec_update_user_command(
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     let params = parse_update_user_request(req)?
-    let (res, new_store) = bloodb.engine.auth_update_user(eng.data_dir, params.username, params.new_password, params.new_roles, params.key_action)?
+    let (res, new_store) = bloodb.engine.auth_update_user(eng.data_dir, principal, params.username, params.new_password, params.new_roles, params.key_action)?
     eng.state.auth = new_store
     ok_envelope(move res)
 }
@@ -673,20 +681,22 @@ priv fn commit_user_admin_lock_and_verify(
     req: bloodb.doc.DocValue,
     supplied_key: Option<str>,
     tnow: i64,
-) -> std.os.Fd needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+) -> (std.os.Fd, bloodb.engine.Principal) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     enforce_cgi_policy_pre(eng, action)?
     let _ = precheck_auth_readonly(mut eng, action, req, supplied_key, tnow)?
     let lock_fd = bloodb.engine.acquire_lock(eng, true)?
     let sync_res = try {
         bloodb.engine.sync_state_locked(mut eng, false)?
         let cred = extract_credential(req, supplied_key)
-        let _ = reverify_synced_auth(mut eng, action, req, cred, tnow)?
+        reverify_synced_auth(mut eng, action, req, cred, tnow)?
     }
-    if sync_res is .Err(e) {
-        std.sys.Fs.close_quiet(move lock_fd)
-        fail e
+    match sync_res {
+        .Ok(principal) => (move lock_fd, principal)
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lock_fd)
+            fail e
+        }
     }
-    move lock_fd
 }
 
 /// Commit a pre-hashed `setupAuth` mutation under exclusive `flock` (zero Argon2id under lock).
@@ -725,9 +735,9 @@ pub fn commit_create_user_hashed(
 ) -> CommandReply needs { std.sys.Fs, std.sys.Random } {
     eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
     try {
-        let lock_fd = commit_user_admin_lock_and_verify(mut eng, "createUser", req, supplied_key, tnow)?
+        let (lock_fd, principal) = commit_user_admin_lock_and_verify(mut eng, "createUser", req, supplied_key, tnow)?
         defer std.sys.Fs.close_quiet(move lock_fd)
-        let (res, new_store) = bloodb.engine.auth_create_user_hashed(eng.data_dir, username, hashed, roles)?
+        let (res, new_store) = bloodb.engine.auth_create_user_hashed(eng.data_dir, principal, username, hashed, roles)?
         eng.state.auth = new_store
         let body_json = bloodb.doc.encode_doc_checked(ok_envelope(move res), bloodb.doc.MAX_RESPONSE_BYTES)?
         CommandReply { status: 200u16, body_json }
@@ -747,9 +757,9 @@ pub fn commit_update_user_hashed(
 ) -> CommandReply needs { std.sys.Fs, std.sys.Random } {
     eng.state.metrics.commands_total = eng.state.metrics.commands_total + 1u64
     try {
-        let lock_fd = commit_user_admin_lock_and_verify(mut eng, "updateUser", req, supplied_key, tnow)?
+        let (lock_fd, principal) = commit_user_admin_lock_and_verify(mut eng, "updateUser", req, supplied_key, tnow)?
         defer std.sys.Fs.close_quiet(move lock_fd)
-        let (res, new_store) = bloodb.engine.auth_update_user_hashed(eng.data_dir, params.username, hashed_opt, params.new_roles, params.key_action)?
+        let (res, new_store) = bloodb.engine.auth_update_user_hashed(eng.data_dir, principal, params.username, hashed_opt, params.new_roles, params.key_action)?
         eng.state.auth = new_store
         let body_json = bloodb.doc.encode_doc_checked(ok_envelope(move res), bloodb.doc.MAX_RESPONSE_BYTES)?
         CommandReply { status: 200u16, body_json }
@@ -758,9 +768,13 @@ pub fn commit_update_user_hashed(
     }
 }
 
-priv fn exec_drop_user_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+priv fn exec_drop_user_command(
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let uname = (req.get("username") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
-    let (res, new_store) = bloodb.engine.auth_drop_user(eng.data_dir, uname)?
+    let (res, new_store) = bloodb.engine.auth_drop_user(eng.data_dir, principal, uname)?
     eng.state.auth = new_store
     ok_envelope(move res)
 }
@@ -771,7 +785,7 @@ priv fn exec_rotate_api_key_command(
     req: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     let target = parse_self_or_target_username(req, principal.username)?
-    let (res, new_store) = bloodb.engine.rotate_user_api_key(eng.data_dir, target)?
+    let (res, new_store) = bloodb.engine.rotate_user_api_key(eng.data_dir, principal, target)?
     eng.state.auth = new_store
     ok_envelope(move res)
 }
@@ -782,7 +796,7 @@ priv fn exec_revoke_api_key_command(
     req: bloodb.doc.DocValue,
 ) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let target = parse_self_or_target_username(req, principal.username)?
-    let (res, new_store) = bloodb.engine.revoke_user_api_key(eng.data_dir, target)?
+    let (res, new_store) = bloodb.engine.revoke_user_api_key(eng.data_dir, principal, target)?
     eng.state.auth = new_store
     ok_envelope(move res)
 }
@@ -813,9 +827,9 @@ priv fn try_exec_user_admin_command(
     req: bloodb.doc.DocValue,
 ) -> Option<bloodb.doc.DocValue> needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     if action == "whoami" { return .Some(exec_whoami_command(principal)) }
-    if action == "createUser" { return .Some(exec_create_user_command(mut eng, req)?) }
-    if action == "updateUser" { return .Some(exec_update_user_command(mut eng, req)?) }
-    if action == "dropUser" { return .Some(exec_drop_user_command(mut eng, req)?) }
+    if action == "createUser" { return .Some(exec_create_user_command(mut eng, principal, req)?) }
+    if action == "updateUser" { return .Some(exec_update_user_command(mut eng, principal, req)?) }
+    if action == "dropUser" { return .Some(exec_drop_user_command(mut eng, principal, req)?) }
     if action == "rotateApiKey" { return .Some(exec_rotate_api_key_command(mut eng, principal, req)?) }
     if action == "revokeApiKey" { return .Some(exec_revoke_api_key_command(mut eng, principal, req)?) }
     if action == "listUsers" { return .Some(exec_list_users_command(eng)?) }

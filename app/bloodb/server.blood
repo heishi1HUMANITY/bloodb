@@ -6,6 +6,7 @@ pub struct ServeOpts {
     pub host: str,
     pub port: u16,
     pub api_key: Option<str>,
+    pub backup_dir: Option<str> = Option<str>.None,
     pub tls_cert: Option<str>,
     pub tls_key: Option<str>,
     pub mongo_port: Option<u16>,
@@ -697,7 +698,7 @@ priv fn verify_offlock_user_admin(
     key: Option<str>,
     action: str,
     now_ms: i64,
-) -> bloodb.engine.AuthStore needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+) -> (bloodb.engine.Principal, bloodb.engine.AuthStore) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     let (legacy_key, store, _) = server_state_auth_snapshot(rt)?
     let cred = extract_http_or_body_cred(parsed, key)
     let principal = bloodb.engine.authenticate_request(legacy_key, store, cred, now_ms)?
@@ -707,7 +708,7 @@ priv fn verify_offlock_user_admin(
     if !store.initialized {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
     }
-    store
+    (principal, store)
 }
 
 priv fn handle_http_setup_auth(
@@ -757,14 +758,15 @@ priv fn handle_http_create_user(
     wants_ndjson: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let tnow = bloodb.engine.wall_now_ms()
-    let store = match (try { verify_offlock_user_admin(rt, parsed, key, "createUser", tnow)? }) {
-        .Ok(s) => s
+    let (principal, store) = match (try { verify_offlock_user_admin(rt, parsed, key, "createUser", tnow)? }) {
+        .Ok(v) => v
         .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
     let uname = (parsed.get("username") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let pw = (parsed.get("password") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let roles = match (try {
         let r = bloodb.engine.roles_from_doc(parsed.get("roles") ?? bloodb.doc.DocValue.Arr([]))?
+        bloodb.engine.auth_check_create_user_perm(principal, r)?
         bloodb.engine.auth_validate_username(uname)?
         r
     }) {
@@ -794,13 +796,16 @@ priv fn handle_http_update_user(
     wants_ndjson: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let tnow = bloodb.engine.wall_now_ms()
-    let store = match (try { verify_offlock_user_admin(rt, parsed, key, "updateUser", tnow)? }) {
-        .Ok(s) => s
+    let (principal, store) = match (try { verify_offlock_user_admin(rt, parsed, key, "updateUser", tnow)? }) {
+        .Ok(v) => v
         .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
     let params = match (try { bloodb.command.parse_update_user_request(parsed)? }) {
         .Ok(p) => p
         .Err(e) => return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
+    }
+    if (try { bloodb.engine.auth_check_update_user_perm(principal, store, params.username, params.new_roles)? }) is .Err(e) {
+        return ndjson_or_json_response(e.http_status(), e.to_json(), wants_ndjson)
     }
     if !store.users.contains(params.username) {
         let err = bloodb.doc.DbError.NotFound { msg: "User '${params.username}' not found" }
@@ -1571,6 +1576,11 @@ priv fn init_server_engine(opts: ServeOpts) -> (bloodb.engine.Engine, bool) need
     } else {
         bloodb.engine.Engine.new(opts.data_dir, opts.api_key)
     }
+    init_eng.backup_confined = true
+    if opts.backup_dir is .Some(raw_bdir) {
+        let canon_root = bloodb.engine.resolve_configured_backup_root(raw_bdir)?
+        init_eng.backup_root = .Some(canon_root)
+    }
     let eff_dir = init_eng.data_dir
     bloodb.engine.ensure_data_dir(init_eng)?
     let has_replica = false
@@ -1919,6 +1929,7 @@ priv fn resolve_serve_opts(opts: ServeOpts, actual_http_port: u16, actual_mongo_
         host: opts.host.clone(),
         port: actual_http_port,
         api_key: opts.api_key.clone(),
+        backup_dir: opts.backup_dir.clone(),
         tls_cert: opts.tls_cert.clone(),
         tls_key: opts.tls_key.clone(),
         mongo_port: actual_mongo_port,
