@@ -149,11 +149,93 @@ def _suite_payload(
 
 
 class VerifyExamplesUnitTests(unittest.TestCase):
+    def _assert_job_pins_node_26(
+        self,
+        workflow_data: dict[str, object],
+        workflow_label: str,
+        job_name: str,
+        setup_node_pin: str,
+    ) -> None:
+        jobs = workflow_data.get("jobs")
+        self.assertIsInstance(jobs, dict, f"{workflow_label}: missing 'jobs' mapping")
+        assert isinstance(jobs, dict)
+        self.assertIn(job_name, jobs, f"{workflow_label}: missing job '{job_name}'")
+        job = jobs[job_name]
+        self.assertIsInstance(job, dict, f"{workflow_label}.{job_name}: job must be a mapping")
+        assert isinstance(job, dict)
+        steps = job.get("steps")
+        self.assertIsInstance(steps, list, f"{workflow_label}.{job_name}: missing 'steps' list")
+        assert isinstance(steps, list)
+
+        setup_indices: list[int] = []
+        node_dependent_indices: list[int] = []
+        node_dep_re = re.compile(r"\b(?:node|npm|npx|verify_examples\.py)\b")
+
+        for idx, step in enumerate(steps):
+            self.assertIsInstance(step, dict, f"{workflow_label}.{job_name}.steps[{idx}] must be a mapping")
+            assert isinstance(step, dict)
+            uses = step.get("uses")
+            if isinstance(uses, str) and uses.startswith("actions/setup-node"):
+                setup_indices.append(idx)
+                self.assertEqual(
+                    uses,
+                    setup_node_pin,
+                    f"{workflow_label}.{job_name}.steps[{idx}]: expected SHA-pinned {setup_node_pin}, got {uses!r}",
+                )
+                with_cfg = step.get("with")
+                self.assertIsInstance(
+                    with_cfg,
+                    dict,
+                    f"{workflow_label}.{job_name}.steps[{idx}]: actions/setup-node missing 'with' mapping",
+                )
+                assert isinstance(with_cfg, dict)
+                node_ver = with_cfg.get("node-version")
+                self.assertFalse(
+                    isinstance(node_ver, bool),
+                    f"{workflow_label}.{job_name}.steps[{idx}]: node-version must not be bool",
+                )
+                self.assertIn(
+                    node_ver,
+                    (26, "26"),
+                    f"{workflow_label}.{job_name}.steps[{idx}]: expected node-version 26, got {node_ver!r}",
+                )
+                continue
+
+            name = step.get("name")
+            run_cmd = step.get("run")
+            is_node_dep = (isinstance(run_cmd, str) and bool(node_dep_re.search(run_cmd))) or (
+                isinstance(name, str) and "Ensure required system tools" in name
+            )
+            if is_node_dep:
+                node_dependent_indices.append(idx)
+
+        self.assertEqual(
+            len(setup_indices),
+            1,
+            f"{workflow_label}.{job_name}: expected exactly 1 actions/setup-node step, found {len(setup_indices)}",
+        )
+        self.assertTrue(
+            node_dependent_indices,
+            f"{workflow_label}.{job_name}: expected at least one Node.js-dependent step to verify ordering",
+        )
+        setup_idx = setup_indices[0]
+        for dep_idx in node_dependent_indices:
+            self.assertLess(
+                setup_idx,
+                dep_idx,
+                f"{workflow_label}.{job_name}: actions/setup-node (step {setup_idx}) must run before "
+                f"Node.js-dependent step {dep_idx} ({steps[dep_idx].get('name')!r})",
+            )
+
     def test_real_repo_manifests_and_workflows_valid(self) -> None:
         ve.validate_example_manifests(ve.REPO_ROOT)
 
+        setup_node_pin = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+
         ci_text = (ve.REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        ve.validate_yaml_structure(ci_text, ".github/workflows/ci.yml")
+        ci_data = ve.validate_yaml_structure(ci_text, ".github/workflows/ci.yml")
+        for job_name in ("verify", "platform-verify"):
+            self._assert_job_pins_node_26(ci_data, ".github/workflows/ci.yml", job_name, setup_node_pin)
         self.assertIn("Run npm package E2E tests", ci_text)
         self.assertIn("Run CI-verified runnable examples (local-pack parity)", ci_text)
         self.assertIn("python3 scripts/verify_examples.py --mode local-pack --binary dist/bloodb.cgi", ci_text)
@@ -163,16 +245,29 @@ class VerifyExamplesUnitTests(unittest.TestCase):
         )
         self.assertIn("BLOODB_REQUIRE_MONGOOSE", ci_text)
 
+        release_path = ve.REPO_ROOT / ".github" / "workflows" / "release.yml"
+        self.assertTrue(release_path.is_file())
+        release_text = release_path.read_text(encoding="utf-8")
+        release_data = ve.validate_yaml_structure(release_text, str(release_path))
+        for job_name in ("build", "verify-release"):
+            self._assert_job_pins_node_26(release_data, ".github/workflows/release.yml", job_name, setup_node_pin)
+
         smoke_path = ve.REPO_ROOT / ".github" / "workflows" / "examples-smoke.yml"
         self.assertTrue(smoke_path.is_file())
         smoke_text = smoke_path.read_text(encoding="utf-8")
-        ve.validate_yaml_structure(smoke_text, str(smoke_path))
+        smoke_data = ve.validate_yaml_structure(smoke_text, str(smoke_path))
+        self._assert_job_pins_node_26(smoke_data, ".github/workflows/examples-smoke.yml", "smoke", setup_node_pin)
         self.assertIn("permissions:\n  contents: read", smoke_text)
         self.assertIn("workflow_dispatch:", smoke_text)
         self.assertIn("cron: '0 4 * * 1'", smoke_text)
         self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", smoke_text)
         self.assertIn("verify_examples.py", smoke_text)
         self.assertIn("--mode published", smoke_text)
+
+        example_ci_path = ve.REPO_ROOT / "examples" / "github-actions" / "ci.yml"
+        example_ci_text = example_ci_path.read_text(encoding="utf-8")
+        example_ci_data = ve.validate_yaml_structure(example_ci_text, str(example_ci_path))
+        self._assert_job_pins_node_26(example_ci_data, "examples/github-actions/ci.yml", "test", setup_node_pin)
 
     def test_manifest_validation_fails_closed_on_missing_deps_and_bad_configs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
