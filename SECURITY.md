@@ -41,7 +41,7 @@ To help triage your report quickly, please include:
 We treat violations of BlooDB's documented fail-closed boundaries as security issues:
 
 - **CGI Isolation (`bloodb.cgi` / `GATEWAY_INTERFACE`):**
-  - Mandatory `BLOODB_DATA_DIR` resolved outside webroot and script directories, rejecting missing or symlinked data directories.
+  - Mandatory `BLOODB_DATA_DIR` rejecting missing paths, root `/`, and any path whose resolved target or unfollowed prefix (including symlinks residing inside webroot or script directories) overlaps forbidden webroots, while allowing OS ancestor symlinks outside forbidden webroots (e.g., `/tmp` → `/private/tmp`).
   - Refusal of unauthenticated writes and refusal of `setupAuth` over CGI (auth initialization is CLI-only).
   - Exclusive POSIX `flock` coordination and `.htaccess` directory protection.
 - **RBAC & Authentication:**
