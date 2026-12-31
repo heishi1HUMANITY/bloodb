@@ -69,9 +69,9 @@ COMPAT_THEMES: dict[str, dict[str, str]] = {
         "bg": "#090909",
         "panel": "#151821",
         "card": "#11141c",
-        "border": "#272d3b",
-        "divider": "#232836",
-        "track": "#1d2230",
+        "border": "#384152",
+        "divider": "#2c3344",
+        "track": "#10131b",
         "ink": "#e3e1dd",
         "muted": "#9aa2b1",
         "verified": "#2ea043",
@@ -80,27 +80,27 @@ COMPAT_THEMES: dict[str, dict[str, str]] = {
         "http_only": "#a371f7",
         "fail_closed": "#d29922",
         "fail_closed_text": "#e3b341",
-        "unverified": "#484f58",
-        "not_impl": "#2a303c",
+        "unverified": "#8b98a9",
+        "not_impl": "#697280",
         "diff_red": "#f85149",
     },
     "light": {
         "bg": "#faf9f7",
         "panel": "#f0eee9",
         "card": "#ffffff",
-        "border": "#dbd6cd",
-        "divider": "#ddd8ce",
-        "track": "#e4e0d8",
+        "border": "#c2bcb2",
+        "divider": "#d6d1c7",
+        "track": "#e6e2da",
         "ink": "#090909",
         "muted": "#565a66",
         "verified": "#1f883d",
-        "verified_text": "#1a7f37",
+        "verified_text": "#156f2f",
         "partial": "#0969da",
         "http_only": "#8250df",
-        "fail_closed": "#bf8700",
-        "fail_closed_text": "#9a6700",
-        "unverified": "#9ea7b3",
-        "not_impl": "#cfd5dd",
+        "fail_closed": "#996400",
+        "fail_closed_text": "#805300",
+        "unverified": "#52657a",
+        "not_impl": "#707782",
         "diff_red": "#cf222e",
     },
 }
@@ -1510,7 +1510,7 @@ def render_compatibility_md(coverage: dict[str, Any], *, svg_prefix: str | None 
         '  <picture>',
         f'    <source media="(prefers-color-scheme: dark)" srcset="{_svg_esc(dark_svg_ref)}">',
         f'    <source media="(prefers-color-scheme: light)" srcset="{_svg_esc(light_svg_ref)}">',
-        f'    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="{_svg_esc(light_svg_ref)}" width="840">',
+        f'    <img alt="{_svg_esc(_compat_scorecard_img_alt(coverage))}" src="{_svg_esc(light_svg_ref)}" width="840">',
         '  </picture>',
         "</p>",
         "",
@@ -1636,6 +1636,25 @@ def render_compatibility_md(coverage: dict[str, Any], *, svg_prefix: str | None 
 
 def _svg_esc(val: Any) -> str:
     return xml_escape(str(val), {'"': "&quot;"})
+
+
+def _compat_scorecard_img_alt(coverage: dict[str, Any]) -> str:
+    m = coverage["metrics"]
+    vfc = m["verified_feature_coverage"]
+    ccc = m["core_crud_coverage"]
+    drv = m["driver_compatibility"]
+    erc = m["explicit_rejection_coverage"]
+    siv = m["silent_ignore_violations"]
+    ov = drv["overall"]
+    return (
+        f"BlooDB v{coverage['bloodb_version']} MongoDB Wire Compatibility Scorecard vs mongod {coverage['target_mongodb_version']}: "
+        f"{ov['match']}/{ov['total']} ({ov['pass_rate_percent']:.2f}%) live driver cases matched, "
+        f"{siv['value']} silent ignores, "
+        f"{ccc['numerator']}/{ccc['denominator']} ({ccc['percent']:.2f}%) Core CRUD verified, "
+        f"{vfc['numerator']}/{vfc['denominator']} ({vfc['percent']:.2f}%) catalog features verified "
+        f"({vfc['including_partial_numerator']}/{vfc['denominator']} = {vfc['including_partial_percent']:.2f}% incl. partial), "
+        f"{erc['numerator']}/{erc['denominator']} explicit rejections verified"
+    )
 
 
 def _validate_svg_xml(svg_text: str, label: str) -> None:
@@ -1797,8 +1816,24 @@ def render_compat_svg(coverage: dict[str, Any], theme: str) -> str:
     bar_h = 12
     value_x = 634
 
+    chart_title = "BlooDB MongoDB Wire Compatibility Scorecard"
+    chart_desc = (
+        f"BlooDB v{bloodb_ver} vs real mongod {mongo_ver} (verified {verified_date}). "
+        f"Live driver differential tests: {ov_match}/{ov_total} ({ov_pct_str}) matched with {silent} silent ignores; "
+        f"Core CRUD {ccc_num}/{ccc_den} ({ccc_pct_str}). "
+        f"Catalog coverage across {total_features} features: "
+        f"{int(sc['supported_verified'])} verified ({vfc_pct_str}), "
+        f"{int(sc['supported_partial'])} partial ({vfc_inc}/{vfc_den} = {vfc_inc_pct_str} incl. partial), "
+        f"{int(sc['supported_http_only'])} HTTP-only, "
+        f"{int(sc['fail_closed_unsupported'])} fail-closed ({erc_num}/{erc_den} rejections verified), "
+        f"{int(sc['unverified'])} unverified, "
+        f"{int(sc['not_implemented'])} not implemented."
+    )
+
     parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 {svg_h}" width="840" height="{svg_h}" role="img" aria-label="{_svg_esc("BlooDB MongoDB Wire Compatibility Scorecard")}">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 {svg_h}" width="840" height="{svg_h}" role="img" aria-labelledby="compat-scorecard-title compat-scorecard-desc">',
+        f'  <title id="compat-scorecard-title">{_svg_esc(chart_title)}</title>',
+        f'  <desc id="compat-scorecard-desc">{_svg_esc(chart_desc)}</desc>',
         "  <defs>",
     ]
     for idx in range(n_cats):
@@ -1940,7 +1975,7 @@ def render_compat_svg(coverage: dict[str, Any], theme: str) -> str:
             ]
             if nonzero_segs:
                 raw_widths = [bar_w * (cnt / cat_total) for _, _, cnt in nonzero_segs]
-                min_seg = min(1.5, bar_w / len(nonzero_segs))
+                min_seg = min(2.0, bar_w / len(nonzero_segs))
                 deficit = sum(min_seg - w for w in raw_widths if w < min_seg)
                 excess_list = [max(0.0, w - min_seg) for w in raw_widths]
                 total_excess = sum(excess_list)
@@ -1963,7 +1998,10 @@ def render_compat_svg(coverage: dict[str, Any], theme: str) -> str:
                 parts.append(f'    <g clip-path="url(#compat-bar-{idx})">')
                 cur_x = float(bar_x)
                 end_x = float(bar_x + bar_w)
+                sep_xs: list[float] = []
                 for seg_i, (_, col_key, _) in enumerate(nonzero_segs):
+                    if seg_i > 0:
+                        sep_xs.append(cur_x)
                     if seg_i == len(nonzero_segs) - 1:
                         seg_w = max(0.0, end_x - cur_x)
                     else:
@@ -1973,6 +2011,10 @@ def render_compat_svg(coverage: dict[str, Any], theme: str) -> str:
                     )
                     cur_x += seg_w
                 parts.append("    </g>")
+                for sx in sep_xs:
+                    parts.append(
+                        f'    <line x1="{sx:.2f}" y1="{row_y}" x2="{sx:.2f}" y2="{row_y + bar_h}" stroke="{c["panel"]}" stroke-width="1.5"/>'
+                    )
 
         if cat_total == 0:
             parts.append(f'    <text x="{value_x}" y="{text_y}" font-size="10" fill="{c["muted"]}">0/0</text>')
@@ -2042,7 +2084,7 @@ def render_readme_section(coverage: dict[str, Any], *, svg_prefix: str | None = 
         '  <picture>',
         f'    <source media="(prefers-color-scheme: dark)" srcset="{_svg_esc(dark_svg_ref)}">',
         f'    <source media="(prefers-color-scheme: light)" srcset="{_svg_esc(light_svg_ref)}">',
-        f'    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="{_svg_esc(light_svg_ref)}" width="840">',
+        f'    <img alt="{_svg_esc(_compat_scorecard_img_alt(coverage))}" src="{_svg_esc(light_svg_ref)}" width="840">',
         '  </picture>',
         "</p>",
         "",
@@ -2077,6 +2119,42 @@ def render_readme_section(coverage: dict[str, Any], *, svg_prefix: str | None = 
         f"**{obk['unsupported_must_error']['matched']}/{obk['unsupported_must_error']['total']}** | "
         f"**{ov['silent_ignore_violations']}** |"
     )
+
+    sc = coverage["status_counts"]
+    total_f = coverage["total_catalog_features"]
+    cats = coverage["categories"]
+    lines.extend([
+        "",
+        "<details>",
+        f"<summary>Catalog Status &amp; Category Breakdown ({len(VALID_STATUSES)} states, {len(cats)} categories — {total_f} features)</summary>",
+        "",
+        "#### 6-State Status Breakdown",
+        "",
+        "| Status | Count | Share |",
+        "| :--- | ---: | ---: |",
+    ])
+    for st in VALID_STATUSES:
+        cnt = sc[st]
+        lines.append(f"| {_md_code(_md_esc(st))} | {cnt} | {_pct(cnt, total_f):.2f}% |")
+    lines.extend([
+        "",
+        "#### Category Coverage Breakdown",
+        "",
+        "| Category | Verified | Partial | HTTP-only | Fail-Closed | Unverified | Not Impl | Total |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for cat in cats:
+        cc_cnt = cat["counts"]
+        lines.append(
+            f"| {_md_esc(cat['title'])} ({_md_code(_md_esc(cat['id']))}) | {cc_cnt['supported_verified']} | "
+            f"{cc_cnt['supported_partial']} | {cc_cnt['supported_http_only']} | "
+            f"{cc_cnt['fail_closed_unsupported']} | {cc_cnt['unverified']} | "
+            f"{cc_cnt['not_implemented']} | **{cc_cnt['total']}** |"
+        )
+    lines.extend([
+        "",
+        "</details>",
+    ])
     lines.extend([
         "",
         "### Verified Fail-Closed Wire Rejections",

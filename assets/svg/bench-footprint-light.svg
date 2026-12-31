@@ -1,50 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 270" width="840" height="270" role="img" aria-label="BlooDB vs mongodb-memory-server Memory and Distribution Footprint">
-  <rect x="0.5" y="0.5" width="839" height="269" rx="12" fill="#faf9f7" stroke="#dbd6cd"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 270" width="840" height="270" role="img" aria-labelledby="bench-footprint-title bench-footprint-desc">
+  <title id="bench-footprint-title">BlooDB vs mongodb-memory-server Memory and Distribution Footprint</title>
+  <desc id="bench-footprint-desc">BlooDB v0.3.1 vs mongodb-memory-server (mongod 8.3.16). Peak RSS (Mongoose Suite): mongod 185.5 MiB, BlooDB 7.3 MiB (~25× less). Binary Size (Uncompressed): mongod 161.4 MiB, BlooDB portable 6.5 MiB (~25× smaller). npm Package + Deps: mongodb-memory-server 13.9 MiB (50 pkgs), @bloodb/bloodb 66.7 KiB (0 deps, ~213× smaller).</desc>
+  <rect x="0.5" y="0.5" width="839" height="269" rx="12" fill="#faf9f7" stroke="#c2bcb2"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <text x="24" y="28" font-size="16" font-weight="700" fill="#090909">Memory &amp; Distribution Footprint (lower is better)</text>
     <text x="24" y="47" font-size="11.5" fill="#565a66">Peak RSS (Mongoose Suite), Binary Size &amp; npm Install Footprint · BlooDB v0.3.1 vs mongodb-memory-server</text>
-    <rect x="24" y="57" width="10" height="10" rx="2" fill="#8c95a3"/>
+    <rect x="24" y="57" width="10" height="10" rx="2" fill="#626b7a"/>
     <text x="39" y="66" font-size="11" fill="#565a66">mongodb-memory-server (mongod 8.3.16)</text>
     <rect x="320" y="57" width="10" height="10" rx="2" fill="#c81932"/>
     <text x="335" y="66" font-size="11" fill="#090909" font-weight="600">BlooDB v0.3.1</text>
     <rect x="20" y="76" width="800" height="168" rx="8" fill="#f0eee9"/>
-    <line x1="268.0" y1="84" x2="268.0" y2="229" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="268.0" y1="84" x2="268.0" y2="229" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="268.0" y="240" font-size="9.5" text-anchor="middle" fill="#565a66">0 MiB</text>
-    <line x1="363.0" y1="84" x2="363.0" y2="229" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="363.0" y1="84" x2="363.0" y2="229" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="363.0" y="240" font-size="9.5" text-anchor="middle" fill="#565a66">50 MiB</text>
-    <line x1="458.0" y1="84" x2="458.0" y2="229" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="458.0" y1="84" x2="458.0" y2="229" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="458.0" y="240" font-size="9.5" text-anchor="middle" fill="#565a66">100 MiB</text>
-    <line x1="553.0" y1="84" x2="553.0" y2="229" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="553.0" y1="84" x2="553.0" y2="229" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="553.0" y="240" font-size="9.5" text-anchor="middle" fill="#565a66">150 MiB</text>
-    <line x1="648.0" y1="84" x2="648.0" y2="229" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="648.0" y1="84" x2="648.0" y2="229" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="648.0" y="240" font-size="9.5" text-anchor="middle" fill="#565a66">200 MiB</text>
     <text x="34" y="92" font-size="11.5" font-weight="700" fill="#090909">Peak RSS (Mongoose Suite)</text>
     <text x="34" y="107" font-size="11" fill="#565a66">mongod 8.3.16</text>
-    <rect x="268" y="98" width="380" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="268" y="98" width="352.5" height="11" rx="3" fill="#8c95a3"/>
+    <rect x="268" y="98" width="380" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="268" y="98" width="352.5" height="11" rx="3" fill="#626b7a"/>
     <text x="660" y="107" font-size="10.5" font-weight="500" fill="#565a66">185.5 MiB</text>
     <text x="34" y="122" font-size="11" fill="#090909">BlooDB (--in-memory / disk)</text>
-    <rect x="268" y="113" width="380" height="11" rx="3" fill="#e4e0d8"/>
+    <rect x="268" y="113" width="380" height="11" rx="3" fill="#e6e2da"/>
     <rect x="268" y="113" width="13.9" height="11" rx="3" fill="#c81932"/>
     <text x="660" y="122" font-size="10.5" font-weight="700" fill="#090909">7.3 MiB <tspan fill="#c81932" font-weight="700">· ~25× less</tspan></text>
-    <line x1="34" y1="130" x2="806" y2="130" stroke="#ddd8ce" stroke-width="1"/>
+    <line x1="34" y1="130" x2="806" y2="130" stroke="#d6d1c7" stroke-width="1"/>
     <text x="34" y="143" font-size="11.5" font-weight="700" fill="#090909">Binary Size (Uncompressed)</text>
     <text x="34" y="158" font-size="11" fill="#565a66">mongod 8.3.16</text>
-    <rect x="268" y="149" width="380" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="268" y="149" width="306.7" height="11" rx="3" fill="#8c95a3"/>
+    <rect x="268" y="149" width="380" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="268" y="149" width="306.7" height="11" rx="3" fill="#626b7a"/>
     <text x="660" y="158" font-size="10.5" font-weight="500" fill="#565a66">161.4 MiB</text>
     <text x="34" y="173" font-size="11" fill="#090909">BlooDB portable (npm)</text>
-    <rect x="268" y="164" width="380" height="11" rx="3" fill="#e4e0d8"/>
+    <rect x="268" y="164" width="380" height="11" rx="3" fill="#e6e2da"/>
     <rect x="268" y="164" width="12.4" height="11" rx="3" fill="#c81932"/>
     <text x="660" y="173" font-size="10.5" font-weight="700" fill="#090909">6.5 MiB <tspan fill="#c81932" font-weight="700">· ~25× smaller</tspan></text>
-    <line x1="34" y1="181" x2="806" y2="181" stroke="#ddd8ce" stroke-width="1"/>
+    <line x1="34" y1="181" x2="806" y2="181" stroke="#d6d1c7" stroke-width="1"/>
     <text x="34" y="194" font-size="11.5" font-weight="700" fill="#090909">npm Package + Deps</text>
     <text x="34" y="209" font-size="11" fill="#565a66">mongodb-memory-server (50 pkgs)</text>
-    <rect x="268" y="200" width="380" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="268" y="200" width="26.3" height="11" rx="3" fill="#8c95a3"/>
+    <rect x="268" y="200" width="380" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="268" y="200" width="26.3" height="11" rx="3" fill="#626b7a"/>
     <text x="660" y="209" font-size="10.5" font-weight="500" fill="#565a66">13.9 MiB</text>
     <text x="34" y="224" font-size="11" fill="#090909">@bloodb/bloodb (0 deps)</text>
-    <rect x="268" y="215" width="380" height="11" rx="3" fill="#e4e0d8"/>
+    <rect x="268" y="215" width="380" height="11" rx="3" fill="#e6e2da"/>
     <rect x="268" y="215" width="3.5" height="11" rx="3" fill="#c81932"/>
     <text x="660" y="224" font-size="10.5" font-weight="700" fill="#090909">66.7 KiB <tspan fill="#c81932" font-weight="700">· ~213× smaller</tspan></text>
     <text x="24" y="259" font-size="10" fill="#565a66">Compressed linux-x64 release archive: 3.10 MiB · Zero runtime dependencies · Source: benchmarks/results/bench_compare.json</text>

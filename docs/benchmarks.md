@@ -27,7 +27,7 @@ Generated deterministically from [`benchmarks/results/bench_compare.json`](../be
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/svg/bench-lifecycle-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="../assets/svg/bench-lifecycle-light.svg">
-    <img alt="BlooDB vs mongodb-memory-server Test Suite Speed" src="../assets/svg/bench-lifecycle-light.svg" width="840">
+    <img alt="BlooDB v0.3.1 vs mongodb-memory-server (mongod 8.3.16) Test Suite Speed: Startup + Ping + Stop 4.5 ms in-memory (116.3×) and 50.1 ms disk (10.4×) vs 519.4 ms mongod; 140-op Wire CRUD 44.7 ms in-memory (16.3×) vs 729.2 ms mongod j:false; Mongoose v9 suite 102.2 ms in-memory (7.0×) vs 719.2 ms mongod" src="../assets/svg/bench-lifecycle-light.svg" width="840">
   </picture>
 </p>
 
@@ -35,7 +35,7 @@ Generated deterministically from [`benchmarks/results/bench_compare.json`](../be
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/svg/bench-footprint-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="../assets/svg/bench-footprint-light.svg">
-    <img alt="BlooDB vs mongodb-memory-server Memory and Distribution Footprint" src="../assets/svg/bench-footprint-light.svg" width="840">
+    <img alt="BlooDB v0.3.1 vs mongodb-memory-server (mongod 8.3.16) Memory and Distribution Footprint: Peak RSS 7.3 MiB vs 185.5 MiB (~25× less); binary 6.5 MiB vs 161.4 MiB (~25× smaller); npm 66.7 KiB (0 deps) vs 13.9 MiB (~213× smaller)" src="../assets/svg/bench-footprint-light.svg" width="840">
   </picture>
 </p>
 
