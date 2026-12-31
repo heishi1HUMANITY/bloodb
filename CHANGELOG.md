@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Runnable examples, migration guide & architecture docs ([#21](https://github.com/heishi1HUMANITY/bloodb/issues/21)):** Added standalone runnable example suites under `examples/{mongoose,vitest,jest,pymongo,github-actions}`, [`scripts/verify_examples.py`](scripts/verify_examples.py) verifying all examples (including the runnable `examples/github-actions/` fixture) in both `local-pack` CI and `published` npm smoke modes, updated CI and [`npm/test/bloodb.test.mjs`](npm/test/bloodb.test.mjs) so the Mongoose integration test is no longer silently skipped in CI, and added [`docs/migration.md`](docs/migration.md) for migrating from `mongodb-memory-server` and [`docs/architecture.md`](docs/architecture.md) covering BlooDB internals.
+
 ### Changed
 - **README first-view overhaul, SVG comparison charts & benchmark report ([#20](https://github.com/heishi1HUMANITY/bloodb/issues/20)):** Sharpened [`README.md`](README.md) above-the-fold positioning and quick links, added sanitized reproducible benchmark data ([`benchmarks/results/bench_compare.json`](benchmarks/results/bench_compare.json)), added deterministic dark/light benchmark and compatibility scorecard SVG charts ([`assets/svg/`](assets/svg/)) and [`docs/benchmarks.md`](docs/benchmarks.md) rendered and CI-verified via [`scripts/render_benchmarks.py`](scripts/render_benchmarks.py), [`scripts/test_render_benchmarks.py`](scripts/test_render_benchmarks.py), and [`scripts/mongo_compat/compat_coverage.py`](scripts/mongo_compat/compat_coverage.py).
 

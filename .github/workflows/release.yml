@@ -195,9 +195,15 @@ jobs:
             --platform "$TARGET_PLATFORM" \
             --out-dir dist/release
 
+      - name: Install locked Mongoose dependency for npm E2E (no silent skip)
+        env:
+          MONGOMS_DISABLE_POSTINSTALL: "1"
+        run: npm --prefix scripts/mongo_compat ci --no-audit --no-fund --ignore-scripts
+
       - name: Verify npm package install against packaged release artifact
         env:
           BLOODB_TEST_RELEASE_DIR: dist/release
+          BLOODB_REQUIRE_MONGOOSE: "1"
         run: node --test npm/test/bloodb.test.mjs
 
       - name: Upload platform release tarball
@@ -301,10 +307,16 @@ jobs:
             --release-dir dist/release \
             --platforms linux-x64,linux-arm64,darwin-arm64
 
+      - name: Install locked Mongoose dependency for npm E2E (no silent skip)
+        env:
+          MONGOMS_DISABLE_POSTINSTALL: "1"
+        run: npm --prefix scripts/mongo_compat ci --no-audit --no-fund --ignore-scripts
+
       - name: Extract and smoke-test target binary via npm suite (zero Blood toolchain)
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           TARGET_PLATFORM: ${{ matrix.platform }}
+          BLOODB_REQUIRE_MONGOOSE: "1"
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-bin"

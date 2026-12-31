@@ -505,6 +505,10 @@ test("npm release packaging, fail-closed SHA-256, zero-Blood install, ESM/CJS/CL
         env: noBloodEnv,
         encoding: "utf8",
       });
+    } else if (process.env.CI === "true" || process.env.BLOODB_REQUIRE_MONGOOSE === "1") {
+      throw new Error(
+        `Mongoose integration test cannot be silently skipped in CI (missing ${MONGOOSE_ENTRY}). Install locked compat deps via: MONGOMS_DISABLE_POSTINSTALL=1 npm --prefix scripts/mongo_compat ci --no-audit --no-fund --ignore-scripts`
+      );
     }
   } finally {
     if (httpCtx && httpCtx.server) {
