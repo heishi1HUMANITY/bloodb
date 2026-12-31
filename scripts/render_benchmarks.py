@@ -45,13 +45,13 @@ THEMES: dict[str, dict[str, str]] = {
     "dark": {
         "bg": "#090909",
         "panel": "#151821",
-        "border": "#272d3b",
-        "grid": "#262c3a",
-        "divider": "#232836",
-        "track": "#1d2230",
+        "border": "#384152",
+        "grid": "#2c3344",
+        "divider": "#2c3344",
+        "track": "#10131b",
         "ink": "#e3e1dd",
         "muted": "#9aa2b1",
-        "mongoms": "#5a6270",
+        "mongoms": "#7c8596",
         "disk": "#f06072",
         "memory": "#dc1f3a",
         "accent_text": "#ff6b7f",
@@ -59,18 +59,22 @@ THEMES: dict[str, dict[str, str]] = {
     "light": {
         "bg": "#faf9f7",
         "panel": "#f0eee9",
-        "border": "#dbd6cd",
-        "grid": "#dedad0",
-        "divider": "#ddd8ce",
-        "track": "#e4e0d8",
+        "border": "#c2bcb2",
+        "grid": "#d6d1c7",
+        "divider": "#d6d1c7",
+        "track": "#e6e2da",
         "ink": "#090909",
         "muted": "#565a66",
-        "mongoms": "#8c95a3",
-        "disk": "#e05568",
+        "mongoms": "#626b7a",
+        "disk": "#d13b52",
         "memory": "#c81932",
         "accent_text": "#c81932",
     },
 }
+
+
+def _attr_esc(val: str) -> str:
+    return xml_escape(val, {'"': "&quot;"})
 
 
 class BenchValidationError(ValueError):
@@ -899,8 +903,22 @@ def render_lifecycle_svg(data: dict[str, Any], theme: str) -> str:
         f"BlooDB v{prov['bloodb_version']} (native) vs mongodb-memory-server "
         f"(mongod {mongo_ver}) · Median of {prov['pairs']} interleaved runs"
     )
+    chart_title = "BlooDB vs mongodb-memory-server Test Suite Speed"
+    chart_desc = (
+        f"Median of {prov['pairs']} interleaved runs comparing BlooDB v{prov['bloodb_version']} "
+        f"against mongodb-memory-server (mongod {mongo_ver}). "
+        f"Startup + Ping + Stop: mongod {b1_m:.1f} ms, BlooDB disk {b1_d:.1f} ms ({b1_m / b1_d:.1f}×), "
+        f"BlooDB --in-memory {b1_mem:.1f} ms ({b1_m / b1_mem:.1f}×). "
+        f"140-op Wire CRUD Total: mongod j:true {b2_jt:.1f} ms, mongod j:false {b2_def:.1f} ms, "
+        f"BlooDB disk {b2_d:.1f} ms ({b2_jt / b2_d:.1f}× vs j:true, {b2_def / b2_d:.1f}× vs j:false), "
+        f"BlooDB --in-memory {b2_mem:.1f} ms ({b2_def / b2_mem:.1f}× vs j:false). "
+        f"Mongoose v9 Suite (13 cases): mongod {b3_m:.1f} ms, BlooDB disk {b3_d:.1f} ms ({b3_m / b3_d:.1f}×), "
+        f"BlooDB --in-memory {b3_mem:.1f} ms ({b3_m / b3_mem:.1f}×)."
+    )
     parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 350" width="840" height="350" role="img" aria-label="{xml_escape("BlooDB vs mongodb-memory-server Test Suite Speed")}">',
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 350" width="840" height="350" role="img" aria-labelledby="bench-lifecycle-title bench-lifecycle-desc">',
+        f'  <title id="bench-lifecycle-title">{xml_escape(chart_title)}</title>',
+        f'  <desc id="bench-lifecycle-desc">{xml_escape(chart_desc)}</desc>',
         f'  <rect x="0.5" y="0.5" width="839" height="349" rx="12" fill="{c["bg"]}" stroke="{c["border"]}"/>',
         f'  <g font-family="{font}">',
         f'    <text x="24" y="28" font-size="16" font-weight="700" fill="{c["ink"]}">Test Suite Speed (ms, lower is better)</text>',
@@ -1085,8 +1103,30 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
     tick_y = 240 + extra_y
     footer_y = 259 + extra_y
 
+    rss_mem_ratio = _fmt_footprint_ratio(rss_m_kib, rss_mem_kib, less_word="less", more_word="more")
+    bin_ratio = _fmt_footprint_ratio(bin_m_bytes, bin_b_bytes, less_word="smaller", more_word="larger")
+    npm_ratio = _fmt_footprint_ratio(npm_m_bytes, npm_b_bytes, less_word="smaller", more_word="larger")
+    if rss_identical:
+        rss_desc = f"Peak RSS (Mongoose Suite): mongod {rss_m_mib:.1f} MiB, BlooDB {rss_mem_mib:.1f} MiB ({rss_mem_ratio})."
+    else:
+        rss_d_ratio = _fmt_footprint_ratio(rss_m_kib, rss_d_kib, less_word="less", more_word="more")
+        rss_desc = (
+            f"Peak RSS (Mongoose Suite): mongod {rss_m_mib:.1f} MiB, "
+            f"BlooDB disk {rss_d_mib:.1f} MiB ({rss_d_ratio}), "
+            f"BlooDB --in-memory {rss_mem_mib:.1f} MiB ({rss_mem_ratio})."
+        )
+    fp_title = "BlooDB vs mongodb-memory-server Memory and Distribution Footprint"
+    fp_desc = (
+        f"BlooDB v{prov['bloodb_version']} vs mongodb-memory-server (mongod {mongo_ver}). "
+        f"{rss_desc} "
+        f"Binary Size (Uncompressed): mongod {bin_m_mib:.1f} MiB, BlooDB portable {bin_b_mib:.1f} MiB ({bin_ratio}). "
+        f"npm Package + Deps: mongodb-memory-server {npm_m_mib:.1f} MiB ({npm_m_pkgs} pkgs), "
+        f"@bloodb/bloodb {npm_b_kib:.1f} KiB (0 deps, {npm_ratio})."
+    )
     parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 {svg_h}" width="840" height="{svg_h}" role="img" aria-label="{xml_escape("BlooDB vs mongodb-memory-server Memory and Distribution Footprint")}">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 {svg_h}" width="840" height="{svg_h}" role="img" aria-labelledby="bench-footprint-title bench-footprint-desc">',
+        f'  <title id="bench-footprint-title">{xml_escape(fp_title)}</title>',
+        f'  <desc id="bench-footprint-desc">{xml_escape(fp_desc)}</desc>',
         f'  <rect x="0.5" y="0.5" width="839" height="{svg_h - 1}" rx="12" fill="{c["bg"]}" stroke="{c["border"]}"/>',
         f'  <g font-family="{font}">',
         f'    <text x="24" y="28" font-size="16" font-weight="700" fill="{c["ink"]}">Memory &amp; Distribution Footprint (lower is better)</text>',
@@ -1211,6 +1251,48 @@ def _verdict_phrase(verdict: str) -> str:
     return "inconclusive vs"
 
 
+def _lifecycle_img_alt(data: dict[str, Any]) -> str:
+    prov = data["provenance"]
+    b1s = data["bench1"]["summary"]
+    b2s = data["bench2"]["summary"]
+    b3s = data["bench3"]["summary"]
+    b1_m = float(b1s["mongoms"]["total_ms"]["median"])
+    b1_d = float(b1s["bloodb_disk"]["total_ms"]["median"])
+    b1_mem = float(b1s["bloodb_memory"]["total_ms"]["median"])
+    b2_def = float(b2s["mongoms_default"]["total_ms"]["median"])
+    b2_mem = float(b2s["bloodb_memory"]["total_ms"]["median"])
+    b3_m = float(b3s["mongoms"]["total_ms"]["median"])
+    b3_mem = float(b3s["bloodb_memory"]["total_ms"]["median"])
+    return (
+        f"BlooDB v{prov['bloodb_version']} vs mongodb-memory-server (mongod {prov['mongo_version']}) Test Suite Speed: "
+        f"Startup + Ping + Stop {b1_mem:.1f} ms in-memory ({b1_m / b1_mem:.1f}×) and {b1_d:.1f} ms disk ({b1_m / b1_d:.1f}×) vs {b1_m:.1f} ms mongod; "
+        f"140-op Wire CRUD {b2_mem:.1f} ms in-memory ({b2_def / b2_mem:.1f}×) vs {b2_def:.1f} ms mongod j:false; "
+        f"Mongoose v9 suite {b3_mem:.1f} ms in-memory ({b3_m / b3_mem:.1f}×) vs {b3_m:.1f} ms mongod"
+    )
+
+
+def _footprint_img_alt(data: dict[str, Any]) -> str:
+    prov = data["provenance"]
+    sys_info = data["system"]
+    pkg = sys_info["bloodb_packaging"]
+    b3s = data["bench3"]["summary"]
+    rss_m_kib = float(b3s["mongoms"]["vm_hwm_kb"]["median"])
+    rss_mem_kib = float(b3s["bloodb_memory"]["vm_hwm_kb"]["median"])
+    bin_m_bytes = int(sys_info["mongod_size_bytes"])
+    bin_b_bytes = int(pkg["portable_binary_bytes"])
+    npm_m_bytes = int(sys_info["mongoms_node_modules_bytes"])
+    npm_b_bytes = int(pkg["npm_unpacked_bytes"])
+    rss_ratio = _fmt_footprint_ratio(rss_m_kib, rss_mem_kib, less_word="less", more_word="more")
+    bin_ratio = _fmt_footprint_ratio(bin_m_bytes, bin_b_bytes, less_word="smaller", more_word="larger")
+    npm_ratio = _fmt_footprint_ratio(npm_m_bytes, npm_b_bytes, less_word="smaller", more_word="larger")
+    return (
+        f"BlooDB v{prov['bloodb_version']} vs mongodb-memory-server (mongod {prov['mongo_version']}) Memory and Distribution Footprint: "
+        f"Peak RSS {rss_mem_kib / 1024.0:.1f} MiB vs {rss_m_kib / 1024.0:.1f} MiB ({rss_ratio}); "
+        f"binary {bin_b_bytes / (1024.0 * 1024.0):.1f} MiB vs {bin_m_bytes / (1024.0 * 1024.0):.1f} MiB ({bin_ratio}); "
+        f"npm {npm_b_bytes / 1024.0:.1f} KiB (0 deps) vs {npm_m_bytes / (1024.0 * 1024.0):.1f} MiB ({npm_ratio})"
+    )
+
+
 def render_benchmarks_md(data: dict[str, Any]) -> str:
     prov = data["provenance"]
     sys_info = data["system"]
@@ -1321,7 +1403,7 @@ def render_benchmarks_md(data: dict[str, Any]) -> str:
         '  <picture>',
         '    <source media="(prefers-color-scheme: dark)" srcset="../assets/svg/bench-lifecycle-dark.svg">',
         '    <source media="(prefers-color-scheme: light)" srcset="../assets/svg/bench-lifecycle-light.svg">',
-        '    <img alt="BlooDB vs mongodb-memory-server Test Suite Speed" src="../assets/svg/bench-lifecycle-light.svg" width="840">',
+        f'    <img alt="{_attr_esc(_lifecycle_img_alt(data))}" src="../assets/svg/bench-lifecycle-light.svg" width="840">',
         '  </picture>',
         "</p>",
         "",
@@ -1329,7 +1411,7 @@ def render_benchmarks_md(data: dict[str, Any]) -> str:
         '  <picture>',
         '    <source media="(prefers-color-scheme: dark)" srcset="../assets/svg/bench-footprint-dark.svg">',
         '    <source media="(prefers-color-scheme: light)" srcset="../assets/svg/bench-footprint-light.svg">',
-        '    <img alt="BlooDB vs mongodb-memory-server Memory and Distribution Footprint" src="../assets/svg/bench-footprint-light.svg" width="840">',
+        f'    <img alt="{_attr_esc(_footprint_img_alt(data))}" src="../assets/svg/bench-footprint-light.svg" width="840">',
         '  </picture>',
         "</p>",
         "",
@@ -1480,7 +1562,7 @@ def render_readme_benchmark_block(data: dict[str, Any]) -> str:
         '  <picture>',
         '    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/bench-lifecycle-dark.svg">',
         '    <source media="(prefers-color-scheme: light)" srcset="assets/svg/bench-lifecycle-light.svg">',
-        '    <img alt="BlooDB vs mongodb-memory-server Test Suite Speed" src="assets/svg/bench-lifecycle-light.svg" width="840">',
+        f'    <img alt="{_attr_esc(_lifecycle_img_alt(data))}" src="assets/svg/bench-lifecycle-light.svg" width="840">',
         '  </picture>',
         "</p>",
         "",
@@ -1488,7 +1570,7 @@ def render_readme_benchmark_block(data: dict[str, Any]) -> str:
         '  <picture>',
         '    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/bench-footprint-dark.svg">',
         '    <source media="(prefers-color-scheme: light)" srcset="assets/svg/bench-footprint-light.svg">',
-        '    <img alt="BlooDB vs mongodb-memory-server Memory and Distribution Footprint" src="assets/svg/bench-footprint-light.svg" width="840">',
+        f'    <img alt="{_attr_esc(_footprint_img_alt(data))}" src="assets/svg/bench-footprint-light.svg" width="840">',
         '  </picture>',
         "</p>",
         "",

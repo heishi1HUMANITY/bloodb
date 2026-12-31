@@ -56,7 +56,7 @@ Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/svg/bench-lifecycle-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/svg/bench-lifecycle-light.svg">
-    <img alt="BlooDB vs mongodb-memory-server Test Suite Speed" src="assets/svg/bench-lifecycle-light.svg" width="840">
+    <img alt="BlooDB v0.3.1 vs mongodb-memory-server (mongod 8.3.16) Test Suite Speed: Startup + Ping + Stop 4.5 ms in-memory (116.3×) and 50.1 ms disk (10.4×) vs 519.4 ms mongod; 140-op Wire CRUD 44.7 ms in-memory (16.3×) vs 729.2 ms mongod j:false; Mongoose v9 suite 102.2 ms in-memory (7.0×) vs 719.2 ms mongod" src="assets/svg/bench-lifecycle-light.svg" width="840">
   </picture>
 </p>
 
@@ -64,7 +64,7 @@ Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/svg/bench-footprint-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/svg/bench-footprint-light.svg">
-    <img alt="BlooDB vs mongodb-memory-server Memory and Distribution Footprint" src="assets/svg/bench-footprint-light.svg" width="840">
+    <img alt="BlooDB v0.3.1 vs mongodb-memory-server (mongod 8.3.16) Memory and Distribution Footprint: Peak RSS 7.3 MiB vs 185.5 MiB (~25× less); binary 6.5 MiB vs 161.4 MiB (~25× smaller); npm 66.7 KiB (0 deps) vs 13.9 MiB (~213× smaller)" src="assets/svg/bench-footprint-light.svg" width="840">
   </picture>
 </p>
 
@@ -86,7 +86,7 @@ Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/svg/compat-scorecard-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/svg/compat-scorecard-light.svg">
-    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="assets/svg/compat-scorecard-light.svg" width="840">
+    <img alt="BlooDB v0.3.1 MongoDB Wire Compatibility Scorecard vs mongod 8.3.16: 97/97 (100.00%) live driver cases matched, 0 silent ignores, 15/17 (88.24%) Core CRUD verified, 46/127 (36.22%) catalog features verified (55/127 = 43.31% incl. partial), 10/40 explicit rejections verified" src="assets/svg/compat-scorecard-light.svg" width="840">
   </picture>
 </p>
 
@@ -106,6 +106,36 @@ Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update
 | `node_driver` | Node.js `mongodb` | `7.10.1` | 42 | **42** | 31/31 | 1/1 | 10/10 | 0 |
 | `mongoose_app` | Node.js `mongoose` | `9.13.7` | 13 | **13** | 12/12 | 1/1 | 0/0 | 0 |
 | **Total** | | | **97** | **97** | **74/74** | **3/3** | **20/20** | **0** |
+
+<details>
+<summary>Catalog Status &amp; Category Breakdown (6 states, 9 categories — 127 features)</summary>
+
+#### 6-State Status Breakdown
+
+| Status | Count | Share |
+| :--- | ---: | ---: |
+| `supported_verified` | 46 | 36.22% |
+| `supported_partial` | 9 | 7.09% |
+| `supported_http_only` | 6 | 4.72% |
+| `fail_closed_unsupported` | 9 | 7.09% |
+| `not_implemented` | 25 | 19.69% |
+| `unverified` | 32 | 25.20% |
+
+#### Category Coverage Breakdown
+
+| Category | Verified | Partial | HTTP-only | Fail-Closed | Unverified | Not Impl | Total |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Core CRUD Operations (`core_crud`) | 15 | 1 | 0 | 0 | 0 | 1 | **17** |
+| Query & Projection Operators (`query_operators`) | 6 | 0 | 0 | 0 | 9 | 3 | **18** |
+| Update Operators & Modifiers (`update_operators`) | 4 | 1 | 0 | 0 | 9 | 2 | **16** |
+| Aggregation Pipeline Stages & Accumulators (`aggregation`) | 6 | 1 | 0 | 0 | 6 | 8 | **21** |
+| Secondary Indexes & Query Planning (`indexes`) | 1 | 1 | 2 | 0 | 5 | 3 | **12** |
+| BSON Data Types & Cross-Type Ordering (`bson_types`) | 5 | 2 | 0 | 0 | 0 | 2 | **9** |
+| Database, Collection & Admin Commands (`commands_ddl`) | 6 | 2 | 1 | 0 | 2 | 6 | **17** |
+| Wire Protocol, Sessions, Multi-DB & Concurrency (`wire_protocol`) | 3 | 1 | 3 | 0 | 1 | 0 | **8** |
+| Unsupported Wire Options & Fail-Closed Rejections (`wire_fail_closed`) | 0 | 0 | 0 | 9 | 0 | 0 | **9** |
+
+</details>
 
 ### Verified Fail-Closed Wire Rejections
 

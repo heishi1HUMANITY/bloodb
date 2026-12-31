@@ -632,6 +632,81 @@ class RenderBenchmarksTests(unittest.TestCase):
                 updated_rdm,
             )
 
+    @staticmethod
+    def _relative_luminance(hex_color: str) -> float:
+        h = hex_color.lstrip("#")
+        r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+        def _lin(c: float) -> float:
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+    @classmethod
+    def _contrast_ratio(cls, fg: str, bg: str) -> float:
+        l1 = cls._relative_luminance(fg)
+        l2 = cls._relative_luminance(bg)
+        hi, lo = max(l1, l2), min(l1, l2)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def test_wcag_aa_contrast_ratios_for_all_themes(self) -> None:
+        text_tokens = ("ink", "muted", "accent_text")
+        bar_tokens = ("mongoms", "disk", "memory")
+        for theme, pal in rb.THEMES.items():
+            for tk in text_tokens:
+                for surf in ("bg", "panel"):
+                    ratio = self._contrast_ratio(pal[tk], pal[surf])
+                    self.assertGreaterEqual(
+                        ratio,
+                        4.5,
+                        msg=f"THEMES[{theme!r}] text {tk} ({pal[tk]}) on {surf} ({pal[surf]}) = {ratio:.2f}:1 < 4.5:1",
+                    )
+            for bk in bar_tokens:
+                for surf in ("bg", "panel", "track"):
+                    ratio = self._contrast_ratio(pal[bk], pal[surf])
+                    self.assertGreaterEqual(
+                        ratio,
+                        3.0,
+                        msg=f"THEMES[{theme!r}] bar/swatch {bk} ({pal[bk]}) on {surf} ({pal[surf]}) = {ratio:.2f}:1 < 3.0:1",
+                    )
+
+    def test_svg_accessibility_metadata_and_enriched_img_alts(self) -> None:
+        data = _load_bench_json(REPO_ROOT)
+        b1_mem = float(data["bench1"]["summary"]["bloodb_memory"]["total_ms"]["median"])
+        b3_m = float(data["bench3"]["summary"]["mongoms"]["total_ms"]["median"])
+        rss_m_mib = float(data["bench3"]["summary"]["mongoms"]["vm_hwm_kb"]["median"]) / 1024.0
+        rss_mem_mib = float(data["bench3"]["summary"]["bloodb_memory"]["vm_hwm_kb"]["median"]) / 1024.0
+
+        svg_ns = "{http://www.w3.org/2000/svg}"
+        for kind, expected_id_prefix, expected_substrs in (
+            ("lifecycle", "bench-lifecycle", (f"{b1_mem:.1f} ms", f"{b3_m:.1f} ms")),
+            ("footprint", "bench-footprint", (f"{rss_m_mib:.1f} MiB", f"{rss_mem_mib:.1f} MiB")),
+        ):
+            for theme in ("dark", "light"):
+                svg_path = REPO_ROOT / rb.SVG_FILES[f"{kind}_{theme}"]
+                root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
+                self.assertEqual(root.get("role"), "img")
+                title_el = root.find(f"{svg_ns}title")
+                desc_el = root.find(f"{svg_ns}desc")
+                self.assertIsNotNone(title_el, msg=f"{svg_path} missing <title>")
+                self.assertIsNotNone(desc_el, msg=f"{svg_path} missing <desc>")
+                assert title_el is not None and desc_el is not None
+                self.assertTrue((title_el.text or "").strip())
+                self.assertTrue((desc_el.text or "").strip())
+                self.assertEqual(title_el.get("id"), f"{expected_id_prefix}-title")
+                self.assertEqual(desc_el.get("id"), f"{expected_id_prefix}-desc")
+                self.assertEqual(
+                    root.get("aria-labelledby"),
+                    f"{expected_id_prefix}-title {expected_id_prefix}-desc",
+                )
+                for sub in expected_substrs:
+                    self.assertIn(sub, desc_el.text or "", msg=f"{svg_path} <desc> missing {sub!r}")
+
+        for md_path in (REPO_ROOT / rb.DOCS_BENCH_REL, REPO_ROOT / rb.README_REL):
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn(f'alt="{rb._attr_esc(rb._lifecycle_img_alt(data))}"', md_text)
+            self.assertIn(f'alt="{rb._attr_esc(rb._footprint_img_alt(data))}"', md_text)
+            self.assertIn(f"{b1_mem:.1f} ms in-memory", md_text)
+            self.assertIn(f"Peak RSS {rss_mem_mib:.1f} MiB", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()
