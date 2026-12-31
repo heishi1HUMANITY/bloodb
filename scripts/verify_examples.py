@@ -1116,26 +1116,73 @@ def _assert_binary_provenance(bin_path: Path, expected_sha256: str | None, label
         )
 
 
-def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+def _wait_process_group_gone(proc: subprocess.Popen[str], timeout_s: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        # Reap the direct child so it does not keep the process group alive as a zombie.
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # Process group still exists with at least one member; keep polling until deadline.
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+def _kill_process_group(
+    proc: subprocess.Popen[str],
+    *,
+    term_timeout: float = 2.0,
+    kill_timeout: float = 2.0,
+) -> bool:
     if os.name != "nt":
-        for sig, wait_s in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0)):
+        gone = False
+        try:
             try:
-                os.killpg(proc.pid, sig)
+                os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
-                break
+                proc.poll()
+                gone = True
+                return True
             except PermissionError:
                 pass
-            if wait_s > 0:
+            if _wait_process_group_gone(proc, term_timeout):
+                gone = True
+                return True
+        finally:
+            if not gone:
                 try:
-                    proc.wait(timeout=wait_s)
-                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    proc.poll()
+                    gone = True
+                except PermissionError:
                     pass
+                if not gone:
+                    gone = _wait_process_group_gone(proc, kill_timeout)
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+        return gone
     else:
         proc.terminate()
         try:
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=term_timeout)
+            return True
         except subprocess.TimeoutExpired:
             proc.kill()
+            try:
+                proc.wait(timeout=kill_timeout)
+                return True
+            except subprocess.TimeoutExpired:
+                return False
 
 
 def _run_checked(
@@ -1187,12 +1234,11 @@ def _run_checked(
             f"--- stdout ---\n{out_s}\n--- stderr ---\n{err_s}"
         ) from exc
     except BaseException:
-        if proc.poll() is None:
-            _kill_process_group(proc)
-            try:
-                proc.communicate(timeout=3)
-            except Exception:
-                pass
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=3)
+        except Exception:
+            pass
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -1639,6 +1685,7 @@ def _cleanup_supervised_proc(
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+        _wait_process_group_gone(proc, 2.0)
     if proc.poll() is None:
         try:
             proc.kill()
