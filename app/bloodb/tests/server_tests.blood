@@ -196,8 +196,53 @@ test "p1_12 and p2_23e cgi path validation command policy and *.cgi detection" {
         let ok_new_dir = cgi_validate_data_dir(.Some(std.path.join(outside, "first_run_db")), .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())?
         assert !ok_new_dir.is_empty()
         // Outside webroot succeeds and returns canonical resolved path
-        let ok_dir = cgi_validate_data_dir(.Some(outside.clone()), .Some(docroot), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path)?
+        let ok_dir = cgi_validate_data_dir(.Some(outside.clone()), .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())?
         assert !ok_dir.is_empty()
+
+        // CGI BLOODB_BACKUP_DIR policy matches BLOODB_DATA_DIR webroot and unfollowed-symlink isolation
+        let (bk_none, _) = cgi_resolve_backup_policy(.None, .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())
+        assert bk_none is .None
+        let (bk_root_slash, _) = cgi_resolve_backup_policy(.Some("/"), .Some(docroot.clone()), .None, .None, .None, "")
+        assert bk_root_slash is .None
+        let (bk_in_doc, _) = cgi_resolve_backup_policy(.Some(std.path.join(docroot, "backups")), .Some(docroot.clone()), .None, .None, .None, "")
+        assert bk_in_doc is .None
+        let (bk_in_cgi, _) = cgi_resolve_backup_policy(.Some(std.path.join(cgibin, "backups")), .None, .None, .Some(script_path.clone()), .None, "")
+        assert bk_in_cgi is .None
+        let (bk_in_sn, _) = cgi_resolve_backup_policy(.Some(std.path.join(docroot, "sub_bk")), .None, .None, .None, .Some("/cgi-bin/bloodb.cgi"), script_path.clone())
+        assert bk_in_sn is .None
+        // Symlink residing inside DOCUMENT_ROOT or SCRIPT_FILENAME dir pointing outside fails closed (.None)
+        let (bk_sym_out, _) = cgi_resolve_backup_policy(.Some(webroot_link_out.clone()), .Some(docroot.clone()), .None, .None, .None, "")
+        assert bk_sym_out is .None
+        let (bk_sym_nested, _) = cgi_resolve_backup_policy(.Some(std.path.join(webroot_link_out, "nested_bk")), .Some(docroot.clone()), .None, .None, .None, "")
+        assert bk_sym_nested is .None
+        let (bk_cgi_sym_out, _) = cgi_resolve_backup_policy(.Some(std.path.join(cgibin, "cgi_link_out")), .None, .None, .Some(script_path.clone()), .None, "")
+        assert bk_cgi_sym_out is .None
+        // Symlink outside webroot pointing inside DOCUMENT_ROOT fails closed (.None)
+        let (bk_out_in, _) = cgi_resolve_backup_policy(.Some(std.path.join(outside_link_in, "bk")), .Some(docroot.clone()), .None, .None, .None, "")
+        assert bk_out_in is .None
+        // Symlink inside DOCUMENT_ROOT followed by '..' (lexical normalize bypass attempt) fails closed for both data & backup
+        let deep_outside = std.path.join(outside, "a/b")
+        std.sys.Fs.make_dir_all(deep_outside.clone())?
+        let webroot_media = std.path.join(docroot, "media")
+        std.sys.Fs.symlink(deep_outside, webroot_media.clone())?
+        let dotdot_bypass = "${webroot_media}/../../a/b/exposed_dir"
+        assert (try { cgi_validate_data_dir(.Some(dotdot_bypass.clone()), .Some(docroot.clone()), .None, .None, .None, "")? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
+        let (bk_dotdot, _) = cgi_resolve_backup_policy(.Some(dotdot_bypass), .Some(docroot.clone()), .None, .None, .None, "")
+        assert bk_dotdot is .None
+        // Outside symlink hopping through a symlink inside DOCUMENT_ROOT to an outside target fails closed
+        let outside_hop = std.path.join(root, "outside_hop")
+        std.sys.Fs.symlink(webroot_link_out.clone(), outside_hop.clone())?
+        assert (try { cgi_validate_data_dir(.Some(outside_hop.clone()), .Some(docroot.clone()), .None, .None, .None, "")? }) is .Err(bloodb.doc.DbError.Forbidden { .. })
+        let (bk_hop, _) = cgi_resolve_backup_policy(.Some(outside_hop), .Some(docroot.clone()), .None, .None, .None, "")
+        assert bk_hop is .None
+        // Symlink outside webroot pointing outside, non-existent leaf outside, and direct outside path succeed
+        let (bk_out_sym, _) = cgi_resolve_backup_policy(.Some(std.path.join(root, "link_private")), .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())
+        assert bk_out_sym is .Some(_)
+        let (bk_new_leaf, _) = cgi_resolve_backup_policy(.Some(std.path.join(outside, "first_run_bk")), .Some(docroot.clone()), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path.clone())
+        assert bk_new_leaf is .Some(_)
+        let (bk_ok, bk_wr) = cgi_resolve_backup_policy(.Some(outside), .Some(docroot), .None, .Some(script_path.clone()), .Some("/cgi-bin/bloodb.cgi"), script_path)
+        assert bk_ok is .Some(_)
+        assert bk_wr.len() > 0u64
 
         // CGI command policy: always refuses setupAuth, refuses writes when unauthenticated
         let setup_req = bloodb.doc.parse_doc(r#"{"action":"setupAuth","username":"admin","password":"strongpass"}"#)?
@@ -594,3 +639,21 @@ test "unified off-lock login precheck substring bypass and auth cache invalidati
     }
 }
 
+test "studio html documents backup root requirements and warns on authIncluded false" {
+    let html = studio_html()
+    assert html.contains("id=\"bk-root-hint\"")
+    assert html.contains("id=\"pitr-root-hint\"")
+    assert html.contains("--backup-dir")
+    assert html.contains("BLOODB_BACKUP_DIR")
+    assert html.contains("403 Forbidden")
+    assert html.contains("id=\"pitr-src\"")
+    assert html.contains("id=\"ops-auth-warn\"")
+    assert html.contains("role=\"alert\"")
+    assert html.contains("result.authIncluded === true")
+    assert html.contains("result.authIncluded === false")
+    assert html.contains("parseTargetLsn")
+    assert html.contains("showBackupAuthNotice(\"Hot backup\", r)")
+    assert html.contains("showBackupAuthNotice(\"PITR restore\", r)")
+    assert html.contains("auth.bdb (RBAC users, roles, and API keys) was NOT included")
+    assert html.contains("authIncluded was not confirmed")
+}

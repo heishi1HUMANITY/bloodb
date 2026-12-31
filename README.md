@@ -74,9 +74,9 @@ Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` 
 | **140-op `OP_MSG` CRUD Total** *(median of 5)* | 874.1 ms *(`j:true`)* / 729.2 ms *(`j:false`)* | 448.9 ms (**1.9× vs `j:true` · 1.6× vs `j:false`**) | **44.7 ms** (**16.3× vs `j:false`**) |
 | **Mongoose v9 Suite (13 cases) Total** *(median of 5)* | 719.2 ms | 213.1 ms (**3.4×**) | **102.2 ms** (**7.0×**) |
 | **Peak RSS (`VmHWM`, Mongoose Suite)** | 185.5 MiB | **7.3 MiB** (**~25× less**) | **7.3 MiB** (**~25× less**) |
-| **Binary / npm Footprint** | 161.4 MiB `mongod` / 13.9 MiB npm (50 pkgs) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `.tar.gz`) / **66.7 KiB** npm (0 deps) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `.tar.gz`) / **66.7 KiB** npm (0 deps) |
+| **Binary / npm Footprint** | 161.4 MiB `mongod` / 13.9 MiB npm (50 pkgs) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `linux-x64` `.tar.gz`) / **66.7 KiB** npm (0 deps) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `linux-x64` `.tar.gz`) / **66.7 KiB** npm (0 deps) |
 
-*Measured on Ubuntu 24.04 (4 vCPU Xeon 8581C, Linux `6.18.65`) comparing `mongod 8.3.16` against BlooDB `0.3.1` (`f0b396f`): Bench 1–3 used the host-native `dist/bloodb` binary (the `npm` release tarball ships the portable `BLOOD_CPU=generic` build). `--in-memory` (`std.sys.MemFs`) eliminates host disk files and sync syscalls (`0` `fsync`/`fdatasync` calls observed under `strace -c -w -f`), leaving synchronous TCP/BSON roundtrips and single-connection request execution as the observed bottleneck; `disk` mode enforces per-append WAL `fsync` (`SyncMode.Stable`: 85 sync calls, 413.04 ms in `strace -c -w`), so its 140-op workload-only time (397.8 ms) is slower than `mongoms` `j:false` (201.3 ms) and slower than `j:true` (352.5 ms; `slower` / `slower`), while total suite time is `faster` vs `j:false` and `faster` vs `j:true`. See [`docs/benchmarks.md`](docs/benchmarks.md) for full methodology, min–max ranges, `strace` limiter analysis, and exact reproduction commands.*
+*Measured on 2026-12-30 on Ubuntu 24.04 (4 vCPU Xeon 8581C, Linux `6.18.65`) comparing `mongod 8.3.16` against BlooDB `v0.3.1` (`f0b396f`, Blood `0.0.27`): Bench 1–3 used the host-native `dist/bloodb` binary (the `npm` release tarball ships the portable `BLOOD_CPU=generic` build). `--in-memory` (`std.sys.MemFs`) eliminates host disk files and sync syscalls (`0` `fsync`/`fdatasync` calls observed under `strace -c -w -f`), leaving synchronous TCP/BSON roundtrips and single-connection request execution as the observed bottleneck; `disk` mode enforces per-append WAL `fsync` (`SyncMode.Stable`: 85 sync calls, 413.04 ms in `strace -c -w`), so its 140-op workload-only time (397.8 ms) is slower than `mongoms` `j:false` (201.3 ms) and slower than `j:true` (352.5 ms; `slower` / `slower`), while total suite time is `faster` vs `j:false` and `faster` vs `j:true`. See [`docs/benchmarks.md`](docs/benchmarks.md) for full methodology, min–max ranges, `strace` limiter analysis, and exact reproduction commands.*
 <!-- END:BENCHMARK_SUMMARY -->
 
 <!-- BEGIN:COMPAT_SCORECARD -->
@@ -200,13 +200,19 @@ python3 scripts/package_release.py     # auto-detects host platform (or pass --p
 # In-memory server with OS-assigned ephemeral ports and single-line JSON readiness
 ./dist/bloodb serve --in-memory --port 0 --mongo-port 0 --ready-json
 
-# Persistent HTTP + MongoDB Wire server
-./dist/bloodb serve --host 127.0.0.1 --port 7654 --mongo-port 27017 --data ./bloodb_data
+# Persistent HTTP + MongoDB Wire server (with confined backup/PITR root)
+./dist/bloodb serve --host 127.0.0.1 --port 7654 --mongo-port 27017 --data ./bloodb_data --backup-dir ./bloodb_backups
 
 # Native TLS 1.3 / Streaming read replica
 ./dist/bloodb serve --host 127.0.0.1 --port 7443 --data ./bloodb_data --tls-cert server.crt --tls-key server.key
 ./dist/bloodb serve --host 127.0.0.1 --port 7655 --data ./replica_data --replica-of http://127.0.0.1:7654
 ```
+
+#### Hot Backup & PITR Security Requirements (HTTP / CGI vs. Local CLI)
+
+- **Explicit backup root required for HTTP & CGI (`403` when unset):** Networked `backup` and `restorePitr` over HTTP (`bloodb serve`) and CGI (`bloodb.cgi`) fail closed with HTTP `403 Forbidden` unless configured via `--backup-dir DIR` or `BLOODB_BACKUP_DIR` (`--backup-dir` takes precedence over `BLOODB_BACKUP_DIR`). In CGI mode, configure `BLOODB_BACKUP_DIR` pointing outside all webroots.
+- **Confined paths:** Relative `destDir` (and explicit `restorePitr` `sourceDir`) paths over HTTP/CGI resolve relative to the configured backup root; absolute paths outside that root (or escaping via `..` / symlinks) return `403 Forbidden`. Omitted `sourceDir` in `restorePitr` reads from the active `--data` directory. Direct local CLI commands (`bloodb backup`, `bloodb pitr`) remain unconfined and resolve paths normally against the caller's working directory.
+- **Root-only `auth.bdb` & `authIncluded`:** Non-root backups/PITR (e.g. `dbAdmin`) never copy `auth.bdb` (`authIncluded: false`). Always inspect `.result.authIncluded` (and `<destDir>/backup_manifest.json`) before restoring. See the [v0.3.1 -> v0.3.2 Backup & PITR Upgrade Guide](docs/migration.md#upgrading-from-v031-backup--pitr-root-confinement) for full migration steps and CGI examples.
 
 ## Brand & License
 

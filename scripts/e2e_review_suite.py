@@ -5326,6 +5326,28 @@ def t3_network_backup_pitr_confinement(ctx: TestContext) -> None:
         ctx.assert_eq(body_rp["result"]["authIncluded"], True, "root restorePitr must report authIncluded: true")
         ctx.assert_true((root_pitr / "auth.bdb").is_file(), "root restorePitr must include auth.bdb")
 
+        # Relative destDir / sourceDir over HTTP resolve under configured --backup-dir (not server CWD), and ../ escape fails 403
+        st_rel_bk, body_rel_bk = srv.api({"action": "backup", "destDir": "rel_sub/snap_rel"}, key=dba_tok)
+        ctx.assert_eq(st_rel_bk, 200, f"relative confined backup failed: {body_rel_bk}")
+        ctx.assert_eq(body_rel_bk["result"]["authIncluded"], False, "relative dbAdmin backup must report authIncluded: false")
+        ctx.assert_eq(Path(body_rel_bk["result"]["destDir"]).resolve(), (cli_bk_root / "rel_sub" / "snap_rel").resolve())
+        ctx.assert_true((cli_bk_root / "rel_sub" / "snap_rel" / "backup_manifest.json").is_file())
+        st_rel_pitr, body_rel_pitr = srv.api(
+            {"action": "restorePitr", "sourceDir": "rel_sub/snap_rel", "destDir": "rel_sub/pitr_rel"},
+            key=dba_tok,
+        )
+        ctx.assert_eq(st_rel_pitr, 200, f"relative confined restorePitr failed: {body_rel_pitr}")
+        ctx.assert_eq(body_rel_pitr["result"]["authIncluded"], False)
+        ctx.assert_eq(Path(body_rel_pitr["result"]["destDir"]).resolve(), (cli_bk_root / "rel_sub" / "pitr_rel").resolve())
+        st_rel_esc, _ = srv.api({"action": "backup", "destDir": "../outside_rel"}, key=root_tok)
+        ctx.assert_eq(st_rel_esc, 403, "relative .. escape outside backup root must fail 403")
+
+        # Studio UI surfaces backup root requirements and authIncluded=false warning handling
+        st_studio, studio_text = srv.get("/")
+        ctx.assert_eq(st_studio, 200, "Studio GET / must return 200")
+        for expected_tok in ("bk-root-hint", "pitr-root-hint", "--backup-dir", "BLOODB_BACKUP_DIR", "ops-auth-warn", "authIncluded === false"):
+            ctx.assert_true(expected_tok in studio_text, f"Studio HTML missing {expected_tok!r}")
+
         # Pruned-WAL round-trip: checkpoint + pruneWalArchive(keepSegments=0) + write i2 + non-root dbAdmin backup + restore from that backup
         ctx.assert_eq(srv.api({"action": "checkpoint"}, key=root_tok)[0], 200)
         st_pr, body_pr = srv.api({"action": "pruneWalArchive", "keepSegments": 0}, key=root_tok)
@@ -5383,6 +5405,44 @@ def t3_network_backup_pitr_confinement(ctx: TestContext) -> None:
         extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": str(webroot)},
     )
     ctx.assert_eq(st_cw, 403, "CGI backup inside DOCUMENT_ROOT must fail 403")
+
+    # CGI with BLOODB_BACKUP_DIR as an unfollowed symlink inside DOCUMENT_ROOT pointing outside must fail closed
+    webroot_bk_link = webroot / "backups_link"
+    os.symlink(cgi_bk_root, webroot_bk_link)
+    st_cwsym, _, _ = ctx.cgi_call(
+        payload={"action": "backup", "destDir": "via_webroot_symlink"},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": str(webroot_bk_link)},
+    )
+    ctx.assert_eq(st_cwsym, 403, "CGI backup via symlink residing inside DOCUMENT_ROOT must fail 403")
+    st_cwsym_nested, _, _ = ctx.cgi_call(
+        payload={"action": "backup", "destDir": "nested_via_webroot_symlink"},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": str(webroot_bk_link / "nested")},
+    )
+    ctx.assert_eq(st_cwsym_nested, 403, "CGI backup via nested path under symlink inside DOCUMENT_ROOT must fail 403")
+    deep_bk = cgi_bk_root / "a" / "b"
+    deep_bk.mkdir(parents=True)
+    webroot_media = webroot / "media"
+    os.symlink(deep_bk, webroot_media)
+    st_cwsym_dotdot, _, _ = ctx.cgi_call(
+        payload={"action": "backup", "destDir": "via_dotdot_bypass"},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": f"{webroot_media}/../../a/b/exposed_bk"},
+    )
+    ctx.assert_eq(st_cwsym_dotdot, 403, "CGI backup via webroot symlink + '..' collapse must fail 403")
+    outside_hop = ctx.root / "outside_hop_bk"
+    os.symlink(webroot_bk_link, outside_hop)
+    st_cwhop, _, _ = ctx.cgi_call(
+        payload={"action": "backup", "destDir": "via_outside_hop"},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": str(outside_hop)},
+    )
+    ctx.assert_eq(st_cwhop, 403, "CGI backup via outside symlink hopping through DOCUMENT_ROOT must fail 403")
 
     # CGI with BLOODB_BACKUP_DIR outside webroot succeeds inside root and rejects webroot destDir
     st_cw2, _, _ = ctx.cgi_call(

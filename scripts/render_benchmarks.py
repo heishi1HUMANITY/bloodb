@@ -35,11 +35,17 @@ README_COMPAT_END = "<!-- END:COMPAT_SCORECARD -->"
 
 _PKG_VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([^"]+)"')
 _TOOLCHAIN_RE = re.compile(r'(?m)^\s*toolchain:\s*"([^"]+)"')
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 _COMMIT_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _STRACE_PCT_RE = re.compile(r"^\d+(?:\.\d+)?$")
+SUPPORTED_BENCH_PLATFORMS = ("linux-x64", "linux-arm64", "darwin-arm64")
 
 THEMES: dict[str, dict[str, str]] = {
     "dark": {
@@ -115,6 +121,37 @@ def _require_nonempty_str(obj: dict[str, Any], key: str, label: str) -> str:
     val = obj.get(key)
     if not isinstance(val, str) or not val.strip():
         raise BenchValidationError(f"{label}.{key} must be a non-empty string")
+    return val
+
+
+def _require_safe_metadata_str(obj: dict[str, Any], key: str, label: str) -> str:
+    val = _require_nonempty_str(obj, key, label)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+        raise BenchValidationError(f"{label}.{key} must be a single-line string without control characters, got {val!r}")
+    if any(bad in val for bad in ("<!--", "-->", "<", ">", "|", "`", "*", "[", "]", "~")):
+        raise BenchValidationError(f"{label}.{key} contains forbidden Markdown/HTML characters, got {val!r}")
+    return val
+
+
+def _extract_tarball_platform(data: dict[str, Any]) -> str:
+    prov = data["provenance"]
+    pkg = data["system"]["bloodb_packaging"]
+    prefix = f"bloodb-v{prov['bloodb_version']}-"
+    tarball_name = str(pkg["release_tarball_name"])
+    if tarball_name.startswith(prefix) and tarball_name.endswith(".tar.gz"):
+        plat = tarball_name[len(prefix):-len(".tar.gz")]
+        if plat in SUPPORTED_BENCH_PLATFORMS:
+            return plat
+    raise BenchValidationError(
+        f"Cannot derive supported platform from release_tarball_name={tarball_name!r} "
+        f"(expected prefix {prefix!r} and platform in {list(SUPPORTED_BENCH_PLATFORMS)})"
+    )
+
+
+def _require_semver(obj: dict[str, Any], key: str, label: str) -> str:
+    val = _require_nonempty_str(obj, key, label)
+    if not _SEMVER_RE.fullmatch(val):
+        raise BenchValidationError(f"{label}.{key} must be a valid semver string, got {val!r}")
     return val
 
 
@@ -528,11 +565,8 @@ def validate_bench_data(data: Any, repo_root: Path, raw_text: str | None = None)
     if prov.get("schema_version") != "1.0.0":
         raise BenchValidationError(f"Invalid provenance.schema_version: {prov.get('schema_version')!r}")
 
-    pkg_version = read_bloodb_package_version(repo_root)
-    if prov.get("bloodb_version") != pkg_version:
-        raise BenchValidationError(
-            f"provenance.bloodb_version={prov.get('bloodb_version')!r} != package.blood {pkg_version!r}"
-        )
+    measured_version = _require_semver(prov, "bloodb_version", "provenance")
+    _require_semver(prov, "blood_toolchain", "provenance")
 
     commit = prov.get("bloodb_commit")
     if not isinstance(commit, str) or not _COMMIT_40_RE.fullmatch(commit):
@@ -549,7 +583,6 @@ def validate_bench_data(data: Any, repo_root: Path, raw_text: str | None = None)
         raise BenchValidationError(f"Invalid calendar measured_date {mdate!r}") from exc
 
     for req_str in (
-        "blood_toolchain",
         "os",
         "cpu_model",
         "kernel",
@@ -557,7 +590,7 @@ def validate_bench_data(data: Any, repo_root: Path, raw_text: str | None = None)
         "build_mode",
         "reproduction_command",
     ):
-        _require_nonempty_str(prov, req_str, "provenance")
+        _require_safe_metadata_str(prov, req_str, "provenance")
 
     prov_nproc = _require_pos_int(prov, "nproc", "provenance")
     pairs = prov.get("pairs")
@@ -573,7 +606,7 @@ def validate_bench_data(data: Any, repo_root: Path, raw_text: str | None = None)
             f"provenance.durability_modes missing required keys {sorted(req_dur_keys)}"
         )
     for dk in req_dur_keys:
-        _require_nonempty_str(dur, dk, "provenance.durability_modes")
+        _require_safe_metadata_str(dur, dk, "provenance.durability_modes")
 
     sys_info = _require_dict(data.get("system"), "system")
     _validate_repo_relative_path(sys_info.get("bloodb_bin"), "system.bloodb_bin")
@@ -607,12 +640,19 @@ def validate_bench_data(data: Any, repo_root: Path, raw_text: str | None = None)
         )
 
     pkg = _require_dict(sys_info.get("bloodb_packaging"), "system.bloodb_packaging")
-    if pkg.get("version") != pkg_version:
+    pkg_ver = _require_semver(pkg, "version", "system.bloodb_packaging")
+    if pkg_ver != measured_version:
         raise BenchValidationError(
-            f"system.bloodb_packaging.version={pkg.get('version')!r} != {pkg_version!r}"
+            f"system.bloodb_packaging.version={pkg_ver!r} != provenance.bloodb_version={measured_version!r}"
         )
     _validate_repo_relative_path(pkg.get("portable_binary"), "system.bloodb_packaging.portable_binary")
-    _require_nonempty_str(pkg, "release_tarball_name", "system.bloodb_packaging")
+    tarball_name = _require_nonempty_str(pkg, "release_tarball_name", "system.bloodb_packaging")
+    expected_tarballs = {f"bloodb-v{measured_version}-{plat}.tar.gz" for plat in SUPPORTED_BENCH_PLATFORMS}
+    if tarball_name not in expected_tarballs:
+        raise BenchValidationError(
+            f"system.bloodb_packaging.release_tarball_name={tarball_name!r} "
+            f"must be one of {sorted(expected_tarballs)}"
+        )
     sha = _require_nonempty_str(pkg, "release_tarball_sha256", "system.bloodb_packaging")
     if not _SHA256_64_RE.fullmatch(sha):
         raise BenchValidationError(f"system.bloodb_packaging.release_tarball_sha256 must be 64-hex sha256, got {sha!r}")
@@ -899,13 +939,14 @@ def render_lifecycle_svg(data: dict[str, Any], theme: str) -> str:
     font = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 
     mongo_ver = prov["mongo_version"]
+    blood_tc = prov["blood_toolchain"]
     subtitle = (
-        f"BlooDB v{prov['bloodb_version']} (native) vs mongodb-memory-server "
-        f"(mongod {mongo_ver}) · Median of {prov['pairs']} interleaved runs"
+        f"BlooDB v{prov['bloodb_version']} (Blood {blood_tc}) vs mongodb-memory-server "
+        f"(mongod {mongo_ver}) · Median of {prov['pairs']} runs"
     )
     chart_title = "BlooDB vs mongodb-memory-server Test Suite Speed"
     chart_desc = (
-        f"Median of {prov['pairs']} interleaved runs comparing BlooDB v{prov['bloodb_version']} "
+        f"Median of {prov['pairs']} interleaved runs comparing BlooDB v{prov['bloodb_version']} (Blood {blood_tc}) "
         f"against mongodb-memory-server (mongod {mongo_ver}). "
         f"Startup + Ping + Stop: mongod {b1_m:.1f} ms, BlooDB disk {b1_d:.1f} ms ({b1_m / b1_d:.1f}×), "
         f"BlooDB --in-memory {b1_mem:.1f} ms ({b1_m / b1_mem:.1f}×). "
@@ -1014,9 +1055,10 @@ def render_lifecycle_svg(data: dict[str, Any], theme: str) -> str:
         bold_value=True,
     )
 
+    tarball_plat = _extract_tarball_platform(data)
     footer = (
-        f"{prov['os']} · {prov['nproc']} vCPU {_short_cpu_label(prov['cpu_model'])} · "
-        "Bench 1-3: native dist/bloodb (npm ships portable generic) · Source: benchmarks/results/bench_compare.json"
+        f"{prov['os']} ({tarball_plat}) · {prov['nproc']} vCPU {_short_cpu_label(prov['cpu_model'])} · "
+        "Bench 1-3: native dist/bloodb · Source: benchmarks/results/bench_compare.json"
     )
     parts.append(f'    <text x="24" y="337" font-size="10" fill="{c["muted"]}">{xml_escape(footer)}</text>')
     parts.append("  </g>")
@@ -1089,9 +1131,10 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
     font = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 
     mongo_ver = prov["mongo_version"]
+    blood_tc = prov["blood_toolchain"]
     subtitle = (
-        f"Peak RSS (Mongoose Suite), Binary Size & npm Install Footprint · "
-        f"BlooDB v{prov['bloodb_version']} vs mongodb-memory-server"
+        f"Peak RSS, Binary Size & npm Footprint · "
+        f"BlooDB v{prov['bloodb_version']} (Blood {blood_tc}) vs mongodb-memory-server"
     )
     legend_mongoms = f"mongodb-memory-server (mongod {mongo_ver})"
     legend_bloodb = f"BlooDB v{prov['bloodb_version']}" if rss_identical else f"BlooDB v{prov['bloodb_version']} (--in-memory)"
@@ -1117,7 +1160,7 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
         )
     fp_title = "BlooDB vs mongodb-memory-server Memory and Distribution Footprint"
     fp_desc = (
-        f"BlooDB v{prov['bloodb_version']} vs mongodb-memory-server (mongod {mongo_ver}). "
+        f"BlooDB v{prov['bloodb_version']} (Blood {blood_tc}) vs mongodb-memory-server (mongod {mongo_ver}). "
         f"{rss_desc} "
         f"Binary Size (Uncompressed): mongod {bin_m_mib:.1f} MiB, BlooDB portable {bin_b_mib:.1f} MiB ({bin_ratio}). "
         f"npm Package + Deps: mongodb-memory-server {npm_m_mib:.1f} MiB ({npm_m_pkgs} pkgs), "
@@ -1220,9 +1263,10 @@ def render_footprint_svg(data: dict[str, Any], theme: str) -> str:
         bold_value=True,
     )
 
+    tarball_plat = _extract_tarball_platform(data)
     footer = (
-        f"Compressed linux-x64 release archive: {tarball_mib:.2f} MiB · "
-        "Zero runtime dependencies · Source: benchmarks/results/bench_compare.json"
+        f"Compressed {tarball_plat} release archive: {tarball_mib:.2f} MiB · "
+        f"Blood {prov['blood_toolchain']} · Zero runtime deps · Source: benchmarks/results/bench_compare.json"
     )
     parts.append(f'    <text x="24" y="{footer_y}" font-size="10" fill="{c["muted"]}">{xml_escape(footer)}</text>')
     parts.append("  </g>")
@@ -1378,7 +1422,7 @@ def render_benchmarks_md(data: dict[str, Any]) -> str:
         "",
         "Generated deterministically from [`benchmarks/results/bench_compare.json`](../benchmarks/results/bench_compare.json) via [`scripts/render_benchmarks.py`](../scripts/render_benchmarks.py).",
         "",
-        "> **Non-Production Scope Notice:** BlooDB `v0.3` is test-ready and **not recommended for production deployments yet** (Blood `0.0.27` is pre-alpha and its `tls`/crypto packages are unaudited). See the [Non-Production Notice](../README.md#non-production-notice) for details.",
+        f"> **Non-Production Scope Notice:** BlooDB `v0.3` is test-ready and **not recommended for production deployments yet** (benchmark measured on Blood `{prov['blood_toolchain']}`; Blood is pre-alpha and its `tls`/crypto packages are unaudited). See the [Non-Production Notice](../README.md#non-production-notice) for details.",
         "",
         "## Environment & Provenance",
         "",
@@ -1543,6 +1587,7 @@ def render_readme_benchmark_block(data: dict[str, Any]) -> str:
 
     bin_m_mib = int(sys_info["mongod_size_bytes"]) / (1024.0 * 1024.0)
     bin_b_mib = int(pkg["portable_binary_bytes"]) / (1024.0 * 1024.0)
+    tarball_plat = _extract_tarball_platform(data)
     bin_native_mib = int(sys_info["bloodb_size_bytes"]) / (1024.0 * 1024.0)
     tarball_mib = int(pkg["release_tarball_bytes"]) / (1024.0 * 1024.0)
     npm_m_mib = int(sys_info["mongoms_node_modules_bytes"]) / (1024.0 * 1024.0)
@@ -1580,11 +1625,11 @@ def render_readme_benchmark_block(data: dict[str, Any]) -> str:
         f"| **140-op `OP_MSG` CRUD Total** *(median of {prov['pairs']})* | {b2_jt:.1f} ms *(`j:true`)* / {b2_def:.1f} ms *(`j:false`)* | {b2_d:.1f} ms (**{b2_jt / b2_d:.1f}× vs `j:true` · {b2_def / b2_d:.1f}× vs `j:false`**) | **{b2_mem:.1f} ms** (**{b2_def / b2_mem:.1f}× vs `j:false`**) |",
         f"| **Mongoose v9 Suite (13 cases) Total** *(median of {prov['pairs']})* | {b3_m:.1f} ms | {b3_d:.1f} ms (**{b3_m / b3_d:.1f}×**) | **{b3_mem:.1f} ms** (**{b3_m / b3_mem:.1f}×**) |",
         f"| **Peak RSS (`VmHWM`, Mongoose Suite)** | {rss_m_mib:.1f} MiB | **{rss_d_mib:.1f} MiB** (**{rss_d_ratio_txt}**) | **{rss_mem_mib:.1f} MiB** (**{rss_m_ratio_txt}**) |",
-        f"| **Binary / npm Footprint** | {bin_m_mib:.1f} MiB `mongod` / {npm_m_mib:.1f} MiB npm ({npm_m_pkgs} pkgs) | **{bin_b_mib:.2f} MiB** portable ({bin_native_mib:.2f} MiB native, {tarball_mib:.2f} MiB `.tar.gz`) / **{npm_b_kib:.1f} KiB** npm (0 deps) | **{bin_b_mib:.2f} MiB** portable ({bin_native_mib:.2f} MiB native, {tarball_mib:.2f} MiB `.tar.gz`) / **{npm_b_kib:.1f} KiB** npm (0 deps) |",
+        f"| **Binary / npm Footprint** | {bin_m_mib:.1f} MiB `mongod` / {npm_m_mib:.1f} MiB npm ({npm_m_pkgs} pkgs) | **{bin_b_mib:.2f} MiB** portable ({bin_native_mib:.2f} MiB native, {tarball_mib:.2f} MiB `{tarball_plat}` `.tar.gz`) / **{npm_b_kib:.1f} KiB** npm (0 deps) | **{bin_b_mib:.2f} MiB** portable ({bin_native_mib:.2f} MiB native, {tarball_mib:.2f} MiB `{tarball_plat}` `.tar.gz`) / **{npm_b_kib:.1f} KiB** npm (0 deps) |",
         "",
         (
-            f"*Measured on {prov['os']} ({prov['nproc']} vCPU {_short_cpu_label(prov['cpu_model'])}, Linux `{prov['kernel']}`) "
-            f"comparing `mongod {prov['mongo_version']}` against BlooDB `{prov['bloodb_version']}` (`{prov['bloodb_commit'][:7]}`): "
+            f"*Measured on {prov['measured_date']} on {prov['os']} ({prov['nproc']} vCPU {_short_cpu_label(prov['cpu_model'])}, Linux `{prov['kernel']}`) "
+            f"comparing `mongod {prov['mongo_version']}` against BlooDB `v{prov['bloodb_version']}` (`{prov['bloodb_commit'][:7]}`, Blood `{prov['blood_toolchain']}`): "
             "Bench 1–3 used the host-native `dist/bloodb` binary (the `npm` release tarball ships the portable `BLOOD_CPU=generic` build). "
             "`--in-memory` (`std.sys.MemFs`) eliminates host disk files and sync syscalls (`0` `fsync`/`fdatasync` calls observed under `strace -c -w -f`), "
             "leaving synchronous TCP/BSON roundtrips and single-connection request execution as the observed bottleneck; "
@@ -1764,12 +1809,22 @@ def _detect_git_commit(repo_root: Path) -> str:
     return sha
 
 
+def _normalize_optional_cli_str(val: str | None, flag_name: str) -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val.strip():
+        raise BenchValidationError(f"{flag_name} must be a non-empty string when provided, got {val!r}")
+    return val.strip()
+
+
 def import_bench_report(
     repo_root: Path,
     *,
     report_path: Path,
     out_path: Path,
     write_rendered: bool,
+    bloodb_version: str | None = None,
+    blood_toolchain: str | None = None,
     bloodb_commit: str | None = None,
     measured_date: str | None = None,
     os_label: str | None = None,
@@ -1778,6 +1833,12 @@ def import_bench_report(
         raise BenchValidationError(f"Missing raw benchmark report: {report_path}")
     raw_report_text = report_path.read_text(encoding="utf-8")
     raw_report = _require_dict(_loads_strict_json(raw_report_text), "raw_report")
+
+    cli_bloodb_version = _normalize_optional_cli_str(bloodb_version, "--bloodb-version")
+    cli_blood_toolchain = _normalize_optional_cli_str(blood_toolchain, "--blood-toolchain")
+    cli_bloodb_commit = _normalize_optional_cli_str(bloodb_commit, "--bloodb-commit")
+    cli_measured_date = _normalize_optional_cli_str(measured_date, "--measured-date")
+    cli_os_label = _normalize_optional_cli_str(os_label, "--os")
 
     # Deep copy via JSON roundtrip so input dict isn't mutated in place
     normalized: dict[str, Any] = _loads_strict_json(json.dumps(raw_report))
@@ -1789,58 +1850,122 @@ def import_bench_report(
         pkg.get("portable_binary"), repo_root, "system.bloodb_packaging.portable_binary"
     )
 
-    commit = bloodb_commit.strip() if bloodb_commit else _detect_git_commit(repo_root)
-    if not _COMMIT_40_RE.fullmatch(commit):
-        raise BenchValidationError(f"--bloodb-commit must be 40-char lowercase hex SHA, got {commit!r}")
+    if "provenance" in normalized:
+        existing_prov = _require_dict(normalized.get("provenance"), "raw_report.provenance")
+        provenance = dict(existing_prov)
+        for field, cli_val, flag_name in (
+            ("bloodb_version", cli_bloodb_version, "--bloodb-version"),
+            ("blood_toolchain", cli_blood_toolchain, "--blood-toolchain"),
+            ("bloodb_commit", cli_bloodb_commit, "--bloodb-commit"),
+            ("measured_date", cli_measured_date, "--measured-date"),
+            ("os", cli_os_label, "--os"),
+        ):
+            existing_val = _require_nonempty_str(existing_prov, field, "raw_report.provenance")
+            if cli_val is not None and cli_val != existing_val:
+                raise BenchValidationError(
+                    f"{flag_name}={cli_val!r} conflicts with existing raw_report.provenance.{field}={existing_val!r}"
+                )
+    else:
+        pairs = normalized.get("pairs")
+        if not _is_exact_int(pairs) or pairs < 5:
+            raise BenchValidationError(f"raw_report.pairs must be exact int >= 5, got {pairs!r}")
 
-    mdate = measured_date.strip() if measured_date else dt.datetime.now(dt.timezone.utc).date().isoformat()
-    if not _ISO_DATE_RE.fullmatch(mdate):
-        raise BenchValidationError(f"--measured-date must be YYYY-MM-DD, got {mdate!r}")
-    try:
-        dt.date.fromisoformat(mdate)
-    except ValueError as exc:
-        raise BenchValidationError(f"Invalid calendar --measured-date {mdate!r}") from exc
+        current_product_version = read_bloodb_package_version(repo_root)
+        if cli_bloodb_version is not None:
+            resolved_bloodb_version = cli_bloodb_version
+        elif isinstance(pkg.get("version"), str) and pkg["version"].strip():
+            resolved_bloodb_version = pkg["version"].strip()
+        else:
+            resolved_bloodb_version = current_product_version
 
-    resolved_os = os_label.strip() if os_label else _detect_host_os_label()
-    if not resolved_os:
-        raise BenchValidationError("--os must be a non-empty string")
+        has_any_cli_prov = any(
+            v is not None
+            for v in (
+                cli_bloodb_version,
+                cli_blood_toolchain,
+                cli_bloodb_commit,
+                cli_measured_date,
+                cli_os_label,
+            )
+        )
+        if resolved_bloodb_version != current_product_version or has_any_cli_prov:
+            missing_flags = [
+                flag
+                for flag, val in (
+                    ("--blood-toolchain", cli_blood_toolchain),
+                    ("--bloodb-commit", cli_bloodb_commit),
+                    ("--measured-date", cli_measured_date),
+                    ("--os", cli_os_label),
+                )
+                if val is None
+            ]
+            if missing_flags:
+                raise BenchValidationError(
+                    f"Importing raw report without provenance for BlooDB v{resolved_bloodb_version} "
+                    f"(with explicit provenance overrides or differing from repo v{current_product_version}) "
+                    f"requires explicit {', '.join(missing_flags)} to avoid fabricating hybrid provenance"
+                )
+            assert cli_blood_toolchain is not None
+            assert cli_bloodb_commit is not None
+            assert cli_measured_date is not None
+            assert cli_os_label is not None
+            resolved_blood_toolchain = cli_blood_toolchain
+            commit = cli_bloodb_commit
+            mdate = cli_measured_date
+            resolved_os = cli_os_label
+        else:
+            resolved_blood_toolchain = read_blood_toolchain(repo_root)
+            commit = _detect_git_commit(repo_root)
+            mdate = dt.datetime.now(dt.timezone.utc).date().isoformat()
+            resolved_os = _detect_host_os_label()
 
-    pairs = normalized.get("pairs")
-    if not _is_exact_int(pairs) or pairs < 5:
-        raise BenchValidationError(f"raw_report.pairs must be exact int >= 5, got {pairs!r}")
+        if not _COMMIT_40_RE.fullmatch(commit):
+            raise BenchValidationError(f"--bloodb-commit must be 40-char lowercase hex SHA, got {commit!r}")
+        if not _ISO_DATE_RE.fullmatch(mdate):
+            raise BenchValidationError(f"--measured-date must be YYYY-MM-DD, got {mdate!r}")
+        try:
+            dt.date.fromisoformat(mdate)
+        except ValueError as exc:
+            raise BenchValidationError(f"Invalid calendar --measured-date {mdate!r}") from exc
+        if not resolved_os:
+            raise BenchValidationError("--os must be a non-empty string")
 
-    bloodb_version = read_bloodb_package_version(repo_root)
-    blood_toolchain = read_blood_toolchain(repo_root)
-    cpu_model = _require_nonempty_str(sys_info, "cpu_model", "raw_report.system")
-    kernel = _require_nonempty_str(sys_info, "kernel", "raw_report.system")
-    mongo_version = _require_nonempty_str(sys_info, "mongo_version", "raw_report.system")
-    nproc = _require_pos_int(sys_info, "nproc", "raw_report.system")
+        cpu_model = _require_nonempty_str(sys_info, "cpu_model", "raw_report.system")
+        kernel = _require_nonempty_str(sys_info, "kernel", "raw_report.system")
+        mongo_version = _require_nonempty_str(sys_info, "mongo_version", "raw_report.system")
+        nproc = _require_pos_int(sys_info, "nproc", "raw_report.system")
 
-    provenance = {
-        "schema_version": "1.0.0",
-        "bloodb_version": bloodb_version,
-        "bloodb_commit": commit,
-        "blood_toolchain": blood_toolchain,
-        "measured_date": mdate,
-        "os": resolved_os,
-        "cpu_model": cpu_model,
-        "nproc": nproc,
-        "kernel": kernel,
-        "mongo_version": mongo_version,
-        "build_mode": "host-native (dist/bloodb) for Bench 1-3; npm release tarball ships portable BLOOD_CPU=generic (dist/bloodb.cgi)",
-        "durability_modes": {
-            "bloodb_memory": "--in-memory (std.sys.MemFs, 0 host disk files, 0 sync calls)",
-            "bloodb_disk": "disk (SyncMode.Stable per-append WAL fsync)",
-            "mongoms_default": "WiredTiger {w:1, j:false}",
-            "mongoms_j_true": "WiredTiger with {w:1, j:true} write concern requested on CRUD writes (drop uses default write concern; strace profiled on bloodb only)",
-        },
-        "pairs": pairs,
-        "reproduction_command": (
-            f"blood run scripts/build.blood && bash scripts/mongo_compat/setup.sh && "
-            f".cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs {pairs} && "
-            "python3 scripts/render_benchmarks.py import --report .cache/mongo_compat/reports/bench_report.json --write"
-        ),
-    }
+        provenance = {
+            "schema_version": "1.0.0",
+            "bloodb_version": resolved_bloodb_version,
+            "bloodb_commit": commit,
+            "blood_toolchain": resolved_blood_toolchain,
+            "measured_date": mdate,
+            "os": resolved_os,
+            "cpu_model": cpu_model,
+            "nproc": nproc,
+            "kernel": kernel,
+            "mongo_version": mongo_version,
+            "build_mode": "host-native (dist/bloodb) for Bench 1-3; npm release tarball ships portable BLOOD_CPU=generic (dist/bloodb.cgi)",
+            "durability_modes": {
+                "bloodb_memory": "--in-memory (std.sys.MemFs, 0 host disk files, 0 sync calls)",
+                "bloodb_disk": "disk (SyncMode.Stable per-append WAL fsync)",
+                "mongoms_default": "WiredTiger {w:1, j:false}",
+                "mongoms_j_true": "WiredTiger with {w:1, j:true} write concern requested on CRUD writes (drop uses default write concern; strace profiled on bloodb only)",
+            },
+            "pairs": pairs,
+            "reproduction_command": (
+                f"blood run scripts/build.blood && bash scripts/mongo_compat/setup.sh && "
+                f".cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs {pairs} && "
+                "python3 scripts/render_benchmarks.py import --report .cache/mongo_compat/reports/bench_report.json --write"
+            ),
+        }
+
+    if write_rendered and out_path.resolve() != (repo_root / BENCH_JSON_REL).resolve():
+        raise BenchValidationError(
+            f"--write cannot be combined with custom --out={out_path}; "
+            f"render reads {repo_root / BENCH_JSON_REL}"
+        )
 
     assembled: dict[str, Any] = {"provenance": provenance}
     for k, v in normalized.items():
@@ -1869,9 +1994,11 @@ def main(argv: list[str] | None = None) -> int:
     p_import.add_argument("--report", type=Path, required=True, help="Path to raw bench_report.json")
     p_import.add_argument("--out", type=Path, default=BENCH_JSON_REL, help="Output path (default: benchmarks/results/bench_compare.json)")
     p_import.add_argument("--write", action="store_true", help="Also render SVGs, docs/benchmarks.md, and README.md")
-    p_import.add_argument("--bloodb-commit", default="", help="40-char git commit SHA (defaults to git rev-parse HEAD)")
-    p_import.add_argument("--measured-date", default="", help="YYYY-MM-DD date (defaults to today UTC)")
-    p_import.add_argument("--os", dest="os_label", default="", help="OS label (defaults to /etc/os-release)")
+    p_import.add_argument("--bloodb-version", default=None, help="Measured BlooDB semver (defaults to raw report packaging version, then package.blood)")
+    p_import.add_argument("--blood-toolchain", default=None, help="Measured Blood toolchain semver (defaults to workspace.blood for current-version raw reports)")
+    p_import.add_argument("--bloodb-commit", default=None, help="40-char git commit SHA (defaults to git rev-parse HEAD for current-version raw reports)")
+    p_import.add_argument("--measured-date", default=None, help="YYYY-MM-DD date (defaults to today UTC for current-version raw reports)")
+    p_import.add_argument("--os", dest="os_label", default=None, help="OS label (defaults to /etc/os-release for current-version raw reports)")
 
     p_render = sub.add_parser("render", help="Render or verify benchmark SVGs, docs/benchmarks.md, and README.md")
     mode = p_render.add_mutually_exclusive_group(required=True)
@@ -1893,9 +2020,11 @@ def main(argv: list[str] | None = None) -> int:
                 report_path=report_p,
                 out_path=out_p,
                 write_rendered=bool(args.write),
-                bloodb_commit=args.bloodb_commit or None,
-                measured_date=args.measured_date or None,
-                os_label=args.os_label or None,
+                bloodb_version=args.bloodb_version,
+                blood_toolchain=args.blood_toolchain,
+                bloodb_commit=args.bloodb_commit,
+                measured_date=args.measured_date,
+                os_label=args.os_label,
             )
             return 0
         if args.subcmd == "render":
@@ -1905,8 +2034,9 @@ def main(argv: list[str] | None = None) -> int:
             data = check_repo(repo_root)
             prov = data["provenance"]
             print(
-                f"OK: Benchmarks verified (BlooDB v{prov['bloodb_version']}, "
-                f"mongod {prov['mongo_version']}, pairs={prov['pairs']}, 4 SVGs + docs/benchmarks.md + README.md fresh)."
+                f"OK: Benchmarks verified (measured BlooDB v{prov['bloodb_version']}, "
+                f"Blood {prov['blood_toolchain']}, mongod {prov['mongo_version']}, "
+                f"pairs={prov['pairs']}, 4 SVGs + docs/benchmarks.md + README.md fresh)."
             )
             return 0
         parser.error(f"Unknown subcommand: {args.subcmd}")

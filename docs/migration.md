@@ -1,6 +1,6 @@
 # Migrating from `mongodb-memory-server` to `@bloodb/bloodb`
 
-This guide walks Node.js, Mongoose, Vitest, Jest, and Python developers through migrating test suites from `mongodb-memory-server` (or local `mongod` test containers) to [`@bloodb/bloodb`](../npm/README.md).
+This guide walks Node.js, Mongoose, Vitest, Jest, and Python developers through migrating test suites from `mongodb-memory-server` (or local `mongod` test containers) to [`@bloodb/bloodb`](../npm/README.md). If you are upgrading an existing BlooDB `v0.3.1` deployment that uses HTTP or CGI backups/PITR, jump directly to [Upgrading from v0.3.1: Backup & PITR Root Confinement](#upgrading-from-v031-backup--pitr-root-confinement).
 
 > [!WARNING]
 > **Non-Production Notice:** BlooDB `v0.3` is **test-ready**, not recommended for production deployments yet. Blood `0.0.28` is pre-alpha, its `tls` and cryptography packages are unaudited, and bulk-ingest RSS / 50k checkpoint scaling improvements are planned for `v0.4`. See [Known Boundaries](#compatibility-boundaries--fail-closed-differences) and the [README Non-Production Notice](../README.md#non-production-notice).
@@ -291,3 +291,142 @@ export BLOODB_BIN=/path/to/bloodb      # tell @bloodb/bloodb to run this executa
 Other supported environment variables in [`npm/lib/binary.cjs`](../npm/lib/binary.cjs):
 - `BLOODB_DOWNLOAD_BASE_URL` — Mirror or internal artifact server URL (HTTPS required except `127.0.0.1` / `localhost`).
 - `BLOODB_ALLOW_INSECURE_DOWNLOAD=1` — Opt-in for non-loopback `http://` download URLs (not recommended).
+
+---
+
+## Upgrading from v0.3.1: Backup & PITR Root Confinement
+
+Starting after `v0.3.1` (for `v0.3.2+`), BlooDB enforces **fail-closed backup root confinement** and **root-only `auth.bdb` inclusion** on networked `backup` and `restorePitr` operations ([#65](https://github.com/heishi1HUMANITY/bloodb/issues/65), [#76](https://github.com/heishi1HUMANITY/bloodb/pull/76)). If you run automated HTTP/CGI backups or PITR restores, review the behavioral changes and upgrade steps below before deploying.
+
+### What Changed (Breaking Compatibility Changes)
+
+1. **HTTP & CGI `backup` / `restorePitr` require a configured backup root (`403` when unset):**
+   - `bloodb serve` and `bloodb.cgi` (`bloodb cgi`) always run with `backup_confined = true`.
+   - If neither `--backup-dir` nor `BLOODB_BACKUP_DIR` is configured, both `backup` and `restorePitr` fail closed with **HTTP `403 Forbidden`** (`code: "FORBIDDEN"`, `"Network Backup is disabled because no backup root directory is configured"` / `"Network PITR is disabled because no backup root directory is configured"`).
+   - Note: In `--in-memory` mode, `backup` and `restorePitr` remain unsupported (`400 VALIDATION_FAILED`).
+
+2. **Configuring the Backup Root (`--backup-dir` vs. `BLOODB_BACKUP_DIR` & Precedence):**
+   - **CLI flag (`bloodb serve`):**
+     ```bash
+     bloodb serve --data /var/lib/bloodb/data --backup-dir /var/lib/bloodb/backups
+     ```
+   - **Environment variable (`bloodb serve` and CGI):**
+     ```bash
+     export BLOODB_BACKUP_DIR=/var/lib/bloodb/backups
+     bloodb serve --data /var/lib/bloodb/data
+     ```
+   - **Precedence:** `--backup-dir DIR` **always takes precedence** over `BLOODB_BACKUP_DIR`.
+   - **Validation details:**
+     - Whitespace-only or empty `BLOODB_BACKUP_DIR` is treated as unset (`bloodb serve` starts normally, and networked `backup`/`restorePitr` return `403 Forbidden`).
+     - Passing an invalid root to `bloodb serve` (such as `/`, an existing regular file, or an explicit empty `--backup-dir ""`) fails server startup immediately so misconfigurations cannot silently fall back to an environment variable.
+     - Keep the backup root directory separate from `--data` and all webroots, and restrict permissions (`chmod 700`, owned by the `bloodb` OS user).
+
+3. **CGI Backup Configuration (`bloodb.cgi` / `bloodb cgi`):**
+   - CGI mode has no `--backup-dir` CLI flag; configure the backup root via the `BLOODB_BACKUP_DIR` environment variable in your web server config.
+   - Neither `BLOODB_BACKUP_DIR`'s OS-resolved canonical target nor any unfollowed path prefix (for example, a symlink residing inside a webroot pointing elsewhere) may be equal to or under any forbidden webroot (`DOCUMENT_ROOT`, `CONTEXT_DOCUMENT_ROOT`, `SCRIPT_FILENAME` directory, CGI binary directory, or `SCRIPT_NAME`-derived webroot), and it cannot be `/` or a non-directory. Use a dedicated directory disjoint from `--data` and all webroots.
+   - If `BLOODB_BACKUP_DIR` is unset, invalid, or rejected by the webroot check (or if a target resolves equal to or under a forbidden webroot), CGI continues serving normal read/write endpoints while `backup` and `restorePitr` fail closed with **HTTP `403 Forbidden`**.
+   - As with all CGI write/admin actions, authentication (`BLOODB_API_KEY` or CLI-initialized `auth.bdb`) must also be configured before `backup` or `restorePitr` is permitted.
+
+   **Apache CGI example (`SetEnv`):**
+   ```apache
+   <Directory "/var/www/cgi-bin">
+       Options +ExecCGI
+       SetEnv BLOODB_DATA_DIR "/var/lib/bloodb/data"
+       SetEnv BLOODB_BACKUP_DIR "/var/lib/bloodb/backups"
+   </Directory>
+   ```
+
+   **nginx + `fcgiwrap` example (`fastcgi_param`):**
+   ```nginx
+   location = /cgi-bin/bloodb.cgi {
+       include fastcgi_params;
+       fastcgi_param SCRIPT_FILENAME /usr/lib/cgi-bin/bloodb.cgi;
+       fastcgi_param BLOODB_DATA_DIR /var/lib/bloodb/data;
+       fastcgi_param BLOODB_BACKUP_DIR /var/lib/bloodb/backups;
+       fastcgi_pass unix:/run/fcgiwrap.socket;
+   }
+   ```
+
+4. **Relative vs. Absolute Path Handling (`destDir` and `restorePitr` `sourceDir`):**
+   - **Relative paths** (e.g., `"nightly-2026-12-31"` or `"./snap1"`): over HTTP/CGI, relative paths are joined onto the canonicalized backup root (`<backup_root>/<path>`), **not** the server's current working directory (unlike `v0.3.1`), then OS-resolved and verified to remain inside the backup root.
+   - **Absolute paths** (starting with `/`, e.g., `"/var/lib/bloodb/backups/snap1"`): accepted **only if** their OS-resolved canonical path is equal to or under the canonical backup root (and not equal to or under any forbidden webroot in CGI mode).
+   - **Traversal & symlink escapes:** Any out-of-root absolute path, `..` traversal escaping the backup root, or symlink pointing outside the backup root is rejected with a **sanitized `403 Forbidden`** (returning an identical error body whether the outside path exists or not, preventing filesystem probing). Confinement is re-verified after acquiring the exclusive destination `flock` to prevent TOCTOU symlink retargeting.
+   - **`restorePitr` `sourceDir`:**
+     - **Omitted, `null`, or `""`:** restores from the server's active `--data` directory (which does not need to reside inside the backup root).
+     - **Explicit non-empty string:** confined to the backup root with the exact same relative/absolute rules (`403 Forbidden` if outside).
+   - As before, `destDir` must be a fresh or empty directory distinct from `sourceDir`, not an ancestor of `sourceDir`, and not inside `sourceDir`'s reserved subpaths (`pages`, `wal_archive`, `pitr_base`, `tx_staging`, `cursor_staging`).
+
+5. **Direct Local CLI vs. Networked HTTP/CGI Behavior:**
+
+   | Surface | Backup Root Required? | Relative Path Base | `auth.bdb` Inclusion |
+   | :--- | :--- | :--- | :--- |
+   | **HTTP (`bloodb serve`)** | **Yes** (`--backup-dir` > `BLOODB_BACKUP_DIR`; `403` if unset) | Canonical backup root | Global `root`, legacy `--api-key`/`BLOODB_API_KEY`, or open mode only (`dbAdmin` -> excluded) |
+   | **CGI (`bloodb.cgi`)** | **Yes** (`BLOODB_BACKUP_DIR` outside webroots; `403` if unset/invalid) | Canonical backup root | Global `root` or `BLOODB_API_KEY` only (`dbAdmin` -> excluded) |
+   | **Local CLI `bloodb backup`** | **No** (unconfined) | Caller working directory | Follows RBAC when `auth.bdb` exists (pass `root` `--api-key` to include `auth.bdb`; `dbAdmin` excludes it; open mode includes if present) |
+   | **Local CLI `bloodb pitr`** | **No** (unconfined) | Caller working directory | Offline direct restore (`include_auth: true`; copies `auth.bdb` whenever present in `--data`) |
+   | **Local CLI `bloodb query` / `shell`** | **No** (unconfined) | Caller working directory | Follows RBAC when `auth.bdb` exists (`root` / open mode includes `auth.bdb`; `dbAdmin` excludes it) |
+
+   OS-level symlink/`..` validation and exclusive `flock` fresh-destination checks remain enforced in all modes.
+
+6. **Non-Root Backups Omit `auth.bdb` & `authIncluded` Field:**
+   - When RBAC (`auth.bdb`) is enabled, global `dbAdmin` callers can still run confined `backup` and `restorePitr`, **but `auth.bdb` is never copied**—neither at the top level nor inside `pitr_base/`. When `pitr_base/` exists (e.g., after `pruneWalArchive`), BlooDB rewrites `pitr_base/gen_*/manifest.json` as a verified data-only base snapshot so the backup remains fully PITR-restorable without exposing credential hashes or API keys.
+   - Both `backup` and `restorePitr` return a boolean **`authIncluded`** field:
+     - **`true`**: the caller had `root` (or open-mode / legacy `--api-key`/`BLOODB_API_KEY` / offline `bloodb pitr`) permission **and** `auth.bdb` existed in the source and was copied.
+     - **`false`**: `auth.bdb` was **not** copied—either because the caller was non-root (e.g., `dbAdmin`), because the source DB had no `auth.bdb` (open mode), or because `root` ran `restorePitr` from a data-only backup created by a non-root user.
+   - **How to verify `authIncluded`:**
+     - Check `.result.authIncluded` in the JSON response from `POST /api`, CGI, `bloodb backup`, or `bloodb pitr`:
+       ```bash
+       curl -fsS -X POST http://127.0.0.1:7654/api \
+         -H "Content-Type: application/json" \
+         -H "X-API-Key: $BLOODB_ROOT_TOKEN" \
+         -d '{"action":"backup","destDir":"daily-2026-12-31"}' | jq '.result | {destDir, lastLsn, authIncluded}'
+       ```
+     - For hot backups, also verify `<destDir>/backup_manifest.json`:
+       ```bash
+       jq '{version, destDir, lastLsn, authIncluded}' /var/lib/bloodb/backups/daily-2026-12-31/backup_manifest.json
+       ```
+   - **Restore caution when `authIncluded: false`:**
+     > [!WARNING]
+     > A backup or PITR destination with `authIncluded: false` contains **no `auth.bdb`** (no RBAC users, roles, or per-user API keys). Starting `bloodb serve --data <restored_dir>` without `--api-key` or `BLOODB_API_KEY` (and with no `auth.bdb` in `<restored_dir>`) will launch the restored database in **unauthenticated open mode** (and CGI will refuse all write/admin actions unless `BLOODB_API_KEY` is set or `auth.bdb` is initialized via CLI). Before exposing a restored data-only directory, either restore from a `root` backup (`authIncluded: true`), re-initialize RBAC offline via `bloodb query --data <restored_dir> '{"action":"setupAuth",...}'`, or restore your verified `auth.bdb` backup separately (`chmod 600`).
+
+### Step-by-Step Upgrade Procedure (`v0.3.1` -> `v0.3.2`)
+
+1. **Create a dedicated backup root directory** outside `--data` and any webroot:
+   ```bash
+   sudo mkdir -p /var/lib/bloodb/backups
+   sudo chown bloodb:bloodb /var/lib/bloodb/backups
+   sudo chmod 700 /var/lib/bloodb/backups
+   ```
+2. **Add `--backup-dir` or `BLOODB_BACKUP_DIR` to your server / service config:**
+   - **systemd unit example:**
+     ```ini
+     [Service]
+     User=bloodb
+     Environment="BLOODB_BACKUP_DIR=/var/lib/bloodb/backups"
+     ExecStart=/usr/local/bin/bloodb serve \
+       --host 127.0.0.1 \
+       --port 7654 \
+       --data /var/lib/bloodb/data \
+       --backup-dir /var/lib/bloodb/backups
+     ```
+   - **CGI:** add `BLOODB_BACKUP_DIR=/var/lib/bloodb/backups` to Apache (`SetEnv`) or nginx/fcgiwrap (`fastcgi_param`), ensuring the resolved path is outside every webroot.
+3. **Update automated backup & PITR scripts' path arguments:**
+   - Replace arbitrary paths (or relative paths previously resolved from CWD) with paths inside your backup root—for example, `"daily-$(date -u +%Y%m%d)"` (resolved to `/var/lib/bloodb/backups/daily-YYYYMMDD`) or `"/var/lib/bloodb/backups/daily-YYYYMMDD"`.
+   - For `restorePitr`, omit `sourceDir` to restore from active `--data`, or pass a path inside `/var/lib/bloodb/backups` when restoring from a prior backup.
+4. **Verify the RBAC role used for scheduled backups:**
+   - If disaster recovery requires preserving RBAC users and API keys (`auth.bdb`), run backups with a global `root` account (or legacy `--api-key` / offline CLI with `root`) and fail the job if `.result.authIncluded != true`.
+   - If you intentionally run data-only backups under `dbAdmin`, expect `.result.authIncluded == false` and maintain a separate `root` credential backup/recovery procedure for `auth.bdb`.
+5. **Smoke-test backup and PITR after upgrading:**
+   ```bash
+   # 1. Verify hot backup succeeds inside the backup root and check authIncluded
+   curl -fsS -X POST http://127.0.0.1:7654/api \
+     -H "Content-Type: application/json" \
+     -H "X-API-Key: $BLOODB_ROOT_TOKEN" \
+     -d '{"action":"backup","destDir":"smoke-backup"}' | jq '.ok, .result.destDir, .result.authIncluded'
+
+   # 2. Verify PITR restore from that confined backup succeeds
+   curl -fsS -X POST http://127.0.0.1:7654/api \
+     -H "Content-Type: application/json" \
+     -H "X-API-Key: $BLOODB_ROOT_TOKEN" \
+     -d '{"action":"restorePitr","sourceDir":"smoke-backup","destDir":"smoke-pitr"}' | jq '.ok, .result.restoredLsn, .result.authIncluded'
+   ```

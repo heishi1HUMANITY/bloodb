@@ -125,29 +125,49 @@ priv fn cgi_collect_forbidden_webroots(
     forbidden_roots
 }
 
-priv fn cgi_parent_resolved_path(path: str) -> str needs { std.sys.Fs } {
-    let t = cgi_trim_slashes(path)
-    if t.is_empty() || t == "/" { return t }
-    if (try std.path.parent(t)) is .Ok(raw_parent) {
-        if (try std.path.file_name(t)) is .Ok(leaf) {
-            let rp = cgi_resolve_root_best_effort(raw_parent)
-            if !rp.is_empty() {
-                return cgi_trim_slashes(std.path.join(rp, leaf))
+priv fn cgi_push_reversed_parts(mut stack: Vec<str>, raw: str) {
+    let segs = raw.split("/")
+    let i = segs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let seg = segs[i]
+        if !seg.is_empty() && seg != "." {
+            stack.push(seg.clone())
+        }
+    }
+}
+
+priv fn cgi_step_parent(cur: str) -> str {
+    if cur.is_empty() || cur == "/" { return "/" }
+    match (try std.path.parent(cur)) {
+        .Ok(p) => {
+            let t = cgi_trim_slashes(p)
+            if t.is_empty() { "/" } else { t }
+        }
+        .Err(_) => "/"
+    }
+}
+
+priv fn cgi_try_read_symlink(path: str) -> Option<str> needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    match (try { std.sys.Fs.lstat(path)? }) {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Symlink {
+                match (try { std.sys.Fs.read_link(path)? }) {
+                    .Ok(target) => .Some(target)
+                    .Err(e) => fail bloodb.doc.DbError.Forbidden { msg: "CGI failed to inspect symlink '${path}': ${e.kind.message()}" }
+                }
+            } else {
+                .None
+            }
+        }
+        .Err(e) => {
+            if (e.kind is .NotFound) || (e.kind is .NotDir) {
+                .None
+            } else {
+                fail bloodb.doc.DbError.Forbidden { msg: "CGI failed to inspect path '${path}': ${e.kind.message()}" }
             }
         }
     }
-    t
-}
-
-priv fn cgi_abs_unfollowed_path(trimmed: str) -> str needs { std.sys.Fs } {
-    if trimmed.starts_with("/") {
-        return cgi_trim_slashes(std.path.normalize(trimmed))
-    }
-    let cwd = cgi_resolve_root_best_effort(".")
-    if cwd.is_empty() {
-        return cgi_trim_slashes(std.path.normalize(trimmed))
-    }
-    cgi_trim_slashes(std.path.normalize(std.path.join(cwd, trimmed)))
 }
 
 priv fn cgi_check_path_against_roots(
@@ -158,7 +178,7 @@ priv fn cgi_check_path_against_roots(
     while i < forbidden_roots.len() {
         let (label, root_path) = forbidden_roots[i]
         if cgi_path_is_same_or_under(candidate, root_path) {
-            fail bloodb.doc.DbError.Forbidden { msg: "CGI refuses BLOODB_DATA_DIR '${candidate}' inside public ${label} '${root_path}'" }
+            fail bloodb.doc.DbError.Forbidden { msg: "CGI refuses path '${candidate}' inside public ${label} '${root_path}'" }
         }
         i = i + 1u64
     }
@@ -170,19 +190,41 @@ priv fn cgi_check_forbidden_roots(
     forbidden_roots: view Vec<(str, str)>,
 ) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     cgi_check_path_against_roots(resolved_data, forbidden_roots)?
-    let cur = cgi_abs_unfollowed_path(trimmed)
-    while !cur.is_empty() && cur != "/" {
-        let unfollowed = cgi_parent_resolved_path(cur)
-        cgi_check_path_against_roots(unfollowed, forbidden_roots)?
-        match (try std.path.parent(cur)) {
-            .Ok(parent) => {
-                let next = cgi_trim_slashes(parent)
-                if next == cur { break }
-                cur = next
-            }
+    let cur = if trimmed.starts_with("/") {
+        "/"
+    } else {
+        let cwd = cgi_resolve_root_best_effort(".")
+        if cwd.is_empty() { "/" } else { cwd }
+    }
+    let stack: Vec<str> = []
+    cgi_push_reversed_parts(mut stack, trimmed)
+    let hops: u64 = 0u64
+    while !stack.is_empty() {
+        let seg = match (try stack.pop()) {
+            .Ok(s) => s
             .Err(_) => break
         }
+        if seg == ".." {
+            cur = cgi_step_parent(cur)
+            continue
+        }
+        let next = if cur == "/" { "/${seg}" } else { "${cur}/${seg}" }
+        cgi_check_path_against_roots(next, forbidden_roots)?
+        match cgi_try_read_symlink(next)? {
+            .Some(target) => {
+                hops = hops + 1u64
+                if hops > 40u64 {
+                    fail bloodb.doc.DbError.Forbidden { msg: "CGI path symlink traversal exceeds maximum depth" }
+                }
+                if target.starts_with("/") { cur = "/" }
+                cgi_push_reversed_parts(mut stack, target)
+            }
+            .None => {
+                cur = next
+            }
+        }
     }
+    cgi_check_path_against_roots(cur, forbidden_roots)?
 }
 
 /// Validate `BLOODB_DATA_DIR` for CGI execution: must be set, resolve cleanly via OS symlink/.. traversal,
@@ -236,42 +278,50 @@ pub fn cgi_validate_data_dir(
     resolved_data
 }
 
-priv fn cgi_env_forbidden_webroot_paths(argv0: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let pairs = cgi_collect_forbidden_webroots(
-        std.sys.Env.var("DOCUMENT_ROOT"),
-        std.sys.Env.var("CONTEXT_DOCUMENT_ROOT"),
-        std.sys.Env.var("SCRIPT_FILENAME"),
-        std.sys.Env.var("SCRIPT_NAME"),
-        argv0,
-    )
-    let out: Vec<str> = Vec.with_capacity<str>(pairs.len())
+priv fn cgi_webroot_paths(roots: view Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(roots.len())
     let i: u64 = 0u64
-    while i < pairs.len() {
-        let (_, rp) = pairs[i]
+    while i < roots.len() {
+        let (_, rp) = roots[i]
         out.push(rp.clone())
         i = i + 1u64
     }
     out
 }
 
-priv fn cgi_resolve_optional_backup_root(webroots: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let raw = match std.sys.Env.var("BLOODB_BACKUP_DIR") {
+/// Resolve and validate optional CGI `BLOODB_BACKUP_DIR` alongside canonical forbidden webroot paths.
+/// Rejects both resolved targets and unfollowed symlink prefixes equal to or under any forbidden webroot,
+/// matching `BLOODB_DATA_DIR` webroot isolation.
+pub fn cgi_resolve_backup_policy(
+    raw_backup_dir: Option<str>,
+    document_root: Option<str>,
+    context_document_root: Option<str>,
+    script_filename: Option<str>,
+    script_name: Option<str>,
+    argv0: str,
+) -> (Option<str>, Vec<str>) needs { std.sys.Fs } {
+    let forbidden_roots = cgi_collect_forbidden_webroots(
+        document_root,
+        context_document_root,
+        script_filename,
+        script_name,
+        argv0,
+    )
+    let webroot_paths = cgi_webroot_paths(forbidden_roots)
+    let raw = match raw_backup_dir {
         .Some(b) => b.trim().clone()
-        .None => return .None
+        .None => return (.None, webroot_paths)
     }
-    if raw.is_empty() { return .None }
-    let canon = match (try { bloodb.engine.resolve_configured_backup_root(raw)? }) {
+    if raw.is_empty() { return (.None, webroot_paths) }
+    let trimmed = cgi_trim_slashes(raw)
+    let canon = match (try { bloodb.engine.resolve_configured_backup_root(trimmed)? }) {
         .Ok(r) => r
-        .Err(_) => return .None
+        .Err(_) => return (.None, webroot_paths)
     }
-    let i: u64 = 0u64
-    while i < webroots.len() {
-        if cgi_path_is_same_or_under(canon, webroots[i]) {
-            return .None
-        }
-        i = i + 1u64
+    if (try { cgi_check_forbidden_roots(canon, trimmed, forbidden_roots)? }) is .Err(_) {
+        return (.None, webroot_paths)
     }
-    .Some(canon)
+    (.Some(canon), webroot_paths)
 }
 
 /// Resolve and validate the required CGI data directory from environment variables and `argv0`.
@@ -471,8 +521,15 @@ pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.C
     let eng = bloodb.engine.Engine.new(data_dir, api_key)
     eng.cgi_mode = true
     eng.backup_confined = true
-    let webroots = cgi_env_forbidden_webroot_paths(argv0)
-    eng.backup_root = cgi_resolve_optional_backup_root(webroots)
+    let (bk_root, webroots) = cgi_resolve_backup_policy(
+        std.sys.Env.var("BLOODB_BACKUP_DIR"),
+        std.sys.Env.var("DOCUMENT_ROOT"),
+        std.sys.Env.var("CONTEXT_DOCUMENT_ROOT"),
+        std.sys.Env.var("SCRIPT_FILENAME"),
+        std.sys.Env.var("SCRIPT_NAME"),
+        argv0,
+    )
+    eng.backup_root = bk_root
     eng.forbidden_backup_roots = webroots
     let supplied_key = extract_cgi_key()
     let reply = bloodb.command.execute_command(mut eng, req, supplied_key)

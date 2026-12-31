@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 350" width="840" height="350" role="img" aria-labelledby="bench-lifecycle-title bench-lifecycle-desc">
   <title id="bench-lifecycle-title">BlooDB vs mongodb-memory-server Test Suite Speed</title>
-  <desc id="bench-lifecycle-desc">Median of 5 interleaved runs comparing BlooDB v0.3.1 against mongodb-memory-server (mongod 8.3.16). Startup + Ping + Stop: mongod 519.4 ms, BlooDB disk 50.1 ms (10.4×), BlooDB --in-memory 4.5 ms (116.3×). 140-op Wire CRUD Total: mongod j:true 874.1 ms, mongod j:false 729.2 ms, BlooDB disk 448.9 ms (1.9× vs j:true, 1.6× vs j:false), BlooDB --in-memory 44.7 ms (16.3× vs j:false). Mongoose v9 Suite (13 cases): mongod 719.2 ms, BlooDB disk 213.1 ms (3.4×), BlooDB --in-memory 102.2 ms (7.0×).</desc>
+  <desc id="bench-lifecycle-desc">Median of 5 interleaved runs comparing BlooDB v0.3.1 (Blood 0.0.27) against mongodb-memory-server (mongod 8.3.16). Startup + Ping + Stop: mongod 519.4 ms, BlooDB disk 50.1 ms (10.4×), BlooDB --in-memory 4.5 ms (116.3×). 140-op Wire CRUD Total: mongod j:true 874.1 ms, mongod j:false 729.2 ms, BlooDB disk 448.9 ms (1.9× vs j:true, 1.6× vs j:false), BlooDB --in-memory 44.7 ms (16.3× vs j:false). Mongoose v9 Suite (13 cases): mongod 719.2 ms, BlooDB disk 213.1 ms (3.4×), BlooDB --in-memory 102.2 ms (7.0×).</desc>
   <rect x="0.5" y="0.5" width="839" height="349" rx="12" fill="#090909" stroke="#384152"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <text x="24" y="28" font-size="16" font-weight="700" fill="#e3e1dd">Test Suite Speed (ms, lower is better)</text>
-    <text x="24" y="47" font-size="11.5" fill="#9aa2b1">BlooDB v0.3.1 (native) vs mongodb-memory-server (mongod 8.3.16) · Median of 5 interleaved runs</text>
+    <text x="24" y="47" font-size="11.5" fill="#9aa2b1">BlooDB v0.3.1 (Blood 0.0.27) vs mongodb-memory-server (mongod 8.3.16) · Median of 5 runs</text>
     <rect x="24" y="57" width="10" height="10" rx="2" fill="#7c8596"/>
     <text x="39" y="66" font-size="11" fill="#9aa2b1">mongodb-memory-server</text>
     <rect x="200" y="57" width="10" height="10" rx="2" fill="#f06072"/>
@@ -67,6 +67,6 @@
     <rect x="240" y="291" width="340" height="11" rx="3" fill="#10131b"/>
     <rect x="240" y="291" width="34.7" height="11" rx="3" fill="#dc1f3a"/>
     <text x="592" y="300" font-size="10.5" font-weight="700" fill="#e3e1dd">102.2 ms <tspan fill="#ff6b7f" font-weight="700">· 7.0×</tspan></text>
-    <text x="24" y="337" font-size="10" fill="#9aa2b1">Ubuntu 24.04 · 4 vCPU Xeon 8581C · Bench 1-3: native dist/bloodb (npm ships portable generic) · Source: benchmarks/results/bench_compare.json</text>
+    <text x="24" y="337" font-size="10" fill="#9aa2b1">Ubuntu 24.04 (linux-x64) · 4 vCPU Xeon 8581C · Bench 1-3: native dist/bloodb · Source: benchmarks/results/bench_compare.json</text>
   </g>
 </svg>
