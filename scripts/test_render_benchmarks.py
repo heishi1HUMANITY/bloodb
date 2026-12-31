@@ -34,6 +34,8 @@ def _stage_temp_repo(tmp_dir: Path, *, include_compat: bool = False) -> Path:
             [
                 Path("benchmarks/results/compat_coverage.json"),
                 Path("docs/compatibility.md"),
+                Path("assets/svg/compat-scorecard-dark.svg"),
+                Path("assets/svg/compat-scorecard-light.svg"),
                 Path("scripts/mongo_compat/compat_catalog.json"),
                 Path("scripts/mongo_compat/compat_coverage.py"),
                 Path("scripts/mongo_compat/normalizer.py"),
@@ -64,6 +66,14 @@ class RenderBenchmarksTests(unittest.TestCase):
         data = rb.check_repo(REPO_ROOT)
         self.assertEqual(data["provenance"]["bloodb_version"], rb.read_bloodb_package_version(REPO_ROOT))
         self.assertGreaterEqual(data["provenance"]["pairs"], 5)
+        med = float(data["bench1"]["summary"]["bloodb_memory"]["startup_ms"]["median"])
+        portable_mib = int(data["system"]["bloodb_packaging"]["portable_binary_bytes"]) / (1024.0 * 1024.0)
+        readme_text = (REPO_ROOT / rb.README_REL).read_text(encoding="utf-8")
+        hero_lines = [ln for ln in readme_text.splitlines() if "Drop-in MongoDB-compatible test database" in ln]
+        self.assertEqual(len(hero_lines), 1)
+        self.assertIn(f"{med:.1f} ms in-memory startup", hero_lines[0])
+        self.assertIn(f"~{portable_mib:.1f} MiB binary", hero_lines[0])
+        self.assertIn("Zero npm deps", hero_lines[0])
 
     def test_cli_check_and_render_check_pass(self) -> None:
         for argv in (["--repo-root", str(REPO_ROOT), "check"], ["--repo-root", str(REPO_ROOT), "render", "--check"]):

@@ -7,9 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Tiny MongoDB-compatible database for fast tests and local development — ~6.7 MB · Zero npm deps · No Docker</strong><br>
-  Exact Linux x64 sizes: <code>6.53 MiB</code> (<code>6.84 MB</code>) portable generic binary in npm · <code>6.28 MiB</code> (<code>6.59 MB</code>) host-native binary · <code>3.10 MiB</code> compressed tarball<br>
-  Pure safe <a href="https://github.com/anomalyco/blood">Blood</a> (<code>0.0.27</code>) · Zero <code>unsafe</code> · Zero C FFI · Prebuilt binaries for <code>linux-x64</code>, <code>linux-arm64</code>, and <code>darwin-arm64</code> (Apple Silicon).
+  <strong>Drop-in MongoDB-compatible test database — 2.9 ms in-memory startup · ~6.5 MiB binary · Zero npm deps · No Docker</strong><br>
+  Written in pure safe <a href="https://github.com/anomalyco/blood">Blood</a>. Prebuilt for Linux (x64 / arm64) and Apple Silicon.
 </p>
 
 <p align="center">
@@ -81,6 +80,14 @@ Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` 
 
 <!-- BEGIN:COMPAT_SCORECARD -->
 ## MongoDB Compatibility Scorecard (vs Real `mongod 8.3.16`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/compat-scorecard-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/svg/compat-scorecard-light.svg">
+    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="assets/svg/compat-scorecard-light.svg" width="840">
+  </picture>
+</p>
 
 Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on `2026-12-30` (`127` cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):
 

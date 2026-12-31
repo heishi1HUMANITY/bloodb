@@ -1736,6 +1736,808 @@ class CompatCoverageTests(unittest.TestCase):
         self.assertEqual(list(extracted["pymongo"].keys()), list(extracted["node_driver"].keys()))
         self.assertEqual(extracted["pymongo"], extracted["node_driver"])
 
+    def test_compat_svg_deterministic_dynamic_and_xml_escaping(self):
+        import copy
+        import xml.etree.ElementTree as ET
+
+        repo_root = Path(__file__).resolve().parent.parent
+        live_cov = cc.verify_freshness(repo_root)
+
+        for theme in ("dark", "light"):
+            svg_p = repo_root / cc.SVG_COMPAT_FILES[theme]
+            self.assertTrue(svg_p.is_file())
+            rendered_a = cc.render_compat_svg(live_cov, theme)
+            rendered_b = cc.render_compat_svg(live_cov, theme)
+            self.assertEqual(rendered_a, rendered_b)
+            self.assertEqual(svg_p.read_text(encoding="utf-8"), rendered_a)
+            root = ET.fromstring(rendered_a)
+            self.assertEqual(root.tag.split("}")[-1], "svg")
+            self.assertIn(cc.COMPAT_THEMES[theme]["bg"], rendered_a)
+            self.assertIn(cc.COMPAT_THEMES[theme]["panel"], rendered_a)
+
+        # Mutated fixture: non-100% pass rate with diffs, custom category, XML special characters
+        cat, rep = self._sample_catalog_and_report()
+        cov = cc.evaluate_catalog(
+            cat,
+            rep,
+            bloodb_version='0.3.2-rc1&"beta"<1>',
+            bloodb_commit="abcdef1234567",
+            last_verified_date="2026-12-31",
+            strict=True,
+        )
+        mut = copy.deepcopy(cov)
+        mut["target_mongodb_version"] = '9.0&"special"<x>'
+        drv_py = mut["metrics"]["driver_compatibility"]["drivers"]["pymongo"]
+        drv_py["driver_name"] = 'Python <pymongo> & "bson"'
+        drv_py["match"] = 1
+        drv_py["diffs"] = 1
+        drv_py["pass_rate_percent"] = 50.0
+        drv_py["by_kind"]["parity"]["matched"] = 0
+        ov = mut["metrics"]["driver_compatibility"]["overall"]
+        ov["match"] = 3
+        ov["diffs"] = 1
+        ov["pass_rate_percent"] = 75.0
+        ov["by_kind"]["parity"]["matched"] = 1
+        mut["categories"].append(
+            {
+                "id": "custom_cat",
+                "title": 'Custom & <Special> "Category" Name Exceeding Twenty Eight Chars',
+                "description": "Custom",
+                "counts": {
+                    "supported_verified": 2,
+                    "supported_partial": 0,
+                    "supported_http_only": 0,
+                    "fail_closed_unsupported": 0,
+                    "not_implemented": 1,
+                    "unverified": 0,
+                    "total": 3,
+                },
+            }
+        )
+
+        for theme in ("dark", "light"):
+            svg_txt = cc.render_compat_svg(mut, theme)
+            cc._validate_svg_xml(svg_txt, f"mut_{theme}")
+            root = ET.fromstring(svg_txt)
+            self.assertEqual(root.tag.split("}")[-1], "svg")
+            self.assertIn("0.3.2-rc1&amp;&quot;beta&quot;&lt;1&gt;", svg_txt)
+            self.assertIn("9.0&amp;&quot;special&quot;&lt;x&gt;", svg_txt)
+            self.assertIn("Python &lt;pymongo&gt; &amp; &quot;bson&quot;...", svg_txt)
+            self.assertIn("1/2", svg_txt)
+            self.assertIn("1 diffs", svg_txt)
+            self.assertIn("3/4 (75.0%)", svg_txt)
+            self.assertIn(cc.COMPAT_THEMES[theme]["diff_red"], svg_txt)
+            self.assertIn("Custom &amp; &lt;Special&gt; &quot;Category&quot; N...", svg_txt)
+
+    def test_compat_svg_missing_tamper_and_atomic_write_guards(self):
+        import io
+        import json
+        import tempfile
+
+        cat, rep = self._sample_catalog_and_report()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    return [make_case("c_insert", "crud", lambda: 1), make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error")]\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "makeCase('c_proj', 'crud', async () => 1);\n", encoding="utf-8"
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' });\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            rdm_path = root / "README.md"
+            rdm_path.write_text(f"# T\n{cc.README_BEGIN}\nold\n{cc.README_END}\n", encoding="utf-8")
+
+            cov_path = root / cc.DEFAULT_COVERAGE_REL
+            docs_path = root / cc.DEFAULT_DOCS_REL
+            svg_dir = root / cc.DEFAULT_SVG_DIR_REL
+
+            self.assertEqual(
+                cc.main([
+                    "--repo-root", str(root), "build",
+                    "--report", str(rep_path), "--catalog", str(cat_path), "--out", str(cov_path),
+                    "--bloodb-commit", "abcdef1234567", "--date", "2026-12-30", "--write-docs",
+                ]),
+                0,
+            )
+            self.assertEqual(cc.main(["--repo-root", str(root), "check"]), 0)
+            self.assertEqual(cc.main(["--repo-root", str(root), "render", "--check"]), 0)
+
+            for theme in ("dark", "light"):
+                svg_p = svg_dir / cc.SVG_COMPAT_FILENAMES[theme]
+                orig_svg = svg_p.read_text(encoding="utf-8")
+
+                # Tampered SVG content rejected by both `check` and `render --check`
+                svg_p.write_text(orig_svg.replace("127", "999") + "<!-- tampered -->", encoding="utf-8")
+                with patch.object(sys, "stderr", new_callable=io.StringIO):
+                    self.assertEqual(cc.main(["--repo-root", str(root), "check"]), 1)
+                    self.assertEqual(cc.main(["--repo-root", str(root), "render", "--check"]), 1)
+
+                # Invalid XML rejected
+                svg_p.write_text("<svg><broken", encoding="utf-8")
+                with patch.object(sys, "stderr", new_callable=io.StringIO):
+                    self.assertEqual(cc.main(["--repo-root", str(root), "check"]), 1)
+                    self.assertEqual(cc.main(["--repo-root", str(root), "render", "--check"]), 1)
+
+                # Missing SVG rejected
+                svg_p.unlink()
+                with patch.object(sys, "stderr", new_callable=io.StringIO):
+                    self.assertEqual(cc.main(["--repo-root", str(root), "check"]), 1)
+                    self.assertEqual(cc.main(["--repo-root", str(root), "render", "--check"]), 1)
+
+                svg_p.write_text(orig_svg, encoding="utf-8")
+
+            # Broken README markers in `render --write` must NOT partially write SVGs or docs/compatibility.md
+            docs_path.write_text("KEEP_DOC_SENTINEL", encoding="utf-8")
+            for theme in ("dark", "light"):
+                (svg_dir / cc.SVG_COMPAT_FILENAMES[theme]).write_text("<svg>KEEP_SVG_SENTINEL</svg>", encoding="utf-8")
+            rdm_path.write_text("# Broken README without markers\n", encoding="utf-8")
+
+            with patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(cc.main(["--repo-root", str(root), "render", "--write"]), 1)
+            self.assertEqual(docs_path.read_text(encoding="utf-8"), "KEEP_DOC_SENTINEL")
+            for theme in ("dark", "light"):
+                self.assertEqual(
+                    (svg_dir / cc.SVG_COMPAT_FILENAMES[theme]).read_text(encoding="utf-8"),
+                    "<svg>KEEP_SVG_SENTINEL</svg>",
+                )
+
+    def test_run_compat_update_scorecard_svg_sync_and_no_write_guards(self):
+        import copy
+        import json
+        import tempfile
+
+        cat, rep = self._sample_catalog_and_report()
+        for s_entry in rep["suites"].values():
+            s_entry.update({
+                "bloodb_error": 0,
+                "type_mismatch": 0,
+                "value_mismatch": 0,
+                "error_code_mismatch": 0,
+                "silent_ignore_violation": 0,
+                "real_error": 0,
+            })
+        rep["overall"].update({
+            "bloodb_error": 0,
+            "type_mismatch": 0,
+            "value_mismatch": 0,
+            "error_code_mismatch": 0,
+            "real_error": 0,
+        })
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc = root / "scripts" / "mongo_compat"
+            mc.mkdir(parents=True)
+            (mc / "compat_catalog.json").write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            (root / "docs").mkdir(parents=True)
+            (root / "docs" / "compatibility.md").write_text("KEEP_DOCS", encoding="utf-8")
+            (root / "README.md").write_text(f"# R\n{cc.README_BEGIN}\nKEEP_README\n{cc.README_END}\n", encoding="utf-8")
+            svg_dir = root / cc.DEFAULT_SVG_DIR_REL
+            svg_dir.mkdir(parents=True)
+            for theme, fname in cc.SVG_COMPAT_FILENAMES.items():
+                (svg_dir / fname).write_text(f"KEEP_{theme}", encoding="utf-8")
+            fake_bin = root / "dist" / "bloodb"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            real_runs = copy.deepcopy(rep["raw"]["real"])
+            bloodb_runs = copy.deepcopy(rep["raw"]["bloodb"])
+
+            def run_with_argv(argv):
+                with patch.object(rc_mod, "REPO_ROOT", root), patch.object(
+                    rc_mod, "start_mongoms", return_value=(None, {"uri": "mongodb://127.0.0.1:27017", "mongoVersion": "8.3.16"})
+                ), patch.object(rc_mod, "stop_mongoms", return_value=1.0), patch.object(
+                    rc_mod, "start_bloodb", return_value=(None, None, 7654, 27018, 1.0)
+                ), patch.object(rc_mod, "stop_bloodb", return_value=(1.0, "")), patch.object(
+                    rc_mod, "_detect_git_commit", return_value="abcdef1234567"
+                ), patch.object(
+                    rc_mod, "run_target_suites", side_effect=[real_runs, bloodb_runs]
+                ), patch.object(
+                    rc_mod, "build_diff_report", return_value=copy.deepcopy(rep)
+                ), patch.object(
+                    rc_mod, "render_markdown_report", return_value="# diff"
+                ), patch.object(sys, "argv", argv):
+                    return rc_mod.main()
+
+            # 1. Custom --coverage-out leaves SVGs and docs untouched
+            custom_cov = root / "custom_cov.json"
+            self.assertEqual(
+                run_with_argv([
+                    "run_compat.py", "--target", "both", "--strict", "--update-scorecard",
+                    "--allow-dirty", "--coverage-out", str(custom_cov), "--out-dir", str(root / "out1"),
+                ]),
+                0,
+            )
+            self.assertTrue(custom_cov.is_file())
+            self.assertEqual((root / "docs" / "compatibility.md").read_text(encoding="utf-8"), "KEEP_DOCS")
+            for theme, fname in cc.SVG_COMPAT_FILENAMES.items():
+                self.assertEqual((svg_dir / fname).read_text(encoding="utf-8"), f"KEEP_{theme}")
+
+            # 2. --no-write-docs with default --coverage-out leaves SVGs and docs untouched
+            self.assertEqual(
+                run_with_argv([
+                    "run_compat.py", "--target", "both", "--strict", "--update-scorecard",
+                    "--allow-dirty", "--no-write-docs", "--out-dir", str(root / "out2"),
+                ]),
+                0,
+            )
+            self.assertEqual((root / "docs" / "compatibility.md").read_text(encoding="utf-8"), "KEEP_DOCS")
+            for theme, fname in cc.SVG_COMPAT_FILENAMES.items():
+                self.assertEqual((svg_dir / fname).read_text(encoding="utf-8"), f"KEEP_{theme}")
+
+            # 3. Default path without --no-write-docs updates docs, README, and BOTH compat SVGs
+            self.assertEqual(
+                run_with_argv([
+                    "run_compat.py", "--target", "both", "--strict", "--update-scorecard",
+                    "--allow-dirty", "--out-dir", str(root / "out3"),
+                ]),
+                0,
+            )
+            cov_data = json.loads((root / cc.DEFAULT_COVERAGE_REL).read_text(encoding="utf-8"))
+            self.assertEqual(
+                (root / cc.DEFAULT_DOCS_REL).read_text(encoding="utf-8"),
+                cc.render_compatibility_md(cov_data),
+            )
+            self.assertIn("assets/svg/compat-scorecard-dark.svg", (root / cc.DEFAULT_README_REL).read_text(encoding="utf-8"))
+            for theme, fname in cc.SVG_COMPAT_FILENAMES.items():
+                svg_txt = (svg_dir / fname).read_text(encoding="utf-8")
+                cc._validate_svg_xml(svg_txt, fname)
+                self.assertEqual(svg_txt, cc.render_compat_svg(cov_data, theme))
+
+    def _build_validated_render_coverage(
+        self,
+        *,
+        cat_defs: list[dict[str, object]],
+        features: list[dict[str, object]],
+        drivers: dict[str, dict[str, object]],
+    ) -> dict[str, object]:
+        ov_total = sum(int(d["total"]) for d in drivers.values())
+        ov_match = sum(int(d["match"]) for d in drivers.values())
+        ov_diffs = sum(int(d["diffs"]) for d in drivers.values())
+        ov_silent = sum(int(d["silent_ignore_violations"]) for d in drivers.values())
+        ov_bk = {k: {"matched": 0, "total": 0} for k in cc.CASE_KINDS}
+        for d in drivers.values():
+            for k in cc.CASE_KINDS:
+                ov_bk[k]["matched"] += int(d["by_kind"][k]["matched"])
+                ov_bk[k]["total"] += int(d["by_kind"][k]["total"])
+        drv = {
+            "overall": {
+                "total": ov_total,
+                "match": ov_match,
+                "diffs": ov_diffs,
+                "pass_rate_percent": cc._pct(ov_match, ov_total),
+                "silent_ignore_violations": ov_silent,
+                "by_kind": ov_bk,
+            },
+            "drivers": drivers,
+        }
+        status_counts, categories_out, metrics = cc._compute_aggregates(cat_defs, features, drv)
+        cov = {
+            "schema_version": cc.SCHEMA_VERSION,
+            "catalog_name": cc.CATALOG_NAME,
+            "catalog_version": "1.0.0",
+            "target_mongodb_version": "8.3.16",
+            "bloodb_version": "0.3.1",
+            "bloodb_commit": "abcdef1234567",
+            "total_catalog_features": len(features),
+            "last_verified_date": "2026-12-30",
+            "driver_versions": {s: str(d["driver_version"]) for s, d in drivers.items()},
+            "aggregation_rules": {
+                "statuses": {st: f"Desc for {st}" for st in cc.VALID_STATUSES},
+                "metrics": {mk: f"Formula for {mk}" for mk in cc.METRIC_KEYS},
+            },
+            "out_of_scope": [{"id": "oos_1", "name": "Sharding", "reason": "Single node"}],
+            "status_counts": status_counts,
+            "metrics": metrics,
+            "categories": categories_out,
+            "features": features,
+        }
+        cc._validate_coverage_for_render(cov)
+        return cov
+
+    def test_svg_direct_1decimal_rounding_97_of_135(self):
+        cat_defs = [{"id": "core_crud", "title": "Core CRUD", "description": "CRUD"}]
+        ev_one = {
+            "suite": "pymongo",
+            "case_id": "c_ok",
+            "kind": "parity",
+            "status": "match",
+            "bloodb_error_code": None,
+        }
+        features = []
+        for i in range(97):
+            features.append(
+                {
+                    "id": f"f_ok_{i}",
+                    "name": f"Op {i}",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "supported_verified",
+                    "evidence_cases": ["pymongo/c_ok"],
+                    "caveats": [],
+                    "wire_rejection_verified": False,
+                    "evidence": [dict(ev_one)],
+                }
+            )
+        for i in range(38):
+            features.append(
+                {
+                    "id": f"f_ni_{i}",
+                    "name": f"NI {i}",
+                    "category": "core_crud",
+                    "core_crud": True,
+                    "status": "not_implemented",
+                    "evidence_cases": [],
+                    "caveats": [],
+                    "wire_rejection_verified": False,
+                    "evidence": [],
+                }
+            )
+        drivers = {
+            "pymongo": {
+                "suite": "pymongo",
+                "driver_name": "Python `pymongo`",
+                "driver_version": "4.20.3",
+                "total": 135,
+                "match": 97,
+                "diffs": 38,
+                "pass_rate_percent": cc._pct(97, 135),
+                "silent_ignore_violations": 0,
+                "by_kind": {
+                    "parity": {"matched": 97, "total": 135},
+                    "error_parity": {"matched": 0, "total": 0},
+                    "unsupported_must_error": {"matched": 0, "total": 0},
+                },
+            }
+        }
+        cov = self._build_validated_render_coverage(cat_defs=cat_defs, features=features, drivers=drivers)
+        self.assertEqual(cov["metrics"]["verified_feature_coverage"]["percent"], 71.85)
+        for theme in ("dark", "light"):
+            svg_txt = cc.render_compat_svg(cov, theme)
+            cc._validate_svg_xml(svg_txt, f"97_135_{theme}")
+            self.assertIn("Overall: 97/135 (71.9%)", svg_txt)
+            self.assertIn("Core CRUD 71.9% (97/135)", svg_txt)
+            self.assertIn("Verified 97/135 (71.9%)", svg_txt)
+            self.assertIn("Incl. partial 97/135 (71.9%)", svg_txt)
+            self.assertNotIn("71.8%", svg_txt)
+
+    def test_svg_multirow_drivers_zero_muted_and_progress_bars(self):
+        import xml.etree.ElementTree as ET
+
+        cat_defs = [{"id": "core_crud", "title": "Core CRUD", "description": "CRUD"}]
+        features = [
+            {
+                "id": "f1",
+                "name": "insertOne",
+                "category": "core_crud",
+                "core_crud": True,
+                "status": "supported_verified",
+                "evidence_cases": ["pymongo/c_ok"],
+                "caveats": [],
+                "wire_rejection_verified": False,
+                "evidence": [
+                    {
+                        "suite": "pymongo",
+                        "case_id": "c_ok",
+                        "kind": "parity",
+                        "status": "match",
+                        "bloodb_error_code": None,
+                    }
+                ],
+            }
+        ]
+        drivers = {
+            "pymongo": {
+                "suite": "pymongo",
+                "driver_name": "Python `pymongo`",
+                "driver_version": "4.20.3",
+                "total": 42,
+                "match": 40,
+                "diffs": 2,
+                "pass_rate_percent": cc._pct(40, 42),
+                "silent_ignore_violations": 0,
+                "by_kind": {
+                    "parity": {"matched": 30, "total": 32},
+                    "error_parity": {"matched": 10, "total": 10},
+                    "unsupported_must_error": {"matched": 0, "total": 0},
+                },
+            },
+            "node_driver": {
+                "suite": "node_driver",
+                "driver_name": "Node.js `mongodb`",
+                "driver_version": "7.10.1",
+                "total": 42,
+                "match": 42,
+                "diffs": 0,
+                "pass_rate_percent": cc._pct(42, 42),
+                "silent_ignore_violations": 0,
+                "by_kind": {
+                    "parity": {"matched": 42, "total": 42},
+                    "error_parity": {"matched": 0, "total": 0},
+                    "unsupported_must_error": {"matched": 0, "total": 0},
+                },
+            },
+            "mongoose_app": {
+                "suite": "mongoose_app",
+                "driver_name": "Node.js `mongoose`",
+                "driver_version": "9.13.7",
+                "total": 0,
+                "match": 0,
+                "diffs": 0,
+                "pass_rate_percent": 0.0,
+                "silent_ignore_violations": 0,
+                "by_kind": {
+                    "parity": {"matched": 0, "total": 0},
+                    "error_parity": {"matched": 0, "total": 0},
+                    "unsupported_must_error": {"matched": 0, "total": 0},
+                },
+            },
+            "go_driver": {
+                "suite": "go_driver",
+                "driver_name": "Go `mongo-driver`",
+                "driver_version": "2.1.0",
+                "total": 40,
+                "match": 10,
+                "diffs": 30,
+                "pass_rate_percent": cc._pct(10, 40),
+                "silent_ignore_violations": 0,
+                "by_kind": {
+                    "parity": {"matched": 10, "total": 40},
+                    "error_parity": {"matched": 0, "total": 0},
+                    "unsupported_must_error": {"matched": 0, "total": 0},
+                },
+            },
+        }
+        cov = self._build_validated_render_coverage(cat_defs=cat_defs, features=features, drivers=drivers)
+
+        for theme in ("dark", "light"):
+            pal = cc.COMPAT_THEMES[theme]
+            svg_txt = cc.render_compat_svg(cov, theme)
+            cc._validate_svg_xml(svg_txt, f"4drv_{theme}")
+            root = ET.fromstring(svg_txt)
+
+            rects = [el for el in root.iter() if el.tag.split("}")[-1] == "rect"]
+            for r in rects:
+                self.assertGreaterEqual(float(r.get("width")), 0.0)
+                self.assertGreaterEqual(float(r.get("height")), 0.0)
+
+            panels = [r for r in rects if r.get("x") == "20" and r.get("width") == "800"]
+            self.assertEqual(len(panels), 2)
+            self.assertEqual(float(panels[0].get("y")), 60.0)
+            self.assertEqual(float(panels[0].get("height")), 164.0)
+            self.assertEqual(float(panels[1].get("y")), 234.0)
+
+            cards = [r for r in rects if r.get("height") == "58" and r.get("fill") == pal["card"]]
+            self.assertEqual(len(cards), 4)
+            self.assertEqual([float(c.get("y")) for c in cards], [86.0, 86.0, 86.0, 154.0])
+            for c in cards:
+                self.assertGreater(float(c.get("width")), 250.0)
+
+            zero_texts = [
+                el
+                for el in root.iter()
+                if el.tag.split("}")[-1] == "text" and el.text == "0/0" and el.get("text-anchor") == "end"
+            ]
+            self.assertEqual(len(zero_texts), 1)
+            self.assertEqual(zero_texts[0].get("fill"), pal["muted"])
+
+            # Verify progress bar tracks & foreground fills for 40/42 (pymongo) and 10/40 (go_driver)
+            py_track = [r for r in rects if float(r.get("y")) == 112.0 and r.get("fill") == pal["track"]][0]
+            py_fg = [r for r in rects if float(r.get("y")) == 112.0 and r.get("x") == py_track.get("x") and r.get("fill") != pal["track"]][0]
+            py_tw = float(py_track.get("width"))
+            py_fw = float(py_fg.get("width"))
+            self.assertGreater(py_fw, 0.0)
+            self.assertLess(py_fw, py_tw)
+            self.assertEqual(py_fw, round(py_tw * (40.0 / 42.0), 1))
+
+            go_track = [r for r in rects if float(r.get("y")) == 180.0 and r.get("fill") == pal["track"]][0]
+            go_fg = [r for r in rects if float(r.get("y")) == 180.0 and r.get("x") == go_track.get("x") and r.get("fill") != pal["track"]][0]
+            go_tw = float(go_track.get("width"))
+            go_fw = float(go_fg.get("width"))
+            self.assertGreater(go_fw, 0.0)
+            self.assertLess(go_fw, go_tw)
+            self.assertEqual(go_fw, round(go_tw * (10.0 / 40.0), 1))
+
+    def test_svg_zero_category_and_tiny_1_of_100000_segment(self):
+        import xml.etree.ElementTree as ET
+
+        cat_defs = [
+            {"id": "zero_cat", "title": "Empty Category", "description": ""},
+            {"id": "tiny_cat", "title": "Tiny Ratio Category", "description": ""},
+        ]
+        ev_one = {
+            "suite": "pymongo",
+            "case_id": "c_ok",
+            "kind": "parity",
+            "status": "match",
+            "bloodb_error_code": None,
+        }
+        features = [
+            {
+                "id": "f_tiny_ok",
+                "name": "Tiny Verified",
+                "category": "tiny_cat",
+                "core_crud": False,
+                "status": "supported_verified",
+                "evidence_cases": ["pymongo/c_ok"],
+                "caveats": [],
+                "wire_rejection_verified": False,
+                "evidence": [ev_one],
+            }
+        ] + [
+            {
+                "id": f"f_tiny_ni_{i}",
+                "name": f"NI {i}",
+                "category": "tiny_cat",
+                "core_crud": False,
+                "status": "not_implemented",
+                "evidence_cases": [],
+                "caveats": [],
+                "wire_rejection_verified": False,
+                "evidence": [],
+            }
+            for i in range(99999)
+        ]
+        drivers = {
+            "pymongo": {
+                "suite": "pymongo",
+                "driver_name": "Python `pymongo`",
+                "driver_version": "4.20.3",
+                "total": 1,
+                "match": 1,
+                "diffs": 0,
+                "pass_rate_percent": 100.0,
+                "silent_ignore_violations": 0,
+                "by_kind": {
+                    "parity": {"matched": 1, "total": 1},
+                    "error_parity": {"matched": 0, "total": 0},
+                    "unsupported_must_error": {"matched": 0, "total": 0},
+                },
+            }
+        }
+        cov = self._build_validated_render_coverage(cat_defs=cat_defs, features=features, drivers=drivers)
+        svg_txt = cc.render_compat_svg(cov, "dark")
+        cc._validate_svg_xml(svg_txt, "tiny_1_100000")
+        root = ET.fromstring(svg_txt)
+
+        texts = [el.text for el in root.iter() if el.tag.split("}")[-1] == "text" and el.text]
+        self.assertIn("0/0", texts)
+
+        clip_groups = {
+            el.get("clip-path"): list(el)
+            for el in root.iter()
+            if el.tag.split("}")[-1] == "g" and el.get("clip-path")
+        }
+        self.assertNotIn("url(#compat-bar-0)", clip_groups)
+        self.assertIn("url(#compat-bar-1)", clip_groups)
+        segs = clip_groups["url(#compat-bar-1)"]
+        self.assertEqual(len(segs), 2)
+        s0_x, s0_w = float(segs[0].get("x")), float(segs[0].get("width"))
+        s1_x, s1_w = float(segs[1].get("x")), float(segs[1].get("width"))
+        self.assertGreaterEqual(s0_w, 1.0)
+        self.assertGreaterEqual(s1_w, 1.0)
+        self.assertAlmostEqual(s0_x, 252.0, places=2)
+        self.assertAlmostEqual(s1_x, s0_x + s0_w, places=2)
+        self.assertAlmostEqual(s1_x + s1_w, 252.0 + 370.0, places=2)
+
+    def test_validate_svg_xml_rejects_nan_inf_and_negative_rect(self):
+        bad_svgs = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 nan 100" width="100" height="100"/>',
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="inf" height="100"/>',
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100"><rect x="0" y="0" width="-1" height="10"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100"><rect x="0" y="0" width="10" height="-0.1"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100"><rect x="0" y="0" width="nan" height="10"/></svg>',
+        )
+        for bad in bad_svgs:
+            with self.assertRaises(cc.CoverageValidationError):
+                cc._validate_svg_xml(bad, "bad_test")
+
+    def test_custom_svg_dir_markdown_references_and_checks(self):
+        import io
+        import json
+        import tempfile
+
+        cat, rep = self._sample_catalog_and_report()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    return [make_case("c_insert", "crud", lambda: 1), make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error")]\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "makeCase('c_proj', 'crud', async () => 1);\n", encoding="utf-8"
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' });\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            rdm_path = root / "README.md"
+            rdm_path.write_text(f"# T\n{cc.README_BEGIN}\nold\n{cc.README_END}\n", encoding="utf-8")
+            cov_path = root / cc.DEFAULT_COVERAGE_REL
+            docs_path = root / cc.DEFAULT_DOCS_REL
+
+            self.assertEqual(
+                cc.main([
+                    "--repo-root", str(root), "build",
+                    "--report", str(rep_path), "--catalog", str(cat_path), "--out", str(cov_path),
+                    "--bloodb-commit", "abcdef1234567", "--date", "2026-12-30",
+                ]),
+                0,
+            )
+
+            custom_svg = "custom/charts"
+            self.assertEqual(
+                cc.main(["--repo-root", str(root), "render", "--write", "--svg-dir", custom_svg]),
+                0,
+            )
+            self.assertTrue((root / custom_svg / "compat-scorecard-dark.svg").is_file())
+            self.assertTrue((root / custom_svg / "compat-scorecard-light.svg").is_file())
+
+            doc_txt = docs_path.read_text(encoding="utf-8")
+            rdm_txt = rdm_path.read_text(encoding="utf-8")
+            self.assertIn("../custom/charts/compat-scorecard-dark.svg", doc_txt)
+            self.assertIn("../custom/charts/compat-scorecard-light.svg", doc_txt)
+            self.assertIn("custom/charts/compat-scorecard-dark.svg", rdm_txt)
+            self.assertIn("custom/charts/compat-scorecard-light.svg", rdm_txt)
+
+            self.assertEqual(
+                cc.main(["--repo-root", str(root), "render", "--check", "--svg-dir", custom_svg]),
+                0,
+            )
+            self.assertEqual(
+                cc.main(["--repo-root", str(root), "check", "--svg-dir", custom_svg]),
+                0,
+            )
+            # Default svg-dir check must fail since docs/README reference custom/charts
+            with patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(cc.main(["--repo-root", str(root), "render", "--check"]), 1)
+
+            # Same-directory docs + svg-dir emits bare filenames with no leading slash
+            same_dir = root / "bundle"
+            self.assertEqual(
+                cc.main([
+                    "--repo-root", str(root), "render", "--write",
+                    "--docs", "bundle/compat.md",
+                    "--svg-dir", "bundle",
+                ]),
+                0,
+            )
+            bundle_doc = (same_dir / "compat.md").read_text(encoding="utf-8")
+            self.assertIn('srcset="compat-scorecard-dark.svg"', bundle_doc)
+            self.assertIn('src="compat-scorecard-light.svg"', bundle_doc)
+            self.assertNotIn('srcset="/compat-scorecard', bundle_doc)
+            self.assertEqual(
+                cc.main([
+                    "--repo-root", str(root), "render", "--check",
+                    "--docs", "bundle/compat.md",
+                    "--svg-dir", "bundle",
+                ]),
+                0,
+            )
+
+    def test_atomic_publication_file_blocker_and_mid_publish_rollback(self):
+        import io
+        import json
+        import os
+        import tempfile
+
+        cat, rep = self._sample_catalog_and_report()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app" / "bloodb").mkdir(parents=True)
+            (root / "app" / "bloodb" / "package.blood").write_text(
+                'Package {\n    name: "bloodb"\n    version: "0.3.0"\n}\n', encoding="utf-8"
+            )
+            mc_dir = root / "scripts" / "mongo_compat"
+            mc_dir.mkdir(parents=True)
+            (mc_dir / "pymongo_suite.py").write_text(
+                'def run():\n    return [make_case("c_insert", "crud", lambda: 1), make_case("c_tx", "unsupported_errors", lambda: 1, kind="unsupported_must_error")]\n',
+                encoding="utf-8",
+            )
+            (mc_dir / "node_driver_suite.mjs").write_text(
+                "makeCase('c_proj', 'crud', async () => 1);\n", encoding="utf-8"
+            )
+            (mc_dir / "mongoose_app_suite.mjs").write_text(
+                "makeCase('c_col', 'unsupported_errors', async () => 1, { kind: 'unsupported_must_error' });\n",
+                encoding="utf-8",
+            )
+            cat_path = mc_dir / "compat_catalog.json"
+            cat_path.write_text(json.dumps(cat, indent=2), encoding="utf-8")
+            rep_path = root / "report.json"
+            rep_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+
+            cov_path = root / cc.DEFAULT_COVERAGE_REL
+            docs_path = root / cc.DEFAULT_DOCS_REL
+            rdm_path = root / cc.DEFAULT_README_REL
+            svg_dir = root / cc.DEFAULT_SVG_DIR_REL
+            cov_path.parent.mkdir(parents=True, exist_ok=True)
+            docs_path.parent.mkdir(parents=True, exist_ok=True)
+            svg_dir.mkdir(parents=True, exist_ok=True)
+
+            sentinel_cov = '{"sentinel": true}\n'
+            sentinel_doc = "SENTINEL_DOCS"
+            sentinel_rdm = f"# T\n{cc.README_BEGIN}\nSENTINEL_README\n{cc.README_END}\n"
+            sentinel_dark = "<svg>SENTINEL_DARK</svg>"
+            cov_path.write_text(sentinel_cov, encoding="utf-8")
+            docs_path.write_text(sentinel_doc, encoding="utf-8")
+            rdm_path.write_text(sentinel_rdm, encoding="utf-8")
+            (svg_dir / "compat-scorecard-dark.svg").write_text(sentinel_dark, encoding="utf-8")
+
+            # 1. --svg-dir pointing to an existing regular file fails before touching any file
+            blocker_file = root / "blocker_file"
+            blocker_file.write_text("I_AM_A_FILE", encoding="utf-8")
+            sample_cov = cc.evaluate_catalog(
+                cat, rep, bloodb_version="0.3.0", bloodb_commit="abcdef1234567", last_verified_date="2026-12-30", strict=True
+            )
+            valid_cov_path = root / "valid_cov.json"
+            valid_cov_path.write_text(json.dumps(sample_cov, indent=2), encoding="utf-8")
+
+            with patch.object(sys, "stderr", new_callable=io.StringIO) as err_buf:
+                rc = cc.main([
+                    "--repo-root", str(root), "render", "--write",
+                    "--coverage", str(valid_cov_path),
+                    "--svg-dir", str(blocker_file),
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR:", err_buf.getvalue())
+            self.assertEqual(docs_path.read_text(encoding="utf-8"), sentinel_doc)
+            self.assertEqual(rdm_path.read_text(encoding="utf-8"), sentinel_rdm)
+            self.assertEqual(blocker_file.read_text(encoding="utf-8"), "I_AM_A_FILE")
+
+            # 2. Simulated OSError mid-publication rolls back compat_coverage.json, docs, README, and dark SVG
+            real_replace = os.replace
+
+            def failing_replace(src, dst):
+                if str(dst).endswith("compat-scorecard-light.svg"):
+                    raise OSError("simulated disk full")
+                return real_replace(src, dst)
+
+            with patch.object(cc.os, "replace", side_effect=failing_replace), patch.object(
+                sys, "stderr", new_callable=io.StringIO
+            ) as err_buf:
+                rc = cc.main([
+                    "--repo-root", str(root), "build",
+                    "--report", str(rep_path), "--catalog", str(cat_path), "--out", str(cov_path),
+                    "--bloodb-commit", "abcdef1234567", "--date", "2026-12-30", "--write-docs",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR:", err_buf.getvalue())
+            self.assertEqual(cov_path.read_text(encoding="utf-8"), sentinel_cov)
+            self.assertEqual(docs_path.read_text(encoding="utf-8"), sentinel_doc)
+            self.assertEqual(rdm_path.read_text(encoding="utf-8"), sentinel_rdm)
+            self.assertEqual((svg_dir / "compat-scorecard-dark.svg").read_text(encoding="utf-8"), sentinel_dark)
+            self.assertFalse((svg_dir / "compat-scorecard-light.svg").exists())
+            leftover_tmps = [p for p in root.rglob("*.tmp")]
+            self.assertEqual(leftover_tmps, [])
+
 
 if __name__ == "__main__":
     unittest.main()

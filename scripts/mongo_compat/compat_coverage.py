@@ -7,10 +7,15 @@ import argparse
 import ast
 import datetime as dt
 import json
+import math
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 
 try:
     from .normalizer import build_diff_report
@@ -52,6 +57,74 @@ DEFAULT_CATALOG_REL = Path("scripts/mongo_compat/compat_catalog.json")
 DEFAULT_COVERAGE_REL = Path("benchmarks/results/compat_coverage.json")
 DEFAULT_DOCS_REL = Path("docs/compatibility.md")
 DEFAULT_README_REL = Path("README.md")
+DEFAULT_SVG_DIR_REL = Path("assets/svg")
+SVG_COMPAT_FILENAMES = {
+    "dark": "compat-scorecard-dark.svg",
+    "light": "compat-scorecard-light.svg",
+}
+SVG_COMPAT_FILES = {k: DEFAULT_SVG_DIR_REL / v for k, v in SVG_COMPAT_FILENAMES.items()}
+
+COMPAT_THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#090909",
+        "panel": "#151821",
+        "card": "#11141c",
+        "border": "#272d3b",
+        "divider": "#232836",
+        "track": "#1d2230",
+        "ink": "#e3e1dd",
+        "muted": "#9aa2b1",
+        "verified": "#2ea043",
+        "verified_text": "#3fb950",
+        "partial": "#388bfd",
+        "http_only": "#a371f7",
+        "fail_closed": "#d29922",
+        "fail_closed_text": "#e3b341",
+        "unverified": "#484f58",
+        "not_impl": "#2a303c",
+        "diff_red": "#f85149",
+    },
+    "light": {
+        "bg": "#faf9f7",
+        "panel": "#f0eee9",
+        "card": "#ffffff",
+        "border": "#dbd6cd",
+        "divider": "#ddd8ce",
+        "track": "#e4e0d8",
+        "ink": "#090909",
+        "muted": "#565a66",
+        "verified": "#1f883d",
+        "verified_text": "#1a7f37",
+        "partial": "#0969da",
+        "http_only": "#8250df",
+        "fail_closed": "#bf8700",
+        "fail_closed_text": "#9a6700",
+        "unverified": "#9ea7b3",
+        "not_impl": "#cfd5dd",
+        "diff_red": "#cf222e",
+    },
+}
+
+_SVG_CATEGORY_SHORT_TITLES = {
+    "core_crud": "Core CRUD Operations",
+    "query_operators": "Query & Projection Ops",
+    "update_operators": "Update Operators",
+    "aggregation": "Aggregation Pipeline",
+    "indexes": "Secondary Indexes",
+    "bson_types": "BSON Types & Ordering",
+    "commands_ddl": "Commands & DDL",
+    "wire_protocol": "Wire Protocol & Multi-DB",
+    "wire_fail_closed": "Fail-Closed Wire Rejections",
+}
+
+_SVG_STATUS_SEGMENTS = (
+    ("supported_verified", "verified"),
+    ("supported_partial", "partial"),
+    ("supported_http_only", "http_only"),
+    ("fail_closed_unsupported", "fail_closed"),
+    ("unverified", "unverified"),
+    ("not_implemented", "not_impl"),
+)
 
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _PKG_VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([^"]+)"')
@@ -659,6 +732,12 @@ def _pct(num: int, den: int) -> float:
     if den <= 0:
         return 0.0
     return round((100.0 * num) / den, 2)
+
+
+def _fmt_pct1(num: int, den: int) -> str:
+    if den <= 0:
+        return "0.0%"
+    return f"{(100.0 * num) / den:.1f}%"
 
 
 def _validate_iso_date(raw: Any) -> str:
@@ -1383,7 +1462,18 @@ def _md_code(text: Any) -> str:
     return f"{fence}{s}{fence}"
 
 
-def render_compatibility_md(coverage: dict[str, Any]) -> str:
+def _rel_svg_prefix(md_path: Path, svg_dir: Path) -> str:
+    rel = os.path.relpath(svg_dir.resolve(), md_path.resolve().parent)
+    posix_rel = Path(rel).as_posix().rstrip("/")
+    return "" if posix_rel == "." else posix_rel
+
+
+def _svg_ref_path(prefix: str, fname: str) -> str:
+    clean = "" if prefix in ("", ".") else prefix.rstrip("/")
+    return f"{clean}/{fname}" if clean else fname
+
+
+def render_compatibility_md(coverage: dict[str, Any], *, svg_prefix: str | None = None) -> str:
     """Deterministically render docs/compatibility.md from compat_coverage.json."""
     m = coverage["metrics"]
     sc = coverage["status_counts"]
@@ -1392,6 +1482,10 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
     drv = m["driver_compatibility"]
     erc = m["explicit_rejection_coverage"]
     siv = m["silent_ignore_violations"]
+
+    prefix = "../assets/svg" if svg_prefix is None else svg_prefix
+    dark_svg_ref = _svg_ref_path(prefix, SVG_COMPAT_FILENAMES["dark"])
+    light_svg_ref = _svg_ref_path(prefix, SVG_COMPAT_FILENAMES["light"])
 
     lines: list[str] = [
         "# BlooDB MongoDB Compatibility Scorecard",
@@ -1409,6 +1503,16 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
         f"| **Last Verified Date** | {_md_code(_md_esc(coverage['last_verified_date']))} |",
         f"| **Total Catalog Features** | {_md_code(_md_esc(coverage['total_catalog_features']))} |",
         "| **Reproduction Command** | `.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` |",
+        "",
+        "## Visual Overview",
+        "",
+        '<p align="center">',
+        '  <picture>',
+        f'    <source media="(prefers-color-scheme: dark)" srcset="{_svg_esc(dark_svg_ref)}">',
+        f'    <source media="(prefers-color-scheme: light)" srcset="{_svg_esc(light_svg_ref)}">',
+        f'    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="{_svg_esc(light_svg_ref)}" width="840">',
+        '  </picture>',
+        "</p>",
         "",
         "## 5 Independent Public Metrics",
         "",
@@ -1530,7 +1634,394 @@ def render_compatibility_md(coverage: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_readme_section(coverage: dict[str, Any]) -> str:
+def _svg_esc(val: Any) -> str:
+    return xml_escape(str(val), {'"': "&quot;"})
+
+
+def _validate_svg_xml(svg_text: str, label: str) -> None:
+    if not isinstance(svg_text, str) or not svg_text.strip():
+        raise CoverageValidationError(f"Empty SVG output for {label}")
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError as exc:
+        raise CoverageValidationError(f"Invalid SVG XML in {label}: {exc}") from exc
+    if root.tag.split("}")[-1] != "svg":
+        raise CoverageValidationError(f"Root tag in {label} is not <svg>: {root.tag!r}")
+    view_box = root.get("viewBox")
+    width = root.get("width")
+    height = root.get("height")
+    if not view_box or not width or not height:
+        raise CoverageValidationError(f"SVG {label} missing viewBox, width, or height attribute")
+    vb_parts = view_box.split()
+    if len(vb_parts) != 4:
+        raise CoverageValidationError(f"SVG {label} invalid viewBox: {view_box!r}")
+    try:
+        vb_nums = [float(p) for p in vb_parts]
+        w_num = float(width)
+        h_num = float(height)
+    except ValueError as exc:
+        raise CoverageValidationError(f"SVG {label} non-numeric dimensions") from exc
+    if not all(math.isfinite(v) for v in (*vb_nums, w_num, h_num)):
+        raise CoverageValidationError(f"SVG {label} non-finite dimensions")
+    if vb_nums[2] <= 0 or vb_nums[3] <= 0 or w_num <= 0 or h_num <= 0:
+        raise CoverageValidationError(f"SVG {label} non-positive dimensions")
+    for elem in root.iter():
+        if elem.tag.split("}")[-1] == "rect":
+            for attr in ("width", "height"):
+                raw_dim = elem.get(attr)
+                if raw_dim is None:
+                    continue
+                try:
+                    dim_val = float(raw_dim)
+                except ValueError as exc:
+                    raise CoverageValidationError(
+                        f"SVG {label} <rect> non-numeric {attr}={raw_dim!r}"
+                    ) from exc
+                if not math.isfinite(dim_val) or dim_val < 0:
+                    raise CoverageValidationError(
+                        f"SVG {label} <rect> invalid {attr}={raw_dim!r}"
+                    )
+
+
+def _estimate_text_px(text: str, font_size: float, *, bold: bool = False) -> float:
+    scale = font_size * (1.06 if bold else 1.0)
+    total = 0.0
+    for ch in text:
+        if ch == "W":
+            w = 1.02
+        elif ch in "MGOQDHNUB":
+            w = 0.90
+        elif "A" <= ch <= "Z":
+            w = 0.76
+        elif ch in "mw":
+            w = 0.86
+        elif ch in "iljtfI1.,:;|! ":
+            w = 0.36
+        elif "0" <= ch <= "9" or not ch.isalpha():
+            w = 0.64
+        else:
+            w = 0.62
+        total += w * scale
+    return total
+
+
+def _truncate_to_px(text: str, max_px: float, font_size: float, *, bold: bool = False) -> str:
+    if max_px <= 0.0 or not text:
+        return ""
+    if _estimate_text_px(text, font_size, bold=bold) <= max_px:
+        return text
+    ell = "..."
+    ell_px = _estimate_text_px(ell, font_size, bold=bold)
+    if ell_px > max_px:
+        return ""
+    best = ell
+    for end in range(1, len(text)):
+        prefix = text[:end].rstrip()
+        cand = (prefix + ell) if prefix else ell
+        if _estimate_text_px(cand, font_size, bold=bold) <= max_px:
+            best = cand
+        else:
+            break
+    return best
+
+
+def render_compat_svg(coverage: dict[str, Any], theme: str) -> str:
+    """Deterministically render a GitHub dark/light Compatibility Scorecard SVG from compat_coverage.json."""
+    if theme not in COMPAT_THEMES:
+        raise ValueError(f"Unknown theme: {theme}")
+    c = COMPAT_THEMES[theme]
+    m = coverage["metrics"]
+    sc = coverage["status_counts"]
+    vfc = m["verified_feature_coverage"]
+    ccc = m["core_crud_coverage"]
+    drv = m["driver_compatibility"]
+    erc = m["explicit_rejection_coverage"]
+    ov = drv["overall"]
+    drivers = list(drv["drivers"].values())
+    categories = coverage["categories"]
+
+    font = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+    n_drv = len(drivers)
+    cols = min(n_drv, 3) if n_drv > 0 else 1
+    num_rows = (n_drv + cols - 1) // cols if n_drv > 0 else 0
+    card_h = 58
+    row_gap = 10
+    col_gap = 10.0
+    top_panel_h = 38 + num_rows * card_h + max(0, num_rows - 1) * row_gap
+    bot_panel_y = 60 + top_panel_h + 10
+
+    n_cats = len(categories)
+    cat_start_y = bot_panel_y + 56
+    panel_end_y = cat_start_y + 4 + n_cats * 22
+    bottom_panel_h = panel_end_y - bot_panel_y
+    footer_y = panel_end_y + 18
+    svg_h = footer_y + 13
+
+    bloodb_ver = str(coverage["bloodb_version"]).strip()
+    mongo_ver = str(coverage["target_mongodb_version"]).strip()
+    verified_date = str(coverage["last_verified_date"]).strip()
+    total_features = int(coverage["total_catalog_features"])
+
+    subtitle = (
+        f"BlooDB v{bloodb_ver} vs real mongod {mongo_ver} · "
+        f"Verified {verified_date} · {total_features} catalog features"
+    )
+
+    ov_match = int(ov["match"])
+    ov_total = int(ov["total"])
+    ov_pct_str = _fmt_pct1(ov_match, ov_total)
+    silent = int(ov["silent_ignore_violations"])
+    ccc_num = int(ccc["numerator"])
+    ccc_den = int(ccc["denominator"])
+    ccc_pct_str = _fmt_pct1(ccc_num, ccc_den)
+    top_right = (
+        f"Overall: {ov_match}/{ov_total} ({ov_pct_str}) · "
+        f"{silent} silent ignores · Core CRUD {ccc_pct_str} ({ccc_num}/{ccc_den})"
+    )
+
+    vfc_num = int(vfc["numerator"])
+    vfc_den = int(vfc["denominator"])
+    vfc_pct_str = _fmt_pct1(vfc_num, vfc_den)
+    vfc_inc = int(vfc["including_partial_numerator"])
+    vfc_inc_pct_str = _fmt_pct1(vfc_inc, vfc_den)
+    erc_num = int(erc["numerator"])
+    erc_den = int(erc["denominator"])
+    bot_right = (
+        f"Verified {vfc_num}/{vfc_den} ({vfc_pct_str}) · "
+        f"Incl. partial {vfc_inc}/{vfc_den} ({vfc_inc_pct_str}) · "
+        f"Rejections {erc_num}/{erc_den}"
+    )
+
+    bar_x = 252
+    bar_w = 370
+    bar_h = 12
+    value_x = 634
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 {svg_h}" width="840" height="{svg_h}" role="img" aria-label="{_svg_esc("BlooDB MongoDB Wire Compatibility Scorecard")}">',
+        "  <defs>",
+    ]
+    for idx in range(n_cats):
+        row_y = cat_start_y + idx * 22
+        parts.append(
+            f'    <clipPath id="compat-bar-{idx}"><rect x="{bar_x}" y="{row_y}" width="{bar_w}" height="{bar_h}" rx="3"/></clipPath>'
+        )
+    parts.extend([
+        "  </defs>",
+        f'  <rect x="0.5" y="0.5" width="839" height="{svg_h - 1}" rx="12" fill="{c["bg"]}" stroke="{c["border"]}"/>',
+        f'  <g font-family="{font}">',
+        f'    <text x="24" y="28" font-size="16" font-weight="700" fill="{c["ink"]}">MongoDB Wire Compatibility Scorecard</text>',
+        f'    <text x="24" y="47" font-size="11.5" fill="{c["muted"]}">{_svg_esc(subtitle)}</text>',
+        # Top Panel: Live Driver Differential Tests
+        f'    <rect x="20" y="60" width="800" height="{top_panel_h}" rx="8" fill="{c["panel"]}"/>',
+        f'    <text x="34" y="77" font-size="11.5" font-weight="700" fill="{c["ink"]}">Live Driver Differential Tests</text>',
+        f'    <text x="806" y="77" text-anchor="end" font-size="10.5" fill="{c["muted"]}">{_svg_esc(top_right)}</text>',
+    ])
+
+    if n_drv > 0:
+        inner_left = 34.0
+        inner_right = 806.0
+        avail_w = inner_right - inner_left
+        card_w = (avail_w - col_gap * (cols - 1)) / cols
+        for i, sd in enumerate(drivers):
+            row = i // cols
+            col = i % cols
+            cx = inner_left + col * (card_w + col_gap)
+            cw = (inner_right - cx) if col == cols - 1 else card_w
+            cy = 86 + row * (card_h + row_gap)
+            pad = 12.0 if cw >= 120 else 8.0
+
+            d_name = str(sd["driver_name"]).replace("`", "").strip()
+            d_ver = str(sd["driver_version"]).strip()
+            d_label = f"{d_name} {d_ver}".strip()
+            d_match = int(sd["match"])
+            d_total = int(sd["total"])
+            d_diffs = int(sd["diffs"])
+            score_str = f"{d_match}/{d_total}"
+
+            score_px = _estimate_text_px(score_str, 11.0, bold=True)
+            max_lbl_px = cw - 2 * pad - score_px - 10.0
+            d_label = _truncate_to_px(d_label, max_lbl_px, 11.0, bold=True)
+
+            score_fill = c["muted"] if d_total == 0 else (c["verified_text"] if d_diffs == 0 else c["diff_red"])
+            parts.append(
+                f'    <rect x="{cx:.1f}" y="{cy}" width="{cw:.1f}" height="{card_h}" rx="6" fill="{c["card"]}" stroke="{c["border"]}"/>'
+            )
+            parts.append(
+                f'    <text x="{cx + pad:.1f}" y="{cy + 17}" font-size="11" font-weight="600" fill="{c["ink"]}">{_svg_esc(d_label)}</text>'
+            )
+            parts.append(
+                f'    <text x="{cx + cw - pad:.1f}" y="{cy + 17}" text-anchor="end" font-size="11" font-weight="700" fill="{score_fill}">{_svg_esc(score_str)}</text>'
+            )
+
+            bar_inner_x = cx + pad
+            bar_inner_w = max(8.0, cw - 2 * pad)
+            parts.append(
+                f'    <rect x="{bar_inner_x:.1f}" y="{cy + 26}" width="{bar_inner_w:.1f}" height="8" rx="4" fill="{c["track"]}"/>'
+            )
+            if d_total > 0 and d_match > 0:
+                frac = min(max(d_match / d_total, 0.0), 1.0)
+                fill_w = min(bar_inner_w, max(4.0, round(bar_inner_w * frac, 1)))
+                fill_col = c["verified"] if d_diffs == 0 else (c["fail_closed"] if d_match * 2 >= d_total else c["diff_red"])
+                parts.append(
+                    f'    <rect x="{bar_inner_x:.1f}" y="{cy + 26}" width="{fill_w:.1f}" height="8" rx="4" fill="{fill_col}"/>'
+                )
+
+            bk = sd["by_kind"]
+            p_m = int(bk["parity"]["matched"])
+            e_m = int(bk["error_parity"]["matched"])
+            u_m = int(bk["unsupported_must_error"]["matched"])
+            u_t = int(bk["unsupported_must_error"]["total"])
+            if d_diffs > 0:
+                kind_txt = (
+                    f"{p_m} parity · {e_m} err · {u_m} fail-closed · {d_diffs} diffs"
+                    if u_t > 0
+                    else f"{p_m} parity · {e_m} err · {d_diffs} diffs"
+                )
+            else:
+                kind_txt = (
+                    f"{p_m} parity · {e_m} err · {u_m} fail-closed"
+                    if u_t > 0
+                    else f"{p_m} parity · {e_m} err"
+                )
+            kind_txt = _truncate_to_px(kind_txt, cw - 2 * pad, 9.5)
+            parts.append(
+                f'    <text x="{cx + pad:.1f}" y="{cy + 49}" font-size="9.5" fill="{c["muted"]}">{_svg_esc(kind_txt)}</text>'
+            )
+
+    # Bottom Panel: Catalog Coverage by Category
+    parts.extend([
+        f'    <rect x="20" y="{bot_panel_y}" width="800" height="{bottom_panel_h}" rx="8" fill="{c["panel"]}"/>',
+        f'    <text x="34" y="{bot_panel_y + 18}" font-size="11.5" font-weight="700" fill="{c["ink"]}">{_svg_esc(f"Catalog Coverage by Category ({total_features} features)")}</text>',
+        f'    <text x="806" y="{bot_panel_y + 18}" text-anchor="end" font-size="10" fill="{c["muted"]}">{_svg_esc(bot_right)}</text>',
+    ])
+
+    legend_items = (
+        (34, c["verified"], f"Verified ({int(sc['supported_verified'])})", True),
+        (148, c["partial"], f"Partial ({int(sc['supported_partial'])})", False),
+        (250, c["http_only"], f"HTTP-only ({int(sc['supported_http_only'])})", False),
+        (366, c["fail_closed"], f"Fail-Closed ({int(sc['fail_closed_unsupported'])})", False),
+        (496, c["unverified"], f"Unverified ({int(sc['unverified'])})", False),
+        (622, c["not_impl"], f"Not Impl ({int(sc['not_implemented'])})", False),
+    )
+    for lx, lcol, ltxt, is_bold in legend_items:
+        parts.append(f'    <rect x="{lx}" y="{bot_panel_y + 29}" width="10" height="10" rx="2" fill="{lcol}"/>')
+        fw = ' font-weight="600"' if is_bold else ""
+        tcol = c["ink"] if is_bold else c["muted"]
+        parts.append(f'    <text x="{lx + 15}" y="{bot_panel_y + 38}" font-size="10"{fw} fill="{tcol}">{_svg_esc(ltxt)}</text>')
+
+    parts.append(f'    <line x1="34" y1="{bot_panel_y + 47}" x2="806" y2="{bot_panel_y + 47}" stroke="{c["divider"]}" stroke-width="1"/>')
+
+    max_cat_px = float(bar_x - 34 - 14)
+    for idx, cat in enumerate(categories):
+        row_y = cat_start_y + idx * 22
+        text_y = row_y + 10
+        cid = str(cat["id"])
+        raw_title = _md_line(cat["title"])
+        cat_label = _SVG_CATEGORY_SHORT_TITLES.get(cid) or _truncate_to_px(raw_title, max_cat_px, 10.5)
+        counts = cat["counts"]
+        cat_total = int(counts["total"])
+        n_ver = int(counts["supported_verified"])
+        n_part = int(counts["supported_partial"])
+        n_http = int(counts["supported_http_only"])
+        n_fail = int(counts["fail_closed_unsupported"])
+
+        parts.append(
+            f'    <text x="34" y="{text_y}" font-size="10.5" fill="{c["ink"]}">{_svg_esc(cat_label)}</text>'
+        )
+        parts.append(
+            f'    <rect x="{bar_x}" y="{row_y}" width="{bar_w}" height="{bar_h}" rx="3" fill="{c["track"]}"/>'
+        )
+        if cat_total > 0:
+            nonzero_segs = [
+                (st_key, col_key, int(counts[st_key]))
+                for st_key, col_key in _SVG_STATUS_SEGMENTS
+                if int(counts[st_key]) > 0
+            ]
+            if nonzero_segs:
+                raw_widths = [bar_w * (cnt / cat_total) for _, _, cnt in nonzero_segs]
+                min_seg = min(1.5, bar_w / len(nonzero_segs))
+                deficit = sum(min_seg - w for w in raw_widths if w < min_seg)
+                excess_list = [max(0.0, w - min_seg) for w in raw_widths]
+                total_excess = sum(excess_list)
+                adj_widths: list[float] = []
+                for w, ex in zip(raw_widths, excess_list):
+                    if w < min_seg:
+                        adj_widths.append(min_seg)
+                    elif total_excess > 0.0 and deficit > 0.0:
+                        adj_widths.append(w - deficit * (ex / total_excess))
+                    else:
+                        adj_widths.append(w)
+
+                bar_w_cents = int(round(bar_w * 100))
+                widths_cents = [int(round(w * 100)) for w in adj_widths]
+                diff_cents = bar_w_cents - sum(widths_cents)
+                if diff_cents != 0:
+                    max_idx = max(range(len(adj_widths)), key=lambda idx_w: adj_widths[idx_w])
+                    widths_cents[max_idx] += diff_cents
+
+                parts.append(f'    <g clip-path="url(#compat-bar-{idx})">')
+                cur_x = float(bar_x)
+                end_x = float(bar_x + bar_w)
+                for seg_i, (_, col_key, _) in enumerate(nonzero_segs):
+                    if seg_i == len(nonzero_segs) - 1:
+                        seg_w = max(0.0, end_x - cur_x)
+                    else:
+                        seg_w = min(max(0.0, end_x - cur_x), widths_cents[seg_i] / 100.0)
+                    parts.append(
+                        f'      <rect x="{cur_x:.2f}" y="{row_y}" width="{seg_w:.2f}" height="{bar_h}" fill="{c[col_key]}"/>'
+                    )
+                    cur_x += seg_w
+                parts.append("    </g>")
+
+        if cat_total == 0:
+            parts.append(f'    <text x="{value_x}" y="{text_y}" font-size="10" fill="{c["muted"]}">0/0</text>')
+        elif n_ver == 0 and n_part == 0 and n_fail > 0:
+            fw = ' font-weight="700"' if n_fail == cat_total else ' font-weight="600"'
+            parts.append(
+                f'    <text x="{value_x}" y="{text_y}" font-size="10"{fw} fill="{c["fail_closed_text"]}">{_svg_esc(f"{n_fail}/{cat_total} fail-closed")}</text>'
+            )
+        elif n_part > 0:
+            frac_txt = f"{n_ver}/{cat_total}"
+            rest_txt = f" verified (+{n_part} partial)"
+            if n_ver > 0:
+                parts.append(
+                    f'    <text x="{value_x}" y="{text_y}" font-size="10" fill="{c["muted"]}">'
+                    f'<tspan font-weight="700" fill="{c["ink"]}">{_svg_esc(frac_txt)}</tspan>{_svg_esc(rest_txt)}</text>'
+                )
+            else:
+                parts.append(
+                    f'    <text x="{value_x}" y="{text_y}" font-size="10" fill="{c["muted"]}">{_svg_esc(frac_txt + rest_txt)}</text>'
+                )
+        elif n_ver == 0 and n_http > 0:
+            parts.append(
+                f'    <text x="{value_x}" y="{text_y}" font-size="10" fill="{c["muted"]}">{_svg_esc(f"{n_http}/{cat_total} HTTP-only")}</text>'
+            )
+        else:
+            frac_txt = f"{n_ver}/{cat_total}"
+            if n_ver > 0:
+                parts.append(
+                    f'    <text x="{value_x}" y="{text_y}" font-size="10" fill="{c["muted"]}">'
+                    f'<tspan font-weight="700" fill="{c["ink"]}">{_svg_esc(frac_txt)}</tspan> verified</text>'
+                )
+            else:
+                parts.append(
+                    f'    <text x="{value_x}" y="{text_y}" font-size="10" fill="{c["muted"]}">{_svg_esc(frac_txt + " verified")}</text>'
+                )
+
+    footer = (
+        f"Differential tests run vs real mongod {mongo_ver} · "
+        "Source: benchmarks/results/compat_coverage.json"
+    )
+    parts.extend([
+        f'    <text x="24" y="{footer_y}" font-size="10" fill="{c["muted"]}">{_svg_esc(footer)}</text>',
+        "  </g>",
+        "</svg>",
+    ])
+    return "\n".join(parts) + "\n"
+
+
+def render_readme_section(coverage: dict[str, Any], *, svg_prefix: str | None = None) -> str:
     """Deterministically render the README.md scorecard block between markers."""
     m = coverage["metrics"]
     vfc = m["verified_feature_coverage"]
@@ -1539,9 +2030,21 @@ def render_readme_section(coverage: dict[str, Any]) -> str:
     erc = m["explicit_rejection_coverage"]
     siv = m["silent_ignore_violations"]
 
+    prefix = "assets/svg" if svg_prefix is None else svg_prefix
+    dark_svg_ref = _svg_ref_path(prefix, SVG_COMPAT_FILENAMES["dark"])
+    light_svg_ref = _svg_ref_path(prefix, SVG_COMPAT_FILENAMES["light"])
+
     lines: list[str] = [
         README_BEGIN,
         f"## MongoDB Compatibility Scorecard (vs Real {_md_code('mongod ' + _md_line(coverage['target_mongodb_version']))})",
+        "",
+        '<p align="center">',
+        '  <picture>',
+        f'    <source media="(prefers-color-scheme: dark)" srcset="{_svg_esc(dark_svg_ref)}">',
+        f'    <source media="(prefers-color-scheme: light)" srcset="{_svg_esc(light_svg_ref)}">',
+        f'    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="{_svg_esc(light_svg_ref)}" width="840">',
+        '  </picture>',
+        "</p>",
         "",
         f"Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on {_md_code(_md_line(coverage['last_verified_date']))} ({_md_code(_md_line(coverage['total_catalog_features']))} cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):",
         "",
@@ -1606,7 +2109,12 @@ def render_readme_section(coverage: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def update_readme_text(readme_text: str, coverage: dict[str, Any]) -> str:
+def update_readme_text(
+    readme_text: str,
+    coverage: dict[str, Any],
+    *,
+    svg_prefix: str | None = None,
+) -> str:
     """Replace the marked scorecard block inside README.md text."""
     b_idx = readme_text.find(README_BEGIN)
     e_idx = readme_text.find(README_END)
@@ -1620,7 +2128,7 @@ def update_readme_text(readme_text: str, coverage: dict[str, Any]) -> str:
         raise CoverageValidationError("README.md contains duplicate END scorecard marker")
     if e_idx < b_idx:
         raise CoverageValidationError("README.md END scorecard marker appears before BEGIN")
-    section = render_readme_section(coverage)
+    section = render_readme_section(coverage, svg_prefix=svg_prefix)
     return readme_text[:b_idx] + section + readme_text[e_idx + len(README_END) :]
 
 
@@ -1746,14 +2254,17 @@ def verify_freshness(
     coverage_path: Path | None = None,
     docs_path: Path | None = None,
     readme_path: Path | None = None,
+    svg_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run full offline CI freshness & anti-inflation check across catalog, coverage JSON, suites, and docs."""
+    """Run full offline CI freshness & anti-inflation check across catalog, coverage JSON, suites, SVGs, and docs."""
     cat_p = catalog_path or (repo_root / DEFAULT_CATALOG_REL)
     cov_p = coverage_path or (repo_root / DEFAULT_COVERAGE_REL)
     doc_p = docs_path or (repo_root / DEFAULT_DOCS_REL)
     rdm_p = readme_path or (repo_root / DEFAULT_README_REL)
+    svg_d = svg_dir or (repo_root / DEFAULT_SVG_DIR_REL)
+    svg_paths = {theme: svg_d / fname for theme, fname in SVG_COMPAT_FILENAMES.items()}
 
-    for p in (cat_p, cov_p, doc_p, rdm_p):
+    for p in (cat_p, cov_p, doc_p, rdm_p, *svg_paths.values()):
         if not p.is_file():
             raise CoverageValidationError(f"Missing required compatibility artifact: {p}")
 
@@ -1901,19 +2412,31 @@ def verify_freshness(
     if not _strict_equal(coverage.get("metrics"), re_metrics):
         raise CoverageValidationError("metrics drifted from recomputed values")
 
-    expected_doc = render_compatibility_md(coverage)
+    docs_svg_prefix = _rel_svg_prefix(doc_p, svg_d)
+    expected_doc = render_compatibility_md(coverage, svg_prefix=docs_svg_prefix)
     actual_doc = doc_p.read_text(encoding="utf-8")
     if actual_doc != expected_doc:
         raise CoverageValidationError(
             f"{doc_p} is out of date; run compat_coverage.py render --write"
         )
 
+    readme_svg_prefix = _rel_svg_prefix(rdm_p, svg_d)
     actual_readme = rdm_p.read_text(encoding="utf-8")
-    expected_readme = update_readme_text(actual_readme, coverage)
+    expected_readme = update_readme_text(actual_readme, coverage, svg_prefix=readme_svg_prefix)
     if actual_readme != expected_readme:
         raise CoverageValidationError(
             f"{rdm_p} scorecard block is out of date; run compat_coverage.py render --write"
         )
+
+    for theme, svg_p in svg_paths.items():
+        actual_svg = svg_p.read_text(encoding="utf-8")
+        _validate_svg_xml(actual_svg, str(svg_p))
+        expected_svg = render_compat_svg(coverage, theme)
+        _validate_svg_xml(expected_svg, SVG_COMPAT_FILENAMES[theme])
+        if actual_svg != expected_svg:
+            raise CoverageValidationError(
+                f"{svg_p} is out of date; run compat_coverage.py render --write"
+            )
 
     return coverage
 
@@ -2141,6 +2664,94 @@ def _validate_coverage_for_render(coverage: Any) -> dict[str, Any]:
     return coverage
 
 
+def _publish_files_atomically(entries: list[tuple[Path, str]]) -> None:
+    """Validate targets, snapshot prior contents, write via temp+replace, and roll back on any failure."""
+    if not entries:
+        return
+    resolved_seen: set[Path] = set()
+    for path, _ in entries:
+        if path.exists() and path.is_dir():
+            raise CoverageValidationError(f"Target output path is an existing directory: {path}")
+        parent = path.parent
+        for ancestor in (parent, *parent.parents):
+            if ancestor.exists() and not ancestor.is_dir():
+                raise CoverageValidationError(
+                    f"Cannot create parent directory {parent}: {ancestor} exists and is not a directory"
+                )
+        res_p = path.resolve()
+        if res_p in resolved_seen:
+            raise CoverageValidationError(f"Duplicate target path in atomic batch: {path}")
+        resolved_seen.add(res_p)
+
+    snapshots: list[tuple[Path, bool, bytes | None, int | None]] = []
+    for path, _ in entries:
+        if os.path.lexists(path):
+            if path.is_dir():
+                raise CoverageValidationError(f"Target output path is an existing directory: {path}")
+            st = os.stat(path)
+            snapshots.append((path, True, path.read_bytes(), st.st_mode & 0o777))
+        else:
+            snapshots.append((path, False, None, None))
+
+    modified: list[tuple[Path, bool, bytes | None, int | None]] = []
+    try:
+        for (path, content), snap in zip(entries, snapshots):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=path.parent,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tf:
+                    tmp_path = tf.name
+                    tf.write(content)
+                mode = snap[3] if snap[3] is not None else 0o644
+                os.chmod(tmp_path, mode)
+                os.replace(tmp_path, path)
+                tmp_path = None
+                modified.append(snap)
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+    except Exception as exc:
+        for m_path, existed, old_bytes, old_mode in reversed(modified):
+            if existed and old_bytes is not None:
+                rb_tmp: str | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=m_path.parent,
+                        prefix=f".{m_path.name}.rollback.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as tf:
+                        rb_tmp = tf.name
+                        tf.write(old_bytes)
+                    if old_mode is not None:
+                        os.chmod(rb_tmp, old_mode)
+                    os.replace(rb_tmp, m_path)
+                    rb_tmp = None
+                except OSError:
+                    if rb_tmp is not None:
+                        try:
+                            os.unlink(rb_tmp)
+                        except OSError:
+                            pass
+            else:
+                try:
+                    m_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        raise CoverageValidationError(f"Failed writing compatibility artifacts: {exc}") from exc
+
+
 def _cmd_build(args: argparse.Namespace) -> int:
     repo_root = args.repo_root.resolve()
     catalog_path = args.catalog if args.catalog.is_absolute() else (repo_root / args.catalog)
@@ -2169,26 +2780,58 @@ def _cmd_build(args: argparse.Namespace) -> int:
         last_verified_date=last_verified_date,
         strict=not args.no_strict,
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote compatibility coverage artifact: {out_path}")
+    cov_json = json.dumps(coverage, indent=2) + "\n"
 
     if args.write_docs:
-        _write_rendered_docs(
+        written = write_rendered_artifacts(
             coverage,
+            repo_root=repo_root,
             docs_path=repo_root / DEFAULT_DOCS_REL,
             readme_path=repo_root / DEFAULT_README_REL,
+            extra_files=[(out_path, cov_json)],
         )
+        print(f"Wrote compatibility coverage artifact: {out_path}")
+        print(f"Updated docs & SVGs: {', '.join(str(p) for p in written)}")
+    else:
+        _publish_files_atomically([(out_path, cov_json)])
+        print(f"Wrote compatibility coverage artifact: {out_path}")
     return 0
 
 
-def _write_rendered_docs(coverage: dict[str, Any], *, docs_path: Path, readme_path: Path) -> None:
-    docs_path.parent.mkdir(parents=True, exist_ok=True)
-    docs_path.write_text(render_compatibility_md(coverage), encoding="utf-8")
+def write_rendered_artifacts(
+    coverage: dict[str, Any],
+    *,
+    repo_root: Path,
+    docs_path: Path,
+    readme_path: Path,
+    svg_dir: Path | None = None,
+    extra_files: list[tuple[Path, str]] | None = None,
+) -> list[Path]:
+    """Compute, validate, and atomically publish all rendered compatibility outputs (with rollback)."""
+    target_svg_dir = svg_dir or (repo_root / DEFAULT_SVG_DIR_REL)
+    if not readme_path.is_file():
+        raise CoverageValidationError(f"Missing README.md: {readme_path}")
+
+    docs_svg_prefix = _rel_svg_prefix(docs_path, target_svg_dir)
+    readme_svg_prefix = _rel_svg_prefix(readme_path, target_svg_dir)
+    docs_text = render_compatibility_md(coverage, svg_prefix=docs_svg_prefix)
     readme_text = readme_path.read_text(encoding="utf-8")
-    updated_readme = update_readme_text(readme_text, coverage)
-    readme_path.write_text(updated_readme, encoding="utf-8")
-    print(f"Updated docs: {docs_path} and {readme_path}")
+    updated_readme = update_readme_text(readme_text, coverage, svg_prefix=readme_svg_prefix)
+
+    svg_outputs: dict[Path, str] = {}
+    for theme, fname in SVG_COMPAT_FILENAMES.items():
+        svg_text = render_compat_svg(coverage, theme)
+        _validate_svg_xml(svg_text, fname)
+        svg_outputs[target_svg_dir / fname] = svg_text
+
+    entries: list[tuple[Path, str]] = list(extra_files or []) + [
+        (docs_path, docs_text),
+        (readme_path, updated_readme),
+        *svg_outputs.items(),
+    ]
+    _publish_files_atomically(entries)
+
+    return [docs_path, readme_path, *svg_outputs.keys()]
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
@@ -2196,19 +2839,41 @@ def _cmd_render(args: argparse.Namespace) -> int:
     cov_path = args.coverage if args.coverage.is_absolute() else (repo_root / args.coverage)
     docs_path = args.docs if args.docs.is_absolute() else (repo_root / args.docs)
     readme_path = args.readme if args.readme.is_absolute() else (repo_root / args.readme)
+    svg_dir = args.svg_dir if args.svg_dir.is_absolute() else (repo_root / args.svg_dir)
 
     coverage = _validate_coverage_for_render(json.loads(cov_path.read_text(encoding="utf-8")))
     if args.write:
-        _write_rendered_docs(coverage, docs_path=docs_path, readme_path=readme_path)
+        written = write_rendered_artifacts(
+            coverage,
+            repo_root=repo_root,
+            docs_path=docs_path,
+            readme_path=readme_path,
+            svg_dir=svg_dir,
+        )
+        print(f"Updated docs & SVGs: {', '.join(str(p) for p in written)}")
         return 0
 
-    expected_doc = render_compatibility_md(coverage)
+    docs_svg_prefix = _rel_svg_prefix(docs_path, svg_dir)
+    expected_doc = render_compatibility_md(coverage, svg_prefix=docs_svg_prefix)
     if not docs_path.is_file() or docs_path.read_text(encoding="utf-8") != expected_doc:
         raise CoverageValidationError(f"{docs_path} does not match rendered output")
+    if not readme_path.is_file():
+        raise CoverageValidationError(f"Missing README.md: {readme_path}")
+    readme_svg_prefix = _rel_svg_prefix(readme_path, svg_dir)
     actual_readme = readme_path.read_text(encoding="utf-8")
-    if actual_readme != update_readme_text(actual_readme, coverage):
+    if actual_readme != update_readme_text(actual_readme, coverage, svg_prefix=readme_svg_prefix):
         raise CoverageValidationError(f"{readme_path} scorecard block does not match rendered output")
-    print("Rendered docs match compat_coverage.json.")
+    for theme, fname in SVG_COMPAT_FILENAMES.items():
+        svg_p = svg_dir / fname
+        if not svg_p.is_file():
+            raise CoverageValidationError(f"Missing compatibility SVG: {svg_p}")
+        actual_svg = svg_p.read_text(encoding="utf-8")
+        _validate_svg_xml(actual_svg, str(svg_p))
+        expected_svg = render_compat_svg(coverage, theme)
+        _validate_svg_xml(expected_svg, fname)
+        if actual_svg != expected_svg:
+            raise CoverageValidationError(f"{svg_p} does not match rendered output")
+    print("Rendered docs and compatibility SVGs match compat_coverage.json.")
     return 0
 
 
@@ -2218,6 +2883,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     cov_path = args.coverage if args.coverage.is_absolute() else (repo_root / args.coverage)
     docs_path = args.docs if args.docs.is_absolute() else (repo_root / args.docs)
     readme_path = args.readme if args.readme.is_absolute() else (repo_root / args.readme)
+    svg_dir = args.svg_dir if args.svg_dir.is_absolute() else (repo_root / args.svg_dir)
 
     cov = verify_freshness(
         repo_root,
@@ -2225,6 +2891,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         coverage_path=cov_path,
         docs_path=docs_path,
         readme_path=readme_path,
+        svg_dir=svg_dir,
     )
     m = cov["metrics"]
     print(
@@ -2254,10 +2921,11 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--write-docs", action="store_true")
     p_build.add_argument("--no-strict", action="store_true")
 
-    p_render = sub.add_parser("render", help="Render or verify docs/compatibility.md and README.md scorecard")
+    p_render = sub.add_parser("render", help="Render or verify docs/compatibility.md, README.md scorecard, and SVGs")
     p_render.add_argument("--coverage", type=Path, default=DEFAULT_COVERAGE_REL)
     p_render.add_argument("--docs", type=Path, default=DEFAULT_DOCS_REL)
     p_render.add_argument("--readme", type=Path, default=DEFAULT_README_REL)
+    p_render.add_argument("--svg-dir", type=Path, default=DEFAULT_SVG_DIR_REL)
     mode_grp = p_render.add_mutually_exclusive_group(required=True)
     mode_grp.add_argument("--write", action="store_true")
     mode_grp.add_argument("--check", action="store_true")
@@ -2267,6 +2935,7 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--coverage", type=Path, default=DEFAULT_COVERAGE_REL)
     p_check.add_argument("--docs", type=Path, default=DEFAULT_DOCS_REL)
     p_check.add_argument("--readme", type=Path, default=DEFAULT_README_REL)
+    p_check.add_argument("--svg-dir", type=Path, default=DEFAULT_SVG_DIR_REL)
 
     args = parser.parse_args(argv)
     try:
@@ -2277,7 +2946,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.subcmd == "check":
             return _cmd_check(args)
         parser.error(f"Unknown subcommand: {args.subcmd}")
-    except CoverageValidationError as exc:
+    except (CoverageValidationError, OSError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0

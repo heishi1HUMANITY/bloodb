@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- **README first-view overhaul, SVG comparison charts & benchmark report ([#20](https://github.com/heishi1HUMANITY/bloodb/issues/20)):** Sharpened [`README.md`](README.md) above-the-fold positioning and quick links, added sanitized reproducible benchmark data ([`benchmarks/results/bench_compare.json`](benchmarks/results/bench_compare.json)), added deterministic dark/light SVG charts ([`assets/svg/`](assets/svg/)) and [`docs/benchmarks.md`](docs/benchmarks.md) rendered and CI-verified via [`scripts/render_benchmarks.py`](scripts/render_benchmarks.py) and [`scripts/test_render_benchmarks.py`](scripts/test_render_benchmarks.py).
+- **README first-view overhaul, SVG comparison charts & benchmark report ([#20](https://github.com/heishi1HUMANITY/bloodb/issues/20)):** Sharpened [`README.md`](README.md) above-the-fold positioning and quick links, added sanitized reproducible benchmark data ([`benchmarks/results/bench_compare.json`](benchmarks/results/bench_compare.json)), added deterministic dark/light benchmark and compatibility scorecard SVG charts ([`assets/svg/`](assets/svg/)) and [`docs/benchmarks.md`](docs/benchmarks.md) rendered and CI-verified via [`scripts/render_benchmarks.py`](scripts/render_benchmarks.py), [`scripts/test_render_benchmarks.py`](scripts/test_render_benchmarks.py), and [`scripts/mongo_compat/compat_coverage.py`](scripts/mongo_compat/compat_coverage.py).
 
 ## [0.3.1] - 2026-12-30
 
