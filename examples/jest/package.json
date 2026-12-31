@@ -1,0 +1,14 @@
+{
+  "name": "bloodb-example-jest",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runnable Jest (CommonJS, maxWorkers: 2) example using @bloodb/bloodb and Mongoose",
+  "scripts": {
+    "test": "jest"
+  },
+  "devDependencies": {
+    "@bloodb/bloodb": "^0.3.1",
+    "jest": "^29.7.0",
+    "mongoose": "^9.13.0"
+  }
+}
