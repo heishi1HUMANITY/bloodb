@@ -29,9 +29,9 @@ A prose argument sounds convincing whether it is true or false. Push the core sa
    - **Index vs `COLLSCAN` Parity**: Do sparse, partial, compound, multikey, and covered indexes still match `COLLSCAN` on `null`, missing fields, empty arrays, and mixed BSON types?
    - **Cross-Process MVCC & DDL**: What happens to an in-flight CLI/CGI transaction if a `checkpoint` or `dropCollection` lands mid-transaction?
    - **RBAC Leak Paths**: Do `/api/stream`, `/changes` SSE, `getMore`, `killCursors`, `listCollections`, and `$lookup` `from` enforce the exact same collection scope as `/api`?
-   - **Wire & Replication**: Does `wire_mongo.blood` preserve `$db == "bloodb"` and auth fail-closed rules? Does `repl.blood` verify frame SHA-256 and `dbId` without wedging on rejected frames?
+   - **Wire & Replication**: Does `wire_mongo.blood` / `wire_reactor.blood` preserve arbitrary validated `$db` names (`[a-zA-Z0-9_-]{1,63}`), `<db>.<col>` namespace isolation, `73 InvalidNamespace` rejection, concurrent Wire connections (`DEFAULT_MAX_WIRE_CONNS = 128`), and auth fail-closed rules? Do `packages/engine/storage/repl_wal.blood` and `app/bloodb/repl_client.blood` verify frame SHA-256 and `dbId` without wedging on rejected frames?
 4. **Prove the Safety Fact**: Execute the smallest test or isolated binary repro (following [`verify-bloodb`](../verify-bloodb/SKILL.md) cleanup rules) and capture the exact command and output.
-5. **Optional Parallel Check**: For wide cross-module diffs, spawn a read-only `research` subagent via `invoke_subagent` (`Model: "inherit"`, `Workspace: "inherit"`) to audit downstream callers in parallel while you run the live proof.
+5. **Optional Parallel Check**: For wide cross-module diffs, run a read-only parallel audit (e.g., via a read-only subagent or parallel search pass) to check downstream callers while you run the live proof.
 
 ## Output Format
 

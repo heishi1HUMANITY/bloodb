@@ -22,7 +22,7 @@ Vet every throughput, latency, disk-size, or memory (RSS) number with run eviden
 ## The 7 Mandatory Questions
 
 1. **Why not double? (Name the Limiter)**
-   Profile in a separate non-reported run (`perf`, `/usr/bin/time -v`, `strace -c` for `fsync`/`flock` counts, `/proc/<pid>/status` `VmRSS`/`VmHWM`). Identify whether the ceiling is `fsync` latency, `Mutex<Engine>` contention, `c.to_owned()` cloning, `PoolTasks` 16-worker arena retention, single-core JSON/BSON parsing, or the load generator saturating first.
+   Profile in a separate non-reported run (`perf`, `/usr/bin/time -v`, `strace -c` for `fsync`/`flock` counts, `/proc/<pid>/status` `VmRSS`/`VmHWM`). Identify whether the ceiling is `fsync` latency, `Mutex<bloodb.command.CommandHost>` contention, `c.to_owned()` cloning, 16-worker `http.WorkerPool` arena retention, single-core JSON/BSON parsing, or the load generator saturating first.
 2. **Was both sides tuned identically?**
    Same compiler (`0.0.28`), release binary (`scripts/build.blood`), page cache warmth (cold restart vs warmed LRU), index presence, batch size, and dataset seed.
 3. **Did it break physical limits? (Do the Arithmetic)**

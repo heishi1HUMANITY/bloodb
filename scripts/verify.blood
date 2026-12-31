@@ -1,7 +1,7 @@
 /// BlooDB 6-Gate End-to-End Verification Suite (Pure Blood)
 ///
 /// Gates:
-///   1/6: `blood check --all-errors` & `blood test` (incl. 5-seed DST)
+///   1/6: `blood check --all-errors` & `blood test` (incl. 27-seed DST across 4 tests)
 ///   2/6: Build `dist/bloodb` & `dist/bloodb.cgi` via `scripts/build.blood` + version check
 ///   3/6: CLI + Paged Zstd BSON + 17-byte BW2L torn-tail recovery + SHA-256 Hot Backup + PITR
 ///   4/6: 8-Process Concurrent CGI ACID Bank Transfer Torture Test + Security Refusals
@@ -1774,7 +1774,7 @@ fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Pr
     let cenv = clean_env()
 
     // Gate 1/6
-    println_out("=== Gate 1/6: blood check --all-errors & blood test (incl. 5-seed DST) ===")?
+    println_out("=== Gate 1/6: blood check --all-errors & blood test (incl. 27-seed DST across 4 tests) ===")?
     run_inherit(blood_bin, ["check", "--all-errors"], repo_root, tenv, "blood check --all-errors")?
     run_inherit(blood_bin, ["test"], repo_root, tenv, "blood test")?
 

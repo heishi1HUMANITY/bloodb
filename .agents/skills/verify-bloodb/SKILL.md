@@ -31,7 +31,7 @@ What [`scripts/doctor.blood`](./scripts/doctor.blood) verifies:
 
 | Scope of Change | Command | What It Proves |
 | :--- | :--- | :--- |
-| Any `.blood` type/logic edit | `blood check --all-errors && blood test` | Compile-time ownership/capabilities, unit tests, regression tests, and 5-seed in-memory DST ([`dst_tests.blood`](../../../dst_tests.blood)). |
+| Any `.blood` type/logic edit | `blood check --all-errors && blood test` | Compile-time ownership/capabilities, unit tests, regression tests, and 27-seed in-memory DST across 4 tests ([`dst_tests.blood`](../../../app/bloodb/tests/dst_tests.blood)). |
 | Specific subsystem / bug fix | `python3 scripts/e2e_review_suite.py dist/bloodb --filter <substr> --fail-fast` | Targeted opaque-box hermetic E2E tests (run `--list` to inspect all 135 tests across Tiers 1–4). |
 | Subsystem interaction / stress | `python3 scripts/e2e_review_suite.py dist/bloodb --tier 3` (or `--tier 4`) | Pairwise cross-feature interactions (T3) and multi-actor scenarios (T4). |
 | Cross-cutting / pre-PR gate | `blood run scripts/verify.blood` | All 6 gates: `blood check`/`test`, native+CGI builds, CLI+torn-WAL+SHA-256 backup+PITR, 8-process CGI ACID bank transfer torture, live HTTP+RBAC+BM25+Vector+SSE+`SIGTERM`+TLS 1.3, and Mongo Wire+Primary→Replica failover. |
@@ -46,7 +46,7 @@ What [`scripts/doctor.blood`](./scripts/doctor.blood) verifies:
 
 - **Exercise the real user boundary** (HTTP request, raw `OP_MSG` socket, CGI stdin/stdout with `GATEWAY_INTERFACE=CGI/1.1`, CLI subcommand, or REPL stdin), never test-only shortcuts.
 - **Verify side effects alongside responses**: check on-disk artifacts (`snapshot.bdb` `BLOODB03` magic, `pages/*.pages`, `wal.log` / `wal_archive/*.wal`, `backup_manifest.json` SHA-256 digests, or post-`SIGTERM` restart state) when testing durability or DDL.
-- **Save proof outside `TMP_DIR`**: write captured transcripts, JSON outputs, or repro logs to a path that survives cleanup (e.g., `<Artifact Directory Path>/scratch/verify-<topic>.log` or a dedicated proof file under `/tmp/bloodb_proof_<topic>.json`), and confirm the proof file exists after teardown.
+- **Save proof outside `TMP_DIR`**: write captured transcripts, JSON outputs, or repro logs to a path that survives cleanup (e.g., `/tmp/bloodb_verify_<topic>.log` or `/tmp/bloodb_proof_<topic>.json`), and confirm the proof file exists after teardown.
 
 ## 5. Cleanup
 
