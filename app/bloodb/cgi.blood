@@ -320,10 +320,10 @@ pub fn run_cgi_with_argv0(argv0: str) needs { std.sys.Env, std.sys.Fs, std.sys.C
     let accept = std.sys.Env.var("HTTP_ACCEPT") ?? ""
     if method == "GET" || method == "HEAD" {
         if accept.contains("text/html") {
-            let body = if method == "HEAD" { "" } else { STUDIO_HTML.clone() }
+            let body = if method == "HEAD" { "" } else { studio_html() }
             write_cgi_response(200u16, "OK", "text/html; charset=utf-8", body)
         } else {
-            let body = if method == "HEAD" { "" } else { "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB 0.3.1\",\"mode\":\"cgi\"}}" }
+            let body = if method == "HEAD" { "" } else { "{\"ok\":true,\"result\":{\"status\":\"ok\",\"engine\":\"BlooDB ${bloodb.doc.BLOODB_VERSION}\",\"mode\":\"cgi\"}}" }
             write_cgi_response(200u16, "OK", "application/json; charset=utf-8", body)
         }
         return

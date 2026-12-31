@@ -4,15 +4,13 @@
 ///   1. `blood` compiler is reachable.
 ///   2. `dist/bloodb` and `dist/bloodb.cgi` exist, are executable, and are newer than
 ///      `package.blood` and all root `*.blood` sources (auto-building when `--build` is passed).
-///   3. Both binaries report `bloodb 0.3.1` under a stripped non-CGI environment.
+///   3. Both binaries report `bloodb <version>` matching `app/bloodb/package.blood` under a stripped non-CGI environment.
 ///   4. An isolated temporary-directory `insertOne` + `stats` roundtrip succeeds.
 ///
 /// Usage:
 ///   blood run .agents/skills/verify-bloodb/scripts/doctor.blood
 ///   blood run .agents/skills/verify-bloodb/scripts/doctor.blood -- --build
 namespace doctor;
-
-const EXPECTED_VERSION: str = "bloodb 0.3.1";
 
 struct DoctorError {
     msg: str,
@@ -21,6 +19,36 @@ struct DoctorError {
 fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let line = "${s}\n"
     std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+fn read_package_version(repo_root: str) -> str needs { std.sys.Fs } fails { DoctorError, std.sys.IoError } {
+    let pkg_path = std.path.join(repo_root, "app/bloodb/package.blood")
+    let text = try { std.sys.Fs.read_text(pkg_path)? } catch {
+        std.Malformed { .. } => fail DoctorError { msg: "Invalid UTF-8 in ${pkg_path}" },
+        e => fail e,
+    }
+    let found: Option<str> = .None
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("version:") {
+            let rest = line[8..line.len()].trim()
+            if rest.len() < 2u64 || !rest.starts_with("\"") || !rest.ends_with("\"") {
+                fail DoctorError { msg: "Malformed version line in ${pkg_path}: ${line}" }
+            }
+            let ver = rest[1..rest.len() - 1u64].clone()
+            if ver.is_empty() {
+                fail DoctorError { msg: "Empty version in ${pkg_path}" }
+            }
+            if found is .Some(_) {
+                fail DoctorError { msg: "Multiple version lines in ${pkg_path}" }
+            }
+            found = .Some(ver)
+        }
+    }
+    match found {
+        .Some(v) => v,
+        .None => fail DoctorError { msg: "Could not find version in ${pkg_path}" },
+    }
 }
 
 fn find_repo_root() -> str needs { std.sys.Fs } fails { DoctorError, std.sys.IoError } {
@@ -232,7 +260,7 @@ fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails
             println_out("[DOCTOR] Binaries missing or stale relative to *.blood sources; running blood run scripts/build.blood...")?
             let cmd = std.sys.command(blood_bin)
             cmd.args = ["run", std.path.join(repo_root, "scripts/build.blood")]
-            cmd.cwd = repo_root
+            cmd.cwd = repo_root.clone()
             cmd.env = .Some(build_tool_env())
             cmd.stdout = .Inherit
             cmd.stderr = .Inherit
@@ -251,11 +279,12 @@ fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails
         }
     }
 
+    let expected_version = "bloodb ${read_package_version(repo_root)?}"
     let cenv = clean_env()
     let v_native = run_capture(bin_native, ["--version"], cenv.clone())?.trim()
     let v_cgi = run_capture(bin_cgi, ["--version"], cenv.clone())?.trim()
-    if v_native != EXPECTED_VERSION || v_cgi != EXPECTED_VERSION {
-        fail DoctorError { msg: "Unexpected version output: native='${v_native}' cgi='${v_cgi}'" }
+    if v_native != expected_version || v_cgi != expected_version {
+        fail DoctorError { msg: "Unexpected version output (expected '${expected_version}'): native='${v_native}' cgi='${v_cgi}'" }
     }
 
     let tmp = std.r#test.TempDir.with_prefix("bloodb_doctor_")?

@@ -67,7 +67,7 @@ test "step4 wire_mongo decomposed command dispatch and OP_MSG / OP_QUERY framing
     eng.state.is_replica = false
 
     let binfo = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"buildInfo":1,"$db":"admin"}"#)?)
-    assert binfo.get("bloodbVersion") is .Some(.Str("0.3.1"))
+    assert binfo.get("bloodbVersion") is .Some(.Str(bv)) && bv == bloodb.doc.BLOODB_VERSION
     let wuri = test_dispatch_mongo_cmd(mut eng, bloodb.doc.parse_doc(r#"{"whatsmyuri":1,"$db":"admin"}"#)?)
     assert wuri.get("you") is .Some(.Str("127.0.0.1:0"))
 
@@ -216,7 +216,7 @@ test "step4 ephemeral port 0 resolution and ready-json formatting" {
         assert mem_line.ends_with("\n")
         let mem_doc = bloodb.doc.parse_doc(mem_line.trim())?
         assert mem_doc.get("ready") is .Some(.Bool(true))
-        assert mem_doc.get("version") is .Some(.Str("0.3.1"))
+        assert mem_doc.get("version") is .Some(.Str(mv)) && mv == bloodb.doc.BLOODB_VERSION
         assert mem_doc.get("host") is .Some(.Str("0.0.0.0"))
         assert mem_doc.get("httpPort") is .Some(.Int(hp)) && hp == http_p.to_i64()
         assert mem_doc.get("httpUrl") is .Some(.Str(hu)) && hu == "http://127.0.0.1:${http_p}"
