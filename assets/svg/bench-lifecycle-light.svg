@@ -1,68 +1,70 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 350" width="840" height="350" role="img" aria-label="BlooDB vs mongodb-memory-server Test Suite Speed">
-  <rect x="0.5" y="0.5" width="839" height="349" rx="12" fill="#faf9f7" stroke="#dbd6cd"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 350" width="840" height="350" role="img" aria-labelledby="bench-lifecycle-title bench-lifecycle-desc">
+  <title id="bench-lifecycle-title">BlooDB vs mongodb-memory-server Test Suite Speed</title>
+  <desc id="bench-lifecycle-desc">Median of 5 interleaved runs comparing BlooDB v0.3.1 against mongodb-memory-server (mongod 8.3.16). Startup + Ping + Stop: mongod 519.4 ms, BlooDB disk 50.1 ms (10.4×), BlooDB --in-memory 4.5 ms (116.3×). 140-op Wire CRUD Total: mongod j:true 874.1 ms, mongod j:false 729.2 ms, BlooDB disk 448.9 ms (1.9× vs j:true, 1.6× vs j:false), BlooDB --in-memory 44.7 ms (16.3× vs j:false). Mongoose v9 Suite (13 cases): mongod 719.2 ms, BlooDB disk 213.1 ms (3.4×), BlooDB --in-memory 102.2 ms (7.0×).</desc>
+  <rect x="0.5" y="0.5" width="839" height="349" rx="12" fill="#faf9f7" stroke="#c2bcb2"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <text x="24" y="28" font-size="16" font-weight="700" fill="#090909">Test Suite Speed (ms, lower is better)</text>
     <text x="24" y="47" font-size="11.5" fill="#565a66">BlooDB v0.3.1 (native) vs mongodb-memory-server (mongod 8.3.16) · Median of 5 interleaved runs</text>
-    <rect x="24" y="57" width="10" height="10" rx="2" fill="#8c95a3"/>
+    <rect x="24" y="57" width="10" height="10" rx="2" fill="#626b7a"/>
     <text x="39" y="66" font-size="11" fill="#565a66">mongodb-memory-server</text>
-    <rect x="200" y="57" width="10" height="10" rx="2" fill="#e05568"/>
+    <rect x="200" y="57" width="10" height="10" rx="2" fill="#d13b52"/>
     <text x="215" y="66" font-size="11" fill="#565a66">BlooDB disk (SyncMode.Stable)</text>
     <rect x="415" y="57" width="10" height="10" rx="2" fill="#c81932"/>
     <text x="430" y="66" font-size="11" fill="#090909" font-weight="600">BlooDB --in-memory (MemFs)</text>
     <rect x="20" y="76" width="800" height="244" rx="8" fill="#f0eee9"/>
-    <line x1="240.0" y1="84" x2="240.0" y2="305" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="240.0" y1="84" x2="240.0" y2="305" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="240.0" y="316" font-size="9.5" text-anchor="middle" fill="#565a66">0 ms</text>
-    <line x1="325.0" y1="84" x2="325.0" y2="305" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="325.0" y1="84" x2="325.0" y2="305" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="325.0" y="316" font-size="9.5" text-anchor="middle" fill="#565a66">250 ms</text>
-    <line x1="410.0" y1="84" x2="410.0" y2="305" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="410.0" y1="84" x2="410.0" y2="305" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="410.0" y="316" font-size="9.5" text-anchor="middle" fill="#565a66">500 ms</text>
-    <line x1="495.0" y1="84" x2="495.0" y2="305" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="495.0" y1="84" x2="495.0" y2="305" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="495.0" y="316" font-size="9.5" text-anchor="middle" fill="#565a66">750 ms</text>
-    <line x1="580.0" y1="84" x2="580.0" y2="305" stroke="#dedad0" stroke-width="1" stroke-dasharray="2,3"/>
+    <line x1="580.0" y1="84" x2="580.0" y2="305" stroke="#d6d1c7" stroke-width="1" stroke-dasharray="2,3"/>
     <text x="580.0" y="316" font-size="9.5" text-anchor="middle" fill="#565a66">1000 ms</text>
     <text x="34" y="94" font-size="11.5" font-weight="700" fill="#090909">Startup + Ping + Stop</text>
     <text x="34" y="110" font-size="11" fill="#565a66">mongod 8.3.16</text>
-    <rect x="240" y="101" width="340" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="240" y="101" width="176.6" height="11" rx="3" fill="#8c95a3"/>
+    <rect x="240" y="101" width="340" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="240" y="101" width="176.6" height="11" rx="3" fill="#626b7a"/>
     <text x="592" y="110" font-size="10.5" font-weight="500" fill="#565a66">519.4 ms</text>
     <text x="34" y="126" font-size="11" fill="#090909">BlooDB disk</text>
-    <rect x="240" y="117" width="340" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="240" y="117" width="17.0" height="11" rx="3" fill="#e05568"/>
+    <rect x="240" y="117" width="340" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="240" y="117" width="17.0" height="11" rx="3" fill="#d13b52"/>
     <text x="592" y="126" font-size="10.5" font-weight="700" fill="#090909">50.1 ms <tspan fill="#c81932" font-weight="700">· 10.4×</tspan></text>
     <text x="34" y="142" font-size="11" fill="#090909">BlooDB --in-memory</text>
-    <rect x="240" y="133" width="340" height="11" rx="3" fill="#e4e0d8"/>
+    <rect x="240" y="133" width="340" height="11" rx="3" fill="#e6e2da"/>
     <rect x="240" y="133" width="3.5" height="11" rx="3" fill="#c81932"/>
     <text x="592" y="142" font-size="10.5" font-weight="700" fill="#090909">4.5 ms <tspan fill="#c81932" font-weight="700">· 116.3×</tspan></text>
-    <line x1="34" y1="151" x2="806" y2="151" stroke="#ddd8ce" stroke-width="1"/>
+    <line x1="34" y1="151" x2="806" y2="151" stroke="#d6d1c7" stroke-width="1"/>
     <text x="34" y="165" font-size="11.5" font-weight="700" fill="#090909">140-op Wire CRUD Total</text>
     <text x="34" y="181" font-size="11" fill="#565a66">mongod 8.3.16 (j:true)</text>
-    <rect x="240" y="172" width="340" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="240" y="172" width="297.2" height="11" rx="3" fill="#8c95a3"/>
+    <rect x="240" y="172" width="340" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="240" y="172" width="297.2" height="11" rx="3" fill="#626b7a"/>
     <text x="592" y="181" font-size="10.5" font-weight="500" fill="#565a66">874.1 ms</text>
     <text x="34" y="197" font-size="11" fill="#565a66">mongod 8.3.16 (j:false)</text>
-    <rect x="240" y="188" width="340" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="240" y="188" width="247.9" height="11" rx="3" fill="#8c95a3"/>
+    <rect x="240" y="188" width="340" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="240" y="188" width="247.9" height="11" rx="3" fill="#626b7a"/>
     <text x="592" y="197" font-size="10.5" font-weight="500" fill="#565a66">729.2 ms</text>
     <text x="34" y="213" font-size="11" fill="#090909">BlooDB disk (SyncMode.Stable)</text>
-    <rect x="240" y="204" width="340" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="240" y="204" width="152.6" height="11" rx="3" fill="#e05568"/>
+    <rect x="240" y="204" width="340" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="240" y="204" width="152.6" height="11" rx="3" fill="#d13b52"/>
     <text x="592" y="213" font-size="10" font-weight="700" fill="#090909">448.9 ms <tspan fill="#c81932" font-weight="700">· 1.9× vs j:true · 1.6× vs j:false</tspan></text>
     <text x="34" y="229" font-size="11" fill="#090909">BlooDB --in-memory</text>
-    <rect x="240" y="220" width="340" height="11" rx="3" fill="#e4e0d8"/>
+    <rect x="240" y="220" width="340" height="11" rx="3" fill="#e6e2da"/>
     <rect x="240" y="220" width="15.2" height="11" rx="3" fill="#c81932"/>
     <text x="592" y="229" font-size="10.5" font-weight="700" fill="#090909">44.7 ms <tspan fill="#c81932" font-weight="700">· 16.3× vs j:false</tspan></text>
-    <line x1="34" y1="238" x2="806" y2="238" stroke="#ddd8ce" stroke-width="1"/>
+    <line x1="34" y1="238" x2="806" y2="238" stroke="#d6d1c7" stroke-width="1"/>
     <text x="34" y="252" font-size="11.5" font-weight="700" fill="#090909">Mongoose v9 Suite (13 cases)</text>
     <text x="34" y="268" font-size="11" fill="#565a66">mongod 8.3.16</text>
-    <rect x="240" y="259" width="340" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="240" y="259" width="244.5" height="11" rx="3" fill="#8c95a3"/>
+    <rect x="240" y="259" width="340" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="240" y="259" width="244.5" height="11" rx="3" fill="#626b7a"/>
     <text x="592" y="268" font-size="10.5" font-weight="500" fill="#565a66">719.2 ms</text>
     <text x="34" y="284" font-size="11" fill="#090909">BlooDB disk</text>
-    <rect x="240" y="275" width="340" height="11" rx="3" fill="#e4e0d8"/>
-    <rect x="240" y="275" width="72.4" height="11" rx="3" fill="#e05568"/>
+    <rect x="240" y="275" width="340" height="11" rx="3" fill="#e6e2da"/>
+    <rect x="240" y="275" width="72.4" height="11" rx="3" fill="#d13b52"/>
     <text x="592" y="284" font-size="10.5" font-weight="700" fill="#090909">213.1 ms <tspan fill="#c81932" font-weight="700">· 3.4×</tspan></text>
     <text x="34" y="300" font-size="11" fill="#090909">BlooDB --in-memory</text>
-    <rect x="240" y="291" width="340" height="11" rx="3" fill="#e4e0d8"/>
+    <rect x="240" y="291" width="340" height="11" rx="3" fill="#e6e2da"/>
     <rect x="240" y="291" width="34.7" height="11" rx="3" fill="#c81932"/>
     <text x="592" y="300" font-size="10.5" font-weight="700" fill="#090909">102.2 ms <tspan fill="#c81932" font-weight="700">· 7.0×</tspan></text>
     <text x="24" y="337" font-size="10" fill="#565a66">Ubuntu 24.04 · 4 vCPU Xeon 8581C · Bench 1-3: native dist/bloodb (npm ships portable generic) · Source: benchmarks/results/bench_compare.json</text>

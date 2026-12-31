@@ -20,7 +20,7 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/svg/compat-scorecard-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="../assets/svg/compat-scorecard-light.svg">
-    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="../assets/svg/compat-scorecard-light.svg" width="840">
+    <img alt="BlooDB v0.3.1 MongoDB Wire Compatibility Scorecard vs mongod 8.3.16: 97/97 (100.00%) live driver cases matched, 0 silent ignores, 15/17 (88.24%) Core CRUD verified, 46/127 (36.22%) catalog features verified (55/127 = 43.31% incl. partial), 10/40 explicit rejections verified" src="../assets/svg/compat-scorecard-light.svg" width="840">
   </picture>
 </p>
 
