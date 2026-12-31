@@ -4700,6 +4700,51 @@ def t2_http_auth_dos_hardening(ctx: TestContext) -> None:
             ctx.assert_eq(resp.status, 200)
             su_ak = json.loads(resp.read().decode("utf-8").strip())["result"]["apiKey"]
         ctx.assert_eq(srv.api({"action": "whoami"}, key=su_ak)[0], 200)
+        # Before role update, stream_user only has read role and cannot insert into items
+        ctx.assert_eq(srv.api(op("insertOne", col="items", document={"_id": "pre_upd"}), key=su_ak)[0], 403)
+
+        # 6. REST POST /db/items/updateUser updates roles without injecting route collection,
+        #    while still rejecting client-supplied collection field.
+        rest_upd_bytes = json.dumps({
+            "username": "stream_user",
+            "roles": [{"role": "readWrite", "collection": "items"}],
+        }).encode("utf-8")
+        req_rest_upd = urllib.request.Request(
+            f"{srv.base_url}/db/items/updateUser",
+            data=rest_upd_bytes,
+            headers={"Content-Type": "application/json", "X-API-Key": admin_tok},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_rest_upd, timeout=5.0) as resp:
+            ctx.assert_eq(resp.status, 200)
+            upd_doc = json.loads(resp.read().decode("utf-8"))
+            ctx.assert_eq(upd_doc["result"]["updated"], "stream_user")
+        # Verify updated role is persisted and takes effect immediately (AuthCache invalidated)
+        st_lu, lu_doc = srv.api({"action": "listUsers"}, key=admin_tok)
+        ctx.assert_eq(st_lu, 200)
+        su_entry = [u for u in lu_doc["result"]["users"] if u["username"] == "stream_user"]
+        ctx.assert_eq(len(su_entry), 1)
+        ctx.assert_eq(su_entry[0]["roles"], [{"role": "readWrite", "collection": "items"}])
+        ctx.assert_eq(srv.api(op("insertOne", col="items", document={"_id": "post_upd"}), key=su_ak)[0], 200)
+        # Client-supplied unknown field 'collection' is still strictly rejected
+        bad_rest_upd = json.dumps({
+            "username": "stream_user",
+            "collection": "items",
+            "roles": ["read"],
+        }).encode("utf-8")
+        req_bad_upd = urllib.request.Request(
+            f"{srv.base_url}/db/items/updateUser",
+            data=bad_rest_upd,
+            headers={"Content-Type": "application/json", "X-API-Key": admin_tok},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_bad_upd, timeout=5.0)
+            raise AssertionFailure("expected 400 for client-supplied collection in REST updateUser")
+        except urllib.error.HTTPError as e:
+            ctx.assert_eq(e.code, 400)
+            bad_body = json.loads(e.read().decode("utf-8"))
+            ctx.assert_eq(bad_body.get("code"), "INVALID_QUERY")
 
         rev_bytes = json.dumps({"action": "revokeApiKey", "username": "stream_user"}).encode("utf-8")
         req_rev = urllib.request.Request(

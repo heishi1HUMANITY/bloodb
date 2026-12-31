@@ -1205,12 +1205,12 @@ priv fn handle_rest_db_req(
         return json_response(err.http_status(), err.to_json())
     }
     let mapped_action = rest_op_to_action(op_name)
-    bloodb.doc.set_field(mut parsed, "collection", bloodb.doc.DocValue.Str(col_name))
     bloodb.doc.set_field(mut parsed, "action", bloodb.doc.DocValue.Str(mapped_action.clone()))
     let client_ip = server_state_extract_client_ip(rt, req, .None)
     if try_handle_offlock_auth_action(host_shared, rt, parsed, mapped_action, key, client_ip, false) is .Some(resp) {
         return resp
     }
+    bloodb.doc.set_field(mut parsed, "collection", bloodb.doc.DocValue.Str(col_name))
     if mapped_action != "ping" && mapped_action != "health" {
         let cred = extract_http_or_body_cred(parsed, key)
         if precheck_cred_off_lock(rt, cred, tnow) is .Some(e) {

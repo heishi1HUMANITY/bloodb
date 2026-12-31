@@ -528,7 +528,19 @@ test "unified off-lock login precheck substring bypass and auth cache invalidati
                         let r_bl2 = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bob_lg2.len()}\r\nConnection: close\r\n\r\n${bob_lg2}")?
                         let ok6 = r_cu.contains("200 OK") && r_bl1.contains("200 OK") && r_upd.contains("200 OK") && r_bl2.contains("200 OK")
 
-                        ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+                        // 7. REST POST /db/items/updateUser updates roles without route collection leak,
+                        //    while still rejecting a client-supplied collection field.
+                        let rest_upd = r#"{"username":"bob","roles":[{"role":"readWrite","collection":"items"}]}"#
+                        let r_ru = srv_test_http_call(port, "POST /db/items/updateUser HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${rest_upd.len()}\r\nConnection: close\r\n\r\n${rest_upd}")?
+                        let lu_body = r#"{"action":"listUsers"}"#
+                        let r_lu = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${lu_body.len()}\r\nConnection: close\r\n\r\n${lu_body}")?
+                        let rest_upd_bad = r#"{"username":"bob","collection":"items","roles":["read"]}"#
+                        let r_ru_bad = srv_test_http_call(port, "POST /db/items/updateUser HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${rest_upd_bad.len()}\r\nConnection: close\r\n\r\n${rest_upd_bad}")?
+                        let ok7 = r_ru.contains("200 OK") && r_ru.contains("\"updated\":\"bob\"")
+                            && r_lu.contains("200 OK") && r_lu.contains("readWrite")
+                            && r_ru_bad.contains("400 ") && r_ru_bad.contains("Unknown field 'collection'")
+
+                        ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
                     } catch {
                         std.sys.IoError { .. } => false
                         std.Malformed { .. } => false
