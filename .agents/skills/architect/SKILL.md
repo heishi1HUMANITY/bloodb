@@ -15,8 +15,8 @@ Trace every subsystem a change touches and compare **two distinct concrete shape
 
 ### 1. Map the Touched Boundaries
 Before proposing types, check every boundary the change crosses:
-- **Capabilities & Errors**: Which `needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, ... }` and `fails { DbError }` propagate to callers or [`package.blood`](../../../package.blood) `grants`?
-- **State & Concurrency**: What is protected by `Mutex<Engine>` vs POSIX `flock` (CLI/CGI)? Does the path run on the 16-worker `std.tasks.PoolTasks` pool where cross-thread arena allocations persist?
+- **Capabilities & Errors**: Which `needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, ... }` and `fails { DbError }` propagate to callers or [`workspace.blood`](../../../workspace.blood) / [`app/bloodb/package.blood`](../../../app/bloodb/package.blood) `grants`?
+- **State & Concurrency**: What is protected by `Mutex<bloodb.command.CommandHost>` vs POSIX `flock` (CLI/CGI)? Does the path run on the 16-worker `http.WorkerPool` cap (see `app/bloodb/server.blood`) where cross-thread arena allocations persist?
 - **On-Disk & Wire Contracts**: Does it touch `BLOODB03` (`snapshot.bdb`), `BPAG` (`pages/*.pages`), `BW4L` (`wal.log` / `wal_archive/*.wal`), `.idx` sidecars, `auth.bdb`, Extended JSON, or MongoDB `OP_MSG`/`OP_QUERY` BSON?
 
 ### 2. Sketch Two Competing Shapes
@@ -37,7 +37,7 @@ Choose the shape where:
 
 ### 4. Settle Empirical Forks by Running Code
 - If a choice hinges on Blood `0.0.27` borrow/capability rules, arena memory behavior, or algorithmic throughput, run a minimal prototype or micro-probe first rather than guessing.
-- Reserve `ask_question` strictly for genuine user-facing contract, CLI/API ergonomics, or durability/compatibility tradeoffs.
+- Ask the user for clarification strictly for genuine user-facing contract, CLI/API ergonomics, or durability/compatibility tradeoffs.
 
 ### 5. Stay in the Loop During Implementation
 - Sequence implementation into small verifiable units (`blood check --all-errors && blood test` green at each boundary).

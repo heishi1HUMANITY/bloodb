@@ -99,9 +99,71 @@ priv fn cgi_push_script_roots(mut roots: Vec<(str, str)>, label: str, raw_script
     }
 }
 
+priv fn cgi_parent_resolved_path(path: str) -> str needs { std.sys.Fs } {
+    let t = cgi_trim_slashes(path)
+    if t.is_empty() || t == "/" { return t }
+    if (try std.path.parent(t)) is .Ok(raw_parent) {
+        if (try std.path.file_name(t)) is .Ok(leaf) {
+            let rp = cgi_resolve_root_best_effort(raw_parent)
+            if !rp.is_empty() {
+                return cgi_trim_slashes(std.path.join(rp, leaf))
+            }
+        }
+    }
+    t
+}
+
+priv fn cgi_abs_unfollowed_path(trimmed: str) -> str needs { std.sys.Fs } {
+    if trimmed.starts_with("/") {
+        return cgi_trim_slashes(std.path.normalize(trimmed))
+    }
+    let cwd = cgi_resolve_root_best_effort(".")
+    if cwd.is_empty() {
+        return cgi_trim_slashes(std.path.normalize(trimmed))
+    }
+    cgi_trim_slashes(std.path.normalize(std.path.join(cwd, trimmed)))
+}
+
+priv fn cgi_check_path_against_roots(
+    candidate: str,
+    forbidden_roots: view Vec<(str, str)>,
+) fails { bloodb.doc.DbError } {
+    let i: u64 = 0u64
+    while i < forbidden_roots.len() {
+        let (label, root_path) = forbidden_roots[i]
+        if cgi_path_is_same_or_under(candidate, root_path) {
+            fail bloodb.doc.DbError.Forbidden { msg: "CGI refuses BLOODB_DATA_DIR '${candidate}' inside public ${label} '${root_path}'" }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn cgi_check_forbidden_roots(
+    resolved_data: str,
+    trimmed: str,
+    forbidden_roots: view Vec<(str, str)>,
+) needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+    cgi_check_path_against_roots(resolved_data, forbidden_roots)?
+    let cur = cgi_abs_unfollowed_path(trimmed)
+    while !cur.is_empty() && cur != "/" {
+        let unfollowed = cgi_parent_resolved_path(cur)
+        cgi_check_path_against_roots(unfollowed, forbidden_roots)?
+        match (try std.path.parent(cur)) {
+            .Ok(parent) => {
+                let next = cgi_trim_slashes(parent)
+                if next == cur { break }
+                cur = next
+            }
+            .Err(_) => break
+        }
+    }
+}
+
 /// Validate `BLOODB_DATA_DIR` for CGI execution: must be set, resolve cleanly via OS symlink/.. traversal,
-/// not be filesystem root `/`, and not reside inside `DOCUMENT_ROOT`, `CONTEXT_DOCUMENT_ROOT`,
+/// not be filesystem root `/`, and neither the resolved target nor any unfollowed path prefix (such as a
+/// symlink residing inside a webroot) may overlap `DOCUMENT_ROOT`, `CONTEXT_DOCUMENT_ROOT`,
 /// `SCRIPT_FILENAME` directory, CGI binary directory, or `SCRIPT_NAME`-derived webroot.
+/// OS-level ancestor symlinks outside forbidden webroots (e.g. `/tmp` -> `/private/tmp`) remain allowed.
 pub fn cgi_validate_data_dir(
     raw_data_dir: Option<str>,
     document_root: Option<str>,
@@ -153,14 +215,7 @@ pub fn cgi_validate_data_dir(
     if !a0.is_empty() && (a0.contains("/") || ((try std.sys.Fs.exists(a0)) is .Ok(true))) {
         cgi_push_script_roots(mut forbidden_roots, "CGI script directory", a0, script_name)
     }
-    let i: u64 = 0u64
-    while i < forbidden_roots.len() {
-        let (label, root_path) = forbidden_roots[i]
-        if cgi_path_is_same_or_under(resolved_data, root_path) {
-            fail bloodb.doc.DbError.Forbidden { msg: "CGI refuses BLOODB_DATA_DIR '${resolved_data}' inside public ${label} '${root_path}'" }
-        }
-        i = i + 1u64
-    }
+    cgi_check_forbidden_roots(resolved_data, trimmed, forbidden_roots)?
     resolved_data
 }
 

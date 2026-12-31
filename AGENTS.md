@@ -14,7 +14,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
    - WAL writes use `std.os.SyncMode.Stable` (`fsync`). A failed `fsync` must roll back so retries never double-apply a frame.
    - Checksums and headers (`BLOODB03` snapshot, `BPAG` Zstd slotted pages, `BW4L` WAL frames + `wal_archive/*.wal`, `BlooDB-Backup-1` manifest, `.idx` sidecars) must verify on read. Only a short torn EOF tail in `wal.log` truncates automatically; interior or full-frame payload/header corruption must fail closed unless explicitly repaired via `bloodb repair-wal`.
 3. **Fail-Closed Security & Isolation**:
-   - **CGI (`bloodb.cgi` / `GATEWAY_INTERFACE`)**: Refuse missing, webroot-overlapping, or symlinked `BLOODB_DATA_DIR`, refuse unauthenticated writes, and refuse `setupAuth` over CGI (auth bootstrap is CLI-only). Coordinate multi-process access via POSIX `flock`.
+   - **CGI (`bloodb.cgi` / `GATEWAY_INTERFACE`)**: Refuse missing `BLOODB_DATA_DIR`, root `/`, and any `BLOODB_DATA_DIR` whose resolved target or unfollowed path prefix (e.g., a symlink residing inside a webroot) overlaps `DOCUMENT_ROOT`, `CONTEXT_DOCUMENT_ROOT`, `SCRIPT_FILENAME` directory, CGI binary directory, or `SCRIPT_NAME`-derived webroot (while permitting OS ancestor symlinks outside forbidden webroots such as `/tmp` -> `/private/tmp`). Refuse unauthenticated writes and refuse `setupAuth` over CGI (auth bootstrap is CLI-only). Coordinate multi-process access via POSIX `flock`.
    - **RBAC**: Collection-scoped roles must enforce permissions uniformly across `/api`, `/api/stream`, `/changes`, `/db/{col}/{op}`, `getMore`, `killCursors`, `listCollections`, and `$lookup` foreign collections.
    - **Mongo Wire (`--mongo-port`)**: Accept arbitrary validated database names (`[a-zA-Z0-9_-]{1,63}`), isolate namespaces (`<db>.<col>`), reject invalid/malformed `$db` or namespaces (`73 InvalidNamespace`), and fail closed when auth is enabled.
 4. **Index Equivalence**: Secondary indexes (B-tree, unique, compound, sparse, partial, TTL, covered, BM25 text, NSW vector) must return results and ordering identical to `COLLSCAN` across mixed BSON types, missing vs `null` fields, and multikey arrays.
@@ -23,13 +23,13 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 - **`packages/doc/` (`bloodb.doc`)**: `doc.blood` & `bson.blood` (Extended JSON / BSON / IEEE 754-2008 BID Decimal128), `error.blood`.
 - **`packages/engine/` (`bloodb.engine`)**:
-  - `core/`: `engine.blood` (`Namespace`, `Engine`, state, locks), `engine_*.blood` (ops, queries, overlay, commit, checkpoint, recovery, stats, sync).
+  - `core/`: `engine.blood` (`Namespace`, `Engine`, state, locks), `engine_col.blood`, `engine_index.blood`, `engine_ops.blood`, `engine_query.blood`, `engine_overlay.blood`, `engine_commit.blood`, `engine_checkpoint.blood`, `engine_recovery.blood`, `engine_stats.blood`, `engine_sync.blood`.
   - `storage/`: `storage_io.blood` (filesystem I/O gateway), `pager.blood` (`BPAG` Zstd slotted pages + LRU), `wal.blood` (`BW4L` WAL + archive), `tx.blood` & `mvcc.blood` (Snapshot Isolation + undo), `backup.blood` (hot backup + PITR), `repl_wal.blood` (replication WAL stream).
   - `query/`: `query.blood` & `query_eval.blood` & `query_update.blood` (MQL filters/updates), `agg.blood` (12-stage pipeline).
   - `index/` & `search/`: `index.blood`, `index_plan.blood`, `index_store.blood` (B-tree + `.idx` persistence), `search.blood` & `search_vector.blood` (EN/JA BM25 + NSW vector).
   - Root engine modules: `auth.blood` (Argon2id RBAC + sessions/API keys), `schema.blood` (`$jsonSchema`), `changes.blood` (resume tokens + SSE), `cursor.blood`, `metrics.blood`.
 - **`packages/command/` (`bloodb.command`)**: `command.blood` (RPC router + `CommandHost` facade), `command_read.blood`, `command_write.blood`, `command_ddl.blood`, `command_tx.blood`, `command_auth.blood`, `command_cursor.blood`, `command_admin.blood`.
-- **`packages/wire/` (`bloodb.wire`)**: `wire_mongo.blood` (`OP_MSG`/`OP_QUERY` gateway via `bloodb.command.CommandHost`).
+- **`packages/wire/` (`bloodb.wire`)**: `wire_mongo.blood` (`OP_MSG`/`OP_QUERY` gateway via `bloodb.command.CommandHost`), `wire_reactor.blood` (concurrent non-blocking Wire reactor, `DEFAULT_MAX_WIRE_CONNS = 128`).
 - **`app/bloodb/` (`bloodb`)**: `main.blood` (argv0/CGI dispatch), `cli.blood` (CLI & `bloodb shell`), `cgi.blood` (RFC 3875 CGI), `server.blood` (HTTP/TLS 1.3), `repl_client.blood` (replica HTTP client), `studio.blood` (embedded web UI), and `tests/` (integration & DST suites).
 
 ## Engineering Principles (pstack Core)
@@ -46,7 +46,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 Match verification depth to the change's risk (see `.agents/skills/verify-bloodb/SKILL.md` for full procedures):
 
-1. **Every `.blood` edit**: `blood check --all-errors && blood test` (runs unit, regression, and 5-seed DST suites).
+1. **Every `.blood` edit**: `blood check --all-errors && blood test` (runs unit, regression, and 27-seed DST suites across 4 tests).
 2. **Mode / RPC / storage / wire / RBAC changes**: `blood run scripts/build.blood && python3 scripts/e2e_review_suite.py dist/bloodb --filter <substr>` (or `--tier 1|2|3|4` across the 135 hermetic opaque-box tests).
 3. **Cross-cutting or release-ready changes**: `blood run scripts/verify.blood` (all 6 gates including `dist/bloodb.cgi` 8-worker ACID torture, TLS 1.3, Mongo Wire, and Primary→Replica failover).
 
