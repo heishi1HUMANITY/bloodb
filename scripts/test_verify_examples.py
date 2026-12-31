@@ -152,8 +152,13 @@ class VerifyExamplesUnitTests(unittest.TestCase):
     def test_real_repo_manifests_and_workflows_valid(self) -> None:
         ve.validate_example_manifests(ve.REPO_ROOT)
 
+        setup_node_pin = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+
         ci_text = (ve.REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         ve.validate_yaml_structure(ci_text, ".github/workflows/ci.yml")
+        self.assertEqual(ci_text.count(setup_node_pin), 2)
+        self.assertEqual(ci_text.count("node-version: 26"), 2)
+        self.assertLess(ci_text.index(setup_node_pin), ci_text.index("Ensure required system tools"))
         self.assertIn("Run npm package E2E tests", ci_text)
         self.assertIn("Run CI-verified runnable examples (local-pack parity)", ci_text)
         self.assertIn("python3 scripts/verify_examples.py --mode local-pack --binary dist/bloodb.cgi", ci_text)
@@ -163,6 +168,13 @@ class VerifyExamplesUnitTests(unittest.TestCase):
         )
         self.assertIn("BLOODB_REQUIRE_MONGOOSE", ci_text)
 
+        release_path = ve.REPO_ROOT / ".github" / "workflows" / "release.yml"
+        self.assertTrue(release_path.is_file())
+        release_text = release_path.read_text(encoding="utf-8")
+        ve.validate_yaml_structure(release_text, str(release_path))
+        self.assertEqual(release_text.count(setup_node_pin), 2)
+        self.assertEqual(release_text.count("node-version: 26"), 2)
+
         smoke_path = ve.REPO_ROOT / ".github" / "workflows" / "examples-smoke.yml"
         self.assertTrue(smoke_path.is_file())
         smoke_text = smoke_path.read_text(encoding="utf-8")
@@ -171,8 +183,15 @@ class VerifyExamplesUnitTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", smoke_text)
         self.assertIn("cron: '0 4 * * 1'", smoke_text)
         self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", smoke_text)
+        self.assertIn(setup_node_pin, smoke_text)
+        self.assertIn("node-version: 26", smoke_text)
+        self.assertLess(smoke_text.index(setup_node_pin), smoke_text.index("Ensure required system tools"))
         self.assertIn("verify_examples.py", smoke_text)
         self.assertIn("--mode published", smoke_text)
+
+        example_ci_text = (ve.REPO_ROOT / "examples" / "github-actions" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn(setup_node_pin, example_ci_text)
+        self.assertIn("node-version: 26", example_ci_text)
 
     def test_manifest_validation_fails_closed_on_missing_deps_and_bad_configs(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -14,7 +14,7 @@ Self-contained runnable examples demonstrating how to test against BlooDB with z
 
 ## Prerequisites
 
-- **Node.js `>=20.19.0`** (Mongoose v9's declared engine minimum; `@bloodb/bloodb` itself supports `>=18.18.0`; tested on Node 22) for `mongoose`, `vitest`, `jest`, and `github-actions` examples.
+- **Node.js `>=20.19.0`** (Mongoose v9's declared engine minimum; `@bloodb/bloodb` itself supports `>=18.18.0`; tested on Node 26) for `mongoose`, `vitest`, `jest`, and `github-actions` examples.
 - **Python `>=3.10`** with `venv` for `pymongo`.
 - Supported platforms for prebuilt `@bloodb/bloodb` binaries: `linux-x64` (glibc >= 2.36), `linux-arm64` (glibc >= 2.36), and `darwin-arm64` (Apple Silicon). On other platforms, build `bloodb` from source and set `BLOODB_BIN=/path/to/bloodb`.
 
