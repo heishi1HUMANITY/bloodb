@@ -3,7 +3,7 @@
 This guide walks Node.js, Mongoose, Vitest, Jest, and Python developers through migrating test suites from `mongodb-memory-server` (or local `mongod` test containers) to [`@bloodb/bloodb`](../npm/README.md).
 
 > [!WARNING]
-> **Non-Production Notice:** BlooDB `v0.3` is **test-ready**, not recommended for production deployments yet. Blood `0.0.27` is pre-alpha, its `tls` and cryptography packages are unaudited, and bulk-ingest RSS / 50k checkpoint scaling improvements are planned for `v0.4`. See [Known Boundaries](#compatibility-boundaries--fail-closed-differences) and the [README Non-Production Notice](../README.md#non-production-notice).
+> **Non-Production Notice:** BlooDB `v0.3` is **test-ready**, not recommended for production deployments yet. Blood `0.0.28` is pre-alpha, its `tls` and cryptography packages are unaudited, and bulk-ingest RSS / 50k checkpoint scaling improvements are planned for `v0.4`. See [Known Boundaries](#compatibility-boundaries--fail-closed-differences) and the [README Non-Production Notice](../README.md#non-production-notice).
 
 ---
 
