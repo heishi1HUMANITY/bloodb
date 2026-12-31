@@ -123,13 +123,23 @@ test "p1_9 login rate limiter per-user per-ip global windows and success reset" 
     assert rl.check("fresh_user", .Some("10.0.0.9"), t0 + 200i64 + bloodb.engine.LOGIN_RATE_WINDOW_MS + 1i64) is .None
 }
 
+priv fn test_setup_root(
+    data_dir: str,
+    username: str,
+    password: str,
+    now_ms: i64,
+) -> (bloodb.doc.DocValue, bloodb.engine.AuthStore) needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
+    let hashed = bloodb.engine.auth_prepare_password_hash(password, "Username required and password must be at least 4 characters")?
+    bloodb.engine.auth_setup_root_hashed(data_dir, username, hashed, now_ms)?
+}
+
 test "p1_9 auth cache reloads on auth.bdb mutation and tracks auth required" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = "/srv_test_auth_cache"
         let cache = bloodb.engine.AuthCache.new(dir, .None)
         cache.refresh_if_needed()?
         assert !cache.is_auth_required()
-        let _ = bloodb.engine.auth_setup_root(dir, "admin", "strongpass", 1000i64)?
+        let _ = test_setup_root(dir, "admin", "strongpass", 1000i64)?
         cache.invalidate()
         cache.refresh_if_needed()?
         assert cache.is_auth_required()
@@ -178,7 +188,7 @@ test "p1_12 and p2_23e cgi path validation command policy and *.cgi detection" {
         // Read-only allowed before auth; writes allowed once BLOODB_API_KEY or auth.bdb is configured
         cgi_check_command_policy(ok_dir.clone(), .None, read_req)?
         cgi_check_command_policy(ok_dir.clone(), .Some("envkey"), write_req.clone())?
-        let _ = bloodb.engine.auth_setup_root(ok_dir.clone(), "admin", "strongpass", 1000i64)?
+        let _ = test_setup_root(ok_dir.clone(), "admin", "strongpass", 1000i64)?
         cgi_check_command_policy(ok_dir, .None, write_req)?
     }
     // *.cgi auto-detection via Env.Fixed
@@ -208,7 +218,7 @@ test "p1_11 cli --api-key passes client credential and rejects unknown dash flag
         assert run_cli(["query", "--data", dir.clone(), "--api-key", "anykey", r#"{"action":"insertOne","collection":"c","document":{"_id":"1"}}"#]) == 0u8
         assert run_cli(["stats", "--data", dir.clone(), "--api-key", "anykey"]) == 0u8
         // RBAC DB: without --api-key fails (exit 1), with valid user apiKey succeeds (exit 0)
-        let (sa_doc, _) = bloodb.engine.auth_setup_root(dir.clone(), "admin", "strongpass", bloodb.engine.wall_now_ms())?
+        let (sa_doc, _) = test_setup_root(dir.clone(), "admin", "strongpass", bloodb.engine.wall_now_ms())?
         let admin_ak = (sa_doc.get("apiKey") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
         assert !admin_ak.is_empty()
         assert run_cli(["stats", "--data", dir.clone()]) == 1u8
@@ -238,7 +248,7 @@ test "p1_9 BloodbExchange + WorkerPool serves lock-free health pre-auth fast rej
         let dir = tmp.path()
         let eng = bloodb.engine.Engine.new(dir, .Some("rootkey"))
         bloodb.engine.ensure_data_dir(eng)?
-        let _ = bloodb.engine.auth_setup_root(dir, "admin", "strongpass", bloodb.engine.wall_now_ms())?
+        let _ = test_setup_root(dir, "admin", "strongpass", bloodb.engine.wall_now_ms())?
         let rt_shared = bloodb_server_state_new(dir, .Some("rootkey"), false, bloodb.engine.StorageMode.Disk, 2u64)
         defer bloodb_server_state_release(move rt_shared)
         let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
@@ -314,6 +324,223 @@ test "p1_9 BloodbExchange + WorkerPool serves lock-free health pre-auth fast rej
                         let r_429 = srv_test_http_call(port, bad_req)?
                         let ok5 = r_429.contains("429 ") && r_429.contains("RATE_LIMITED") && r_429.contains("Retry-After:")
                         ok1 && ok2 && ok3 && ok4 && ok5
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    ok
+                }
+                let srv_ok: bool = provide {
+                    BloodbExchange(host_shared, rt_shared),
+                    BloodbTicker(host_shared),
+                    http.WorkerLane.FromPool(pool),
+                    http.PipeLane.None,
+                } {
+                    try {
+                        http.BoundServer.run(move bound_srv)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        _ => false
+                    }
+                }
+                h_cli.shutdown()
+                let cli_ok = t_cli.join_ok()
+                bloodb_server_state_close_permits(rt_shared)
+                pool.close()
+                t_pool.join_ok()
+                assert srv_ok
+                assert cli_ok
+            }
+        }
+    }
+}
+
+priv fn make_test_http_req(raw: str) -> http.Request fails { bloodb.doc.DbError } {
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let scan: u64 = 0u64
+    let wire = match http.next_request(rx.view_of(), mut scan, 4_096u64) {
+        .Whole { req } => req
+        _ => fail bloodb.doc.DbError.InvalidQuery { msg: "invalid test HTTP request" }
+    }
+    http.Request.from_wire(wire, move rx)
+}
+
+test "bounded leading auth envelope extractor and trusted proxy client ip" {
+    // Valid leading apiKey and token extracted without full JSON parse
+    let b1 = r#"{"action":"insertMany","collection":"docs","apiKey":"bdb_ak_123456","documents":[1,2,3]}"#
+    assert extract_leading_body_cred(std.bytes.of_str(b1).view_of()) == .Some("bdb_ak_123456")
+
+    let b2 = r#"{"action":"find","meta":{"nested":"ok","arr":[1,{"x":"y"}]},"apiKey":"","token":"bdb_tok_abc.def"}"#
+    assert extract_leading_body_cred(std.bytes.of_str(b2).view_of()) == .Some("bdb_tok_abc.def")
+
+    // Nested apiKey inside sub-object must NOT be treated as a top-level credential
+    let b3 = r#"{"action":"insertOne","document":{"apiKey":"nested_not_auth"},"collection":"docs"}"#
+    assert extract_leading_body_cred(std.bytes.of_str(b3).view_of()) is .None
+
+    // apiKey appearing past MAX_AUTH_ENVELOPE_SCAN_BYTES must NOT be scanned
+    let pad = std.bytes.Bytes.with_capacity(4_500u64)
+    let pi: u64 = 0u64
+    while pi < 4_500u64 {
+        pad.push_byte(97u8)
+        pi = pi + 1u64
+    }
+    let pad_s = pad.to_str()?
+    let late_body = "{\"pad\":\"${pad_s}\",\"apiKey\":\"too_late\"}"
+    assert extract_leading_body_cred(std.bytes.of_str(late_body).view_of()) is .None
+
+    // Trusted-proxy allowlist: untrusted or unknown peer ignores X-Forwarded-For and X-Real-IP
+    let req_xff = make_test_http_req("POST /api HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.7, 10.0.0.1\r\nX-Real-IP: 198.51.100.8\r\nContent-Length: 2\r\n\r\n{}")?
+    let req_xri = make_test_http_req("POST /api HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.8\r\nContent-Length: 2\r\n\r\n{}")?
+    let req_plain = make_test_http_req("POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")?
+    let no_proxies: Vec<str> = []
+    let proxies: Vec<str> = ["10.0.0.1", "127.0.0.1"]
+
+    assert extract_http_client_ip(req_xff, .None, no_proxies.view_of()) is .None
+    assert extract_http_client_ip(req_xff, .None, proxies.view_of()) is .None
+    assert extract_http_client_ip(req_xff, .Some("203.0.113.5"), no_proxies.view_of()) == .Some("203.0.113.5")
+    assert extract_http_client_ip(req_xff, .Some("203.0.113.5"), proxies.view_of()) == .Some("203.0.113.5")
+    assert extract_http_client_ip(req_xff, .Some("10.0.0.1"), proxies.view_of()) == .Some("198.51.100.7")
+    assert extract_http_client_ip(req_xri, .Some("10.0.0.1"), proxies.view_of()) == .Some("198.51.100.8")
+    assert extract_http_client_ip(req_plain, .Some("10.0.0.1"), proxies.view_of()) == .Some("10.0.0.1")
+}
+
+test "isolated login rate limiter prevents nonexistent username lockout" {
+    let rl = bloodb.engine.LoginRateLimiter.new()
+    let t0: i64 = 2_000_000i64
+    // Flood 100 failed logins across nonexistent usernames (previously triggered global 60-fail lockout)
+    let i: u64 = 0u64
+    while i < 100u64 {
+        rl.record_failure("ghost_${i}", .Some("198.51.100.99"), t0 + i.to_i64())
+        i = i + 1u64
+    }
+    // Attacker IP is blocked, but unrelated valid user on another IP or unknown IP is NOT blocked
+    assert rl.check("admin", .Some("198.51.100.99"), t0 + 200i64) is .Some(_)
+    assert rl.check("admin", .Some("203.0.113.10"), t0 + 200i64) is .None
+    assert rl.check("admin", .None, t0 + 200i64) is .None
+    assert rl.user_windows.len() <= bloodb.engine.LOGIN_RATE_MAX_BUCKETS
+    assert rl.ip_windows.len() <= bloodb.engine.LOGIN_RATE_MAX_BUCKETS
+}
+
+test "unified off-lock login precheck substring bypass and auth cache invalidation across routes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if http.WorkerPool.max_workers() < 2u64 { return }
+        let tmp = std.r#test.TempDir.with_prefix("bloodb_hardening_")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let dir = tmp.path()
+        let eng = bloodb.engine.Engine.new(dir, .Some("rootkey"))
+        bloodb.engine.ensure_data_dir(eng)?
+        let rt_shared = bloodb_server_state_new(dir, .Some("rootkey"), false, bloodb.engine.StorageMode.Disk, 2u64)
+        defer bloodb_server_state_release(move rt_shared)
+        let host_shared: std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>> =
+            std.sync.Shared.new_mutex<bloodb.command.CommandHost>(bloodb.command.CommandHost.new(move eng))
+        defer std.sync.Shared.release_mutex<bloodb.command.CommandHost>(move host_shared)
+
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: Option.Some(1u64) },
+            workers: 2u64,
+            max_response_bytes: bloodb.doc.MAX_RESPONSE_BYTES,
+        })?
+        defer pool.release()
+
+        let (bound_srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            addr: parse_bind_addr("127.0.0.1")?,
+            port: 0u16,
+            config: http.Config { max_body: 16_777_216u64 },
+            max_conns: 32u64,
+            tick_ms: .None,
+            drain_ms: 1_000u64,
+        })?
+        defer handle.release()
+        let port = bound_srv.port()
+        let h_cli = bound_srv.handle()
+        defer h_cli.release()
+
+        provide { http.SseHub.None, BloodbWorkerHandler(host_shared, rt_shared) } {
+            scope {
+                let t_pool = fork {
+                    let p_run = pool.share()
+                    defer p_run.release()
+                    p_run.run()
+                }
+                defer {
+                    bloodb_server_state_close_permits(rt_shared)
+                    pool.close()
+                }
+                let t_cli = fork {
+                    let sh = h_cli.share()
+                    defer sh.release()
+                    defer sh.shutdown()
+                    let ok: bool = try {
+                        // 1. Off-lock setupAuth + AuthCache invalidation
+                        let sa_body = r#"{"action":"setupAuth","username":"admin","password":"strongpass"}"#
+                        let r_sa = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${sa_body.len()}\r\nConnection: close\r\n\r\n${sa_body}")?
+                        let ok1 = r_sa.contains("200 OK") && r_sa.contains("bdb_tok_")
+
+                        // 2. Large (>64 KiB) unauthenticated payload containing literal "apiKey" & "token" substrings rejected 401 on /api, /db/{col}/{op}, /api/stream
+                        let big_pad = std.bytes.Bytes.with_capacity(68_000u64)
+                        let bi: u64 = 0u64
+                        while bi < 68_000u64 {
+                            big_pad.push_byte(120u8)
+                            bi = bi + 1u64
+                        }
+                        let pad_s = big_pad.to_str()?
+                        let big_s = "{\"apiKey\":\"bogus\",\"token\":\"bogus\",\"pad\":\"${pad_s}\"}"
+                        let r_b1 = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${big_s.len()}\r\nConnection: close\r\n\r\n${big_s}")?
+                        let r_b2 = srv_test_http_call(port, "POST /db/users/find HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${big_s.len()}\r\nConnection: close\r\n\r\n${big_s}")?
+                        let r_b3 = srv_test_http_call(port, "POST /api/stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${big_s.len()}\r\nConnection: close\r\n\r\n${big_s}")?
+                        let ok2 = r_b1.contains("401 Unauthorized") && r_b2.contains("401 Unauthorized") && r_b3.contains("401 Unauthorized")
+
+                        // 3. Large (>64 KiB) payload with VALID leading apiKey passes precheck
+                        let big_ok_s = "{\"action\":\"count\",\"collection\":\"items\",\"apiKey\":\"rootkey\",\"pad\":\"${pad_s}\"}"
+                        let r_ok_big = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${big_ok_s.len()}\r\nConnection: close\r\n\r\n${big_ok_s}")?
+                        let ok3 = r_ok_big.contains("200 OK") && r_ok_big.contains("\"count\":0")
+
+                        // 4. Unified off-lock login on NDJSON /api, /api/stream, and REST /db/users/login
+                        let lg_body = r#"{"action":"login","username":"admin","password":"strongpass"}"#
+                        let r_nd = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nAccept: application/x-ndjson\r\nContent-Type: application/json\r\nContent-Length: ${lg_body.len()}\r\nConnection: close\r\n\r\n${lg_body}")?
+                        let r_st = srv_test_http_call(port, "POST /api/stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${lg_body.len()}\r\nConnection: close\r\n\r\n${lg_body}")?
+                        let rest_lg = r#"{"username":"admin","password":"strongpass"}"#
+                        let r_rs = srv_test_http_call(port, "POST /db/users/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${rest_lg.len()}\r\nConnection: close\r\n\r\n${rest_lg}")?
+                        let ok4 = r_nd.contains("200 OK") && r_nd.contains("application/x-ndjson") && r_nd.contains("bdb_tok_")
+                            && r_st.contains("200 OK") && r_st.contains("application/x-ndjson") && r_st.contains("bdb_tok_")
+                            && r_rs.contains("200 OK") && r_rs.contains("application/json") && r_rs.contains("bdb_tok_")
+
+                        // 5. Rate limiter enforced across /api/stream and REST /db/users/login
+                        let bad_rest = r#"{"username":"victim","password":"wrong"}"#
+                        let fi: u64 = 0u64
+                        while fi < bloodb.engine.LOGIN_MAX_FAILS_PER_USER {
+                            let _ = srv_test_http_call(port, "POST /db/users/login HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.1.2.${fi}\r\nContent-Type: application/json\r\nContent-Length: ${bad_rest.len()}\r\nConnection: close\r\n\r\n${bad_rest}")?
+                            fi = fi + 1u64
+                        }
+                        let bad_stream = r#"{"action":"login","username":"victim","password":"wrong"}"#
+                        let r_429_st = srv_test_http_call(port, "POST /api/stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bad_stream.len()}\r\nConnection: close\r\n\r\n${bad_stream}")?
+                        let ok5 = r_429_st.contains("429 ") && r_429_st.contains("RATE_LIMITED") && r_429_st.contains("Retry-After:")
+
+                        // 6. Off-lock createUser + updateUser on /api/stream invalidate AuthCache immediately
+                        let cu_body = r#"{"action":"createUser","username":"bob","password":"bobpass1","roles":["read"]}"#
+                        let r_cu = srv_test_http_call(port, "POST /api/stream HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${cu_body.len()}\r\nConnection: close\r\n\r\n${cu_body}")?
+                        let bob_lg1 = r#"{"action":"login","username":"bob","password":"bobpass1"}"#
+                        let r_bl1 = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bob_lg1.len()}\r\nConnection: close\r\n\r\n${bob_lg1}")?
+                        let upd_body = r#"{"action":"updateUser","username":"bob","password":"bobpass2"}"#
+                        let r_upd = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nAccept: application/x-ndjson\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${upd_body.len()}\r\nConnection: close\r\n\r\n${upd_body}")?
+                        let bob_lg2 = r#"{"action":"login","username":"bob","password":"bobpass2"}"#
+                        let r_bl2 = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bob_lg2.len()}\r\nConnection: close\r\n\r\n${bob_lg2}")?
+                        let ok6 = r_cu.contains("200 OK") && r_bl1.contains("200 OK") && r_upd.contains("200 OK") && r_bl2.contains("200 OK")
+
+                        // 7. REST POST /db/items/updateUser updates roles without route collection leak,
+                        //    while still rejecting a client-supplied collection field.
+                        let rest_upd = r#"{"username":"bob","roles":[{"role":"readWrite","collection":"items"}]}"#
+                        let r_ru = srv_test_http_call(port, "POST /db/items/updateUser HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${rest_upd.len()}\r\nConnection: close\r\n\r\n${rest_upd}")?
+                        let lu_body = r#"{"action":"listUsers"}"#
+                        let r_lu = srv_test_http_call(port, "POST /api HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${lu_body.len()}\r\nConnection: close\r\n\r\n${lu_body}")?
+                        let rest_upd_bad = r#"{"username":"bob","collection":"items","roles":["read"]}"#
+                        let r_ru_bad = srv_test_http_call(port, "POST /db/items/updateUser HTTP/1.1\r\nHost: localhost\r\nX-API-Key: rootkey\r\nContent-Type: application/json\r\nContent-Length: ${rest_upd_bad.len()}\r\nConnection: close\r\n\r\n${rest_upd_bad}")?
+                        let ok7 = r_ru.contains("200 OK") && r_ru.contains("\"updated\":\"bob\"")
+                            && r_lu.contains("200 OK") && r_lu.contains("readWrite")
+                            && r_ru_bad.contains("400 ") && r_ru_bad.contains("Unknown field 'collection'")
+
+                        ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
                     } catch {
                         std.sys.IoError { .. } => false
                         std.Malformed { .. } => false

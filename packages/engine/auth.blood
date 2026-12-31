@@ -11,8 +11,6 @@ pub const LOGIN_RATE_WINDOW_MS: i64 = 60_000i64
 pub const LOGIN_MAX_FAILS_PER_USER: u64 = 10u64
 /// Maximum failed login attempts per client IP header within `LOGIN_RATE_WINDOW_MS`.
 pub const LOGIN_MAX_FAILS_PER_IP: u64 = 20u64
-/// Maximum global failed login attempts across all clients within `LOGIN_RATE_WINDOW_MS`.
-pub const LOGIN_MAX_FAILS_GLOBAL: u64 = 60u64
 /// Maximum tracked username/IP keys in `LoginRateLimiter` to bound memory under spray attacks.
 pub const LOGIN_RATE_MAX_BUCKETS: u64 = 4_096u64
 
@@ -57,6 +55,12 @@ pub struct LoginChallenge {
     pub secret_hex: str,
 }
 
+/// Precomputed Argon2id password salt and hash for off-lock user-management mutations.
+pub struct HashedPassword {
+    pub salt_hex: str,
+    pub pw_hash_hex: str,
+}
+
 /// Lightweight metadata signature of `<data_dir>/auth.bdb` for change detection without holding `Engine`.
 @derive(Copy, std.Eq)
 pub struct AuthFileSig {
@@ -86,11 +90,10 @@ pub struct RateWindow {
     pub count: u64,
 }
 
-/// Bounded in-memory login failure rate limiter (per-username, per-client-IP, and global).
+/// Bounded in-memory login failure rate limiter (isolated per-username and per-client-IP windows).
 pub struct LoginRateLimiter {
     pub user_windows: std.Map<str, RateWindow>,
     pub ip_windows: std.Map<str, RateWindow>,
-    pub global_window: RateWindow,
 }
 
 /// Create an empty uninitialized `AuthStore`.
@@ -129,7 +132,7 @@ pub fn auth_generate_api_key() -> str needs { std.sys.Random } fails { bloodb.do
 }
 
 /// Validate a username for new accounts (non-empty, no `|` delimiter, no ASCII control bytes).
-priv fn validate_username(username: str) fails { bloodb.doc.DbError } {
+pub fn auth_validate_username(username: str) fails { bloodb.doc.DbError } {
     if username.trim().is_empty() {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Username required and cannot be empty" }
     }
@@ -142,6 +145,19 @@ priv fn validate_username(username: str) fails { bloodb.doc.DbError } {
             fail bloodb.doc.DbError.ValidationFailed { msg: "Username cannot contain control characters" }
         }
         i = i + 1u64
+    }
+}
+
+/// Validate plaintext password length and compute a fresh random salt + Argon2id hash (lock-free).
+pub fn auth_prepare_password_hash(password: str, min_len_msg: str) -> HashedPassword needs { std.sys.Random } fails { bloodb.doc.DbError } {
+    if password.len() < 4u64 {
+        fail bloodb.doc.DbError.ValidationFailed { msg: min_len_msg.clone() }
+    }
+    let salt = random_bytes(16u64)?
+    let pw_hash = hash_password_argon2id(password, salt.view_of())?
+    HashedPassword {
+        salt_hex: bloodb.doc.hex_encode(salt.view_of()),
+        pw_hash_hex: pw_hash,
     }
 }
 
@@ -462,32 +478,27 @@ priv fn verify_session_token(store: AuthStore, token: str, now_ms: i64) -> Optio
     .Some((uname, tok_gen))
 }
 
-/// Bootstrap RBAC with initial `root` admin user (fails if already initialized).
-pub fn auth_setup_root(
+/// Commit RBAC bootstrap with initial `root` admin user using a precomputed Argon2id hash (no Argon2id under lock).
+pub fn auth_setup_root_hashed(
     data_dir: str,
     username: str,
-    password: str,
+    hashed: HashedPassword,
     now_ms: i64,
 ) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     let store = load_auth_store(data_dir)?
     if store.initialized {
         fail bloodb.doc.DbError.Forbidden { msg: "Auth is already initialized" }
     }
-    validate_username(username)?
-    if password.len() < 4u64 {
-        fail bloodb.doc.DbError.ValidationFailed { msg: "Username required and password must be at least 4 characters" }
-    }
+    auth_validate_username(username)?
     let secret = random_bytes(32u64)?
-    let salt = random_bytes(16u64)?
     let api_key = auth_generate_api_key()?
-    let pw_hash = hash_password_argon2id(password, salt.view_of())?
     store.initialized = true
     store.secret_hex = bloodb.doc.hex_encode(secret.view_of())
     let tgen = auth_alloc_gen(mut store)
     store.users.insert(username.clone(), UserRecord {
         username: username.clone(),
-        salt_hex: bloodb.doc.hex_encode(salt.view_of()),
-        pw_hash_hex: pw_hash,
+        salt_hex: hashed.salt_hex.clone(),
+        pw_hash_hex: hashed.pw_hash_hex.clone(),
         api_key: .Some(api_key.clone()),
         roles: [RoleGrant { role: "root", collection: .None }],
         token_gen: tgen,
@@ -557,32 +568,27 @@ pub fn auth_login(
     auth_verify_login_challenge(ch, password, now_ms, effective_ttl)?
 }
 
-/// Create a new user in `auth.bdb` and return its generated API key.
-pub fn auth_create_user(
+/// Commit a new user in `auth.bdb` using a precomputed Argon2id hash (no Argon2id under lock).
+pub fn auth_create_user_hashed(
     data_dir: str,
     username: str,
-    password: str,
+    hashed: HashedPassword,
     roles: Vec<RoleGrant>,
 ) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
     let store = load_auth_store(data_dir)?
     if !store.initialized {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
     }
-    validate_username(username)?
-    if password.len() < 4u64 {
-        fail bloodb.doc.DbError.ValidationFailed { msg: "Username required and password must be at least 4 characters" }
-    }
+    auth_validate_username(username)?
     if store.users.contains(username) {
         fail bloodb.doc.DbError.DuplicateKey { msg: "User '${username}' already exists" }
     }
-    let salt = random_bytes(16u64)?
     let api_key = auth_generate_api_key()?
-    let pw_hash = hash_password_argon2id(password, salt.view_of())?
     let tgen = auth_alloc_gen(mut store)
     store.users.insert(username.clone(), UserRecord {
         username: username.clone(),
-        salt_hex: bloodb.doc.hex_encode(salt.view_of()),
-        pw_hash_hex: pw_hash,
+        salt_hex: hashed.salt_hex.clone(),
+        pw_hash_hex: hashed.pw_hash_hex.clone(),
         api_key: .Some(api_key.clone()),
         roles: roles.clone(),
         token_gen: tgen,
@@ -595,6 +601,25 @@ pub fn auth_create_user(
     (out, store)
 }
 
+/// Create a new user in `auth.bdb` and return its generated API key.
+pub fn auth_create_user(
+    data_dir: str,
+    username: str,
+    password: str,
+    roles: Vec<RoleGrant>,
+) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
+    let store = load_auth_store(data_dir)?
+    if !store.initialized {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
+    }
+    auth_validate_username(username)?
+    if store.users.contains(username) {
+        fail bloodb.doc.DbError.DuplicateKey { msg: "User '${username}' already exists" }
+    }
+    let hashed = auth_prepare_password_hash(password, "Username required and password must be at least 4 characters")?
+    auth_create_user_hashed(data_dir, username, hashed, roles)?
+}
+
 /// Requested API key update mode for `auth_update_user`.
 @derive(Copy)
 pub enum ApiKeyAction {
@@ -603,12 +628,11 @@ pub enum ApiKeyAction {
     Revoke,
 }
 
-/// Update a user's password, roles, and/or API key in `auth.bdb`.
-/// Bumps `token_gen` on password or role change, and rotates (or revokes) existing `api_key` on password change.
-pub fn auth_update_user(
+/// Commit a user update in `auth.bdb` using an optional precomputed Argon2id hash (no Argon2id under lock).
+pub fn auth_update_user_hashed(
     data_dir: str,
     username: str,
-    new_password: Option<str>,
+    new_password: Option<HashedPassword>,
     new_roles: Option<Vec<RoleGrant>>,
     key_action: ApiKeyAction,
 ) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
@@ -623,13 +647,9 @@ pub fn auth_update_user(
     let bump_session = false
     let rotated_key: Option<str> = .None
     let did_revoke = false
-    if new_password is .Some(npw) {
-        if npw.len() < 4u64 {
-            fail bloodb.doc.DbError.ValidationFailed { msg: "Password must be at least 4 characters" }
-        }
-        let salt = random_bytes(16u64)?
-        user.salt_hex = bloodb.doc.hex_encode(salt.view_of())
-        user.pw_hash_hex = hash_password_argon2id(npw, salt.view_of())?
+    if new_password is .Some(hp) {
+        user.salt_hex = hp.salt_hex.clone()
+        user.pw_hash_hex = hp.pw_hash_hex.clone()
         bump_session = true
         if key_action is .Revoke {
             user.api_key = .None
@@ -665,6 +685,29 @@ pub fn auth_update_user(
         bloodb.doc.set_field(mut out, "apiKeyRevoked", bloodb.doc.DocValue.Bool(true))
     }
     (out, store)
+}
+
+/// Update a user's password, roles, and/or API key in `auth.bdb`.
+/// Bumps `token_gen` on password or role change, and rotates (or revokes) existing `api_key` on password change.
+pub fn auth_update_user(
+    data_dir: str,
+    username: str,
+    new_password: Option<str>,
+    new_roles: Option<Vec<RoleGrant>>,
+    key_action: ApiKeyAction,
+) -> (bloodb.doc.DocValue, AuthStore) needs { std.sys.Fs, std.sys.Random } fails { bloodb.doc.DbError } {
+    let store = load_auth_store(data_dir)?
+    if !store.initialized {
+        fail bloodb.doc.DbError.ValidationFailed { msg: "Auth is not initialized" }
+    }
+    if !store.users.contains(username) {
+        fail bloodb.doc.DbError.NotFound { msg: "User '${username}' not found" }
+    }
+    let hashed_opt: Option<HashedPassword> = match new_password {
+        .Some(npw) => .Some(auth_prepare_password_hash(npw, "Password must be at least 4 characters")?)
+        .None => .None
+    }
+    auth_update_user_hashed(data_dir, username, hashed_opt, new_roles, key_action)?
 }
 
 /// Drop a user from `auth.bdb` and bump `next_gen` so recreated users never inherit old session generations.
@@ -865,7 +908,6 @@ pub fn LoginRateLimiter.new() -> LoginRateLimiter {
     LoginRateLimiter {
         user_windows: std.Map.new<str, RateWindow>(),
         ip_windows: std.Map.new<str, RateWindow>(),
-        global_window: RateWindow { window_start_ms: 0i64, count: 0u64 },
     }
 }
 
@@ -877,18 +919,10 @@ pub fn LoginRateLimiter.check(
     now_ms: i64,
 ) -> Option<u64> {
     let best_retry: Option<u64> = .None
-    if window_retry_secs(rl.global_window, LOGIN_MAX_FAILS_GLOBAL, now_ms) is .Some(gs) {
-        best_retry = .Some(gs)
-    } else if rl.global_window.count > 0u64 && (now_ms < rl.global_window.window_start_ms || (now_ms - rl.global_window.window_start_ms) >= LOGIN_RATE_WINDOW_MS) {
-        rl.global_window = RateWindow { window_start_ms: 0i64, count: 0u64 }
-    }
     if !username.is_empty() {
         if rl.user_windows.lookup(username) is .Some(uw) {
             if window_retry_secs(uw, LOGIN_MAX_FAILS_PER_USER, now_ms) is .Some(us) {
-                best_retry = match best_retry {
-                    .Some(prev) => .Some(if us > prev { us } else { prev })
-                    .None => .Some(us)
-                }
+                best_retry = .Some(us)
             } else if now_ms < uw.window_start_ms || (now_ms - uw.window_start_ms) >= LOGIN_RATE_WINDOW_MS {
                 let _ = rl.user_windows.remove(username)
             }
@@ -918,7 +952,6 @@ pub fn LoginRateLimiter.record_failure(
     client_ip: Option<str>,
     now_ms: i64,
 ) {
-    rl.global_window = bump_rate_window(rl.global_window, now_ms)
     if !username.is_empty() {
         let cur = rl.user_windows.lookup(username) ?? RateWindow { window_start_ms: 0i64, count: 0u64 }
         if !rl.user_windows.contains(username) {
@@ -937,7 +970,7 @@ pub fn LoginRateLimiter.record_failure(
     }
 }
 
-/// Reset per-username failure streak after a successful login (preserving IP/global failure windows).
+/// Reset per-username failure streak after a successful login (preserving IP failure windows).
 pub fn LoginRateLimiter.record_success(mut rl: LoginRateLimiter, username: str) {
     if !username.is_empty() {
         let _ = rl.user_windows.remove(username)
