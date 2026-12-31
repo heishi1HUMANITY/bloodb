@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -136,6 +138,74 @@ class TestVerifyVersionParity(unittest.TestCase):
     def test_repo_static_parity_passes(self) -> None:
         res = vvp.check_static_parity(vvp.REPO_ROOT)
         self.assertRegex(res["version"], r"^[0-9]+\.[0-9]+\.[0-9]+")
+
+    def _spawn_python(self, code: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def _cleanup_proc(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    def test_read_ready_json_line_times_out_on_partial_line_while_child_alive(self) -> None:
+        proc = self._spawn_python(
+            'import sys, time; sys.stdout.write("{\\"ready\\":"); sys.stdout.flush(); time.sleep(5)'
+        )
+        try:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                vvp._read_ready_json_line(proc, timeout=0.1)
+            elapsed = time.monotonic() - start
+            self.assertIsNone(proc.poll(), "Helper should time out before the child exits")
+            self.assertLess(elapsed, 2.0)
+        finally:
+            self._cleanup_proc(proc)
+
+    def test_read_ready_json_line_times_out_on_delayed_complete_line(self) -> None:
+        proc = self._spawn_python(
+            'import sys, time; time.sleep(0.5); print("{}", flush=True)'
+        )
+        try:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                vvp._read_ready_json_line(proc, timeout=0.05)
+            elapsed = time.monotonic() - start
+            self.assertIsNone(proc.poll(), "Helper should time out before delayed line is emitted")
+            self.assertLess(elapsed, 0.4)
+        finally:
+            self._cleanup_proc(proc)
+
+    def test_read_ready_json_line_valid_and_early_exit(self) -> None:
+        proc = self._spawn_python(
+            'print(\'{"ready": true, "version": "0.3.1"}\', flush=True)'
+        )
+        try:
+            doc = vvp._read_ready_json_line(proc, timeout=2.0)
+            self.assertEqual(doc, {"ready": True, "version": "0.3.1"})
+        finally:
+            self._cleanup_proc(proc)
+
+        err_proc = self._spawn_python(
+            'import sys; sys.stderr.write("startup boom\\n"); sys.exit(2)'
+        )
+        try:
+            with self.assertRaisesRegex(ValueError, r"exited early \(2\).*startup boom"):
+                vvp._read_ready_json_line(err_proc, timeout=2.0)
+        finally:
+            self._cleanup_proc(err_proc)
 
 
 if __name__ == "__main__":

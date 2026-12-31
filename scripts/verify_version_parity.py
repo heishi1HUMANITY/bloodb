@@ -24,12 +24,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from typing import Any
@@ -297,17 +299,52 @@ def _probe_cgi_health(binary: Path, cgi_dir: Path, expected_engine: str) -> str:
 def _read_ready_json_line(proc: subprocess.Popen[str], timeout: float = 15.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     assert proc.stdout is not None
-    while time.monotonic() < deadline:
-        line = proc.stdout.readline()
-        if line:
-            return json.loads(line.strip())
-        if proc.poll() is not None:
-            stderr = proc.stderr.read() if proc.stderr is not None else ""
-            raise ValueError(
-                f"bloodb serve exited early ({proc.returncode}) before --ready-json: {stderr.strip()!r}"
-            )
-        time.sleep(0.05)
-    raise TimeoutError("Timed out waiting for --ready-json line from bloodb serve")
+    stdout = proc.stdout
+    result_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        try:
+            line = stdout.readline()
+            if line:
+                result_queue.put(("line", line))
+            else:
+                result_queue.put(("eof", ""))
+        except Exception as exc:  # noqa: BLE001
+            result_queue.put(("error", exc))
+
+    reader_thread = threading.Thread(
+        target=_reader,
+        name="bloodb-ready-json-reader",
+        daemon=True,
+    )
+    reader_thread.start()
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Timed out waiting for --ready-json line from bloodb serve")
+
+    try:
+        kind, payload = result_queue.get(timeout=remaining)
+    except queue.Empty as exc:
+        raise TimeoutError("Timed out waiting for --ready-json line from bloodb serve") from exc
+
+    if kind == "line":
+        return json.loads(payload.strip())
+    if kind == "error":
+        raise payload
+
+    wait_budget = max(0.0, min(deadline - time.monotonic(), 1.0))
+    if proc.poll() is None and wait_budget > 0:
+        try:
+            proc.wait(timeout=wait_budget)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is not None:
+        stderr = proc.stderr.read() if proc.stderr is not None else ""
+        raise ValueError(
+            f"bloodb serve exited early ({proc.returncode}) before --ready-json: {stderr.strip()!r}"
+        )
+    raise ValueError("bloodb serve closed stdout before emitting --ready-json")
 
 
 def check_runtime_parity(binary: Path, expected_version: str) -> dict[str, Any]:
