@@ -14,8 +14,6 @@
 ///   blood run scripts/verify.blood
 namespace verify;
 
-const EXPECTED_VERSION: str = "bloodb 0.3.1";
-
 struct VerifyError {
     msg: str,
 }
@@ -1737,8 +1735,40 @@ fn gate6_wire_and_replication(
 // Entry Point
 // ---------------------------------------------------------------------------
 
+fn read_package_version(repo_root: str) -> str needs { std.sys.Fs } fails { VerifyError, std.sys.IoError } {
+    let pkg_path = std.path.join(repo_root, "app/bloodb/package.blood")
+    let text = try { std.sys.Fs.read_text(pkg_path)? } catch {
+        std.Malformed { .. } => fail VerifyError { msg: "Invalid UTF-8 in ${pkg_path}" },
+        e => fail e,
+    }
+    let found: Option<str> = .None
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("version:") {
+            let rest = line[8..line.len()].trim()
+            if rest.len() < 2u64 || !rest.starts_with("\"") || !rest.ends_with("\"") {
+                fail VerifyError { msg: "Malformed version line in ${pkg_path}: ${line}" }
+            }
+            let ver = rest[1..rest.len() - 1u64].clone()
+            if ver.is_empty() {
+                fail VerifyError { msg: "Empty version in ${pkg_path}" }
+            }
+            if found is .Some(_) {
+                fail VerifyError { msg: "Multiple version lines in ${pkg_path}" }
+            }
+            found = .Some(ver)
+        }
+    }
+    match found {
+        .Some(v) => v,
+        .None => fail VerifyError { msg: "Could not find version in ${pkg_path}" },
+    }
+}
+
 fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { VerifyError, std.sys.IoError } {
     let repo_root = find_repo_root()?
+    let pkg_version = read_package_version(repo_root)?
+    let expected_version = "bloodb ${pkg_version}"
     let blood_bin = resolve_blood_bin()?
     let tenv = tool_env()
     let cenv = clean_env()
@@ -1749,7 +1779,7 @@ fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Pr
     run_inherit(blood_bin, ["test"], repo_root, tenv, "blood test")?
 
     // Gate 2/6
-    println_out("=== Gate 2/6: Build dist/bloodb & dist/bloodb.cgi (v0.3.1) ===")?
+    println_out("=== Gate 2/6: Build dist/bloodb & dist/bloodb.cgi (v${pkg_version}) ===")?
     run_inherit(blood_bin, ["run", std.path.join(repo_root, "scripts/build.blood")], repo_root, tenv, "scripts/build.blood")?
     let bin_native = std.path.join(repo_root, "dist/bloodb")
     let bin_cgi = std.path.join(repo_root, "dist/bloodb.cgi")
@@ -1757,8 +1787,8 @@ fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Pr
     let v2 = run_capture(bin_cgi, ["--version"], cenv, "dist/bloodb.cgi --version")?.trim()
     println_out(v1)?
     println_out(v2)?
-    check_eq_str(v1, EXPECTED_VERSION, "dist/bloodb --version")?
-    check_eq_str(v2, EXPECTED_VERSION, "dist/bloodb.cgi --version")?
+    check_eq_str(v1, expected_version, "dist/bloodb --version")?
+    check_eq_str(v2, expected_version, "dist/bloodb.cgi --version")?
 
     let tmp = std.r#test.TempDir.with_prefix("bloodb_verify_")?
     defer tmp.close_quiet()
