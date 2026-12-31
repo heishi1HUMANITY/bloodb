@@ -2,7 +2,7 @@ namespace bloodb
 
 /// Embedded zero-dependency dark-theme HTML/CSS/JS management console for BlooDB.
 /// Auto-detects whether it is served via `bloodb serve` (`POST /api`) or CGI (`POST <self.cgi>`).
-pub const STUDIO_HTML: str = r#"<!DOCTYPE html>
+priv const STUDIO_HTML_HEAD: str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -48,7 +48,9 @@ label.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight
 <body>
 <div class="app">
   <aside class="side">
-    <div class="brand"><svg viewBox='26 12 76 104' width='15' height='20' fill='#dc1f3a' aria-hidden='true'><path d='M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z'/></svg><span>BlooDB</span><span class="badge">v0.3.1</span></div>
+    <div class="brand"><svg viewBox='26 12 76 104' width='15' height='20' fill='#dc1f3a' aria-hidden='true'><path d='M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z'/></svg><span>BlooDB</span><span class="badge">v"#
+
+priv const STUDIO_HTML_TAIL: str = r#"</span></div>
     <div class="stats">
       <div class="stat"><div class="k">Last LSN</div><div class="v" id="st-lsn">0</div></div>
       <div class="stat"><div class="k">Gen</div><div class="v" id="st-gen">0</div></div>
@@ -668,3 +670,8 @@ refreshStats();
 </body>
 </html>
 "#
+
+/// Render the embedded BlooDB Studio HTML with the canonical release version badge.
+pub fn studio_html() -> str {
+    "${STUDIO_HTML_HEAD}${bloodb.doc.BLOODB_VERSION}${STUDIO_HTML_TAIL}"
+}
