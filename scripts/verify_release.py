@@ -363,25 +363,35 @@ def verify_assets(
     return result
 
 
+def _unwrap_npm_json_object(raw: object, *, label: str = "npm metadata") -> dict[str, object]:
+    """Accept npm <=11 JSON objects and npm 12+ single-element object arrays."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        if len(raw) == 1 and isinstance(raw[0], dict):
+            return raw[0]
+        raise ValueError(f"{label} must be a JSON object or single-element array containing a JSON object")
+    raise ValueError(f"{label} must be a JSON object")
+
+
 def verify_npm_metadata(
-    meta: dict[str, object],
+    meta: object,
     expected_version: str,
     expected_git_head: str | None,
 ) -> dict[str, object]:
-    if not isinstance(meta, dict):
-        raise ValueError("npm metadata must be a JSON object")
-    actual_ver = meta.get("version")
+    meta_obj = _unwrap_npm_json_object(meta, label="npm metadata")
+    actual_ver = meta_obj.get("version")
     if actual_ver != expected_version:
         raise ValueError(f"npm package version mismatch: expected {expected_version!r}, got {actual_ver!r}")
     if expected_git_head:
-        actual_head = meta.get("gitHead")
+        actual_head = meta_obj.get("gitHead")
         if not isinstance(actual_head, str) or not actual_head:
             raise ValueError(f"npm metadata missing gitHead (expected {expected_git_head!r})")
         if actual_head != expected_git_head:
             raise ValueError(
                 f"npm metadata gitHead mismatch: expected {expected_git_head!r}, got {actual_head!r}"
             )
-    return meta
+    return meta_obj
 
 
 def _build_stripped_npm_env(
@@ -511,13 +521,14 @@ def verify_npm(
                 if not raw_tags:
                     raise RuntimeError(f"npm view {package_name} dist-tags returned empty/invalid JSON output")
                 try:
-                    dist_tags = json.loads(raw_tags)
+                    raw_dist_tags = json.loads(raw_tags)
                 except json.JSONDecodeError as exc:
                     raise RuntimeError(
                         f"npm view {package_name} dist-tags returned empty/invalid JSON output: {exc}"
                     ) from exc
-                if not isinstance(dist_tags, dict) or dist_tags.get("latest") != clean_version:
-                    latest_val = dist_tags.get("latest") if isinstance(dist_tags, dict) else dist_tags
+                dist_tags = _unwrap_npm_json_object(raw_dist_tags, label="npm dist-tags")
+                if dist_tags.get("latest") != clean_version:
+                    latest_val = dist_tags.get("latest")
                     raise ValueError(
                         f"npm dist-tag 'latest' for {package_name} is {latest_val!r}, expected {clean_version!r}"
                     )
@@ -534,10 +545,17 @@ def verify_npm(
             encoding="utf-8",
         )
 
+        # Explicitly test postinstall binary materialization on npm <=11 and npm 12+
+        # (matching scripts/verify_examples.py).
+        install_env = {
+            **env,
+            "npm_config_ignore_scripts": "false",
+            "npm_config_dangerously_allow_all_scripts": "true",
+        }
         install_proc = subprocess.run(
             ["npm", "install", "-D", "--no-audit", "--no-fund", install_spec],
             cwd=str(proj_dir),
-            env=env,
+            env=install_env,
             text=True,
             capture_output=True,
             check=False,

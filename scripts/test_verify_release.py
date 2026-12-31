@@ -640,6 +640,72 @@ class VerifyReleaseTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_verify_npm_metadata_npm12_array_and_fail_closed(self):
+        # npm 12+ single-element array wrapping the metadata object succeeds
+        meta = vr.verify_npm_metadata(
+            [{"version": "0.3.2", "gitHead": "abc123"}],
+            "0.3.2",
+            "abc123",
+        )
+        self.assertEqual(meta["version"], "0.3.2")
+
+        # Fail closed on empty arrays, multi-element arrays, and non-dict entries
+        for bad in ([], [{"version": "0.3.2"}, {"version": "0.3.2"}], ["0.3.2"], "bad"):
+            with self.assertRaises(ValueError):
+                vr.verify_npm_metadata(bad, "0.3.2", None)
+
+    def test_verify_npm_sets_postinstall_env_flags_and_accepts_npm12_arrays(self):
+        captured_install_env: dict[str, str] = {}
+
+        def fake_run(cmd, cwd, env, text, capture_output, check):
+            if cmd[:3] == ["npm", "view", "@bloodb/bloodb@0.3.2"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps([{"version": "0.3.2", "gitHead": "deadbeef"}]), ""
+                )
+            if cmd[:4] == ["npm", "view", "@bloodb/bloodb", "dist-tags"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps([{"latest": "0.3.2"}]), ""
+                )
+            if cmd[:2] == ["npm", "install"]:
+                captured_install_env.update(env)
+                pkg_dir = Path(cwd) / "node_modules" / "@bloodb" / "bloodb"
+                (pkg_dir / "vendor").mkdir(parents=True, exist_ok=True)
+                (pkg_dir / "package.json").write_text(
+                    json.dumps({"name": "@bloodb/bloodb", "version": "0.3.2"}),
+                    encoding="utf-8",
+                )
+                vendor_bin = pkg_dir / "vendor" / "bloodb-linux-x64"
+                vendor_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                vendor_bin.chmod(0o755)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:3] == ["npx", "--no-install", "bloodb"]:
+                return subprocess.CompletedProcess(cmd, 0, "bloodb 0.3.2\n", "")
+            if cmd[0] == "node":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({"ok": True, "engine": "BlooDB 0.3.2", "httpUrl": "http://127.0.0.1:0"}) + "\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(repo, pkg_ver="0.3.2", npm_ver="0.3.2")
+            with mock.patch.object(vr.pr, "detect_host_platform", return_value="linux-x64"):
+                with mock.patch.object(vr.subprocess, "run", side_effect=fake_run):
+                    with mock.patch.object(vr.os, "access", return_value=True):
+                        res = vr.verify_npm(
+                            version="0.3.2",
+                            expected_git_head="deadbeef",
+                            repo_root=repo,
+                        )
+        self.assertEqual(res["version"], "0.3.2")
+        self.assertEqual(captured_install_env.get("npm_config_ignore_scripts"), "false")
+        self.assertEqual(
+            captured_install_env.get("npm_config_dangerously_allow_all_scripts"), "true"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
