@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Drop-in MongoDB-compatible test database</strong><br>
-  Fast in-memory startup · Tiny standalone binary · Zero npm deps · No Docker<br>
+  <!-- BEGIN:BENCHMARK_HERO -->2.9 ms in-memory startup · ~6.5 MiB binary · Zero npm deps · No Docker<!-- END:BENCHMARK_HERO --><br>
   Written in pure safe <a href="https://github.com/anomalyco/blood">Blood</a>. Prebuilt for Linux (x64 / arm64) and Apple Silicon.
 </p>
 

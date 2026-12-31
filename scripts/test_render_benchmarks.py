@@ -68,7 +68,7 @@ class RenderBenchmarksTests(unittest.TestCase):
         self.assertGreaterEqual(data["provenance"]["pairs"], 5)
         readme_text = (REPO_ROOT / rb.README_REL).read_text(encoding="utf-8")
         self.assertIn("<strong>Drop-in MongoDB-compatible test database</strong>", readme_text)
-        self.assertIn("Fast in-memory startup · Tiny standalone binary · Zero npm deps · No Docker", readme_text)
+        self.assertIn(rb.render_readme_hero_line(data), readme_text)
 
     def test_cli_check_and_render_check_pass(self) -> None:
         for argv in (["--repo-root", str(REPO_ROOT), "check"], ["--repo-root", str(REPO_ROOT), "render", "--check"]):
@@ -453,6 +453,26 @@ class RenderBenchmarksTests(unittest.TestCase):
                 .replace(rb.README_BENCH_END, rb.README_BENCH_BEGIN)
                 .replace("TMP_END", rb.README_BENCH_END),
             ),
+            (
+                "missing_hero",
+                lambda t: t.replace(rb.README_HERO_BEGIN, "").replace(rb.README_HERO_END, ""),
+            ),
+            (
+                "dup_hero_begin",
+                lambda t: t.replace(rb.README_HERO_BEGIN, f"{rb.README_HERO_BEGIN}{rb.README_HERO_BEGIN}"),
+            ),
+            (
+                "swapped_hero",
+                lambda t: t.replace(rb.README_HERO_BEGIN, "TMP_END")
+                .replace(rb.README_HERO_END, rb.README_HERO_BEGIN)
+                .replace("TMP_END", rb.README_HERO_END),
+            ),
+            (
+                "overlapping_hero_bench",
+                lambda t: t.replace(rb.README_HERO_END, "").replace(
+                    rb.README_BENCH_BEGIN, f"{rb.README_BENCH_BEGIN}{rb.README_HERO_END}"
+                ),
+            ),
         ]
         for name, mut in mutations:
             for argv in (["check"], ["render", "--check"], ["render", "--write"]):
@@ -568,6 +588,49 @@ class RenderBenchmarksTests(unittest.TestCase):
             self.assertIn("2.6× more", readme_md)
             self.assertIn("~1× (equal)", readme_md)
             self.assertNotIn("~0× less", readme_md)
+
+    def test_benchmark_hero_auto_sync_and_tamper_detection(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = _stage_temp_repo(Path(tmp))
+            rdm = root / rb.README_REL
+            orig = rdm.read_text(encoding="utf-8")
+
+            # 1. Tampering hero text inside markers fails check & render --check, then render --write repairs it
+            tampered = orig.replace("2.9 ms in-memory startup", "9.9 ms in-memory startup", 1)
+            self.assertNotEqual(tampered, orig)
+            rdm.write_text(tampered, encoding="utf-8")
+            with self.assertRaises(rb.BenchValidationError):
+                rb.check_repo(root)
+            with self.assertRaises(rb.BenchValidationError):
+                rb.render_all(root, write=False)
+            rb.render_all(root, write=True)
+            self.assertEqual(rdm.read_text(encoding="utf-8"), orig)
+
+            # 2. Mutating bench1 startup_ms, portable_binary_bytes, and npm_dependencies_count auto-updates hero
+            d = _load_bench_json(root)
+            for r in d["bench1"]["runs"]["bloodb_memory"]:
+                r["startup_ms"] = 1.44
+                r["total_ms"] = round(float(r["startup_ms"]) + float(r["ping_ms"]) + float(r["teardown_ms"]), 3)
+            for k in ("startup_ms", "total_ms"):
+                vals = [float(r[k]) for r in d["bench1"]["runs"]["bloodb_memory"]]
+                d["bench1"]["summary"]["bloodb_memory"][k] = {
+                    "min": min(vals),
+                    "median": statistics.median(vals),
+                    "max": max(vals),
+                }
+            b1_m_med = float(d["bench1"]["summary"]["mongoms"]["total_ms"]["median"])
+            b1_mem_med = float(d["bench1"]["summary"]["bloodb_memory"]["total_ms"]["median"])
+            d["speedup_bench1_memory_x"] = round(b1_m_med / b1_mem_med, 2)
+            d["system"]["bloodb_packaging"]["portable_binary_bytes"] = int(5.2 * 1024 * 1024)
+            _write_bench_json(root, d)
+
+            rb.render_all(root, write=True)
+            rb.check_repo(root)
+            updated_rdm = rdm.read_text(encoding="utf-8")
+            self.assertIn(
+                f"{rb.README_HERO_BEGIN}1.4 ms in-memory startup · ~5.2 MiB binary · Zero npm deps · No Docker{rb.README_HERO_END}",
+                updated_rdm,
+            )
 
 
 if __name__ == "__main__":

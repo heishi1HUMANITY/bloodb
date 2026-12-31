@@ -26,6 +26,8 @@ SVG_FILES = {
     "footprint_light": Path("assets/svg/bench-footprint-light.svg"),
 }
 
+README_HERO_BEGIN = "<!-- BEGIN:BENCHMARK_HERO -->"
+README_HERO_END = "<!-- END:BENCHMARK_HERO -->"
 README_BENCH_BEGIN = "<!-- BEGIN:BENCHMARK_SUMMARY -->"
 README_BENCH_END = "<!-- END:BENCHMARK_SUMMARY -->"
 README_COMPAT_BEGIN = "<!-- BEGIN:COMPAT_SCORECARD -->"
@@ -1514,6 +1516,20 @@ def render_readme_benchmark_block(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_readme_hero_line(data: dict[str, Any]) -> str:
+    b1s = data["bench1"]["summary"]
+    pkg = data["system"]["bloodb_packaging"]
+    startup_ms = float(b1s["bloodb_memory"]["startup_ms"]["median"])
+    bin_b_mib = int(pkg["portable_binary_bytes"]) / (1024.0 * 1024.0)
+    npm_deps = int(pkg["npm_dependencies_count"])
+    deps_label = "Zero npm deps" if npm_deps == 0 else f"{npm_deps} npm deps"
+    return (
+        f"{README_HERO_BEGIN}"
+        f"{startup_ms:.1f} ms in-memory startup · ~{bin_b_mib:.1f} MiB binary · {deps_label} · No Docker"
+        f"{README_HERO_END}"
+    )
+
+
 def _find_marker_pair(readme_text: str, begin: str, end: str, label: str) -> tuple[int, int]:
     b_idx = readme_text.find(begin)
     e_idx = readme_text.find(end)
@@ -1528,22 +1544,38 @@ def _find_marker_pair(readme_text: str, begin: str, end: str, label: str) -> tup
     return b_idx, e_idx
 
 
-def _assert_disjoint_marker_pairs(readme_text: str) -> tuple[tuple[int, int], tuple[int, int]]:
+def _assert_disjoint_marker_pairs(
+    readme_text: str,
+) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
+    hero_pair = _find_marker_pair(readme_text, README_HERO_BEGIN, README_HERO_END, "BENCHMARK_HERO")
     bench_pair = _find_marker_pair(readme_text, README_BENCH_BEGIN, README_BENCH_END, "BENCHMARK_SUMMARY")
     compat_pair = _find_marker_pair(readme_text, README_COMPAT_BEGIN, README_COMPAT_END, "COMPAT_SCORECARD")
-    bench_span_end = bench_pair[1] + len(README_BENCH_END)
-    compat_span_end = compat_pair[1] + len(README_COMPAT_END)
-    if not (bench_span_end <= compat_pair[0] or compat_span_end <= bench_pair[0]):
-        raise BenchValidationError(
-            "README.md BENCHMARK_SUMMARY and COMPAT_SCORECARD marker blocks must be strictly disjoint"
-        )
-    return bench_pair, compat_pair
+    spans = [
+        ("BENCHMARK_HERO", hero_pair[0], hero_pair[1] + len(README_HERO_END)),
+        ("BENCHMARK_SUMMARY", bench_pair[0], bench_pair[1] + len(README_BENCH_END)),
+        ("COMPAT_SCORECARD", compat_pair[0], compat_pair[1] + len(README_COMPAT_END)),
+    ]
+    for i in range(len(spans)):
+        for j in range(i + 1, len(spans)):
+            la, a0, a1 = spans[i]
+            lb, b0, b1 = spans[j]
+            if not (a1 <= b0 or b1 <= a0):
+                raise BenchValidationError(
+                    f"README.md {la} and {lb} marker blocks must be strictly disjoint"
+                )
+    return hero_pair, bench_pair, compat_pair
 
 
 def update_readme_benchmark_text(readme_text: str, data: dict[str, Any]) -> str:
-    (b_idx, e_idx), _ = _assert_disjoint_marker_pairs(readme_text)
-    section = render_readme_benchmark_block(data)
-    return readme_text[:b_idx] + section + readme_text[e_idx + len(README_BENCH_END) :]
+    hero_pair, bench_pair, _ = _assert_disjoint_marker_pairs(readme_text)
+    replacements = [
+        (hero_pair[0], hero_pair[1] + len(README_HERO_END), render_readme_hero_line(data)),
+        (bench_pair[0], bench_pair[1] + len(README_BENCH_END), render_readme_benchmark_block(data)),
+    ]
+    updated = readme_text
+    for start, end, content in sorted(replacements, key=lambda r: r[0], reverse=True):
+        updated = updated[:start] + content + updated[end:]
+    return updated
 
 
 def _expected_outputs(data: dict[str, Any]) -> dict[Path, str]:
