@@ -14,6 +14,16 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 | **Total Catalog Features** | `127` |
 | **Reproduction Command** | `.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` |
 
+## Visual Overview
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/svg/compat-scorecard-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../assets/svg/compat-scorecard-light.svg">
+    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="../assets/svg/compat-scorecard-light.svg" width="840">
+  </picture>
+</p>
+
 ## 5 Independent Public Metrics
 
 | Metric | Value | Ratio / Breakdown | Formula |

@@ -7,8 +7,9 @@
 </p>
 
 <p align="center">
-  <strong>A standalone ~6.7 MB MongoDB-compatible database in pure safe <a href="https://github.com/anomalyco/blood">Blood</a>.</strong><br>
-  Zero <code>unsafe</code>. Zero C FFI. Zero runtime dependencies — built first for fast test suites, ready to grow into small apps.
+  <strong>Drop-in MongoDB-compatible test database</strong><br>
+  <!-- BEGIN:BENCHMARK_HERO -->2.9 ms in-memory startup · ~6.5 MiB binary · Zero npm deps · No Docker<!-- END:BENCHMARK_HERO --><br>
+  Written in pure safe <a href="https://github.com/anomalyco/blood">Blood</a>. Prebuilt for Linux (x64 / arm64) and Apple Silicon.
 </p>
 
 <p align="center">
@@ -17,6 +18,14 @@
   <a href="#why-bloodb"><img alt="Safety: 0 unsafe, no C FFI" src="https://img.shields.io/badge/Safety-0%20unsafe%20%C2%B7%20no%20C%20FFI-2ea043?style=flat-square&labelColor=090909"></a>
   <a href="#non-production-notice"><img alt="Status: v0.3 test-ready (non-production)" src="https://img.shields.io/badge/Status-v0.3%20test--ready%20(non--production)-d29922?style=flat-square&labelColor=090909"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/heishi1HUMANITY/bloodb?style=flat-square&label=License&labelColor=090909&color=2a3042"></a>
+</p>
+
+<p align="center">
+  <a href="docs/migration.md">Migration Guide</a> ·
+  <a href="examples/">Examples</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a> ·
+  <a href="docs/compatibility.md">Compatibility Scorecard</a> ·
+  <a href="docs/architecture.md">Architecture</a>
 </p>
 
 ---
@@ -28,56 +37,58 @@ npm install -D @bloodb/bloodb
 ```
 
 ```js
-import { start } from "@bloodb/bloodb";
+import { start } from "@bloodb/bloodb"; // or: import { BloodbMemoryServer } from "@bloodb/bloodb"
 import mongoose from "mongoose";
 
-const db = await start(); // --in-memory + ephemeral ports by default
+const db = await start(); // --in-memory + ephemeral ports by default (or BloodbMemoryServer.create())
 await mongoose.connect(db.getUri("test"));
-
 // ... run your tests ...
-
 await mongoose.disconnect();
 await db.stop();
 ```
 
-Or use the `BloodbMemoryServer` drop-in API (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` Apple Silicon prebuilt binaries verified by SHA-256 on install; ARM64 tarballs ship from `v0.3.1+`, and musl/Alpine is not supported by prebuilt binaries; zero Blood toolchain required):
+Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` Apple Silicon; musl/Alpine not supported) are verified by SHA-256 on install with zero Blood toolchain required. See [`docs/migration.md`](docs/migration.md) (migrating from `mongodb-memory-server`), [`examples/`](examples/) (Mongoose, Vitest, Jest, PyMongo, GitHub Actions), [`docs/benchmarks.md`](docs/benchmarks.md), [`docs/compatibility.md`](docs/compatibility.md), and [`docs/architecture.md`](docs/architecture.md).
 
-```js
-import { BloodbMemoryServer } from "@bloodb/bloodb";
+<!-- BEGIN:BENCHMARK_SUMMARY -->
+## BlooDB `v0.3.1` vs `mongodb-memory-server` (`mongod 8.3.16`)
 
-const mongod = await BloodbMemoryServer.create();
-const uri = mongod.getUri("myapp_test");
-// ...
-await mongod.stop();
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/bench-lifecycle-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/svg/bench-lifecycle-light.svg">
+    <img alt="BlooDB vs mongodb-memory-server Test Suite Speed" src="assets/svg/bench-lifecycle-light.svg" width="840">
+  </picture>
+</p>
 
-## BlooDB `v0.3.0` vs `mongodb-memory-server` (`mongod 8.3.16`)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/bench-footprint-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/svg/bench-footprint-light.svg">
+    <img alt="BlooDB vs mongodb-memory-server Memory and Distribution Footprint" src="assets/svg/bench-footprint-light.svg" width="840">
+  </picture>
+</p>
 
-Measured on Ubuntu 24.04 (4 vCPU Xeon 8581C, Linux `6.18.65`, `127.0.0.1` loopback) across **5 interleaved runs** per benchmark (`scripts/mongo_compat/bench_compare.py --pairs 5`) using the host-native `dist/bloodb` binary (the `npm` release tarball ships the portable `BLOOD_CPU=generic` build).
-
-### Lifecycle, Wire CRUD & Real Mongoose v9 App Suite
-
-| Benchmark | `mongodb-memory-server` (`mongod 8.3.16`) | BlooDB `0.3.0` (`disk`, `SyncMode.Stable`) | BlooDB `0.3.0 --in-memory` (`MemFs`) |
+| Benchmark / Footprint | `mongodb-memory-server` (`mongod 8.3.16`) | BlooDB `v0.3.1` (`disk`, `SyncMode.Stable`) | BlooDB `v0.3.1` (`--in-memory`, `MemFs`) |
 | :--- | ---: | ---: | ---: |
-| **Bench 1: Startup + Ping + Stop** *(5 triplets)* | 556.34 ms *(509.49–670.38 ms)* | 51.55 ms *(28.25–55.92 ms, **10.79×**)* | **30.02 ms** *(6.02–31.27 ms, **18.53×**)* |
-| **Bench 2: 140-op `OP_MSG` CRUD Total** *(5 quads)* | 787.79 ms *(`j:false`)* / 936.87 ms *(`j:true`)* | 508.99 ms *(485.87–528.26 ms, **1.55× / 1.84×**)* | **48.27 ms** *(46.21–50.76 ms, **16.32×**)* |
-| **Bench 2: 140-op Workload Only** | 219.70 ms *(`j:false`)* / 402.67 ms *(`j:true`)* | 459.05 ms *(434.85–475.41 ms)* | **18.28 ms** *(16.18–20.14 ms, **12.02×**)* |
-| **Bench 3: Mongoose v9 Suite (13 cases) Total** *(5 triplets)* | 844.99 ms *(802.16–869.77 ms)* | 250.24 ms *(242.54–254.78 ms, **3.38×**)* | **123.10 ms** *(115.41–133.66 ms, **6.86×**)* |
-| **Bench 3: Startup / Suite / Teardown** | 354.76 / 286.19 / 181.08 ms | 24.77 / 210.26 / 14.09 ms | **2.53 / 104.27 / 15.54 ms** |
-| **Bench 3: Peak RSS (`VmHWM`)** | 185.31 MiB *(189,756 KiB)* | **7.35 MiB** *(7,524 KiB, **~25×** less)* | **7.42 MiB** *(7,596 KiB, **~25×** less)* |
+| **Startup + Ping + Stop** *(median of 5)* | 519.4 ms | 50.1 ms (**10.4×**) | **4.5 ms** (**116.3×**) |
+| **140-op `OP_MSG` CRUD Total** *(median of 5)* | 874.1 ms *(`j:true`)* / 729.2 ms *(`j:false`)* | 448.9 ms (**1.9× vs `j:true` · 1.6× vs `j:false`**) | **44.7 ms** (**16.3× vs `j:false`**) |
+| **Mongoose v9 Suite (13 cases) Total** *(median of 5)* | 719.2 ms | 213.1 ms (**3.4×**) | **102.2 ms** (**7.0×**) |
+| **Peak RSS (`VmHWM`, Mongoose Suite)** | 185.5 MiB | **7.3 MiB** (**~25× less**) | **7.3 MiB** (**~25× less**) |
+| **Binary / npm Footprint** | 161.4 MiB `mongod` / 13.9 MiB npm (50 pkgs) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `.tar.gz`) / **66.7 KiB** npm (0 deps) | **6.53 MiB** portable (6.28 MiB native, 3.10 MiB `.tar.gz`) / **66.7 KiB** npm (0 deps) |
 
-### Download & Binary Footprint
-
-| Artifact | `mongodb-memory-server` (`mongod 8.3.16`) | BlooDB `0.3.0` |
-| :--- | ---: | ---: |
-| **Release Archive (Compressed)** | *(downloads official MongoDB `.tgz` on first run; extracted `mongod` binary on disk is `161.43 MiB`)* | **3.14 MiB** (`bloodb-v0.3.0-linux-x64.tar.gz`) |
-| **Executable Binary (Uncompressed)** | 161.43 MiB (`169,266,528` B) | **6.63 MiB** portable (`6,949,280` B) / **6.44 MiB** native (`6,756,768` B) |
-| **npm Package & Deps (Unpacked on Disk)** | 13.86 MiB (`50` packages in `node_modules`) | **34.53 KiB** unpacked (`10.31 KiB` `.tgz`, **0 dependencies**) |
-
-*Primary limiter note:* `bloodb` (`disk`) executes synchronous per-write WAL `fsync`/`fdatasync` (`SyncMode.Stable`: 85 sync calls, 497.86 ms in `strace -c -w -f` during Bench 2), making its 140-op workload slower than **both** `mongoms` (`j:false`) **and** `mongoms` (`j:true`), while fast startup/teardown makes total test runs **1.55×** (Bench 2 vs `j:false`), **1.84×** (Bench 2 vs `j:true`), and **3.38×** (Bench 3 Mongoose) faster. `--in-memory` (`std.sys.MemFs`, 0 host files, 0 sync calls) eliminates disk fsync overhead and is limited only by synchronous TCP/BSON roundtrips (**6.86×** faster Mongoose total, **18.53×** faster startup+ping+stop). Bench 1–3 measured host-native `dist/bloodb`, whereas the `npm` release tarball ships the portable `BLOOD_CPU=generic` build.
+*Measured on Ubuntu 24.04 (4 vCPU Xeon 8581C, Linux `6.18.65`) comparing `mongod 8.3.16` against BlooDB `0.3.1` (`f0b396f`): Bench 1–3 used the host-native `dist/bloodb` binary (the `npm` release tarball ships the portable `BLOOD_CPU=generic` build). `--in-memory` (`std.sys.MemFs`) eliminates host disk files and sync syscalls (`0` `fsync`/`fdatasync` calls observed under `strace -c -w -f`), leaving synchronous TCP/BSON roundtrips and single-connection request execution as the observed bottleneck; `disk` mode enforces per-append WAL `fsync` (`SyncMode.Stable`: 85 sync calls, 413.04 ms in `strace -c -w`), so its 140-op workload-only time (397.8 ms) is slower than `mongoms` `j:false` (201.3 ms) and slower than `j:true` (352.5 ms; `slower` / `slower`), while total suite time is `faster` vs `j:false` and `faster` vs `j:true`. See [`docs/benchmarks.md`](docs/benchmarks.md) for full methodology, min–max ranges, `strace` limiter analysis, and exact reproduction commands.*
+<!-- END:BENCHMARK_SUMMARY -->
 
 <!-- BEGIN:COMPAT_SCORECARD -->
 ## MongoDB Compatibility Scorecard (vs Real `mongod 8.3.16`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/compat-scorecard-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/svg/compat-scorecard-light.svg">
+    <img alt="BlooDB MongoDB Wire Compatibility Scorecard" src="assets/svg/compat-scorecard-light.svg" width="840">
+  </picture>
+</p>
 
 Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on `2026-12-30` (`127` cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):
 

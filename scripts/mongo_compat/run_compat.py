@@ -33,10 +33,10 @@ from compat_coverage import (  # noqa: E402
     DEFAULT_COVERAGE_REL,
     DEFAULT_DOCS_REL,
     DEFAULT_README_REL,
+    _publish_files_atomically,
     evaluate_catalog,
     read_bloodb_package_version,
-    render_compatibility_md,
-    update_readme_text,
+    write_rendered_artifacts,
 )
 from normalizer import build_diff_report, render_markdown_report  # noqa: E402
 
@@ -627,22 +627,23 @@ def main() -> int:
                 strict=True,
             )
             cov_path = resolve_repo_path(args.coverage_out)
-            cov_path.parent.mkdir(parents=True, exist_ok=True)
-            cov_path.write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
+            cov_json = json.dumps(coverage, indent=2) + "\n"
 
             default_cov_path = (REPO_ROOT / DEFAULT_COVERAGE_REL).resolve()
             if not args.no_write_docs and cov_path.resolve() == default_cov_path:
                 docs_path = REPO_ROOT / DEFAULT_DOCS_REL
-                docs_path.parent.mkdir(parents=True, exist_ok=True)
-                docs_path.write_text(render_compatibility_md(coverage), encoding="utf-8")
-
                 readme_path = REPO_ROOT / DEFAULT_README_REL
-                readme_path.write_text(
-                    update_readme_text(readme_path.read_text(encoding="utf-8"), coverage),
-                    encoding="utf-8",
+                written = write_rendered_artifacts(
+                    coverage,
+                    repo_root=REPO_ROOT,
+                    docs_path=docs_path,
+                    readme_path=readme_path,
+                    extra_files=[(cov_path, cov_json)],
                 )
-                print(f"Scorecard updated:\n  - {cov_path}\n  - {docs_path}\n  - {readme_path}")
+                written_lines = "\n".join(f"  - {p}" for p in [cov_path, *written])
+                print(f"Scorecard updated:\n{written_lines}")
             else:
+                _publish_files_atomically([(cov_path, cov_json)])
                 print(
                     f"Custom coverage artifact written (repo docs untouched; only {cov_path} written)."
                 )
