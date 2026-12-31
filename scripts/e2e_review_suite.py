@@ -209,6 +209,7 @@ class ServerHandle:
         log_path: Path,
         api_key: Optional[str] = None,
         replica_of: Optional[str] = None,
+        backup_dir: Optional[Path] = None,
         timeout: float = 10.0,
     ) -> None:
         self.binary = binary
@@ -217,6 +218,7 @@ class ServerHandle:
         self.log_path = log_path
         self.api_key = api_key
         self.replica_of = replica_of
+        self.backup_dir = backup_dir
         self.timeout = timeout
         self.port = free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -238,6 +240,8 @@ class ServerHandle:
             cmd.extend(["--api-key", self.api_key])
         if self.replica_of is not None:
             cmd.extend(["--replica-of", self.replica_of])
+        if self.backup_dir is not None:
+            cmd.extend(["--backup-dir", str(self.backup_dir)])
         self._log_file = open(self.log_path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
             cmd,
@@ -524,16 +528,22 @@ class TestContext:
         db: Optional[Path] = None,
         api_key: Optional[str] = None,
         replica_of: Optional[str] = None,
+        backup_dir: Optional[Path] = None,
+        extra_env: Optional[Dict[str, str]] = None,
         name: str = "srv",
     ) -> ServerHandle:
         target = self.db if db is None else db
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
         return ServerHandle(
             binary=self.binary,
             db_dir=target,
-            env=self.env,
+            env=env,
             log_path=self.root / f"{name}.log",
             api_key=api_key,
             replica_of=replica_of,
+            backup_dir=backup_dir,
             timeout=max(10.0, self.timeout / 2.0),
         )
 
@@ -3270,7 +3280,7 @@ def t4_primary_replica_failover_promote_and_pitr(ctx: TestContext) -> None:
     pdb, rdb = ctx.root / "dr_prim", ctx.root / "dr_repl"
     bk = ctx.root / "dr_backup"
     restored = ctx.root / "dr_restored"
-    with ctx.server(db=pdb, name="dr_prim") as prim, ctx.server(db=rdb, replica_of=prim.base_url, name="dr_repl") as repl:
+    with ctx.server(db=pdb, backup_dir=ctx.root, name="dr_prim") as prim, ctx.server(db=rdb, replica_of=prim.base_url, name="dr_repl") as repl:
         prim.api(op("insertMany", col="orders", documents=[{"_id": "o1", "amt": 100}, {"_id": "o2", "amt": 200}]))
         prim.api({"action": "checkpoint"})
         safe_lsn = prim.api(op("insertOne", col="orders", document={"_id": "o3", "amt": 300}))[1]["result"]["lsn"]
@@ -5121,6 +5131,293 @@ run().catch(e => { console.error(e); process.exit(1); });
     ctx.run_cli("pitr", "--data", db, "--dest", pitr_dest, allow_codes=(0,))
     ctx.assert_eq(ctx.q("findOne", col="users", filter={"_id": "u_after_prune"}, db=pitr_dest)["document"]["k"], "post")
     ctx.assert_eq(ctx.q("findOne", col="Users", filter={"_id": "U1"}, db=pitr_dest)["document"]["k"], "upper")
+
+
+@register(3, "security", [3, 6], "RBAC root privilege hierarchy and last-root guard over HTTP")
+def t3_rbac_root_hierarchy_and_last_root_guard(ctx: TestContext) -> None:
+    db = ctx.root / "rbac_hier_db"
+    with ctx.server(db=db, name="rbac_hier") as srv:
+        st, body = srv.api({"action": "setupAuth", "username": "root", "password": "rootpassword"})
+        ctx.assert_eq(st, 200, f"setupAuth failed: {body}")
+        st, l_root = srv.api({"action": "login", "username": "root", "password": "rootpassword"})
+        ctx.assert_eq(st, 200)
+        root_tok = l_root["result"]["token"]
+
+        # Create userAdmin and regular reader accounts
+        st, ua_res = srv.api(
+            {"action": "createUser", "username": "uadmin", "password": "uapassword", "roles": ["userAdmin"]},
+            key=root_tok,
+        )
+        ctx.assert_eq(st, 200, f"createUser uadmin failed: {ua_res}")
+        st, l_ua = srv.api({"action": "login", "username": "uadmin", "password": "uapassword"})
+        ctx.assert_eq(st, 200)
+        ua_tok = l_ua["result"]["token"]
+
+        # userAdmin can manage non-root accounts (read, readWrite, dbAdmin)
+        st, _ = srv.api(
+            {"action": "createUser", "username": "app_ro", "password": "apppassword", "roles": ["read"]},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 200)
+        st, _ = srv.api(
+            {"action": "updateUser", "username": "app_ro", "roles": ["readWrite"]},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 200)
+        st, _ = srv.api({"action": "rotateApiKey", "username": "app_ro"}, key=ua_tok)
+        ctx.assert_eq(st, 200)
+
+        # userAdmin CANNOT create root, grant root, or mutate/drop/rotate/revoke root (all 403)
+        st, _ = srv.api(
+            {"action": "createUser", "username": "rogue_root", "password": "roguepassword", "roles": ["root"]},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 403, "userAdmin createUser root must fail 403")
+        st, _ = srv.api(
+            {"action": "updateUser", "username": "app_ro", "roles": ["root"]},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 403, "userAdmin granting root via updateUser must fail 403")
+        st, _ = srv.api(
+            {"action": "updateUser", "username": "root", "password": "hackedpassword"},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 403, "userAdmin changing root password must fail 403")
+        st, _ = srv.api(
+            {"action": "updateUser", "username": "root", "roles": ["read"]},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 403, "userAdmin demoting root must fail 403")
+        st, _ = srv.api(
+            {"action": "updateUser", "username": "root", "rotateApiKey": True},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 403, "userAdmin rotating root key via updateUser must fail 403")
+        st, _ = srv.api(
+            {"action": "updateUser", "username": "root", "revokeApiKey": True},
+            key=ua_tok,
+        )
+        ctx.assert_eq(st, 403, "userAdmin revoking root key via updateUser must fail 403")
+        st, _ = srv.api({"action": "rotateApiKey", "username": "root"}, key=ua_tok)
+        ctx.assert_eq(st, 403, "userAdmin rotateApiKey on root must fail 403")
+        st, _ = srv.api({"action": "revokeApiKey", "username": "root"}, key=ua_tok)
+        ctx.assert_eq(st, 403, "userAdmin revokeApiKey on root must fail 403")
+        st, _ = srv.api({"action": "dropUser", "username": "root"}, key=ua_tok)
+        ctx.assert_eq(st, 403, "userAdmin dropUser on root must fail 403")
+
+        # Last-root guard: even root cannot demote or drop the last remaining root user
+        st, _ = srv.api({"action": "updateUser", "username": "root", "roles": ["userAdmin"]}, key=root_tok)
+        ctx.assert_eq(st, 403, "demoting last root must fail 403")
+        st, _ = srv.api({"action": "dropUser", "username": "root"}, key=root_tok)
+        ctx.assert_eq(st, 403, "dropping last root must fail 403")
+
+        # With a second root user, dropping/demoting one root succeeds, then the remaining root is protected
+        st, _ = srv.api(
+            {"action": "createUser", "username": "root2", "password": "root2password", "roles": ["root"]},
+            key=root_tok,
+        )
+        ctx.assert_eq(st, 200)
+        st, _ = srv.api({"action": "updateUser", "username": "root2", "roles": ["dbAdmin"]}, key=root_tok)
+        ctx.assert_eq(st, 200)
+        st, _ = srv.api({"action": "dropUser", "username": "root"}, key=root_tok)
+        ctx.assert_eq(st, 403, "dropping final remaining root after demoting root2 must fail 403")
+        st, _ = srv.api({"action": "updateUser", "username": "root2", "roles": ["root"]}, key=root_tok)
+        ctx.assert_eq(st, 200)
+        st, _ = srv.api({"action": "dropUser", "username": "root2"}, key=root_tok)
+        ctx.assert_eq(st, 200)
+        st, _ = srv.api({"action": "dropUser", "username": "root"}, key=root_tok)
+        ctx.assert_eq(st, 403, "dropping final remaining root after dropping root2 must fail 403")
+
+
+@register(3, "security", [3, 6], "Fail-closed network backup/PITR confinement, CLI precedence, CGI webroot blocking, and root-only auth.bdb")
+def t3_network_backup_pitr_confinement(ctx: TestContext) -> None:
+    db = ctx.root / "bk_conf_db"
+    env_bk_root = ctx.root / "env_backups"
+    cli_bk_root = ctx.root / "cli_backups"
+    outside_dir = ctx.root / "outside_secret"
+    env_bk_root.mkdir()
+    cli_bk_root.mkdir()
+    outside_dir.mkdir()
+
+    # 1. Fail closed when neither --backup-dir nor BLOODB_BACKUP_DIR is configured
+    with ctx.server(db=db, name="bk_unconfigured") as srv0:
+        ctx.assert_eq(srv0.api({"action": "setupAuth", "username": "root", "password": "rootpassword"})[0], 200)
+        root_tok = srv0.api({"action": "login", "username": "root", "password": "rootpassword"})[1]["result"]["token"]
+        ctx.assert_eq(
+            srv0.api(
+                {"action": "createUser", "username": "dba", "password": "dbapassword", "roles": ["dbAdmin"]},
+                key=root_tok,
+            )[0],
+            200,
+        )
+        ctx.assert_eq(
+            srv0.api(op("insertOne", col="items", document={"_id": "i1", "v": 1}), key=root_tok)[0],
+            200,
+        )
+        st_bk0, b_bk0 = srv0.api({"action": "backup", "destDir": str(cli_bk_root / "denied")}, key=root_tok)
+        ctx.assert_eq(st_bk0, 403, f"backup without backup-dir must fail closed 403: {b_bk0}")
+        st_p0, b_p0 = srv0.api({"action": "restorePitr", "destDir": str(cli_bk_root / "denied_pitr")}, key=root_tok)
+        ctx.assert_eq(st_p0, 403, f"restorePitr without backup-dir must fail closed 403: {b_p0}")
+
+    # 2. --backup-dir takes precedence over BLOODB_BACKUP_DIR, enforces canonical confinement, sanitized errors, and auth.bdb root-only
+    escape_link = cli_bk_root / "escape_link"
+    escape_link.symlink_to(outside_dir)
+    with ctx.server(
+        db=db,
+        backup_dir=cli_bk_root,
+        extra_env={"BLOODB_BACKUP_DIR": str(env_bk_root)},
+        name="bk_confined",
+    ) as srv:
+        root_tok = srv.api({"action": "login", "username": "root", "password": "rootpassword"})[1]["result"]["token"]
+        dba_tok = srv.api({"action": "login", "username": "dba", "password": "dbapassword"})[1]["result"]["token"]
+
+        # Env dir is rejected because --backup-dir took precedence
+        st_env, _ = srv.api({"action": "backup", "destDir": str(env_bk_root / "should_fail")}, key=root_tok)
+        ctx.assert_eq(st_env, 403, "--backup-dir must take precedence over BLOODB_BACKUP_DIR")
+
+        # Traversal (..) and symlink escape outside backup root are rejected with sanitized identical 403
+        st_trav, body_trav = srv.api({"action": "backup", "destDir": f"{cli_bk_root}/../outside_trav"}, key=root_tok)
+        ctx.assert_eq(st_trav, 403)
+        st_sym, body_sym = srv.api({"action": "backup", "destDir": str(escape_link / "pwn")}, key=root_tok)
+        ctx.assert_eq(st_sym, 403)
+        st_exist, body_exist = srv.api({"action": "backup", "destDir": "/etc/passwd"}, key=root_tok)
+        st_missing, body_missing = srv.api({"action": "backup", "destDir": "/nonexistent_bloodb_probe_xyz"}, key=root_tok)
+        ctx.assert_eq(st_exist, 403)
+        ctx.assert_eq(st_missing, 403)
+        ctx.assert_eq(body_exist, body_missing, "outside-root errors must be sanitized and identical")
+
+        # Non-root dbAdmin confined backup succeeds WITHOUT auth.bdb
+        dba_bk = cli_bk_root / "dba_snap"
+        st_dba_bk, body_dba_bk = srv.api({"action": "backup", "destDir": str(dba_bk)}, key=dba_tok)
+        ctx.assert_eq(st_dba_bk, 200, f"dbAdmin confined backup failed: {body_dba_bk}")
+        dba_manifest = verify_backup_manifest(dba_bk)
+        ctx.assert_eq(body_dba_bk["result"]["authIncluded"], False, "dbAdmin backup must report authIncluded: false")
+        ctx.assert_eq(dba_manifest["authIncluded"], False, "dbAdmin backup_manifest.json must report authIncluded: false")
+        ctx.assert_true(not (dba_bk / "auth.bdb").exists(), "dbAdmin backup must NOT copy auth.bdb")
+
+        # Root confined backup succeeds WITH auth.bdb
+        root_bk = cli_bk_root / "root_snap"
+        st_root_bk, body_root_bk = srv.api({"action": "backup", "destDir": str(root_bk)}, key=root_tok)
+        ctx.assert_eq(st_root_bk, 200, f"root confined backup failed: {body_root_bk}")
+        root_manifest = verify_backup_manifest(root_bk)
+        ctx.assert_eq(body_root_bk["result"]["authIncluded"], True, "root backup must report authIncluded: true")
+        ctx.assert_eq(root_manifest["authIncluded"], True, "root backup_manifest.json must report authIncluded: true")
+        ctx.assert_true((root_bk / "auth.bdb").is_file(), "root backup must include auth.bdb")
+
+        # restorePitr confines both sourceDir and destDir, and excludes auth.bdb for non-root dbAdmin
+        st_bad_src, _ = srv.api(
+            {"action": "restorePitr", "sourceDir": str(outside_dir), "destDir": str(cli_bk_root / "p_bad_src")},
+            key=root_tok,
+        )
+        ctx.assert_eq(st_bad_src, 403, "restorePitr outside sourceDir must fail 403")
+
+        dba_pitr = cli_bk_root / "dba_pitr"
+        st_dp, body_dp = srv.api({"action": "restorePitr", "destDir": str(dba_pitr)}, key=dba_tok)
+        ctx.assert_eq(st_dp, 200, f"dbAdmin confined restorePitr failed: {body_dp}")
+        ctx.assert_eq(body_dp["result"]["authIncluded"], False, "dbAdmin restorePitr must report authIncluded: false")
+        ctx.assert_true(not (dba_pitr / "auth.bdb").exists(), "dbAdmin restorePitr must NOT copy auth.bdb")
+
+        root_pitr = cli_bk_root / "root_pitr"
+        st_rp, body_rp = srv.api(
+            {"action": "restorePitr", "sourceDir": str(root_bk), "destDir": str(root_pitr)},
+            key=root_tok,
+        )
+        ctx.assert_eq(st_rp, 200, f"root confined restorePitr failed: {body_rp}")
+        ctx.assert_eq(body_rp["result"]["authIncluded"], True, "root restorePitr must report authIncluded: true")
+        ctx.assert_true((root_pitr / "auth.bdb").is_file(), "root restorePitr must include auth.bdb")
+
+        # Pruned-WAL round-trip: checkpoint + pruneWalArchive(keepSegments=0) + write i2 + non-root dbAdmin backup + restore from that backup
+        ctx.assert_eq(srv.api({"action": "checkpoint"}, key=root_tok)[0], 200)
+        st_pr, body_pr = srv.api({"action": "pruneWalArchive", "keepSegments": 0}, key=root_tok)
+        ctx.assert_eq(st_pr, 200, f"pruneWalArchive failed: {body_pr}")
+        ctx.assert_eq(
+            srv.api(op("insertOne", col="items", document={"_id": "i2", "v": 2}), key=root_tok)[0],
+            200,
+        )
+        dba_pruned_bk = cli_bk_root / "dba_pruned_bk"
+        st_dpb, body_dpb = srv.api({"action": "backup", "destDir": str(dba_pruned_bk)}, key=dba_tok)
+        ctx.assert_eq(st_dpb, 200, f"dbAdmin post-prune backup failed: {body_dpb}")
+        dpb_manifest = verify_backup_manifest(dba_pruned_bk)
+        ctx.assert_eq(dpb_manifest["authIncluded"], False)
+        ctx.assert_true(not (dba_pruned_bk / "auth.bdb").exists(), "post-prune dbAdmin backup must NOT copy auth.bdb")
+        ctx.assert_true(
+            not any(dba_pruned_bk.rglob("auth.bdb")),
+            "post-prune dbAdmin backup must NOT contain auth.bdb anywhere under pitr_base",
+        )
+        ctx.assert_true((dba_pruned_bk / "pitr_base" / "current.json").is_file(), "post-prune dbAdmin backup must retain pitr_base")
+
+        dba_pruned_pitr = cli_bk_root / "dba_pruned_pitr"
+        st_dpr, body_dpr = srv.api(
+            {"action": "restorePitr", "sourceDir": str(dba_pruned_bk), "destDir": str(dba_pruned_pitr)},
+            key=dba_tok,
+        )
+        ctx.assert_eq(st_dpr, 200, f"restorePitr from post-prune dbAdmin backup failed: {body_dpr}")
+        ctx.assert_eq(body_dpr["result"]["authIncluded"], False)
+        ctx.assert_true(not any(dba_pruned_pitr.rglob("auth.bdb")), "restored dir must NOT contain auth.bdb")
+
+    # Verify both pre-prune (i1) and post-prune (i2) records survived in the restored data-only DB
+    with ctx.server(db=dba_pruned_pitr, name="bk_pruned_restored") as srv_restored:
+        st_find, body_find = srv_restored.api(op("find", col="items", filter={}, sort={"_id": 1}))
+        ctx.assert_eq(st_find, 200, f"querying restored DB failed: {body_find}")
+        ids = [d["_id"] for d in body_find["result"]["documents"]]
+        ctx.assert_eq(ids, ["i1", "i2"], f"both pre-prune and post-prune records must survive: {body_find}")
+
+    # 3. CGI mode: fail closed without BLOODB_BACKUP_DIR, reject webroot targets, allow confined backup outside webroot
+    webroot = ctx.root / "public_html"
+    webroot.mkdir()
+    cgi_bk_root = ctx.root / "cgi_backups"
+    cgi_bk_root.mkdir()
+    st_c0, _, _ = ctx.cgi_call(
+        payload={"action": "backup", "destDir": str(cgi_bk_root / "no_env")},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot)},
+    )
+    ctx.assert_eq(st_c0, 403, "CGI backup without BLOODB_BACKUP_DIR must fail closed 403")
+
+    # CGI with BLOODB_BACKUP_DIR pointing inside DOCUMENT_ROOT must fail closed
+    st_cw, _, _ = ctx.cgi_call(
+        payload={"action": "backup", "destDir": str(webroot / "leak")},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": str(webroot)},
+    )
+    ctx.assert_eq(st_cw, 403, "CGI backup inside DOCUMENT_ROOT must fail 403")
+
+    # CGI with BLOODB_BACKUP_DIR outside webroot succeeds inside root and rejects webroot destDir
+    st_cw2, _, _ = ctx.cgi_call(
+        payload={"action": "backup", "destDir": str(webroot / "leak2")},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": str(cgi_bk_root)},
+    )
+    ctx.assert_eq(st_cw2, 403, "CGI backup targeting webroot outside backup root must fail 403")
+    cgi_ok_dest = cgi_bk_root / "cgi_snap"
+    st_cok, _, body_cok = ctx.cgi_call(
+        payload={"action": "backup", "destDir": str(cgi_ok_dest)},
+        db=db,
+        api_key=root_tok,
+        extra_env={"DOCUMENT_ROOT": str(webroot), "BLOODB_BACKUP_DIR": str(cgi_bk_root)},
+    )
+    ctx.assert_eq(st_cok, 200, f"CGI confined backup failed: {body_cok!r}")
+    verify_backup_manifest(cgi_ok_dest)
+
+    # 4. Direct local CLI backup and pitr continue to work without --backup-dir, and report authIncluded=false when no auth.bdb exists
+    cli_local_bk = ctx.root / "local_cli_bk"
+    cli_local_pitr = ctx.root / "local_cli_pitr"
+    ctx.run_cli("backup", "--data", db, "--api-key", root_tok, "--dest", cli_local_bk, allow_codes=(0,))
+    cli_m = verify_backup_manifest(cli_local_bk)
+    ctx.assert_eq(cli_m["authIncluded"], True)
+    ctx.run_cli("pitr", "--data", db, "--dest", cli_local_pitr, allow_codes=(0,))
+    ctx.assert_true((cli_local_pitr / "snapshot.bdb").is_file())
+
+    noauth_bk = ctx.root / "noauth_cli_bk"
+    noauth_pitr = ctx.root / "noauth_cli_pitr"
+    ctx.run_cli("backup", "--data", dba_pruned_pitr, "--dest", noauth_bk, allow_codes=(0,))
+    noauth_m = verify_backup_manifest(noauth_bk)
+    ctx.assert_eq(noauth_m["authIncluded"], False, "local backup without auth.bdb must report authIncluded: false")
+    pitr_proc = ctx.run_cli("pitr", "--data", noauth_bk, "--dest", noauth_pitr, allow_codes=(0,))
+    ctx.assert_eq(json.loads(pitr_proc.stdout)["result"]["authIncluded"], False, "local pitr without auth.bdb must report authIncluded: false")
 
 
 # ---------------------------------------------------------------------------

@@ -19,14 +19,34 @@ priv fn exec_sweep_ttl_command(mut eng: bloodb.engine.Engine, tnow: i64) -> bloo
     ok_envelope(move r)
 }
 
-priv fn exec_backup_command(mut eng: bloodb.engine.Engine, req: bloodb.doc.DocValue, tnow: i64) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+priv fn build_backup_policy(eng: bloodb.engine.Engine, principal: bloodb.engine.Principal) -> bloodb.engine.BackupPathPolicy {
+    bloodb.engine.BackupPathPolicy {
+        confined: eng.backup_confined,
+        backup_root: eng.backup_root.clone(),
+        forbidden_roots: eng.forbidden_backup_roots.clone(),
+        include_auth: bloodb.engine.principal_is_root(principal),
+    }
+}
+
+priv fn exec_backup_command(
+    mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+    tnow: i64,
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if eng.storage_mode.is_memory() {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Command 'backup' is not supported in --in-memory mode" }
     }
     let dest = (req.get("destDir") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
-    bloodb.engine.validate_fresh_dest_dir(eng.data_dir, dest, "Backup")?
+    let policy = build_backup_policy(eng, principal)
+    let confined_dest = bloodb.engine.confine_backup_path(dest, policy, "Backup", "destDir")?
+    bloodb.engine.validate_fresh_dest_dir(eng.data_dir, confined_dest, "Backup")?
     let _ = bloodb.engine.checkpoint_locked(mut eng)?
-    let manifest = bloodb.engine.perform_hot_backup(eng.data_dir, dest, eng.state.last_lsn, eng.state.checkpoint_gen, tnow)?
+    let manifest = if !policy.confined && policy.include_auth {
+        bloodb.engine.perform_hot_backup(eng.data_dir, confined_dest, eng.state.last_lsn, eng.state.checkpoint_gen, tnow)?
+    } else {
+        bloodb.engine.perform_hot_backup_with_policy(eng.data_dir, confined_dest, eng.state.last_lsn, eng.state.checkpoint_gen, tnow, policy)?
+    }
     ok_envelope(move manifest)
 }
 
@@ -62,11 +82,20 @@ priv fn exec_prune_wal_archive_command(mut eng: bloodb.engine.Engine, req: blood
     ok_envelope(move res)
 }
 
-priv fn exec_restore_pitr_command(eng: bloodb.engine.Engine, req: bloodb.doc.DocValue) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
+priv fn exec_restore_pitr_command(
+    eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
+    req: bloodb.doc.DocValue,
+) -> bloodb.doc.DocValue needs { std.sys.Fs } fails { bloodb.doc.DbError } {
     if eng.storage_mode.is_memory() {
         fail bloodb.doc.DbError.ValidationFailed { msg: "Command 'restorePitr' is not supported in --in-memory mode" }
     }
-    let src = (req.get("sourceDir") ?? bloodb.doc.DocValue.Str(eng.data_dir.clone())).as_str() ?? eng.data_dir
+    let (src, src_explicit) = match req.get("sourceDir") {
+        .None => (eng.data_dir.clone(), false)
+        .Some(.Null) => (eng.data_dir.clone(), false)
+        .Some(.Str(s)) => if s.is_empty() { (eng.data_dir.clone(), false) } else { (s, true) }
+        .Some(_) => fail bloodb.doc.DbError.ValidationFailed { msg: "'sourceDir' must be a string" }
+    }
     let dest = (req.get("destDir") ?? bloodb.doc.DocValue.Str("")).as_str() ?? ""
     let target_lsn: Option<u64> = match req.get("targetLsn") {
         .None => .None
@@ -83,7 +112,8 @@ priv fn exec_restore_pitr_command(eng: bloodb.engine.Engine, req: bloodb.doc.Doc
         .Some(v) => v.as_i64()
         .None => .None
     }
-    let res = bloodb.engine.restore_pitr(src, dest, target_lsn, target_ts)?
+    let policy = build_backup_policy(eng, principal)
+    let res = bloodb.engine.restore_pitr_with_policy(src, src_explicit, dest, target_lsn, target_ts, policy)?
     ok_envelope(move res)
 }
 
@@ -231,6 +261,7 @@ priv fn exec_repl_promote_command(mut eng: bloodb.engine.Engine) -> bloodb.doc.D
 
 priv fn try_exec_admin_command(
     mut eng: bloodb.engine.Engine,
+    principal: bloodb.engine.Principal,
     action: str,
     req: bloodb.doc.DocValue,
     tnow: i64,
@@ -249,13 +280,13 @@ priv fn try_exec_admin_command(
         return .Some(exec_sweep_ttl_command(mut eng, tnow)?)
     }
     if action == "backup" {
-        return .Some(exec_backup_command(mut eng, req, tnow)?)
+        return .Some(exec_backup_command(mut eng, principal, req, tnow)?)
     }
     if action == "pruneWalArchive" {
         return .Some(exec_prune_wal_archive_command(mut eng, req, tnow)?)
     }
     if action == "restorePitr" {
-        return .Some(exec_restore_pitr_command(eng, req)?)
+        return .Some(exec_restore_pitr_command(eng, principal, req)?)
     }
     if action == "watch" {
         return .Some(exec_watch_command(eng, req)?)

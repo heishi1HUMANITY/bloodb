@@ -1,6 +1,6 @@
 namespace bloodb
 
-priv const CLI_HELP_BODY: str = " — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654|0] [--data ./bloodb_data | --in-memory] [--api-key KEY]\n                    [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017|0] [--mongo-max-conns N] [--replica-of http://host:port] [--trusted-proxy IP] [--ready-json]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR | --in-memory] [--api-key KEY]            (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
+priv const CLI_HELP_BODY: str = " — MongoDB-like Document DBMS in Blood (Paged Zstd BSON + MVCC + BM25/Vector + RBAC + TLS 1.3 + Wire + Repl + CGI)\n\nUsage:\n  bloodb serve      [--host 127.0.0.1] [--port 7654|0] [--data ./bloodb_data | --in-memory] [--api-key KEY]\n                    [--backup-dir DIR] [--tls-cert CERT.pem --tls-key KEY.pem] [--mongo-port 27017|0] [--mongo-max-conns N] [--replica-of http://host:port] [--trusted-proxy IP] [--ready-json]\n  bloodb query      [--data DIR] [--api-key KEY] [--pretty] [JSON]        (reads stdin when JSON omitted)\n  bloodb import     [--data DIR] [--api-key KEY] --collection COL [FILE]  (NDJSON or JSON array)\n  bloodb export     [--data DIR] [--api-key KEY] --collection COL         (writes NDJSON to stdout)\n  bloodb checkpoint [--data DIR] [--api-key KEY]\n  bloodb backup     [--data DIR] [--api-key KEY] --dest DEST_DIR\n  bloodb pitr       [--data SRC_DIR] --dest DEST_DIR [--lsn N] [--timestamp-ms MS]\n  bloodb repair-wal [--data DIR] [--dry-run] [--allow-interior]\n  bloodb prune-wal  [--data DIR] [--api-key KEY] [--keep-segments N]\n  bloodb stats      [--data DIR] [--api-key KEY]\n  bloodb shell      [--data DIR | --in-memory] [--api-key KEY]            (interactive REPL)\n  bloodb cgi                                                              (RFC 3875 CGI mode; also auto-detected)\n  bloodb --version | --help\n"
 
 /// CLI usage banner.
 pub fn cli_help() -> str {
@@ -210,6 +210,7 @@ priv struct CliParsedOpts {
     host: str,
     port: u16,
     api_key: Option<str>,
+    backup_dir: Option<str>,
     tls_cert: Option<str>,
     tls_key: Option<str>,
     mongo_port: Option<u16>,
@@ -234,6 +235,13 @@ priv fn default_cli_opts() -> CliParsedOpts needs { std.sys.Env } {
         .Some(k) => if k.is_empty() { .None } else { .Some(k) }
         .None => .None
     }
+    let backup_dir: Option<str> = match std.sys.Env.var("BLOODB_BACKUP_DIR") {
+        .Some(b) => {
+            let t = b.trim()
+            if t.is_empty() { .None } else { .Some(t.clone()) }
+        }
+        .None => .None
+    }
     CliParsedOpts {
         data_dir,
         data_dir_explicit: false,
@@ -241,6 +249,7 @@ priv fn default_cli_opts() -> CliParsedOpts needs { std.sys.Env } {
         host: "127.0.0.1",
         port: 7654u16,
         api_key,
+        backup_dir,
         tls_cert: .None,
         tls_key: .None,
         mongo_port: .None,
@@ -330,6 +339,10 @@ priv fn apply_cli_str_option(mut opts: CliParsedOpts, flag: str, val: str) -> bo
         opts.api_key = .Some(val.clone())
         return true
     }
+    if flag == "--backup-dir" {
+        opts.backup_dir = .Some(val.trim().clone())
+        return true
+    }
     if flag == "--collection" || flag == "-c" {
         opts.col = val.clone()
         return true
@@ -397,7 +410,7 @@ priv fn is_valued_cli_flag(flag: str) -> bool {
         || flag == "--port" || flag == "--mongo-port" || flag == "--mongo-max-conns"
         || flag == "--tls-cert" || flag == "--tls-key" || flag == "--replica-of"
         || flag == "--lsn" || flag == "--timestamp-ms"
-        || flag == "--api-key" || flag == "--collection" || flag == "-c"
+        || flag == "--api-key" || flag == "--backup-dir" || flag == "--collection" || flag == "-c"
         || flag == "--keep-segments" || flag == "--trusted-proxy"
 }
 
@@ -480,6 +493,7 @@ priv fn exec_cli_serve(opts: CliParsedOpts) -> u8 needs { std.sys.Fs, std.sys.Cl
         host: opts.host.clone(),
         port: opts.port,
         api_key: opts.api_key.clone(),
+        backup_dir: opts.backup_dir.clone(),
         tls_cert: opts.tls_cert.clone(),
         tls_key: opts.tls_key.clone(),
         mongo_port: opts.mongo_port,
