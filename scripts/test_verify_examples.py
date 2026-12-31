@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -613,11 +614,13 @@ class VerifyExamplesUnitTests(unittest.TestCase):
                 self.assertIn((f"/{tb_name}", 200), reqs)
                 self.assertIn(("/missing.tar.gz", 404), reqs)
 
+    @unittest.skipIf(os.name == "nt", "POSIX process groups only")
     def test_run_checked_timeout_kills_process_group_descendants(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cwd = Path(td)
             cmd = ["/bin/sh", "-c", "node -e 'setInterval(()=>{},1000)' & echo $!; wait"]
             child_pid: int | None = None
+            confirmed_dead = False
             try:
                 with self.assertRaises(RuntimeError) as ctx:
                     ve._run_checked(
@@ -635,14 +638,115 @@ class VerifyExamplesUnitTests(unittest.TestCase):
                 self.assertIsNotNone(m, f"Expected spawned node child PID in stdout, got:\n{msg}")
                 assert m is not None
                 child_pid = int(m.group(1))
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(child_pid, 0)
+                self.assertFalse(ve._is_pid_alive(child_pid), f"Descendant PID {child_pid} still alive after timeout")
+                confirmed_dead = True
             finally:
-                if child_pid is not None:
+                if child_pid is not None and not confirmed_dead:
                     try:
-                        os.kill(child_pid, 9)
+                        os.kill(child_pid, signal.SIGKILL)
                     except OSError:
                         pass
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups only")
+    def test_run_checked_timeout_escalates_to_sigkill_and_reaps_sigterm_ignoring_descendant(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td)
+            # Grandchild installs SIG_IGN FIRST, then prints its own PID before exec'ing sleep.
+            # Thus once PID appears on stdout, SIGTERM is guaranteed to be ignored, forcing SIGKILL escalation.
+            cmd = ["/bin/sh", "-c", "sh -c \"trap '' TERM; echo \\$\\$; exec sleep 60\" & wait"]
+            child_pid: int | None = None
+            confirmed_dead = False
+            sent_signals: list[int] = []
+            real_killpg = os.killpg
+
+            def _spy_killpg(pgid: int, sig: int) -> None:
+                if sig != 0:
+                    sent_signals.append(sig)
+                real_killpg(pgid, sig)
+
+            try:
+                with mock.patch.object(os, "killpg", side_effect=_spy_killpg):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        ve._run_checked(
+                            cmd,
+                            cwd=cwd,
+                            env=os.environ.copy(),
+                            label="timeout-sigterm-ignore-kill",
+                            timeout=0.5,
+                        )
+                msg = str(ctx.exception)
+                self.assertIn("timed out after 0.5s", msg)
+                m = re.search(r"--- stdout ---\n(\d+)\b", msg)
+                self.assertIsNotNone(m, f"Expected spawned child PID in stdout, got:\n{msg}")
+                assert m is not None
+                child_pid = int(m.group(1))
+                self.assertIn(signal.SIGTERM, sent_signals)
+                self.assertIn(signal.SIGKILL, sent_signals)
+                self.assertFalse(ve._is_pid_alive(child_pid), f"Descendant PID {child_pid} still alive after SIGKILL")
+                confirmed_dead = True
+            finally:
+                if child_pid is not None and not confirmed_dead:
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups only")
+    def test_kill_process_group_escalates_to_sigkill_on_keyboard_interrupt_during_grace_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cmd = ["/bin/sh", "-c", "sh -c \"trap '' TERM; echo \\$\\$; exec sleep 60\" & wait"]
+            proc = subprocess.Popen(
+                cmd,
+                cwd=td,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            child_pid: int | None = None
+            confirmed_dead = False
+            sent_signals: list[int] = []
+            real_killpg = os.killpg
+            real_wait_gone = ve._wait_process_group_gone
+            wait_calls = 0
+
+            def _spy_killpg(pgid: int, sig: int) -> None:
+                if sig != 0:
+                    sent_signals.append(sig)
+                real_killpg(pgid, sig)
+
+            def _interrupt_first_wait(p: subprocess.Popen[str], timeout_s: float) -> bool:
+                nonlocal wait_calls
+                wait_calls += 1
+                if wait_calls == 1:
+                    raise KeyboardInterrupt("simulated SIGINT during SIGTERM grace wait")
+                return real_wait_gone(p, timeout_s)
+
+            try:
+                assert proc.stdout is not None
+                pid_line = proc.stdout.readline().strip()
+                self.assertTrue(pid_line.isdigit(), f"Expected child PID line, got {pid_line!r}")
+                child_pid = int(pid_line)
+                with (
+                    mock.patch.object(os, "killpg", side_effect=_spy_killpg),
+                    mock.patch.object(ve, "_wait_process_group_gone", side_effect=_interrupt_first_wait),
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        ve._kill_process_group(proc, term_timeout=2.0, kill_timeout=2.0)
+                self.assertIn(signal.SIGTERM, sent_signals)
+                self.assertIn(signal.SIGKILL, sent_signals)
+                self.assertFalse(ve._is_pid_alive(child_pid), f"Descendant PID {child_pid} leaked on KeyboardInterrupt")
+                confirmed_dead = True
+            finally:
+                if not confirmed_dead:
+                    ve._kill_process_group(proc, term_timeout=0.1, kill_timeout=1.0)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
     def test_read_lockfile_bloodb_version_and_github_actions_npm_ci_selection(self) -> None:
         real_lock = ve.REPO_ROOT / "examples" / "github-actions" / "package-lock.json"
