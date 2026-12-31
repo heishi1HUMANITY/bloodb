@@ -621,19 +621,104 @@ test "confined backup and pitr fail-closed root enforcement and root-only auth.b
         assert r_exist.body_json == r_miss.body_json
 
         // Non-root dbAdmin backup succeeds inside root without auth.bdb
-        let _ = int_exec_ok(mut eng, r#"{"action":"backup","destDir":"/bk_root/dba_bk"}"#, .Some(dba_tok.clone()))?
+        let dba_bk_res = int_exec_ok(mut eng, r#"{"action":"backup","destDir":"/bk_root/dba_bk"}"#, .Some(dba_tok.clone()))?
+        assert (int_res(dba_bk_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
         assert !(std.sys.Fs.exists("/bk_root/dba_bk/auth.bdb")?)
 
         // Root backup succeeds inside root with auth.bdb
-        let _ = int_exec_ok(mut eng, r#"{"action":"backup","destDir":"/bk_root/root_bk"}"#, .Some(root_tok.clone()))?
+        let root_bk_res = int_exec_ok(mut eng, r#"{"action":"backup","destDir":"/bk_root/root_bk"}"#, .Some(root_tok.clone()))?
+        assert (int_res(root_bk_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(true)
         assert std.sys.Fs.exists("/bk_root/root_bk/auth.bdb")?
 
         // restorePitr rejects outside sourceDir and enforces root-only auth.bdb
         assert int_exec_raw(mut eng, r#"{"action":"restorePitr","sourceDir":"/int_bk_conf_db","destDir":"/bk_root/p_bad"}"#, .Some(root_tok.clone())).status == 403u16
-        let _ = int_exec_ok(mut eng, r#"{"action":"restorePitr","destDir":"/bk_root/dba_pitr"}"#, .Some(dba_tok))?
+        let dba_pitr_res = int_exec_ok(mut eng, r#"{"action":"restorePitr","destDir":"/bk_root/dba_pitr"}"#, .Some(dba_tok.clone()))?
+        assert (int_res(dba_pitr_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
         assert !(std.sys.Fs.exists("/bk_root/dba_pitr/auth.bdb")?)
-        let _ = int_exec_ok(mut eng, r#"{"action":"restorePitr","sourceDir":"/bk_root/root_bk","destDir":"/bk_root/root_pitr"}"#, .Some(root_tok))?
+        let root_pitr_res = int_exec_ok(mut eng, r#"{"action":"restorePitr","sourceDir":"/bk_root/root_bk","destDir":"/bk_root/root_pitr"}"#, .Some(root_tok.clone()))?
+        assert (int_res(root_pitr_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(true)
         assert std.sys.Fs.exists("/bk_root/root_pitr/auth.bdb")?
+
+        // Root restorePitr from a data-only backup (inclusion allowed, no auth.bdb in source) reports authIncluded: false
+        let root_from_dba_res = int_exec_ok(mut eng, r#"{"action":"restorePitr","sourceDir":"/bk_root/dba_bk","destDir":"/bk_root/root_from_dba"}"#, .Some(root_tok))?
+        assert (int_res(root_from_dba_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
+        assert !(std.sys.Fs.exists("/bk_root/root_from_dba/auth.bdb")?)
+    }
+}
+
+test "non-root dbAdmin backup preserves verified data-only pitr_base after WAL pruning" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng = bloodb.engine.Engine.new("/int_pitr_prune_db", .None)
+        eng.backup_confined = true
+        std.sys.Fs.make_dir_all("/bk_prune_root")?
+        eng.backup_root = .Some("/bk_prune_root")
+
+        let _ = int_exec_ok(mut eng, r#"{"action":"setupAuth","username":"root","password":"rootpassword"}"#, .None)?
+        let l_root = int_exec_ok(mut eng, r#"{"action":"login","username":"root","password":"rootpassword"}"#, .None)?
+        let root_tok = int_str(int_res(l_root), "token")
+        let _ = int_exec_ok(mut eng, r#"{"action":"createUser","username":"dba","password":"dbapassword","roles":["dbAdmin"]}"#, .Some(root_tok.clone()))?
+        let l_dba = int_exec_ok(mut eng, r#"{"action":"login","username":"dba","password":"dbapassword"}"#, .None)?
+        let dba_tok = int_str(int_res(l_dba), "token")
+
+        // 1. Write initial record, checkpoint, and prune early WAL with keepSegments: 0
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"rec1","v":10}}"#, .Some(root_tok.clone()))?
+        let _ = int_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .Some(root_tok.clone()))?
+        let pr = int_exec_ok(mut eng, r#"{"action":"pruneWalArchive","keepSegments":0}"#, .Some(root_tok.clone()))?
+        assert (int_res(pr).get("remainingSegments") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Int(0i64)
+
+        // 2. Write a second record after pruning
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"rec2","v":20}}"#, .Some(root_tok))?
+
+        // 3. Take a non-root dbAdmin backup and verify data-only pitr_base with no auth.bdb anywhere
+        let bk_dir = "/bk_prune_root/dba_pruned_bk"
+        let bk_res = int_exec_ok(mut eng, "{\"action\":\"backup\",\"destDir\":\"${bk_dir}\"}", .Some(dba_tok.clone()))?
+        assert (int_res(bk_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
+        assert !(std.sys.Fs.exists("${bk_dir}/auth.bdb")?)
+        let pinfo = match bloodb.engine.verify_pitr_base_snapshot(bk_dir)? {
+            .Some(info) => info
+            .None => { assert false; fail bloodb.doc.DbError.Corrupt { msg: "missing pitr_base" } }
+        }
+        assert !(std.sys.Fs.exists(std.path.join(pinfo.gen_dir, "auth.bdb"))?)
+
+        // 4. Restore PITR FROM that non-root backup directory and verify both records survive and no auth.bdb is copied
+        let restore_dir = "/bk_prune_root/dba_pruned_restore"
+        let r_res = int_exec_ok(
+            mut eng,
+            "{\"action\":\"restorePitr\",\"sourceDir\":\"${bk_dir}\",\"destDir\":\"${restore_dir}\"}",
+            .Some(dba_tok),
+        )?
+        assert (int_res(r_res).get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
+        assert !(std.sys.Fs.exists("${restore_dir}/auth.bdb")?)
+        if bloodb.engine.verify_pitr_base_snapshot(restore_dir)? is .Some(rinfo) {
+            assert !(std.sys.Fs.exists(std.path.join(rinfo.gen_dir, "auth.bdb"))?)
+        }
+
+        let restored_eng = bloodb.engine.Engine.new(restore_dir, .None)
+        let docs = int_docs(int_exec_ok(mut restored_eng, r#"{"action":"find","collection":"items","filter":{},"sort":{"_id":1}}"#, .None)?)
+        assert docs.len() == 2u64
+        assert (docs[0].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("rec1")
+        assert (docs[1].get("_id") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Str("rec2")
+    }
+}
+
+test "backup and pitr report authIncluded false when inclusion is allowed but source has no auth.bdb" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/int_noauth_src"
+        let eng = bloodb.engine.Engine.new(dir, .None)
+        let _ = int_exec_ok(mut eng, r#"{"action":"insertOne","collection":"items","document":{"_id":"n1","v":1}}"#, .None)?
+        let _ = int_exec_ok(mut eng, r#"{"action":"checkpoint"}"#, .None)?
+
+        // Unconfined (include_auth: true) backup on DB without auth.bdb must report authIncluded: false
+        let bk_dir = "/int_noauth_bk"
+        let bk = bloodb.engine.perform_hot_backup(dir, bk_dir, eng.state.last_lsn, eng.state.checkpoint_gen, 1000i64)?
+        assert (bk.get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
+        assert !(std.sys.Fs.exists("${bk_dir}/auth.bdb")?)
+
+        // Unconfined (include_auth: true) PITR on DB without auth.bdb must report authIncluded: false
+        let pitr_dir = "/int_noauth_pitr"
+        let pr = bloodb.engine.restore_pitr(bk_dir, pitr_dir, .None, .None)?
+        assert (pr.get("authIncluded") ?? bloodb.doc.DocValue.Null) == bloodb.doc.DocValue.Bool(false)
+        assert !(std.sys.Fs.exists("${pitr_dir}/auth.bdb")?)
     }
 }
 

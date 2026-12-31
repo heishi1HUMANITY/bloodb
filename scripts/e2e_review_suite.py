@@ -5279,14 +5279,18 @@ def t3_network_backup_pitr_confinement(ctx: TestContext) -> None:
         dba_bk = cli_bk_root / "dba_snap"
         st_dba_bk, body_dba_bk = srv.api({"action": "backup", "destDir": str(dba_bk)}, key=dba_tok)
         ctx.assert_eq(st_dba_bk, 200, f"dbAdmin confined backup failed: {body_dba_bk}")
-        verify_backup_manifest(dba_bk)
+        dba_manifest = verify_backup_manifest(dba_bk)
+        ctx.assert_eq(body_dba_bk["result"]["authIncluded"], False, "dbAdmin backup must report authIncluded: false")
+        ctx.assert_eq(dba_manifest["authIncluded"], False, "dbAdmin backup_manifest.json must report authIncluded: false")
         ctx.assert_true(not (dba_bk / "auth.bdb").exists(), "dbAdmin backup must NOT copy auth.bdb")
 
         # Root confined backup succeeds WITH auth.bdb
         root_bk = cli_bk_root / "root_snap"
         st_root_bk, body_root_bk = srv.api({"action": "backup", "destDir": str(root_bk)}, key=root_tok)
         ctx.assert_eq(st_root_bk, 200, f"root confined backup failed: {body_root_bk}")
-        verify_backup_manifest(root_bk)
+        root_manifest = verify_backup_manifest(root_bk)
+        ctx.assert_eq(body_root_bk["result"]["authIncluded"], True, "root backup must report authIncluded: true")
+        ctx.assert_eq(root_manifest["authIncluded"], True, "root backup_manifest.json must report authIncluded: true")
         ctx.assert_true((root_bk / "auth.bdb").is_file(), "root backup must include auth.bdb")
 
         # restorePitr confines both sourceDir and destDir, and excludes auth.bdb for non-root dbAdmin
@@ -5299,6 +5303,7 @@ def t3_network_backup_pitr_confinement(ctx: TestContext) -> None:
         dba_pitr = cli_bk_root / "dba_pitr"
         st_dp, body_dp = srv.api({"action": "restorePitr", "destDir": str(dba_pitr)}, key=dba_tok)
         ctx.assert_eq(st_dp, 200, f"dbAdmin confined restorePitr failed: {body_dp}")
+        ctx.assert_eq(body_dp["result"]["authIncluded"], False, "dbAdmin restorePitr must report authIncluded: false")
         ctx.assert_true(not (dba_pitr / "auth.bdb").exists(), "dbAdmin restorePitr must NOT copy auth.bdb")
 
         root_pitr = cli_bk_root / "root_pitr"
@@ -5307,7 +5312,44 @@ def t3_network_backup_pitr_confinement(ctx: TestContext) -> None:
             key=root_tok,
         )
         ctx.assert_eq(st_rp, 200, f"root confined restorePitr failed: {body_rp}")
+        ctx.assert_eq(body_rp["result"]["authIncluded"], True, "root restorePitr must report authIncluded: true")
         ctx.assert_true((root_pitr / "auth.bdb").is_file(), "root restorePitr must include auth.bdb")
+
+        # Pruned-WAL round-trip: checkpoint + pruneWalArchive(keepSegments=0) + write i2 + non-root dbAdmin backup + restore from that backup
+        ctx.assert_eq(srv.api({"action": "checkpoint"}, key=root_tok)[0], 200)
+        st_pr, body_pr = srv.api({"action": "pruneWalArchive", "keepSegments": 0}, key=root_tok)
+        ctx.assert_eq(st_pr, 200, f"pruneWalArchive failed: {body_pr}")
+        ctx.assert_eq(
+            srv.api(op("insertOne", col="items", document={"_id": "i2", "v": 2}), key=root_tok)[0],
+            200,
+        )
+        dba_pruned_bk = cli_bk_root / "dba_pruned_bk"
+        st_dpb, body_dpb = srv.api({"action": "backup", "destDir": str(dba_pruned_bk)}, key=dba_tok)
+        ctx.assert_eq(st_dpb, 200, f"dbAdmin post-prune backup failed: {body_dpb}")
+        dpb_manifest = verify_backup_manifest(dba_pruned_bk)
+        ctx.assert_eq(dpb_manifest["authIncluded"], False)
+        ctx.assert_true(not (dba_pruned_bk / "auth.bdb").exists(), "post-prune dbAdmin backup must NOT copy auth.bdb")
+        ctx.assert_true(
+            not any(dba_pruned_bk.rglob("auth.bdb")),
+            "post-prune dbAdmin backup must NOT contain auth.bdb anywhere under pitr_base",
+        )
+        ctx.assert_true((dba_pruned_bk / "pitr_base" / "current.json").is_file(), "post-prune dbAdmin backup must retain pitr_base")
+
+        dba_pruned_pitr = cli_bk_root / "dba_pruned_pitr"
+        st_dpr, body_dpr = srv.api(
+            {"action": "restorePitr", "sourceDir": str(dba_pruned_bk), "destDir": str(dba_pruned_pitr)},
+            key=dba_tok,
+        )
+        ctx.assert_eq(st_dpr, 200, f"restorePitr from post-prune dbAdmin backup failed: {body_dpr}")
+        ctx.assert_eq(body_dpr["result"]["authIncluded"], False)
+        ctx.assert_true(not any(dba_pruned_pitr.rglob("auth.bdb")), "restored dir must NOT contain auth.bdb")
+
+    # Verify both pre-prune (i1) and post-prune (i2) records survived in the restored data-only DB
+    with ctx.server(db=dba_pruned_pitr, name="bk_pruned_restored") as srv_restored:
+        st_find, body_find = srv_restored.api(op("find", col="items", filter={}, sort={"_id": 1}))
+        ctx.assert_eq(st_find, 200, f"querying restored DB failed: {body_find}")
+        ids = [d["_id"] for d in body_find["result"]["documents"]]
+        ctx.assert_eq(ids, ["i1", "i2"], f"both pre-prune and post-prune records must survive: {body_find}")
 
     # 3. CGI mode: fail closed without BLOODB_BACKUP_DIR, reject webroot targets, allow confined backup outside webroot
     webroot = ctx.root / "public_html"
@@ -5349,13 +5391,22 @@ def t3_network_backup_pitr_confinement(ctx: TestContext) -> None:
     ctx.assert_eq(st_cok, 200, f"CGI confined backup failed: {body_cok!r}")
     verify_backup_manifest(cgi_ok_dest)
 
-    # 4. Direct local CLI backup and pitr continue to work without --backup-dir
+    # 4. Direct local CLI backup and pitr continue to work without --backup-dir, and report authIncluded=false when no auth.bdb exists
     cli_local_bk = ctx.root / "local_cli_bk"
     cli_local_pitr = ctx.root / "local_cli_pitr"
     ctx.run_cli("backup", "--data", db, "--api-key", root_tok, "--dest", cli_local_bk, allow_codes=(0,))
-    verify_backup_manifest(cli_local_bk)
+    cli_m = verify_backup_manifest(cli_local_bk)
+    ctx.assert_eq(cli_m["authIncluded"], True)
     ctx.run_cli("pitr", "--data", db, "--dest", cli_local_pitr, allow_codes=(0,))
     ctx.assert_true((cli_local_pitr / "snapshot.bdb").is_file())
+
+    noauth_bk = ctx.root / "noauth_cli_bk"
+    noauth_pitr = ctx.root / "noauth_cli_pitr"
+    ctx.run_cli("backup", "--data", dba_pruned_pitr, "--dest", noauth_bk, allow_codes=(0,))
+    noauth_m = verify_backup_manifest(noauth_bk)
+    ctx.assert_eq(noauth_m["authIncluded"], False, "local backup without auth.bdb must report authIncluded: false")
+    pitr_proc = ctx.run_cli("pitr", "--data", noauth_bk, "--dest", noauth_pitr, allow_codes=(0,))
+    ctx.assert_eq(json.loads(pitr_proc.stdout)["result"]["authIncluded"], False, "local pitr without auth.bdb must report authIncluded: false")
 
 
 # ---------------------------------------------------------------------------

@@ -397,6 +397,7 @@ pub fn restore_pitr_with_policy(
     } else {
         .None
     }
+    let auth_included = src_auth_opt is .Some(_)
     let (replayed, seg_buf) = replay_pitr_frames_and_encode_wal(mut dest_eng, frames, src_snap_lsn, target_lsn, target_ts_ms, stopped_by_ts)?
     // All validation passed; acquire exclusive destination lock and use validated_dest for all writes
     let (dest_lock_fd, validated_dest) = lock_and_validate_fresh_dest_dir_confined(eff_src, eff_dest, policy, "PITR")?
@@ -419,7 +420,7 @@ pub fn restore_pitr_with_policy(
     bloodb.doc.set_field(mut out, "replayedFrames", bloodb.doc.DocValue.Int(replayed.to_i64()))
     bloodb.doc.set_field(mut out, "totalCollections", bloodb.doc.DocValue.Int(cnames.len().to_i64()))
     bloodb.doc.set_field(mut out, "totalDocuments", bloodb.doc.DocValue.Int(total_docs.to_i64()))
-    bloodb.doc.set_field(mut out, "authIncluded", bloodb.doc.DocValue.Bool(policy.include_auth))
+    bloodb.doc.set_field(mut out, "authIncluded", bloodb.doc.DocValue.Bool(auth_included))
     out
 }
 
