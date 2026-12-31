@@ -1,0 +1,2654 @@
+{
+  "provenance": {
+    "schema_version": "1.0.0",
+    "bloodb_version": "0.3.1",
+    "bloodb_commit": "f0b396f99675e6df160244ee0c59f7062840fb87",
+    "blood_toolchain": "0.0.27",
+    "measured_date": "2026-12-30",
+    "os": "Ubuntu 24.04",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "nproc": 4,
+    "kernel": "6.18.65",
+    "mongo_version": "8.3.16",
+    "build_mode": "host-native (dist/bloodb) for Bench 1-3; npm release tarball ships portable BLOOD_CPU=generic (dist/bloodb.cgi)",
+    "durability_modes": {
+      "bloodb_memory": "--in-memory (std.sys.MemFs, 0 host disk files, 0 sync calls)",
+      "bloodb_disk": "disk (SyncMode.Stable per-append WAL fsync)",
+      "mongoms_default": "WiredTiger {w:1, j:false}",
+      "mongoms_j_true": "WiredTiger with {w:1, j:true} write concern requested on CRUD writes (drop uses default write concern; strace profiled on bloodb only)"
+    },
+    "pairs": 5,
+    "reproduction_command": "blood run scripts/build.blood && bash scripts/mongo_compat/setup.sh && .cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs 5 && python3 scripts/render_benchmarks.py import --report .cache/mongo_compat/reports/bench_report.json --write"
+  },
+  "pairs": 5,
+  "system": {
+    "nproc": 4,
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "kernel": "6.18.65",
+    "loadavg_1_5_15": [
+      0.69,
+      0.58,
+      0.4
+    ],
+    "bloodb_bin": "dist/bloodb",
+    "bloodb_size_bytes": 6588832,
+    "bloodb_packaging": {
+      "version": "0.3.1",
+      "portable_binary": "dist/bloodb.cgi",
+      "portable_binary_bytes": 6842784,
+      "release_tarball_name": "bloodb-v0.3.1-linux-x64.tar.gz",
+      "release_tarball_bytes": 3249378,
+      "release_tarball_sha256": "2df1baab841e8e79fdb7293c65a67a533de01ef68a2437ef21c4bd4a2b222718",
+      "npm_pack_tgz_bytes": 18028,
+      "npm_unpacked_bytes": 68259,
+      "npm_dependencies_count": 0
+    },
+    "mongod_bin": ".cache/mongo_compat/mongoms/mongod-x64-ubuntu-8.3.16",
+    "mongod_size_bytes": 169266528,
+    "mongo_version": "8.3.16",
+    "mongoms_extracted_cache_bytes": 169266587,
+    "mongoms_node_modules_bytes": 14538214,
+    "mongoms_node_modules_packages": 50,
+    "node_modules_bytes": 21124454
+  },
+  "bench1": {
+    "summary": {
+      "mongoms": {
+        "startup_ms": {
+          "median": 355.358,
+          "min": 320.113,
+          "max": 372.935
+        },
+        "subprocess_startup_ms": {
+          "median": 521.797,
+          "min": 479.571,
+          "max": 560.642
+        },
+        "ping_ms": {
+          "median": 0.745,
+          "min": 0.694,
+          "max": 9.938
+        },
+        "teardown_ms": {
+          "median": 163.265,
+          "min": 158.511,
+          "max": 171.638
+        },
+        "subprocess_teardown_ms": {
+          "median": 214.301,
+          "min": 164.236,
+          "max": 214.346
+        },
+        "total_ms": {
+          "median": 519.368,
+          "min": 479.341,
+          "max": 542.102
+        },
+        "subprocess_total_ms": {
+          "median": 745.93,
+          "min": 644.524,
+          "max": 775.637
+        }
+      },
+      "bloodb_disk": {
+        "startup_ms": {
+          "median": 23.483,
+          "min": 21.293,
+          "max": 24.959
+        },
+        "ping_ms": {
+          "median": 0.342,
+          "min": 0.327,
+          "max": 0.488
+        },
+        "teardown_ms": {
+          "median": 26.076,
+          "min": 1.138,
+          "max": 27.518
+        },
+        "total_ms": {
+          "median": 50.066,
+          "min": 22.761,
+          "max": 52.965
+        }
+      },
+      "bloodb_memory": {
+        "startup_ms": {
+          "median": 2.877,
+          "min": 2.849,
+          "max": 3.255
+        },
+        "ping_ms": {
+          "median": 0.431,
+          "min": 0.333,
+          "max": 0.609
+        },
+        "teardown_ms": {
+          "median": 1.257,
+          "min": 1.028,
+          "max": 26.395
+        },
+        "total_ms": {
+          "median": 4.467,
+          "min": 4.225,
+          "max": 29.865
+        }
+      }
+    },
+    "runs": {
+      "mongoms": [
+        {
+          "triplet": 0,
+          "startup_ms": 364.358,
+          "subprocess_startup_ms": 521.797,
+          "ping_ms": 9.938,
+          "teardown_ms": 161.349,
+          "subprocess_teardown_ms": 214.195,
+          "total_ms": 535.645,
+          "subprocess_total_ms": 745.93
+        },
+        {
+          "triplet": 1,
+          "startup_ms": 320.113,
+          "subprocess_startup_ms": 479.571,
+          "ping_ms": 0.717,
+          "teardown_ms": 158.511,
+          "subprocess_teardown_ms": 164.236,
+          "total_ms": 479.341,
+          "subprocess_total_ms": 644.524
+        },
+        {
+          "triplet": 2,
+          "startup_ms": 355.358,
+          "subprocess_startup_ms": 517.44,
+          "ping_ms": 0.745,
+          "teardown_ms": 163.265,
+          "subprocess_teardown_ms": 214.306,
+          "total_ms": 519.368,
+          "subprocess_total_ms": 732.491
+        },
+        {
+          "triplet": 3,
+          "startup_ms": 341.146,
+          "subprocess_startup_ms": 531.962,
+          "ping_ms": 0.884,
+          "teardown_ms": 171.638,
+          "subprocess_teardown_ms": 214.346,
+          "total_ms": 513.668,
+          "subprocess_total_ms": 747.192
+        },
+        {
+          "triplet": 4,
+          "startup_ms": 372.935,
+          "subprocess_startup_ms": 560.642,
+          "ping_ms": 0.694,
+          "teardown_ms": 168.473,
+          "subprocess_teardown_ms": 214.301,
+          "total_ms": 542.102,
+          "subprocess_total_ms": 775.637
+        }
+      ],
+      "bloodb_disk": [
+        {
+          "triplet": 0,
+          "startup_ms": 23.483,
+          "ping_ms": 0.391,
+          "teardown_ms": 26.192,
+          "total_ms": 50.066
+        },
+        {
+          "triplet": 1,
+          "startup_ms": 21.293,
+          "ping_ms": 0.33,
+          "teardown_ms": 1.138,
+          "total_ms": 22.761
+        },
+        {
+          "triplet": 2,
+          "startup_ms": 21.301,
+          "ping_ms": 0.327,
+          "teardown_ms": 26.061,
+          "total_ms": 47.689
+        },
+        {
+          "triplet": 3,
+          "startup_ms": 24.603,
+          "ping_ms": 0.342,
+          "teardown_ms": 26.076,
+          "total_ms": 51.021
+        },
+        {
+          "triplet": 4,
+          "startup_ms": 24.959,
+          "ping_ms": 0.488,
+          "teardown_ms": 27.518,
+          "total_ms": 52.965
+        }
+      ],
+      "bloodb_memory": [
+        {
+          "triplet": 0,
+          "startup_ms": 2.877,
+          "ping_ms": 0.333,
+          "teardown_ms": 1.257,
+          "total_ms": 4.467
+        },
+        {
+          "triplet": 1,
+          "startup_ms": 2.871,
+          "ping_ms": 0.515,
+          "teardown_ms": 1.06,
+          "total_ms": 4.446
+        },
+        {
+          "triplet": 2,
+          "startup_ms": 3.255,
+          "ping_ms": 0.609,
+          "teardown_ms": 25.936,
+          "total_ms": 29.8
+        },
+        {
+          "triplet": 3,
+          "startup_ms": 2.849,
+          "ping_ms": 0.348,
+          "teardown_ms": 1.028,
+          "total_ms": 4.225
+        },
+        {
+          "triplet": 4,
+          "startup_ms": 3.039,
+          "ping_ms": 0.431,
+          "teardown_ms": 26.395,
+          "total_ms": 29.865
+        }
+      ]
+    },
+    "verdicts": {
+      "bloodb_disk": "faster",
+      "bloodb_memory": "faster"
+    }
+  },
+  "bench2": {
+    "summary": {
+      "mongoms_default": {
+        "startup_ms": {
+          "median": 344.249,
+          "min": 330.796,
+          "max": 407.425
+        },
+        "subprocess_startup_ms": {
+          "median": 505.695,
+          "min": 486.093,
+          "max": 578.063
+        },
+        "workload_ms": {
+          "median": 201.266,
+          "min": 181.648,
+          "max": 221.26
+        },
+        "teardown_ms": {
+          "median": 171.519,
+          "min": 162.491,
+          "max": 183.358
+        },
+        "subprocess_teardown_ms": {
+          "median": 214.375,
+          "min": 214.186,
+          "max": 214.642
+        },
+        "total_ms": {
+          "median": 729.218,
+          "min": 674.935,
+          "max": 783.349
+        },
+        "subprocess_total_ms": {
+          "median": 941.189,
+          "min": 882.383,
+          "max": 996.654
+        }
+      },
+      "mongoms_j_true": {
+        "startup_ms": {
+          "median": 343.833,
+          "min": 305.655,
+          "max": 362.989
+        },
+        "subprocess_startup_ms": {
+          "median": 497.958,
+          "min": 473.767,
+          "max": 538.336
+        },
+        "workload_ms": {
+          "median": 352.524,
+          "min": 350.049,
+          "max": 367.583
+        },
+        "teardown_ms": {
+          "median": 175.39,
+          "min": 167.387,
+          "max": 186.183
+        },
+        "subprocess_teardown_ms": {
+          "median": 214.511,
+          "min": 214.254,
+          "max": 214.732
+        },
+        "total_ms": {
+          "median": 874.061,
+          "min": 833.569,
+          "max": 906.717
+        },
+        "subprocess_total_ms": {
+          "median": 1067.038,
+          "min": 1041.023,
+          "max": 1110.802
+        }
+      },
+      "bloodb_disk": {
+        "startup_ms": {
+          "median": 21.164,
+          "min": 19.071,
+          "max": 25.935
+        },
+        "workload_ms": {
+          "median": 397.827,
+          "min": 396.607,
+          "max": 480.632
+        },
+        "teardown_ms": {
+          "median": 26.342,
+          "min": 26.076,
+          "max": 26.384
+        },
+        "total_ms": {
+          "median": 448.884,
+          "min": 444.021,
+          "max": 526.087
+        },
+        "vm_hwm_kb": {
+          "median": 7528.0,
+          "min": 7496.0,
+          "max": 7652.0
+        },
+        "vm_rss_kb": {
+          "median": 7528.0,
+          "min": 7496.0,
+          "max": 7652.0
+        }
+      },
+      "bloodb_memory": {
+        "startup_ms": {
+          "median": 3.124,
+          "min": 2.734,
+          "max": 3.155
+        },
+        "workload_ms": {
+          "median": 15.596,
+          "min": 14.811,
+          "max": 19.954
+        },
+        "teardown_ms": {
+          "median": 26.018,
+          "min": 25.967,
+          "max": 26.097
+        },
+        "total_ms": {
+          "median": 44.704,
+          "min": 43.642,
+          "max": 49.148
+        },
+        "vm_hwm_kb": {
+          "median": 7532.0,
+          "min": 7444.0,
+          "max": 7648.0
+        },
+        "vm_rss_kb": {
+          "median": 7532.0,
+          "min": 7444.0,
+          "max": 7648.0
+        }
+      }
+    },
+    "runs": {
+      "mongoms_default": [
+        {
+          "quad": 0,
+          "startup_ms": 407.425,
+          "subprocess_startup_ms": 578.063,
+          "workload_ms": 204.405,
+          "teardown_ms": 171.519,
+          "subprocess_teardown_ms": 214.186,
+          "total_ms": 783.349,
+          "subprocess_total_ms": 996.654,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 1,
+          "startup_ms": 344.249,
+          "subprocess_startup_ms": 505.695,
+          "workload_ms": 221.26,
+          "teardown_ms": 183.358,
+          "subprocess_teardown_ms": 214.234,
+          "total_ms": 748.867,
+          "subprocess_total_ms": 941.189,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 2,
+          "startup_ms": 339.144,
+          "subprocess_startup_ms": 495.94,
+          "workload_ms": 195.204,
+          "teardown_ms": 175.722,
+          "subprocess_teardown_ms": 214.375,
+          "total_ms": 710.07,
+          "subprocess_total_ms": 905.519,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 3,
+          "startup_ms": 358.557,
+          "subprocess_startup_ms": 543.898,
+          "workload_ms": 201.266,
+          "teardown_ms": 169.395,
+          "subprocess_teardown_ms": 214.427,
+          "total_ms": 729.218,
+          "subprocess_total_ms": 959.591,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 4,
+          "startup_ms": 330.796,
+          "subprocess_startup_ms": 486.093,
+          "workload_ms": 181.648,
+          "teardown_ms": 162.491,
+          "subprocess_teardown_ms": 214.642,
+          "total_ms": 674.935,
+          "subprocess_total_ms": 882.383,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        }
+      ],
+      "mongoms_j_true": [
+        {
+          "quad": 0,
+          "startup_ms": 333.23,
+          "subprocess_startup_ms": 484.805,
+          "workload_ms": 367.583,
+          "teardown_ms": 173.248,
+          "subprocess_teardown_ms": 214.65,
+          "total_ms": 874.061,
+          "subprocess_total_ms": 1067.038,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 1,
+          "startup_ms": 362.989,
+          "subprocess_startup_ms": 497.958,
+          "workload_ms": 351.387,
+          "teardown_ms": 178.364,
+          "subprocess_teardown_ms": 214.38,
+          "total_ms": 892.74,
+          "subprocess_total_ms": 1063.725,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 2,
+          "startup_ms": 362.322,
+          "subprocess_startup_ms": 538.336,
+          "workload_ms": 358.212,
+          "teardown_ms": 186.183,
+          "subprocess_teardown_ms": 214.254,
+          "total_ms": 906.717,
+          "subprocess_total_ms": 1110.802,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 3,
+          "startup_ms": 305.655,
+          "subprocess_startup_ms": 473.767,
+          "workload_ms": 352.524,
+          "teardown_ms": 175.39,
+          "subprocess_teardown_ms": 214.732,
+          "total_ms": 833.569,
+          "subprocess_total_ms": 1041.023,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        },
+        {
+          "quad": 4,
+          "startup_ms": 343.833,
+          "subprocess_startup_ms": 505.349,
+          "workload_ms": 350.049,
+          "teardown_ms": 167.387,
+          "subprocess_teardown_ms": 214.511,
+          "total_ms": 861.269,
+          "subprocess_total_ms": 1069.909,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        }
+      ],
+      "bloodb_disk": [
+        {
+          "quad": 0,
+          "startup_ms": 19.071,
+          "workload_ms": 480.632,
+          "teardown_ms": 26.384,
+          "total_ms": 526.087,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7512,
+          "vm_hwm_kb": 7512
+        },
+        {
+          "quad": 1,
+          "startup_ms": 22.634,
+          "workload_ms": 397.827,
+          "teardown_ms": 26.315,
+          "total_ms": 446.776,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7496,
+          "vm_hwm_kb": 7496
+        },
+        {
+          "quad": 2,
+          "startup_ms": 25.935,
+          "workload_ms": 396.607,
+          "teardown_ms": 26.342,
+          "total_ms": 448.884,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7528,
+          "vm_hwm_kb": 7528
+        },
+        {
+          "quad": 3,
+          "startup_ms": 21.143,
+          "workload_ms": 403.639,
+          "teardown_ms": 26.36,
+          "total_ms": 451.142,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7640,
+          "vm_hwm_kb": 7640
+        },
+        {
+          "quad": 4,
+          "startup_ms": 21.164,
+          "workload_ms": 396.781,
+          "teardown_ms": 26.076,
+          "total_ms": 444.021,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7652,
+          "vm_hwm_kb": 7652
+        }
+      ],
+      "bloodb_memory": [
+        {
+          "quad": 0,
+          "startup_ms": 3.155,
+          "workload_ms": 15.576,
+          "teardown_ms": 25.973,
+          "total_ms": 44.704,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7444,
+          "vm_hwm_kb": 7444
+        },
+        {
+          "quad": 1,
+          "startup_ms": 3.124,
+          "workload_ms": 18.15,
+          "teardown_ms": 25.967,
+          "total_ms": 47.241,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7648,
+          "vm_hwm_kb": 7648
+        },
+        {
+          "quad": 2,
+          "startup_ms": 3.083,
+          "workload_ms": 15.596,
+          "teardown_ms": 26.018,
+          "total_ms": 44.697,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7640,
+          "vm_hwm_kb": 7640
+        },
+        {
+          "quad": 3,
+          "startup_ms": 2.734,
+          "workload_ms": 14.811,
+          "teardown_ms": 26.097,
+          "total_ms": 43.642,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7452,
+          "vm_hwm_kb": 7452
+        },
+        {
+          "quad": 4,
+          "startup_ms": 3.127,
+          "workload_ms": 19.954,
+          "teardown_ms": 26.067,
+          "total_ms": 49.148,
+          "ops_total": 140,
+          "write_cmds": 80,
+          "errors": 0,
+          "verified_final_counts": [
+            12,
+            12,
+            12,
+            12,
+            12
+          ],
+          "vm_rss_kb": 7532,
+          "vm_hwm_kb": 7532
+        }
+      ]
+    },
+    "verdicts": {
+      "disk_total_vs_mongoms_default": "faster",
+      "disk_total_vs_mongoms_j_true": "faster",
+      "memory_total_vs_mongoms_default": "faster",
+      "memory_total_vs_mongoms_j_true": "faster",
+      "disk_workload_vs_mongoms_default": "slower",
+      "disk_workload_vs_mongoms_j_true": "slower",
+      "memory_workload_vs_mongoms_default": "faster",
+      "memory_workload_vs_bloodb_disk": "faster"
+    }
+  },
+  "bench3": {
+    "summary": {
+      "mongoms": {
+        "startup_ms": {
+          "median": 333.181,
+          "min": 322.206,
+          "max": 358.048
+        },
+        "subprocess_startup_ms": {
+          "median": 484.394,
+          "min": 471.944,
+          "max": 507.208
+        },
+        "mongoose_suite_ms": {
+          "median": 237.255,
+          "min": 235.312,
+          "max": 248.827
+        },
+        "teardown_ms": {
+          "median": 148.548,
+          "min": 143.183,
+          "max": 152.948
+        },
+        "subprocess_teardown_ms": {
+          "median": 164.357,
+          "min": 164.026,
+          "max": 164.379
+        },
+        "total_ms": {
+          "median": 719.206,
+          "min": 710.099,
+          "max": 759.823
+        },
+        "subprocess_total_ms": {
+          "median": 893.984,
+          "min": 871.635,
+          "max": 920.409
+        },
+        "vm_hwm_kb": {
+          "median": 189964.0,
+          "min": 178068.0,
+          "max": 190136.0
+        },
+        "vm_rss_kb": {
+          "median": 189964.0,
+          "min": 178068.0,
+          "max": 190136.0
+        }
+      },
+      "bloodb_disk": {
+        "startup_ms": {
+          "median": 20.442,
+          "min": 19.292,
+          "max": 22.429
+        },
+        "mongoose_suite_ms": {
+          "median": 173.798,
+          "min": 167.558,
+          "max": 181.657
+        },
+        "teardown_ms": {
+          "median": 18.136,
+          "min": 17.187,
+          "max": 19.594
+        },
+        "total_ms": {
+          "median": 213.05,
+          "min": 208.89,
+          "max": 220.235
+        },
+        "vm_hwm_kb": {
+          "median": 7512.0,
+          "min": 7444.0,
+          "max": 7708.0
+        },
+        "vm_rss_kb": {
+          "median": 7512.0,
+          "min": 7444.0,
+          "max": 7548.0
+        }
+      },
+      "bloodb_memory": {
+        "startup_ms": {
+          "median": 1.819,
+          "min": 1.769,
+          "max": 2.008
+        },
+        "mongoose_suite_ms": {
+          "median": 81.402,
+          "min": 79.035,
+          "max": 90.073
+        },
+        "teardown_ms": {
+          "median": 18.918,
+          "min": 17.403,
+          "max": 19.006
+        },
+        "total_ms": {
+          "median": 102.18,
+          "min": 99.725,
+          "max": 109.295
+        },
+        "vm_hwm_kb": {
+          "median": 7512.0,
+          "min": 7428.0,
+          "max": 7660.0
+        },
+        "vm_rss_kb": {
+          "median": 7476.0,
+          "min": 7416.0,
+          "max": 7588.0
+        }
+      }
+    },
+    "runs": {
+      "mongoms": [
+        {
+          "triplet": 0,
+          "startup_ms": 322.206,
+          "subprocess_startup_ms": 481.175,
+          "mongoose_suite_ms": 248.452,
+          "teardown_ms": 148.548,
+          "subprocess_teardown_ms": 164.357,
+          "total_ms": 719.206,
+          "subprocess_total_ms": 893.984,
+          "vm_rss_kb": 178068,
+          "vm_hwm_kb": 178068,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 1,
+          "startup_ms": 329.661,
+          "subprocess_startup_ms": 493.502,
+          "mongoose_suite_ms": 237.255,
+          "teardown_ms": 143.183,
+          "subprocess_teardown_ms": 164.026,
+          "total_ms": 710.099,
+          "subprocess_total_ms": 894.783,
+          "vm_rss_kb": 189720,
+          "vm_hwm_kb": 189720,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 2,
+          "startup_ms": 333.181,
+          "subprocess_startup_ms": 471.944,
+          "mongoose_suite_ms": 235.312,
+          "teardown_ms": 144.783,
+          "subprocess_teardown_ms": 164.379,
+          "total_ms": 713.276,
+          "subprocess_total_ms": 871.635,
+          "vm_rss_kb": 190136,
+          "vm_hwm_kb": 190136,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 3,
+          "startup_ms": 358.048,
+          "subprocess_startup_ms": 507.208,
+          "mongoose_suite_ms": 248.827,
+          "teardown_ms": 152.948,
+          "subprocess_teardown_ms": 164.374,
+          "total_ms": 759.823,
+          "subprocess_total_ms": 920.409,
+          "vm_rss_kb": 189964,
+          "vm_hwm_kb": 189964,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 4,
+          "startup_ms": 338.781,
+          "subprocess_startup_ms": 484.394,
+          "mongoose_suite_ms": 237.121,
+          "teardown_ms": 150.965,
+          "subprocess_teardown_ms": 164.162,
+          "total_ms": 726.867,
+          "subprocess_total_ms": 885.677,
+          "vm_rss_kb": 189988,
+          "vm_hwm_kb": 189988,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        }
+      ],
+      "bloodb_disk": [
+        {
+          "triplet": 0,
+          "startup_ms": 19.658,
+          "mongoose_suite_ms": 173.798,
+          "teardown_ms": 19.594,
+          "total_ms": 213.05,
+          "vm_rss_kb": 7548,
+          "vm_hwm_kb": 7708,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 1,
+          "startup_ms": 22.429,
+          "mongoose_suite_ms": 167.558,
+          "teardown_ms": 18.903,
+          "total_ms": 208.89,
+          "vm_rss_kb": 7480,
+          "vm_hwm_kb": 7480,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 2,
+          "startup_ms": 20.533,
+          "mongoose_suite_ms": 177.357,
+          "teardown_ms": 17.965,
+          "total_ms": 215.855,
+          "vm_rss_kb": 7548,
+          "vm_hwm_kb": 7608,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 3,
+          "startup_ms": 20.442,
+          "mongoose_suite_ms": 181.657,
+          "teardown_ms": 18.136,
+          "total_ms": 220.235,
+          "vm_rss_kb": 7512,
+          "vm_hwm_kb": 7512,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 4,
+          "startup_ms": 19.292,
+          "mongoose_suite_ms": 172.578,
+          "teardown_ms": 17.187,
+          "total_ms": 209.057,
+          "vm_rss_kb": 7444,
+          "vm_hwm_kb": 7444,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        }
+      ],
+      "bloodb_memory": [
+        {
+          "triplet": 0,
+          "startup_ms": 1.882,
+          "mongoose_suite_ms": 80.92,
+          "teardown_ms": 18.918,
+          "total_ms": 101.72,
+          "vm_rss_kb": 7476,
+          "vm_hwm_kb": 7476,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 1,
+          "startup_ms": 1.772,
+          "mongoose_suite_ms": 81.402,
+          "teardown_ms": 19.006,
+          "total_ms": 102.18,
+          "vm_rss_kb": 7416,
+          "vm_hwm_kb": 7428,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 2,
+          "startup_ms": 2.008,
+          "mongoose_suite_ms": 88.595,
+          "teardown_ms": 18.397,
+          "total_ms": 109.0,
+          "vm_rss_kb": 7588,
+          "vm_hwm_kb": 7660,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 3,
+          "startup_ms": 1.769,
+          "mongoose_suite_ms": 79.035,
+          "teardown_ms": 18.921,
+          "total_ms": 99.725,
+          "vm_rss_kb": 7520,
+          "vm_hwm_kb": 7576,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        },
+        {
+          "triplet": 4,
+          "startup_ms": 1.819,
+          "mongoose_suite_ms": 90.073,
+          "teardown_ms": 17.403,
+          "total_ms": 109.295,
+          "vm_rss_kb": 7464,
+          "vm_hwm_kb": 7512,
+          "cases_count": 13,
+          "parity_ok": 12,
+          "error_parity_ok": 1
+        }
+      ]
+    },
+    "verdicts": {
+      "disk_total_vs_mongoms": "faster",
+      "memory_total_vs_mongoms": "faster",
+      "disk_suite_vs_mongoms": "faster",
+      "memory_suite_vs_mongoms": "faster",
+      "memory_total_vs_disk": "faster"
+    }
+  },
+  "profiler_strace": {
+    "in_memory": false,
+    "workload_ok": true,
+    "workload_ms": 864.201,
+    "rss": {
+      "vm_rss_kb": 7748,
+      "vm_hwm_kb": 7748
+    },
+    "strace": {
+      "rows": [
+        {
+          "syscall": "futex",
+          "pct_time": 90.17,
+          "seconds": 14.374734,
+          "usecs_per_call": 256691,
+          "calls": 56,
+          "errors": 5
+        },
+        {
+          "syscall": "epoll_pwait2",
+          "pct_time": 5.76,
+          "seconds": 0.919012,
+          "usecs_per_call": 6251,
+          "calls": 147,
+          "errors": 0
+        },
+        {
+          "syscall": "fsync",
+          "pct_time": 2.55,
+          "seconds": 0.407171,
+          "usecs_per_call": 4847,
+          "calls": 84,
+          "errors": 0
+        },
+        {
+          "syscall": "newfstatat",
+          "pct_time": 0.41,
+          "seconds": 0.064792,
+          "usecs_per_call": 27,
+          "calls": 2383,
+          "errors": 1302
+        },
+        {
+          "syscall": "openat",
+          "pct_time": 0.4,
+          "seconds": 0.064319,
+          "usecs_per_call": 27,
+          "calls": 2308,
+          "errors": 1413
+        },
+        {
+          "syscall": "close",
+          "pct_time": 0.16,
+          "seconds": 0.025281,
+          "usecs_per_call": 27,
+          "calls": 904,
+          "errors": 0
+        },
+        {
+          "syscall": "fstat",
+          "pct_time": 0.12,
+          "seconds": 0.018895,
+          "usecs_per_call": 26,
+          "calls": 718,
+          "errors": 0
+        },
+        {
+          "syscall": "sendto",
+          "pct_time": 0.06,
+          "seconds": 0.009507,
+          "usecs_per_call": 67,
+          "calls": 141,
+          "errors": 0
+        },
+        {
+          "syscall": "getdents64",
+          "pct_time": 0.06,
+          "seconds": 0.008909,
+          "usecs_per_call": 27,
+          "calls": 320,
+          "errors": 0
+        },
+        {
+          "syscall": "recvfrom",
+          "pct_time": 0.05,
+          "seconds": 0.007647,
+          "usecs_per_call": 27,
+          "calls": 283,
+          "errors": 140
+        },
+        {
+          "syscall": "flock",
+          "pct_time": 0.04,
+          "seconds": 0.007115,
+          "usecs_per_call": 25,
+          "calls": 280,
+          "errors": 0
+        },
+        {
+          "syscall": "fdatasync",
+          "pct_time": 0.04,
+          "seconds": 0.00587,
+          "usecs_per_call": 5869,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "read",
+          "pct_time": 0.03,
+          "seconds": 0.005432,
+          "usecs_per_call": 29,
+          "calls": 187,
+          "errors": 5
+        },
+        {
+          "syscall": "fcntl",
+          "pct_time": 0.03,
+          "seconds": 0.004074,
+          "usecs_per_call": 26,
+          "calls": 154,
+          "errors": 0
+        },
+        {
+          "syscall": "mmap",
+          "pct_time": 0.02,
+          "seconds": 0.003546,
+          "usecs_per_call": 39,
+          "calls": 90,
+          "errors": 0
+        },
+        {
+          "syscall": "write",
+          "pct_time": 0.02,
+          "seconds": 0.003244,
+          "usecs_per_call": 38,
+          "calls": 84,
+          "errors": 0
+        },
+        {
+          "syscall": "rt_sigprocmask",
+          "pct_time": 0.01,
+          "seconds": 0.00222,
+          "usecs_per_call": 38,
+          "calls": 58,
+          "errors": 0
+        },
+        {
+          "syscall": "clone3",
+          "pct_time": 0.01,
+          "seconds": 0.002021,
+          "usecs_per_call": 112,
+          "calls": 18,
+          "errors": 0
+        },
+        {
+          "syscall": "mprotect",
+          "pct_time": 0.01,
+          "seconds": 0.001608,
+          "usecs_per_call": 40,
+          "calls": 40,
+          "errors": 0
+        },
+        {
+          "syscall": "munmap",
+          "pct_time": 0.01,
+          "seconds": 0.000821,
+          "usecs_per_call": 68,
+          "calls": 12,
+          "errors": 0
+        },
+        {
+          "syscall": "sigaltstack",
+          "pct_time": 0.0,
+          "seconds": 0.000793,
+          "usecs_per_call": 41,
+          "calls": 19,
+          "errors": 0
+        },
+        {
+          "syscall": "rseq",
+          "pct_time": 0.0,
+          "seconds": 0.000706,
+          "usecs_per_call": 37,
+          "calls": 19,
+          "errors": 0
+        },
+        {
+          "syscall": "set_robust_list",
+          "pct_time": 0.0,
+          "seconds": 0.000614,
+          "usecs_per_call": 32,
+          "calls": 19,
+          "errors": 0
+        },
+        {
+          "syscall": "epoll_ctl",
+          "pct_time": 0.0,
+          "seconds": 0.00052,
+          "usecs_per_call": 40,
+          "calls": 13,
+          "errors": 1
+        },
+        {
+          "syscall": "execve",
+          "pct_time": 0.0,
+          "seconds": 0.000303,
+          "usecs_per_call": 302,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "rt_sigaction",
+          "pct_time": 0.0,
+          "seconds": 0.000298,
+          "usecs_per_call": 24,
+          "calls": 12,
+          "errors": 0
+        },
+        {
+          "syscall": "renameat",
+          "pct_time": 0.0,
+          "seconds": 0.000168,
+          "usecs_per_call": 84,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "accept4",
+          "pct_time": 0.0,
+          "seconds": 0.000163,
+          "usecs_per_call": 40,
+          "calls": 4,
+          "errors": 2
+        },
+        {
+          "syscall": "bind",
+          "pct_time": 0.0,
+          "seconds": 0.000153,
+          "usecs_per_call": 76,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "clock_gettime",
+          "pct_time": 0.0,
+          "seconds": 0.000151,
+          "usecs_per_call": 50,
+          "calls": 3,
+          "errors": 0
+        },
+        {
+          "syscall": "eventfd2",
+          "pct_time": 0.0,
+          "seconds": 0.000134,
+          "usecs_per_call": 66,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "setsockopt",
+          "pct_time": 0.0,
+          "seconds": 0.000127,
+          "usecs_per_call": 31,
+          "calls": 4,
+          "errors": 0
+        },
+        {
+          "syscall": "getrandom",
+          "pct_time": 0.0,
+          "seconds": 0.000105,
+          "usecs_per_call": 26,
+          "calls": 4,
+          "errors": 0
+        },
+        {
+          "syscall": "listen",
+          "pct_time": 0.0,
+          "seconds": 9.3e-05,
+          "usecs_per_call": 46,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "epoll_create1",
+          "pct_time": 0.0,
+          "seconds": 8.2e-05,
+          "usecs_per_call": 40,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "getpid",
+          "pct_time": 0.0,
+          "seconds": 8.1e-05,
+          "usecs_per_call": 26,
+          "calls": 3,
+          "errors": 0
+        },
+        {
+          "syscall": "brk",
+          "pct_time": 0.0,
+          "seconds": 8e-05,
+          "usecs_per_call": 26,
+          "calls": 3,
+          "errors": 0
+        },
+        {
+          "syscall": "madvise",
+          "pct_time": 0.0,
+          "seconds": 6.7e-05,
+          "usecs_per_call": 33,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "sched_getaffinity",
+          "pct_time": 0.0,
+          "seconds": 6.1e-05,
+          "usecs_per_call": 30,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "socket",
+          "pct_time": 0.0,
+          "seconds": 5.9e-05,
+          "usecs_per_call": 29,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "shutdown",
+          "pct_time": 0.0,
+          "seconds": 5.5e-05,
+          "usecs_per_call": 55,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "prlimit64",
+          "pct_time": 0.0,
+          "seconds": 5e-05,
+          "usecs_per_call": 25,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "pread64",
+          "pct_time": 0.0,
+          "seconds": 4.9e-05,
+          "usecs_per_call": 24,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "signalfd4",
+          "pct_time": 0.0,
+          "seconds": 2.9e-05,
+          "usecs_per_call": 28,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "access",
+          "pct_time": 0.0,
+          "seconds": 2.9e-05,
+          "usecs_per_call": 28,
+          "calls": 1,
+          "errors": 1
+        },
+        {
+          "syscall": "getsockname",
+          "pct_time": 0.0,
+          "seconds": 2.7e-05,
+          "usecs_per_call": 26,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "set_tid_address",
+          "pct_time": 0.0,
+          "seconds": 2.5e-05,
+          "usecs_per_call": 25,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "arch_prctl",
+          "pct_time": 0.0,
+          "seconds": 2.5e-05,
+          "usecs_per_call": 24,
+          "calls": 1,
+          "errors": 0
+        }
+      ],
+      "by_syscall": {
+        "futex": {
+          "syscall": "futex",
+          "pct_time": 90.17,
+          "seconds": 14.374734,
+          "usecs_per_call": 256691,
+          "calls": 56,
+          "errors": 5
+        },
+        "epoll_pwait2": {
+          "syscall": "epoll_pwait2",
+          "pct_time": 5.76,
+          "seconds": 0.919012,
+          "usecs_per_call": 6251,
+          "calls": 147,
+          "errors": 0
+        },
+        "fsync": {
+          "syscall": "fsync",
+          "pct_time": 2.55,
+          "seconds": 0.407171,
+          "usecs_per_call": 4847,
+          "calls": 84,
+          "errors": 0
+        },
+        "newfstatat": {
+          "syscall": "newfstatat",
+          "pct_time": 0.41,
+          "seconds": 0.064792,
+          "usecs_per_call": 27,
+          "calls": 2383,
+          "errors": 1302
+        },
+        "openat": {
+          "syscall": "openat",
+          "pct_time": 0.4,
+          "seconds": 0.064319,
+          "usecs_per_call": 27,
+          "calls": 2308,
+          "errors": 1413
+        },
+        "close": {
+          "syscall": "close",
+          "pct_time": 0.16,
+          "seconds": 0.025281,
+          "usecs_per_call": 27,
+          "calls": 904,
+          "errors": 0
+        },
+        "fstat": {
+          "syscall": "fstat",
+          "pct_time": 0.12,
+          "seconds": 0.018895,
+          "usecs_per_call": 26,
+          "calls": 718,
+          "errors": 0
+        },
+        "sendto": {
+          "syscall": "sendto",
+          "pct_time": 0.06,
+          "seconds": 0.009507,
+          "usecs_per_call": 67,
+          "calls": 141,
+          "errors": 0
+        },
+        "getdents64": {
+          "syscall": "getdents64",
+          "pct_time": 0.06,
+          "seconds": 0.008909,
+          "usecs_per_call": 27,
+          "calls": 320,
+          "errors": 0
+        },
+        "recvfrom": {
+          "syscall": "recvfrom",
+          "pct_time": 0.05,
+          "seconds": 0.007647,
+          "usecs_per_call": 27,
+          "calls": 283,
+          "errors": 140
+        },
+        "flock": {
+          "syscall": "flock",
+          "pct_time": 0.04,
+          "seconds": 0.007115,
+          "usecs_per_call": 25,
+          "calls": 280,
+          "errors": 0
+        },
+        "fdatasync": {
+          "syscall": "fdatasync",
+          "pct_time": 0.04,
+          "seconds": 0.00587,
+          "usecs_per_call": 5869,
+          "calls": 1,
+          "errors": 0
+        },
+        "read": {
+          "syscall": "read",
+          "pct_time": 0.03,
+          "seconds": 0.005432,
+          "usecs_per_call": 29,
+          "calls": 187,
+          "errors": 5
+        },
+        "fcntl": {
+          "syscall": "fcntl",
+          "pct_time": 0.03,
+          "seconds": 0.004074,
+          "usecs_per_call": 26,
+          "calls": 154,
+          "errors": 0
+        },
+        "mmap": {
+          "syscall": "mmap",
+          "pct_time": 0.02,
+          "seconds": 0.003546,
+          "usecs_per_call": 39,
+          "calls": 90,
+          "errors": 0
+        },
+        "write": {
+          "syscall": "write",
+          "pct_time": 0.02,
+          "seconds": 0.003244,
+          "usecs_per_call": 38,
+          "calls": 84,
+          "errors": 0
+        },
+        "rt_sigprocmask": {
+          "syscall": "rt_sigprocmask",
+          "pct_time": 0.01,
+          "seconds": 0.00222,
+          "usecs_per_call": 38,
+          "calls": 58,
+          "errors": 0
+        },
+        "clone3": {
+          "syscall": "clone3",
+          "pct_time": 0.01,
+          "seconds": 0.002021,
+          "usecs_per_call": 112,
+          "calls": 18,
+          "errors": 0
+        },
+        "mprotect": {
+          "syscall": "mprotect",
+          "pct_time": 0.01,
+          "seconds": 0.001608,
+          "usecs_per_call": 40,
+          "calls": 40,
+          "errors": 0
+        },
+        "munmap": {
+          "syscall": "munmap",
+          "pct_time": 0.01,
+          "seconds": 0.000821,
+          "usecs_per_call": 68,
+          "calls": 12,
+          "errors": 0
+        },
+        "sigaltstack": {
+          "syscall": "sigaltstack",
+          "pct_time": 0.0,
+          "seconds": 0.000793,
+          "usecs_per_call": 41,
+          "calls": 19,
+          "errors": 0
+        },
+        "rseq": {
+          "syscall": "rseq",
+          "pct_time": 0.0,
+          "seconds": 0.000706,
+          "usecs_per_call": 37,
+          "calls": 19,
+          "errors": 0
+        },
+        "set_robust_list": {
+          "syscall": "set_robust_list",
+          "pct_time": 0.0,
+          "seconds": 0.000614,
+          "usecs_per_call": 32,
+          "calls": 19,
+          "errors": 0
+        },
+        "epoll_ctl": {
+          "syscall": "epoll_ctl",
+          "pct_time": 0.0,
+          "seconds": 0.00052,
+          "usecs_per_call": 40,
+          "calls": 13,
+          "errors": 1
+        },
+        "execve": {
+          "syscall": "execve",
+          "pct_time": 0.0,
+          "seconds": 0.000303,
+          "usecs_per_call": 302,
+          "calls": 1,
+          "errors": 0
+        },
+        "rt_sigaction": {
+          "syscall": "rt_sigaction",
+          "pct_time": 0.0,
+          "seconds": 0.000298,
+          "usecs_per_call": 24,
+          "calls": 12,
+          "errors": 0
+        },
+        "renameat": {
+          "syscall": "renameat",
+          "pct_time": 0.0,
+          "seconds": 0.000168,
+          "usecs_per_call": 84,
+          "calls": 2,
+          "errors": 0
+        },
+        "accept4": {
+          "syscall": "accept4",
+          "pct_time": 0.0,
+          "seconds": 0.000163,
+          "usecs_per_call": 40,
+          "calls": 4,
+          "errors": 2
+        },
+        "bind": {
+          "syscall": "bind",
+          "pct_time": 0.0,
+          "seconds": 0.000153,
+          "usecs_per_call": 76,
+          "calls": 2,
+          "errors": 0
+        },
+        "clock_gettime": {
+          "syscall": "clock_gettime",
+          "pct_time": 0.0,
+          "seconds": 0.000151,
+          "usecs_per_call": 50,
+          "calls": 3,
+          "errors": 0
+        },
+        "eventfd2": {
+          "syscall": "eventfd2",
+          "pct_time": 0.0,
+          "seconds": 0.000134,
+          "usecs_per_call": 66,
+          "calls": 2,
+          "errors": 0
+        },
+        "setsockopt": {
+          "syscall": "setsockopt",
+          "pct_time": 0.0,
+          "seconds": 0.000127,
+          "usecs_per_call": 31,
+          "calls": 4,
+          "errors": 0
+        },
+        "getrandom": {
+          "syscall": "getrandom",
+          "pct_time": 0.0,
+          "seconds": 0.000105,
+          "usecs_per_call": 26,
+          "calls": 4,
+          "errors": 0
+        },
+        "listen": {
+          "syscall": "listen",
+          "pct_time": 0.0,
+          "seconds": 9.3e-05,
+          "usecs_per_call": 46,
+          "calls": 2,
+          "errors": 0
+        },
+        "epoll_create1": {
+          "syscall": "epoll_create1",
+          "pct_time": 0.0,
+          "seconds": 8.2e-05,
+          "usecs_per_call": 40,
+          "calls": 2,
+          "errors": 0
+        },
+        "getpid": {
+          "syscall": "getpid",
+          "pct_time": 0.0,
+          "seconds": 8.1e-05,
+          "usecs_per_call": 26,
+          "calls": 3,
+          "errors": 0
+        },
+        "brk": {
+          "syscall": "brk",
+          "pct_time": 0.0,
+          "seconds": 8e-05,
+          "usecs_per_call": 26,
+          "calls": 3,
+          "errors": 0
+        },
+        "madvise": {
+          "syscall": "madvise",
+          "pct_time": 0.0,
+          "seconds": 6.7e-05,
+          "usecs_per_call": 33,
+          "calls": 2,
+          "errors": 0
+        },
+        "sched_getaffinity": {
+          "syscall": "sched_getaffinity",
+          "pct_time": 0.0,
+          "seconds": 6.1e-05,
+          "usecs_per_call": 30,
+          "calls": 2,
+          "errors": 0
+        },
+        "socket": {
+          "syscall": "socket",
+          "pct_time": 0.0,
+          "seconds": 5.9e-05,
+          "usecs_per_call": 29,
+          "calls": 2,
+          "errors": 0
+        },
+        "shutdown": {
+          "syscall": "shutdown",
+          "pct_time": 0.0,
+          "seconds": 5.5e-05,
+          "usecs_per_call": 55,
+          "calls": 1,
+          "errors": 0
+        },
+        "prlimit64": {
+          "syscall": "prlimit64",
+          "pct_time": 0.0,
+          "seconds": 5e-05,
+          "usecs_per_call": 25,
+          "calls": 2,
+          "errors": 0
+        },
+        "pread64": {
+          "syscall": "pread64",
+          "pct_time": 0.0,
+          "seconds": 4.9e-05,
+          "usecs_per_call": 24,
+          "calls": 2,
+          "errors": 0
+        },
+        "signalfd4": {
+          "syscall": "signalfd4",
+          "pct_time": 0.0,
+          "seconds": 2.9e-05,
+          "usecs_per_call": 28,
+          "calls": 1,
+          "errors": 0
+        },
+        "access": {
+          "syscall": "access",
+          "pct_time": 0.0,
+          "seconds": 2.9e-05,
+          "usecs_per_call": 28,
+          "calls": 1,
+          "errors": 1
+        },
+        "getsockname": {
+          "syscall": "getsockname",
+          "pct_time": 0.0,
+          "seconds": 2.7e-05,
+          "usecs_per_call": 26,
+          "calls": 1,
+          "errors": 0
+        },
+        "set_tid_address": {
+          "syscall": "set_tid_address",
+          "pct_time": 0.0,
+          "seconds": 2.5e-05,
+          "usecs_per_call": 25,
+          "calls": 1,
+          "errors": 0
+        },
+        "arch_prctl": {
+          "syscall": "arch_prctl",
+          "pct_time": 0.0,
+          "seconds": 2.5e-05,
+          "usecs_per_call": 24,
+          "calls": 1,
+          "errors": 0
+        }
+      },
+      "total": {
+        "pct_time": 100.0,
+        "seconds": 15.941265,
+        "calls": 8398
+      },
+      "fsync_calls": 84,
+      "fsync_wall_ms": 407.171,
+      "fdatasync_calls": 1,
+      "fdatasync_wall_ms": 5.87,
+      "sync_wall_ms": 413.041
+    },
+    "raw_strace_c": "% time     seconds  usecs/call     calls    errors syscall\n------ ----------- ----------- --------- --------- ------------------\n 90.17   14.374734      256691        56         5 futex\n  5.76    0.919012        6251       147           epoll_pwait2\n  2.55    0.407171        4847        84           fsync\n  0.41    0.064792          27      2383      1302 newfstatat\n  0.40    0.064319          27      2308      1413 openat\n  0.16    0.025281          27       904           close\n  0.12    0.018895          26       718           fstat\n  0.06    0.009507          67       141           sendto\n  0.06    0.008909          27       320           getdents64\n  0.05    0.007647          27       283       140 recvfrom\n  0.04    0.007115          25       280           flock\n  0.04    0.005870        5869         1           fdatasync\n  0.03    0.005432          29       187         5 read\n  0.03    0.004074          26       154           fcntl\n  0.02    0.003546          39        90           mmap\n  0.02    0.003244          38        84           write\n  0.01    0.002220          38        58           rt_sigprocmask\n  0.01    0.002021         112        18           clone3\n  0.01    0.001608          40        40           mprotect\n  0.01    0.000821          68        12           munmap\n  0.00    0.000793          41        19           sigaltstack\n  0.00    0.000706          37        19           rseq\n  0.00    0.000614          32        19           set_robust_list\n  0.00    0.000520          40        13         1 epoll_ctl\n  0.00    0.000303         302         1           execve\n  0.00    0.000298          24        12           rt_sigaction\n  0.00    0.000168          84         2           renameat\n  0.00    0.000163          40         4         2 accept4\n  0.00    0.000153          76         2           bind\n  0.00    0.000151          50         3           clock_gettime\n  0.00    0.000134          66         2           eventfd2\n  0.00    0.000127          31         4           setsockopt\n  0.00    0.000105          26         4           getrandom\n  0.00    0.000093          46         2           listen\n  0.00    0.000082          40         2           epoll_create1\n  0.00    0.000081          26         3           getpid\n  0.00    0.000080          26         3           brk\n  0.00    0.000067          33         2           madvise\n  0.00    0.000061          30         2           sched_getaffinity\n  0.00    0.000059          29         2           socket\n  0.00    0.000055          55         1           shutdown\n  0.00    0.000050          25         2           prlimit64\n  0.00    0.000049          24         2           pread64\n  0.00    0.000029          28         1           signalfd4\n  0.00    0.000029          28         1         1 access\n  0.00    0.000027          26         1           getsockname\n  0.00    0.000025          25         1           set_tid_address\n  0.00    0.000025          24         1           arch_prctl\n------ ----------- ----------- --------- --------- ------------------\n100.00   15.941265        1898      8398      2869 total\n"
+  },
+  "profiler_strace_memory": {
+    "in_memory": true,
+    "workload_ok": true,
+    "workload_ms": 48.123,
+    "rss": {
+      "vm_rss_kb": 7504,
+      "vm_hwm_kb": 7504
+    },
+    "strace": {
+      "rows": [
+        {
+          "syscall": "futex",
+          "pct_time": 89.42,
+          "seconds": 0.82218,
+          "usecs_per_call": 12271,
+          "calls": 67,
+          "errors": 4
+        },
+        {
+          "syscall": "epoll_pwait2",
+          "pct_time": 6.95,
+          "seconds": 0.06391,
+          "usecs_per_call": 437,
+          "calls": 146,
+          "errors": 0
+        },
+        {
+          "syscall": "sendto",
+          "pct_time": 0.76,
+          "seconds": 0.006974,
+          "usecs_per_call": 49,
+          "calls": 141,
+          "errors": 0
+        },
+        {
+          "syscall": "recvfrom",
+          "pct_time": 0.76,
+          "seconds": 0.006964,
+          "usecs_per_call": 24,
+          "calls": 283,
+          "errors": 140
+        },
+        {
+          "syscall": "fcntl",
+          "pct_time": 0.42,
+          "seconds": 0.003822,
+          "usecs_per_call": 24,
+          "calls": 154,
+          "errors": 0
+        },
+        {
+          "syscall": "mmap",
+          "pct_time": 0.34,
+          "seconds": 0.003109,
+          "usecs_per_call": 34,
+          "calls": 90,
+          "errors": 0
+        },
+        {
+          "syscall": "rt_sigprocmask",
+          "pct_time": 0.22,
+          "seconds": 0.002019,
+          "usecs_per_call": 34,
+          "calls": 58,
+          "errors": 0
+        },
+        {
+          "syscall": "clone3",
+          "pct_time": 0.2,
+          "seconds": 0.001867,
+          "usecs_per_call": 103,
+          "calls": 18,
+          "errors": 0
+        },
+        {
+          "syscall": "mprotect",
+          "pct_time": 0.15,
+          "seconds": 0.001352,
+          "usecs_per_call": 34,
+          "calls": 39,
+          "errors": 0
+        },
+        {
+          "syscall": "read",
+          "pct_time": 0.12,
+          "seconds": 0.001128,
+          "usecs_per_call": 41,
+          "calls": 27,
+          "errors": 5
+        },
+        {
+          "syscall": "openat",
+          "pct_time": 0.1,
+          "seconds": 0.000911,
+          "usecs_per_call": 45,
+          "calls": 20,
+          "errors": 8
+        },
+        {
+          "syscall": "close",
+          "pct_time": 0.08,
+          "seconds": 0.000719,
+          "usecs_per_call": 34,
+          "calls": 21,
+          "errors": 0
+        },
+        {
+          "syscall": "rseq",
+          "pct_time": 0.07,
+          "seconds": 0.000663,
+          "usecs_per_call": 34,
+          "calls": 19,
+          "errors": 0
+        },
+        {
+          "syscall": "set_robust_list",
+          "pct_time": 0.07,
+          "seconds": 0.000633,
+          "usecs_per_call": 33,
+          "calls": 19,
+          "errors": 0
+        },
+        {
+          "syscall": "sigaltstack",
+          "pct_time": 0.07,
+          "seconds": 0.000612,
+          "usecs_per_call": 32,
+          "calls": 19,
+          "errors": 0
+        },
+        {
+          "syscall": "epoll_ctl",
+          "pct_time": 0.05,
+          "seconds": 0.000487,
+          "usecs_per_call": 37,
+          "calls": 13,
+          "errors": 1
+        },
+        {
+          "syscall": "munmap",
+          "pct_time": 0.04,
+          "seconds": 0.000387,
+          "usecs_per_call": 38,
+          "calls": 10,
+          "errors": 0
+        },
+        {
+          "syscall": "rt_sigaction",
+          "pct_time": 0.03,
+          "seconds": 0.000286,
+          "usecs_per_call": 23,
+          "calls": 12,
+          "errors": 0
+        },
+        {
+          "syscall": "execve",
+          "pct_time": 0.02,
+          "seconds": 0.0002,
+          "usecs_per_call": 199,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "accept4",
+          "pct_time": 0.02,
+          "seconds": 0.000158,
+          "usecs_per_call": 39,
+          "calls": 4,
+          "errors": 2
+        },
+        {
+          "syscall": "setsockopt",
+          "pct_time": 0.01,
+          "seconds": 0.00012,
+          "usecs_per_call": 29,
+          "calls": 4,
+          "errors": 0
+        },
+        {
+          "syscall": "epoll_create1",
+          "pct_time": 0.01,
+          "seconds": 8.1e-05,
+          "usecs_per_call": 40,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "eventfd2",
+          "pct_time": 0.01,
+          "seconds": 7.6e-05,
+          "usecs_per_call": 38,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "brk",
+          "pct_time": 0.01,
+          "seconds": 7e-05,
+          "usecs_per_call": 23,
+          "calls": 3,
+          "errors": 0
+        },
+        {
+          "syscall": "socket",
+          "pct_time": 0.01,
+          "seconds": 5.4e-05,
+          "usecs_per_call": 26,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "madvise",
+          "pct_time": 0.01,
+          "seconds": 5.4e-05,
+          "usecs_per_call": 26,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "sched_getaffinity",
+          "pct_time": 0.01,
+          "seconds": 5.3e-05,
+          "usecs_per_call": 26,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "bind",
+          "pct_time": 0.01,
+          "seconds": 4.9e-05,
+          "usecs_per_call": 24,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "pread64",
+          "pct_time": 0.01,
+          "seconds": 4.8e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "listen",
+          "pct_time": 0.01,
+          "seconds": 4.7e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "fstat",
+          "pct_time": 0.01,
+          "seconds": 4.7e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "getrandom",
+          "pct_time": 0.01,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "set_tid_address",
+          "pct_time": 0.01,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 46,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "prlimit64",
+          "pct_time": 0.01,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "write",
+          "pct_time": 0.0,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 22,
+          "calls": 2,
+          "errors": 0
+        },
+        {
+          "syscall": "shutdown",
+          "pct_time": 0.0,
+          "seconds": 4.5e-05,
+          "usecs_per_call": 45,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "clock_gettime",
+          "pct_time": 0.0,
+          "seconds": 3.2e-05,
+          "usecs_per_call": 31,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "access",
+          "pct_time": 0.0,
+          "seconds": 2.6e-05,
+          "usecs_per_call": 25,
+          "calls": 1,
+          "errors": 1
+        },
+        {
+          "syscall": "signalfd4",
+          "pct_time": 0.0,
+          "seconds": 2.4e-05,
+          "usecs_per_call": 23,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "getsockname",
+          "pct_time": 0.0,
+          "seconds": 2.3e-05,
+          "usecs_per_call": 22,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "arch_prctl",
+          "pct_time": 0.0,
+          "seconds": 2.3e-05,
+          "usecs_per_call": 22,
+          "calls": 1,
+          "errors": 0
+        },
+        {
+          "syscall": "getpid",
+          "pct_time": 0.0,
+          "seconds": 2.2e-05,
+          "usecs_per_call": 22,
+          "calls": 1,
+          "errors": 0
+        }
+      ],
+      "by_syscall": {
+        "futex": {
+          "syscall": "futex",
+          "pct_time": 89.42,
+          "seconds": 0.82218,
+          "usecs_per_call": 12271,
+          "calls": 67,
+          "errors": 4
+        },
+        "epoll_pwait2": {
+          "syscall": "epoll_pwait2",
+          "pct_time": 6.95,
+          "seconds": 0.06391,
+          "usecs_per_call": 437,
+          "calls": 146,
+          "errors": 0
+        },
+        "sendto": {
+          "syscall": "sendto",
+          "pct_time": 0.76,
+          "seconds": 0.006974,
+          "usecs_per_call": 49,
+          "calls": 141,
+          "errors": 0
+        },
+        "recvfrom": {
+          "syscall": "recvfrom",
+          "pct_time": 0.76,
+          "seconds": 0.006964,
+          "usecs_per_call": 24,
+          "calls": 283,
+          "errors": 140
+        },
+        "fcntl": {
+          "syscall": "fcntl",
+          "pct_time": 0.42,
+          "seconds": 0.003822,
+          "usecs_per_call": 24,
+          "calls": 154,
+          "errors": 0
+        },
+        "mmap": {
+          "syscall": "mmap",
+          "pct_time": 0.34,
+          "seconds": 0.003109,
+          "usecs_per_call": 34,
+          "calls": 90,
+          "errors": 0
+        },
+        "rt_sigprocmask": {
+          "syscall": "rt_sigprocmask",
+          "pct_time": 0.22,
+          "seconds": 0.002019,
+          "usecs_per_call": 34,
+          "calls": 58,
+          "errors": 0
+        },
+        "clone3": {
+          "syscall": "clone3",
+          "pct_time": 0.2,
+          "seconds": 0.001867,
+          "usecs_per_call": 103,
+          "calls": 18,
+          "errors": 0
+        },
+        "mprotect": {
+          "syscall": "mprotect",
+          "pct_time": 0.15,
+          "seconds": 0.001352,
+          "usecs_per_call": 34,
+          "calls": 39,
+          "errors": 0
+        },
+        "read": {
+          "syscall": "read",
+          "pct_time": 0.12,
+          "seconds": 0.001128,
+          "usecs_per_call": 41,
+          "calls": 27,
+          "errors": 5
+        },
+        "openat": {
+          "syscall": "openat",
+          "pct_time": 0.1,
+          "seconds": 0.000911,
+          "usecs_per_call": 45,
+          "calls": 20,
+          "errors": 8
+        },
+        "close": {
+          "syscall": "close",
+          "pct_time": 0.08,
+          "seconds": 0.000719,
+          "usecs_per_call": 34,
+          "calls": 21,
+          "errors": 0
+        },
+        "rseq": {
+          "syscall": "rseq",
+          "pct_time": 0.07,
+          "seconds": 0.000663,
+          "usecs_per_call": 34,
+          "calls": 19,
+          "errors": 0
+        },
+        "set_robust_list": {
+          "syscall": "set_robust_list",
+          "pct_time": 0.07,
+          "seconds": 0.000633,
+          "usecs_per_call": 33,
+          "calls": 19,
+          "errors": 0
+        },
+        "sigaltstack": {
+          "syscall": "sigaltstack",
+          "pct_time": 0.07,
+          "seconds": 0.000612,
+          "usecs_per_call": 32,
+          "calls": 19,
+          "errors": 0
+        },
+        "epoll_ctl": {
+          "syscall": "epoll_ctl",
+          "pct_time": 0.05,
+          "seconds": 0.000487,
+          "usecs_per_call": 37,
+          "calls": 13,
+          "errors": 1
+        },
+        "munmap": {
+          "syscall": "munmap",
+          "pct_time": 0.04,
+          "seconds": 0.000387,
+          "usecs_per_call": 38,
+          "calls": 10,
+          "errors": 0
+        },
+        "rt_sigaction": {
+          "syscall": "rt_sigaction",
+          "pct_time": 0.03,
+          "seconds": 0.000286,
+          "usecs_per_call": 23,
+          "calls": 12,
+          "errors": 0
+        },
+        "execve": {
+          "syscall": "execve",
+          "pct_time": 0.02,
+          "seconds": 0.0002,
+          "usecs_per_call": 199,
+          "calls": 1,
+          "errors": 0
+        },
+        "accept4": {
+          "syscall": "accept4",
+          "pct_time": 0.02,
+          "seconds": 0.000158,
+          "usecs_per_call": 39,
+          "calls": 4,
+          "errors": 2
+        },
+        "setsockopt": {
+          "syscall": "setsockopt",
+          "pct_time": 0.01,
+          "seconds": 0.00012,
+          "usecs_per_call": 29,
+          "calls": 4,
+          "errors": 0
+        },
+        "epoll_create1": {
+          "syscall": "epoll_create1",
+          "pct_time": 0.01,
+          "seconds": 8.1e-05,
+          "usecs_per_call": 40,
+          "calls": 2,
+          "errors": 0
+        },
+        "eventfd2": {
+          "syscall": "eventfd2",
+          "pct_time": 0.01,
+          "seconds": 7.6e-05,
+          "usecs_per_call": 38,
+          "calls": 2,
+          "errors": 0
+        },
+        "brk": {
+          "syscall": "brk",
+          "pct_time": 0.01,
+          "seconds": 7e-05,
+          "usecs_per_call": 23,
+          "calls": 3,
+          "errors": 0
+        },
+        "socket": {
+          "syscall": "socket",
+          "pct_time": 0.01,
+          "seconds": 5.4e-05,
+          "usecs_per_call": 26,
+          "calls": 2,
+          "errors": 0
+        },
+        "madvise": {
+          "syscall": "madvise",
+          "pct_time": 0.01,
+          "seconds": 5.4e-05,
+          "usecs_per_call": 26,
+          "calls": 2,
+          "errors": 0
+        },
+        "sched_getaffinity": {
+          "syscall": "sched_getaffinity",
+          "pct_time": 0.01,
+          "seconds": 5.3e-05,
+          "usecs_per_call": 26,
+          "calls": 2,
+          "errors": 0
+        },
+        "bind": {
+          "syscall": "bind",
+          "pct_time": 0.01,
+          "seconds": 4.9e-05,
+          "usecs_per_call": 24,
+          "calls": 2,
+          "errors": 0
+        },
+        "pread64": {
+          "syscall": "pread64",
+          "pct_time": 0.01,
+          "seconds": 4.8e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        "listen": {
+          "syscall": "listen",
+          "pct_time": 0.01,
+          "seconds": 4.7e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        "fstat": {
+          "syscall": "fstat",
+          "pct_time": 0.01,
+          "seconds": 4.7e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        "getrandom": {
+          "syscall": "getrandom",
+          "pct_time": 0.01,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        "set_tid_address": {
+          "syscall": "set_tid_address",
+          "pct_time": 0.01,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 46,
+          "calls": 1,
+          "errors": 0
+        },
+        "prlimit64": {
+          "syscall": "prlimit64",
+          "pct_time": 0.01,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 23,
+          "calls": 2,
+          "errors": 0
+        },
+        "write": {
+          "syscall": "write",
+          "pct_time": 0.0,
+          "seconds": 4.6e-05,
+          "usecs_per_call": 22,
+          "calls": 2,
+          "errors": 0
+        },
+        "shutdown": {
+          "syscall": "shutdown",
+          "pct_time": 0.0,
+          "seconds": 4.5e-05,
+          "usecs_per_call": 45,
+          "calls": 1,
+          "errors": 0
+        },
+        "clock_gettime": {
+          "syscall": "clock_gettime",
+          "pct_time": 0.0,
+          "seconds": 3.2e-05,
+          "usecs_per_call": 31,
+          "calls": 1,
+          "errors": 0
+        },
+        "access": {
+          "syscall": "access",
+          "pct_time": 0.0,
+          "seconds": 2.6e-05,
+          "usecs_per_call": 25,
+          "calls": 1,
+          "errors": 1
+        },
+        "signalfd4": {
+          "syscall": "signalfd4",
+          "pct_time": 0.0,
+          "seconds": 2.4e-05,
+          "usecs_per_call": 23,
+          "calls": 1,
+          "errors": 0
+        },
+        "getsockname": {
+          "syscall": "getsockname",
+          "pct_time": 0.0,
+          "seconds": 2.3e-05,
+          "usecs_per_call": 22,
+          "calls": 1,
+          "errors": 0
+        },
+        "arch_prctl": {
+          "syscall": "arch_prctl",
+          "pct_time": 0.0,
+          "seconds": 2.3e-05,
+          "usecs_per_call": 22,
+          "calls": 1,
+          "errors": 0
+        },
+        "getpid": {
+          "syscall": "getpid",
+          "pct_time": 0.0,
+          "seconds": 2.2e-05,
+          "usecs_per_call": 22,
+          "calls": 1,
+          "errors": 0
+        }
+      },
+      "total": {
+        "pct_time": 100.0,
+        "seconds": 0.919457,
+        "calls": 1200
+      },
+      "fsync_calls": 0,
+      "fsync_wall_ms": 0.0,
+      "fdatasync_calls": 0,
+      "fdatasync_wall_ms": 0.0,
+      "sync_wall_ms": 0.0
+    },
+    "raw_strace_c": "% time     seconds  usecs/call     calls    errors syscall\n------ ----------- ----------- --------- --------- ------------------\n 89.42    0.822180       12271        67         4 futex\n  6.95    0.063910         437       146           epoll_pwait2\n  0.76    0.006974          49       141           sendto\n  0.76    0.006964          24       283       140 recvfrom\n  0.42    0.003822          24       154           fcntl\n  0.34    0.003109          34        90           mmap\n  0.22    0.002019          34        58           rt_sigprocmask\n  0.20    0.001867         103        18           clone3\n  0.15    0.001352          34        39           mprotect\n  0.12    0.001128          41        27         5 read\n  0.10    0.000911          45        20         8 openat\n  0.08    0.000719          34        21           close\n  0.07    0.000663          34        19           rseq\n  0.07    0.000633          33        19           set_robust_list\n  0.07    0.000612          32        19           sigaltstack\n  0.05    0.000487          37        13         1 epoll_ctl\n  0.04    0.000387          38        10           munmap\n  0.03    0.000286          23        12           rt_sigaction\n  0.02    0.000200         199         1           execve\n  0.02    0.000158          39         4         2 accept4\n  0.01    0.000120          29         4           setsockopt\n  0.01    0.000081          40         2           epoll_create1\n  0.01    0.000076          38         2           eventfd2\n  0.01    0.000070          23         3           brk\n  0.01    0.000054          26         2           socket\n  0.01    0.000054          26         2           madvise\n  0.01    0.000053          26         2           sched_getaffinity\n  0.01    0.000049          24         2           bind\n  0.01    0.000048          23         2           pread64\n  0.01    0.000047          23         2           listen\n  0.01    0.000047          23         2           fstat\n  0.01    0.000046          23         2           getrandom\n  0.01    0.000046          46         1           set_tid_address\n  0.01    0.000046          23         2           prlimit64\n  0.00    0.000046          22         2           write\n  0.00    0.000045          45         1           shutdown\n  0.00    0.000032          31         1           clock_gettime\n  0.00    0.000026          25         1         1 access\n  0.00    0.000024          23         1           signalfd4\n  0.00    0.000023          22         1           getsockname\n  0.00    0.000023          22         1           arch_prctl\n  0.00    0.000022          22         1           getpid\n------ ----------- ----------- --------- --------- ------------------\n100.00    0.919457         766      1200       161 total\n"
+  },
+  "verdict": "faster",
+  "verdict_vs_mongoms_default": "faster",
+  "verdict_vs_mongoms_j_true": "faster",
+  "verdict_memory_vs_mongoms_default": "faster",
+  "primary_limiter": "disk: synchronous single-connection OP_MSG roundtrips + WAL fsync/fdatasync durability (85 sync calls, 413.04 ms wall time in strace -c -w vs 397.83 ms un-straced workload); top disk active syscall: fsync (84 calls, 407.17 ms); in-memory: pure synchronous single-connection OP_MSG TCP/BSON roundtrips with 0 sync calls (15.60 ms un-straced workload); top memory active syscall: sendto (141 calls, 6.97 ms)",
+  "speedup_bench1_x": 10.37,
+  "speedup_bench1_memory_x": 116.27,
+  "speedup_bench2_vs_default_x": 1.62,
+  "speedup_bench2_vs_j_true_x": 1.95,
+  "speedup_bench2_memory_vs_default_x": 16.31,
+  "speedup_bench2_memory_vs_j_true_x": 19.55,
+  "speedup_bench2_memory_workload_vs_default_x": 12.9,
+  "speedup_bench3_disk_vs_mongoms_x": 3.38,
+  "speedup_bench3_memory_vs_mongoms_x": 7.04
+}
