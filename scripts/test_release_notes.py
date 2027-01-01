@@ -40,6 +40,43 @@ All notable changes are documented in this file.
 
 
 class ReleaseNotesTests(unittest.TestCase):
+    def _run_cli(
+        self,
+        *cli_args: str,
+        input_text: str | None = None,
+        expect_returncode: int | None = 0,
+    ) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "release_notes.py"), *cli_args],
+            input=input_text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if expect_returncode is not None:
+            self.assertEqual(
+                proc.returncode,
+                expect_returncode,
+                f"release_notes.py {' '.join(cli_args)} exited with {proc.returncode} "
+                f"(expected {expect_returncode})\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+        return proc
+
+    def test_argparse_help_formatting_top_level_and_subcommands(self):
+        # Directly format top-level help (catches unescaped '%' on all Python versions,
+        # including Python 3.12 where argparse formats help lazily and 3.14+/3.15 where it is eager).
+        parser = rn._build_parser()
+        top_help = parser.format_help()
+        self.assertIn("100% PR coverage", top_help)
+
+        # Verify CLI --help succeeds for top-level and every subcommand.
+        proc_top = self._run_cli("--help")
+        self.assertIn("100% PR coverage", proc_top.stdout)
+        for subcmd in ("generate", "extract", "check"):
+            with self.subTest(subcommand=subcmd):
+                proc_sub = self._run_cli(subcmd, "--help")
+                self.assertIn(f" {subcmd} ", proc_sub.stdout)
+
     def test_categorization_conventional_commits_and_labels(self):
         cases = [
             (rn.PullRequest(1, "feat: add streaming backup"), "Features"),
@@ -252,30 +289,23 @@ class ReleaseNotesTests(unittest.TestCase):
             )
 
             # 1. --dry-run does not modify CHANGELOG.md
-            proc_dry = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "--repo-root",
-                    str(root),
-                    "generate",
-                    "--version",
-                    "1.2.0",
-                    "--date",
-                    "2026-12-15",
-                    "--from-tag",
-                    "v1.1.0",
-                    "--repo",
-                    "example/repo",
-                    "--prs-json",
-                    str(prs_file),
-                    "--write",
-                    "--dry-run",
-                    "--json",
-                ],
-                text=True,
-                capture_output=True,
-                check=True,
+            proc_dry = self._run_cli(
+                "--repo-root",
+                str(root),
+                "generate",
+                "--version",
+                "1.2.0",
+                "--date",
+                "2026-12-15",
+                "--from-tag",
+                "v1.1.0",
+                "--repo",
+                "example/repo",
+                "--prs-json",
+                str(prs_file),
+                "--write",
+                "--dry-run",
+                "--json",
             )
             dry_res = json.loads(proc_dry.stdout)
             self.assertTrue(dry_res["dry_run"])
@@ -284,29 +314,22 @@ class ReleaseNotesTests(unittest.TestCase):
             self.assertEqual(changelog.read_text(encoding="utf-8"), SAMPLE_CHANGELOG)
 
             # 2. First --write inserts section and updates compare links
-            proc_write1 = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "--repo-root",
-                    str(root),
-                    "generate",
-                    "--version",
-                    "1.2.0",
-                    "--date",
-                    "2026-12-15",
-                    "--from-tag",
-                    "v1.1.0",
-                    "--repo",
-                    "example/repo",
-                    "--prs-json",
-                    str(prs_file),
-                    "--write",
-                    "--json",
-                ],
-                text=True,
-                capture_output=True,
-                check=True,
+            proc_write1 = self._run_cli(
+                "--repo-root",
+                str(root),
+                "generate",
+                "--version",
+                "1.2.0",
+                "--date",
+                "2026-12-15",
+                "--from-tag",
+                "v1.1.0",
+                "--repo",
+                "example/repo",
+                "--prs-json",
+                str(prs_file),
+                "--write",
+                "--json",
             )
             write1_res = json.loads(proc_write1.stdout)
             self.assertTrue(write1_res["wrote_changelog"])
@@ -320,51 +343,37 @@ class ReleaseNotesTests(unittest.TestCase):
             self.assertNotIn("#52", after_first)
 
             # 3. Second --write is byte-for-byte idempotent (no duplicate section or ref link)
-            proc_write2 = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "--repo-root",
-                    str(root),
-                    "generate",
-                    "--version",
-                    "1.2.0",
-                    "--date",
-                    "2026-12-15",
-                    "--from-tag",
-                    "v1.1.0",
-                    "--repo",
-                    "example/repo",
-                    "--prs-json",
-                    str(prs_file),
-                    "--write",
-                    "--json",
-                ],
-                text=True,
-                capture_output=True,
-                check=True,
+            proc_write2 = self._run_cli(
+                "--repo-root",
+                str(root),
+                "generate",
+                "--version",
+                "1.2.0",
+                "--date",
+                "2026-12-15",
+                "--from-tag",
+                "v1.1.0",
+                "--repo",
+                "example/repo",
+                "--prs-json",
+                str(prs_file),
+                "--write",
+                "--json",
             )
             write2_res = json.loads(proc_write2.stdout)
             self.assertFalse(write2_res["changelog_changed"])
             self.assertEqual(changelog.read_text(encoding="utf-8"), after_first)
 
             # 4. `check --version 1.2.0` passes with 100% PR coverage
-            proc_chk = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "--repo-root",
-                    str(root),
-                    "check",
-                    "--version",
-                    "1.2.0",
-                    "--prs-json",
-                    str(prs_file),
-                    "--json",
-                ],
-                text=True,
-                capture_output=True,
-                check=True,
+            proc_chk = self._run_cli(
+                "--repo-root",
+                str(root),
+                "check",
+                "--version",
+                "1.2.0",
+                "--prs-json",
+                str(prs_file),
+                "--json",
             )
             chk_res = json.loads(proc_chk.stdout)
             self.assertTrue(chk_res["ok"])
@@ -376,24 +385,17 @@ class ReleaseNotesTests(unittest.TestCase):
             prs_with_uncovered = json.loads(prs_file.read_text(encoding="utf-8"))
             prs_with_uncovered.append({"number": 53, "title": "feat: undocumented feature"})
             prs_file.write_text(json.dumps(prs_with_uncovered), encoding="utf-8")
-            proc_fail = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "--repo-root",
-                    str(root),
-                    "check",
-                    "--version",
-                    "1.2.0",
-                    "--prs-json",
-                    str(prs_file),
-                    "--json",
-                ],
-                text=True,
-                capture_output=True,
-                check=False,
+            proc_fail = self._run_cli(
+                "--repo-root",
+                str(root),
+                "check",
+                "--version",
+                "1.2.0",
+                "--prs-json",
+                str(prs_file),
+                "--json",
+                expect_returncode=1,
             )
-            self.assertEqual(proc_fail.returncode, 1)
             fail_res = json.loads(proc_fail.stdout)
             self.assertFalse(fail_res["ok"])
             self.assertEqual([u["number"] for u in fail_res["uncovered_prs"]], [53])
@@ -471,19 +473,12 @@ class ReleaseNotesTests(unittest.TestCase):
         current_ver = pr.read_package_version(rn.REPO_ROOT)
         with tempfile.TemporaryDirectory() as td:
             out_file = Path(td) / "notes.md"
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "extract",
-                    "--version",
-                    f"v{current_ver}",
-                    "--output",
-                    str(out_file),
-                ],
-                text=True,
-                capture_output=True,
-                check=True,
+            proc = self._run_cli(
+                "extract",
+                "--version",
+                f"v{current_ver}",
+                "--output",
+                str(out_file),
             )
             self.assertEqual(proc.stdout, "")
             notes = out_file.read_text(encoding="utf-8")
@@ -524,25 +519,18 @@ class ReleaseNotesTests(unittest.TestCase):
             prev = rn.detect_previous_tag(repo)
             self.assertEqual(prev, "v1.0.0")
 
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "--repo-root",
-                    str(repo),
-                    "generate",
-                    "--version",
-                    "1.1.0",
-                    "--date",
-                    "2026-12-30",
-                    "--source",
-                    "git",
-                    "--repo",
-                    "example/repo",
-                ],
-                text=True,
-                capture_output=True,
-                check=True,
+            proc = self._run_cli(
+                "--repo-root",
+                str(repo),
+                "generate",
+                "--version",
+                "1.1.0",
+                "--date",
+                "2026-12-30",
+                "--source",
+                "git",
+                "--repo",
+                "example/repo",
             )
             self.assertIn("## [1.1.0] - 2026-12-30", proc.stdout)
             self.assertIn("### Features", proc.stdout)
@@ -552,24 +540,17 @@ class ReleaseNotesTests(unittest.TestCase):
 
             # Stdin `--prs-json -` support
             stdin_payload = json.dumps([{"number": 77, "title": "fix: stdin test"}])
-            proc_stdin = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "release_notes.py"),
-                    "--repo-root",
-                    str(repo),
-                    "generate",
-                    "--version",
-                    "1.1.0",
-                    "--date",
-                    "2026-12-30",
-                    "--prs-json",
-                    "-",
-                ],
-                input=stdin_payload,
-                text=True,
-                capture_output=True,
-                check=True,
+            proc_stdin = self._run_cli(
+                "--repo-root",
+                str(repo),
+                "generate",
+                "--version",
+                "1.1.0",
+                "--date",
+                "2026-12-30",
+                "--prs-json",
+                "-",
+                input_text=stdin_payload,
             )
             self.assertIn("### Bug Fixes", proc_stdin.stdout)
             self.assertIn("#77", proc_stdin.stdout)

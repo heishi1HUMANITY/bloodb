@@ -1236,7 +1236,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # check
     p_chk = sub.add_parser(
         "check",
-        help="Enforce 100% PR coverage and breaking-change migration requirements.",
+        help="Enforce 100%% PR coverage and breaking-change migration requirements.",
     )
     p_chk.add_argument("--version", default=None, help="Target version section in CHANGELOG.md to check.")
     p_chk.add_argument("--from-tag", default="", help="Previous release tag (default: auto-detected).")
