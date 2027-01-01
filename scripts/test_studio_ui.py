@@ -36,18 +36,77 @@ const vm = require("node:vm");
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
 const scriptCode = payload.script;
 
-function makeElement(id, initialClasses = []) {
+function makeElement(id, initialClasses = [], tagName = "div") {
   const classes = new Set(initialClasses);
+  const attrs = new Map();
   let _innerHTML = "";
   let _className = Array.from(classes).join(" ");
   const el = {
     id,
+    tagName: String(tagName).toUpperCase(),
+    type: "",
     value: "",
+    checked: false,
     textContent: "",
     dataset: {},
+    style: {},
+    open: false,
     innerHTMLWrites: 0,
     children: [],
-    appendChild(child) { this.children.push(child); },
+    focusCount: 0,
+    _doc: null,
+    appendChild(child) {
+      child.parentNode = el;
+      this.children.push(child);
+      return child;
+    },
+    contains(target) {
+      if (target === el) return true;
+      for (const ch of this.children) {
+        if (ch === target || (ch.contains && ch.contains(target))) return true;
+      }
+      return false;
+    },
+    setAttribute(k, v) { attrs.set(String(k), String(v)); },
+    getAttribute(k) { return attrs.has(String(k)) ? attrs.get(String(k)) : null; },
+    removeAttribute(k) { attrs.delete(String(k)); },
+    focus() {
+      el.focusCount += 1;
+      if (el._doc) el._doc.activeElement = el;
+    },
+    showModal() { el.open = true; attrs.set("open", ""); },
+    close() { el.open = false; attrs.delete("open"); },
+    querySelector(sel) {
+      if (sel === "[data-edit-box]") {
+        if (!el._editBox) {
+          el._editBox = makeElement("", ["hidden"], "div");
+          el._editBox._doc = el._doc;
+          el._editTa = makeElement("", [], "textarea");
+          el._editTa._doc = el._doc;
+          el._editBox.appendChild(el._editTa);
+          el._editBox.querySelector = (s) => (s === "textarea" ? el._editTa : null);
+          el.appendChild(el._editBox);
+        }
+        return el._editBox;
+      }
+      if (sel === '[data-act="edit"]') {
+        if (!el._editBtn) { el._editBtn = makeElement("", ["sm"], "button"); el._editBtn._doc = el._doc; el.appendChild(el._editBtn); }
+        return el._editBtn;
+      }
+      if (sel === '[data-act="del"]') {
+        if (!el._delBtn) { el._delBtn = makeElement("", ["sm"], "button"); el._delBtn._doc = el._doc; el.appendChild(el._delBtn); }
+        return el._delBtn;
+      }
+      if (sel === '[data-act="save"]') {
+        if (!el._saveBtn) { el._saveBtn = makeElement("", ["sm", "primary"], "button"); el._saveBtn._doc = el._doc; el.appendChild(el._saveBtn); }
+        return el._saveBtn;
+      }
+      if (sel === '[data-act="cancel"]') {
+        if (!el._cancelBtn) { el._cancelBtn = makeElement("", ["sm"], "button"); el._cancelBtn._doc = el._doc; el.appendChild(el._cancelBtn); }
+        return el._cancelBtn;
+      }
+      return null;
+    },
     classList: {
       add(...xs) {
         for (const x of xs) classes.add(x);
@@ -75,31 +134,106 @@ function makeElement(id, initialClasses = []) {
     set innerHTML(v) {
       el.innerHTMLWrites += 1;
       _innerHTML = String(v);
+      if (_innerHTML === "") el.children.length = 0;
     },
   };
   return el;
 }
 
-function createStudioEnv({ pathname = "/", fetchHandler }) {
+function createStudioEnv({ pathname = "/", fetchHandler, initialCollections = [] }) {
   const els = new Map();
-  els.set("ops-auth-warn", makeElement("ops-auth-warn", ["notice", "warn", "hidden"]));
-  els.set("toast", makeElement("toast", ["toast", "hidden"]));
-  els.set("ops-pitr", makeElement("ops-pitr"));
-  els.set("bk-dest", makeElement("bk-dest"));
-  els.set("pitr-src", makeElement("pitr-src"));
-  els.set("pitr-dest", makeElement("pitr-dest"));
-  els.set("pitr-lsn", makeElement("pitr-lsn"));
-  els.set("api-key", makeElement("api-key"));
+  const doc = {
+    activeElement: null,
+    getElementById: null,
+    querySelectorAll: null,
+    createElement: null,
+    addEventListener: () => {},
+  };
+
+  const reg = (id, classes = [], tag = "div") => {
+    const e = makeElement(id, classes, tag);
+    e._doc = doc;
+    els.set(id, e);
+    return e;
+  };
+
+  reg("ops-auth-warn", ["notice", "warn", "hidden"]);
+  reg("toast", ["toast", "hidden"]);
+  reg("toast-alert", ["toast", "err", "hidden"]);
+  reg("toast-alert-msg", [], "span");
+  reg("toast-alert-close", ["sm"], "button");
+  reg("confirm-dialog", ["confirm-dlg"], "dialog");
+  reg("confirm-title", ["dlg-title"], "h2");
+  reg("confirm-msg", ["dlg-msg"], "p");
+  reg("confirm-ok", ["sm", "primary"], "button");
+  reg("confirm-cancel", ["sm"], "button");
+  reg("ops-pitr", [], "pre");
+  const bkDest = reg("bk-dest", [], "input");
+  bkDest.setAttribute("aria-describedby", "bk-root-hint");
+  const pitrSrc = reg("pitr-src", [], "input");
+  pitrSrc.setAttribute("aria-describedby", "pitr-root-hint");
+  const pitrDest = reg("pitr-dest", [], "input");
+  pitrDest.setAttribute("aria-describedby", "pitr-root-hint");
+  reg("pitr-lsn", [], "input");
+  reg("api-key", [], "input");
+  reg("new-col", [], "input");
+  reg("col-list", ["col-list"]);
+  reg("insert-box", ["hidden"]);
+  reg("insert-json", [], "textarea").value = '{"name":"Ada"}';
+  reg("btn-toggle-insert", [], "button");
+  reg("btn-run-query", ["primary"], "button");
+  reg("q-filter", [], "textarea").value = "{}";
+  reg("q-sort", [], "textarea").value = "{}";
+  reg("q-proj", [], "textarea").value = "{}";
+  reg("q-limit", [], "input").value = "25";
+  reg("docs-out");
+  reg("ix-list");
+  reg("ix-keys", [], "input").value = '{"name":1}';
+  reg("ix-name", [], "input");
+  reg("ix-unique", [], "input");
+  reg("ix-sparse", [], "input");
+  reg("sc-json", [], "textarea").value = '{"type":"object"}';
+  reg("sc-level", [], "select").value = "strict";
+  reg("btn-set-schema", ["primary", "sm"], "button");
+  reg("btn-run-pitr", ["sm"], "button");
+  reg("btn-tx-begin", ["sm"], "button");
+  reg("btn-tx-commit", ["sm", "primary", "hidden"], "button");
+  reg("btn-tx-abort", ["sm", "hidden"], "button");
+  reg("tx-badge", ["badge", "tx", "hidden"], "span");
+
+  const tabNames = ["explorer", "agg", "indexes", "search", "schema", "ops", "tx"];
+  const tabButtons = tabNames.map((t, i) => {
+    const b = reg("tab-btn-" + t, i === 0 ? ["tab", "active"] : ["tab"], "button");
+    b.dataset.tab = t;
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", i === 0 ? "true" : "false");
+    b.setAttribute("tabindex", i === 0 ? "0" : "-1");
+    reg("tab-" + t, i === 0 ? [] : ["hidden"]);
+    return b;
+  });
 
   const getEl = (id) => {
-    if (!els.has(id)) els.set(id, makeElement(id));
+    if (!els.has(id)) reg(id);
     return els.get(id);
+  };
+
+  doc.getElementById = getEl;
+  doc.querySelectorAll = (sel) => {
+    if (sel === ".tab") return tabButtons;
+    if (sel === ".col-item") return getEl("col-list").children;
+    return [];
+  };
+  doc.createElement = (tag) => {
+    const e = makeElement("", [], tag);
+    e._doc = doc;
+    return e;
   };
 
   const storage = new Map();
   const calls = [];
   const timers = [];
   let nextTimerId = 1;
+  let statsCollections = initialCollections;
 
   const ctx = {
     console,
@@ -111,6 +245,7 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
     String,
     Error,
     RegExp,
+    Promise,
     location: { pathname },
     sessionStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
@@ -125,11 +260,7 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
       const t = timers.find((x) => x.id === id);
       if (t) t.cleared = true;
     },
-    document: {
-      getElementById: getEl,
-      querySelectorAll: () => [],
-      createElement: (tag) => makeElement(tag),
-    },
+    document: doc,
     fetch: async (url, opts) => {
       const reqBody = JSON.parse(opts.body);
       calls.push({ url, headers: opts.headers, body: reqBody });
@@ -137,7 +268,7 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
         return {
           text: async () => JSON.stringify({
             ok: true,
-            result: { lastLsn: 10, checkpointGen: 1, walBytes: 128, totalDocuments: 3, collections: [] },
+            result: { lastLsn: 10, checkpointGen: 1, walBytes: 128, totalDocuments: 3, collections: statsCollections },
           }),
         };
       }
@@ -147,11 +278,26 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
 
   vm.createContext(ctx);
   vm.runInContext(scriptCode, ctx, { filename: "studio.blood.js" });
-  return { ctx, getEl, calls, timers };
+  return {
+    ctx,
+    doc,
+    getEl,
+    calls,
+    timers,
+    tabButtons,
+    setCollections: (cols) => { statsCollections = cols; },
+    async confirmNext(accept = true) {
+      await Promise.resolve();
+      const btn = getEl(accept ? "confirm-ok" : "confirm-cancel");
+      assert.equal(getEl("confirm-dialog").open, true, "confirm dialog must be open");
+      assert.equal(doc.activeElement, getEl("confirm-cancel"), "Cancel button must receive initial dialog focus");
+      btn.onclick();
+    },
+  };
 }
 
 (async () => {
-  // 1. Hot backup: authIncluded=false -> visible alert + warn toast (6000ms); authIncluded=true -> clears alert + ok toast
+  // 1. Hot backup: authIncluded=false -> visible alert + warn toast (6000ms); authIncluded=true -> clears alert + ok toast; errors -> manual-dismiss #toast-alert (no auto-hide timer)
   {
     let nextResp = null;
     const { ctx, getEl, calls, timers } = createStudioEnv({
@@ -160,10 +306,20 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
     await Promise.resolve();
     calls.length = 0;
 
+    // Empty bk-dest fails locally with field-level aria-invalid & preserves bk-root-hint
+    getEl("bk-dest").value = "   ";
+    await ctx.runBackup();
+    assert.equal(calls.length, 0);
+    assert.equal(getEl("bk-dest").getAttribute("aria-invalid"), "true");
+    assert.equal(getEl("bk-dest").getAttribute("aria-describedby"), "bk-root-hint bk-dest-err");
+    assert.equal(getEl("toast-alert").classList.contains("hidden"), false);
+
     getEl("bk-dest").value = "nightly-snap";
     nextResp = { ok: true, result: { destDir: "/backups/nightly-snap", lastLsn: 7, authIncluded: false } };
     await ctx.runBackup();
 
+    assert.equal(getEl("bk-dest").getAttribute("aria-invalid"), null);
+    assert.equal(getEl("bk-dest").getAttribute("aria-describedby"), "bk-root-hint");
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "/api");
     assert.deepEqual(calls[0].body, { action: "backup", destDir: "nightly-snap" });
@@ -200,35 +356,50 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
       assert.match(getEl("toast").textContent, /authIncluded unverified/);
     }
 
-    // 403 error clears visible warning banner and displays sanitized error via textContent only
+    // 403 error clears visible warning banner and displays sanitized error in manual-dismiss #toast-alert (NO auto-hide timer)
+    const timersBeforeErr = timers.length;
     const xssPayload = "<img src=x onerror=alert(1)>";
     nextResp = { ok: false, code: "FORBIDDEN", error: "Network Backup is disabled " + xssPayload };
     await ctx.runBackup();
     assert.equal(getEl("ops-auth-warn").classList.contains("hidden"), true, "error must clear stale auth warning");
     assert.equal(getEl("ops-auth-warn").textContent, "");
-    assert.equal(getEl("toast").className, "toast err");
-    assert.match(getEl("toast").textContent, /FORBIDDEN: Network Backup is disabled/);
+    assert.equal(getEl("toast-alert").className, "toast err");
+    assert.match(getEl("toast-alert-msg").textContent, /FORBIDDEN: Network Backup is disabled/);
+    assert.equal(timers.length, timersBeforeErr, "error alert must NOT auto-hide via setTimeout");
     assert.equal(getEl("ops-pitr").innerHTMLWrites, 0);
     assert.equal(getEl("ops-auth-warn").innerHTMLWrites, 0);
-    assert.equal(getEl("toast").innerHTMLWrites, 0);
+    assert.equal(getEl("toast-alert").innerHTMLWrites, 0);
+    assert.equal(getEl("toast-alert-msg").innerHTMLWrites, 0);
+    ctx.dismissAlert();
+    assert.equal(getEl("toast-alert").classList.contains("hidden"), true);
+    assert.equal(getEl("toast-alert-msg").textContent, "");
   }
 
-  // 2. PITR restore: sourceDir omission/inclusion, authIncluded states, CGI endpoint detection
+  // 2. PITR restore: confirmation dialog gating, sourceDir omission/inclusion, authIncluded states, CGI endpoint detection
   {
     let nextResp = null;
-    const { ctx, getEl, calls } = createStudioEnv({
+    const { ctx, doc, getEl, calls, confirmNext } = createStudioEnv({
       pathname: "/cgi-bin/bloodb.cgi",
       fetchHandler: async () => ({ text: async () => JSON.stringify(nextResp) }),
     });
     await Promise.resolve();
     calls.length = 0;
 
-    // Blank sourceDir omitted; authIncluded=false surfaces PITR alert
+    // Cancelling PITR confirmation dialog must NOT issue RPC and must restore focus to #btn-run-pitr
     getEl("pitr-src").value = "   ";
     getEl("pitr-dest").value = "restored-1";
     getEl("pitr-lsn").value = "";
+    const pitrCancel = ctx.runPitr();
+    await confirmNext(false);
+    await pitrCancel;
+    assert.equal(calls.length, 0, "cancelling PITR confirmation must not invoke fetch");
+    assert.equal(doc.activeElement, getEl("btn-run-pitr"));
+
+    // Confirming PITR with blank sourceDir omitted; authIncluded=false surfaces PITR alert
     nextResp = { ok: true, result: { destDir: "/backups/restored-1", restoredLsn: 42, authIncluded: false } };
-    await ctx.runPitr();
+    const p1 = ctx.runPitr();
+    await confirmNext(true);
+    await p1;
 
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "/cgi-bin/bloodb.cgi");
@@ -245,7 +416,9 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
     getEl("pitr-dest").value = "restored-2";
     getEl("pitr-lsn").value = "0";
     nextResp = { ok: true, result: { destDir: "/backups/restored-2", restoredLsn: 0, authIncluded: true } };
-    await ctx.runPitr();
+    const p2 = ctx.runPitr();
+    await confirmNext(true);
+    await p2;
 
     assert.deepEqual(calls[1].body, {
       action: "restorePitr",
@@ -259,7 +432,9 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
 
     // Missing authIncluded and null restoredLsn on PITR fail closed and format '?' cleanly
     nextResp = { ok: true, result: { destDir: "/backups/restored-3", restoredLsn: null } };
-    await ctx.runPitr();
+    const p3 = ctx.runPitr();
+    await confirmNext(true);
+    await p3;
     assert.equal(getEl("ops-auth-warn").classList.contains("hidden"), false);
     assert.match(getEl("ops-auth-warn").textContent, /PITR restore succeeded, but authIncluded was not confirmed/);
     assert.equal(getEl("toast").className, "toast warn");
@@ -271,25 +446,196 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
       ok: true,
       result: { destDir: "/backups/restored-big", restoredLsn: { "$numberLong": "9007199254740993" }, authIncluded: true },
     };
-    await ctx.runPitr();
+    const p4 = ctx.runPitr();
+    await confirmNext(true);
+    await p4;
     assert.deepEqual(calls[3].body.targetLsn, { "$numberLong": "9007199254740993" });
     assert.equal(getEl("toast").textContent, "PITR restored LSN 9007199254740993 (auth.bdb included)");
 
     // Exact i64::MAX is accepted as $numberLong
     getEl("pitr-lsn").value = "9223372036854775807";
-    await ctx.runPitr();
+    const p5 = ctx.runPitr();
+    await confirmNext(true);
+    await p5;
     assert.deepEqual(calls[4].body.targetLsn, { "$numberLong": "9223372036854775807" });
 
-    // Malformed / negative / scientific / decimal / overflow targetLsn MUST fail locally without invoking fetch
+    // Malformed / negative / scientific / decimal / overflow targetLsn MUST fail locally with aria-invalid without opening dialog or invoking fetch
     const callsBeforeInvalid = calls.length;
     for (const badLsn of ["1e2", "2.9", "-1", "+5", "12abc", "9223372036854775808"]) {
       getEl("pitr-lsn").value = badLsn;
       await ctx.runPitr();
       assert.equal(calls.length, callsBeforeInvalid, `invalid targetLsn ${badLsn} must not issue RPC`);
+      assert.equal(getEl("confirm-dialog").open, false, "invalid targetLsn must not open confirmation dialog");
+      assert.equal(getEl("pitr-lsn").getAttribute("aria-invalid"), "true");
       assert.equal(getEl("ops-auth-warn").classList.contains("hidden"), true);
-      assert.equal(getEl("toast").className, "toast err");
-      assert.match(getEl("toast").textContent, /targetLsn/);
+      assert.equal(getEl("toast-alert").className, "toast err");
+      assert.match(getEl("toast-alert-msg").textContent, /targetLsn/);
     }
+  }
+
+  // 3. WCAG 2.2 AA behaviors: tabs keyboard nav, semantic sidebar buttons + focus restoration, non-silent guards, disclosure aria-expanded, and destructive confirmations
+  {
+    const { ctx, doc, getEl, calls, tabButtons, confirmNext } = createStudioEnv({
+      initialCollections: [{ name: "users", docs: 2 }, { name: "orders", docs: 1 }],
+      fetchHandler: async (reqBody) => {
+        if (reqBody.action === "find") {
+          return {
+            text: async () => JSON.stringify({
+              ok: true,
+              result: {
+                stats: { plan: "COLLSCAN", keysExamined: 0, docsExamined: 1, nReturned: 1, elapsedUs: 12 },
+                documents: [{ _id: "u1", name: "Ada" }],
+              },
+            }),
+          };
+        }
+        if (reqBody.action === "listIndexes") {
+          return {
+            text: async () => JSON.stringify({
+              ok: true,
+              result: { indexes: [{ name: "_id_", key: { _id: 1 } }, { name: "name_1", key: { name: 1 } }] },
+            }),
+          };
+        }
+        if (reqBody.action === "beginTransaction") {
+          return { text: async () => JSON.stringify({ ok: true, result: { txId: "tx-1", readLsn: 10 } }) };
+        }
+        return { text: async () => JSON.stringify({ ok: true, result: {} }) };
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+
+    // Sidebar collection items must be semantic <button type="button"> with aria-current="true" on active
+    const colBtns = getEl("col-list").children;
+    assert.equal(colBtns.length, 2);
+    assert.equal(colBtns[0].tagName, "BUTTON");
+    assert.equal(colBtns[0].type, "button");
+    assert.equal(colBtns[0].getAttribute("aria-current"), "true");
+    assert.equal(colBtns[1].getAttribute("aria-current"), null);
+    assert.match(colBtns[0].getAttribute("aria-label"), /users \(2 documents\)/);
+
+    // Focus restoration on refreshStats() when focus is on a collection button
+    colBtns[1].focus();
+    await ctx.refreshStats();
+    assert.equal(doc.activeElement.dataset.name, "orders", "refreshStats must restore focus to the previously focused collection button");
+
+    // WAI-ARIA tabs keyboard navigation (ArrowRight, End, Home, ArrowLeft)
+    let prevented = false;
+    ctx.onTabKeydown({ key: "ArrowRight", target: tabButtons[0], preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(tabButtons[1].getAttribute("aria-selected"), "true");
+    assert.equal(tabButtons[1].getAttribute("tabindex"), "0");
+    assert.equal(tabButtons[0].getAttribute("aria-selected"), "false");
+    assert.equal(tabButtons[0].getAttribute("tabindex"), "-1");
+    assert.equal(doc.activeElement, tabButtons[1]);
+
+    ctx.onTabKeydown({ key: "End", target: tabButtons[1], preventDefault: () => {} });
+    assert.equal(tabButtons[6].getAttribute("aria-selected"), "true");
+    assert.equal(doc.activeElement, tabButtons[6]);
+
+    ctx.onTabKeydown({ key: "Home", target: tabButtons[6], preventDefault: () => {} });
+    assert.equal(tabButtons[0].getAttribute("aria-selected"), "true");
+    assert.equal(doc.activeElement, tabButtons[0]);
+
+    // + Insert Doc disclosure aria-expanded + focus management
+    ctx.toggleInsert();
+    assert.equal(getEl("btn-toggle-insert").getAttribute("aria-expanded"), "true");
+    assert.equal(doc.activeElement, getEl("insert-json"));
+    ctx.toggleInsert();
+    assert.equal(getEl("btn-toggle-insert").getAttribute("aria-expanded"), "false");
+    assert.equal(doc.activeElement, getEl("btn-toggle-insert"));
+
+    // Empty addCol() surfaces inline field error instead of silent return
+    getEl("new-col").value = "   ";
+    ctx.addCol();
+    assert.equal(getEl("new-col").getAttribute("aria-invalid"), "true");
+    assert.equal(doc.activeElement, getEl("new-col"));
+    assert.match(getEl("toast-alert-msg").textContent, /collection name/i);
+
+    // Invalid JSON in #q-filter sets aria-invalid + focuses #q-filter
+    getEl("q-filter").value = "{bad json";
+    await ctx.runFind();
+    assert.equal(getEl("q-filter").getAttribute("aria-invalid"), "true");
+    assert.equal(doc.activeElement, getEl("q-filter"));
+    getEl("q-filter").value = "{}";
+
+    // Transaction focus restoration + abortTransaction confirmation dialog
+    await ctx.txBegin();
+    assert.equal(doc.activeElement, getEl("btn-tx-commit"), "txBegin must move focus to Commit button");
+    calls.length = 0;
+    const abortCancel = ctx.txAbort();
+    await confirmNext(false);
+    await abortCancel;
+    assert.equal(calls.length, 0, "cancelling abortTransaction must not call RPC");
+    assert.equal(doc.activeElement, getEl("btn-tx-abort"));
+
+    const abortOk = ctx.txAbort();
+    await confirmNext(true);
+    await abortOk;
+    assert.equal(calls[0].body.action, "abortTransaction");
+    assert.equal(doc.activeElement, getEl("btn-tx-begin"), "txAbort must restore focus to Begin Tx button");
+
+    // setSchema confirmation dialog gating
+    calls.length = 0;
+    const scCancel = ctx.saveSchema();
+    await confirmNext(false);
+    await scCancel;
+    assert.equal(calls.length, 0, "cancelling setSchema must not call RPC");
+    const scOk = ctx.saveSchema();
+    await confirmNext(true);
+    await scOk;
+    assert.equal(calls[0].body.action, "setSchema");
+
+    // deleteOne confirmation dialog gating + contextual labels
+    await ctx.runFind();
+    const docCard = getEl("docs-out").children[0];
+    assert.match(docCard.innerHTML, /aria-label="Edit document &quot;u1&quot;"/);
+    assert.match(docCard.innerHTML, /aria-label="Delete document &quot;u1&quot;"/);
+    assert.match(docCard.innerHTML, /aria-label="Save document &quot;u1&quot;"/);
+    assert.match(docCard.innerHTML, /aria-label="Cancel editing document &quot;u1&quot;"/);
+    assert.match(docCard.innerHTML, /<pre tabindex="0" role="region" aria-label="Document &quot;u1&quot; JSON">/);
+    assert.match(docCard.innerHTML, /<label for="doc-edit-ta-0" class="lbl">Edit document &quot;u1&quot; JSON<\/label>/);
+
+    // Inline Edit / Cancel disclosure state & focus restoration
+    docCard._editBtn.onclick();
+    assert.equal(docCard._editBtn.getAttribute("aria-expanded"), "true");
+    assert.equal(doc.activeElement, docCard._editTa);
+    docCard._cancelBtn.onclick();
+    assert.equal(docCard._editBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(doc.activeElement, docCard._editBtn);
+
+    // Delete confirmation
+    calls.length = 0;
+    const delCancel = docCard._delBtn.onclick();
+    await confirmNext(false);
+    await delCancel;
+    assert.equal(calls.length, 0, "cancelling deleteOne must not call RPC");
+    const delOk = docCard._delBtn.onclick();
+    await confirmNext(true);
+    await delOk;
+    assert.equal(calls[0].body.action, "deleteOne");
+
+    // dropIndex confirmation dialog gating + contextual label
+    await ctx.loadIndexes();
+    const ixRows = getEl("ix-list").children;
+    const dropBtn = ixRows[1].children[0];
+    assert.equal(dropBtn.getAttribute("aria-label"), "Drop index name_1 on users");
+    calls.length = 0;
+    const dropCancel = dropBtn.onclick();
+    await confirmNext(false);
+    await dropCancel;
+    assert.equal(calls.length, 0, "cancelling dropIndex must not call RPC");
+    const dropOk = dropBtn.onclick();
+    await confirmNext(true);
+    await dropOk;
+    assert.equal(calls[0].body.action, "dropIndex");
+
+    // Non-silent !activeCol guard
+    ctx.selectCol("");
+    ctx.dismissAlert();
+    await ctx.runExplain();
+    assert.equal(getEl("toast-alert").classList.contains("hidden"), false);
+    assert.match(getEl("toast-alert-msg").textContent, /Select or create a collection first/);
   }
 
   console.log("STUDIO_UI_JS_TESTS_OK");
@@ -303,6 +649,7 @@ function createStudioEnv({ pathname = "/", fetchHandler }) {
 class StudioUiTests(unittest.TestCase):
     def test_studio_html_structure_ids_and_accessibility_attributes(self) -> None:
         html, _ = extract_studio_html_and_script()
+        markup = html.split("<script>", 1)[0]
 
         # No duplicate element IDs in rendered Studio markup
         ids = re.findall(r'\bid="([^"]+)"', html)
@@ -319,33 +666,75 @@ class StudioUiTests(unittest.TestCase):
             "ops-auth-warn",
             "ops-pitr",
             "toast",
+            "toast-alert",
+            "toast-alert-msg",
+            "toast-alert-close",
+            "confirm-dialog",
+            "confirm-title",
+            "confirm-msg",
+            "confirm-ok",
+            "confirm-cancel",
+            "studio-tablist",
+            "btn-toggle-insert",
         ):
             self.assertIn(req_id, ids, msg=f"Missing required Studio element id={req_id!r}")
 
-        self.assertRegex(
-            html,
-            r'<input[^>]*id="bk-dest"[^>]*aria-describedby="bk-root-hint"',
-        )
-        self.assertRegex(
-            html,
-            r'<input[^>]*id="pitr-src"[^>]*aria-describedby="pitr-root-hint"',
-        )
-        self.assertRegex(
-            html,
-            r'<input[^>]*id="pitr-dest"[^>]*aria-describedby="pitr-root-hint"',
-        )
-        self.assertRegex(
-            html,
-            r'<input[^>]*id="pitr-lsn"[^>]*type="text"[^>]*inputmode="numeric"',
-        )
-        self.assertRegex(
-            html,
-            r'<div[^>]*id="ops-auth-warn"[^>]*class="notice warn hidden"[^>]*role="alert"',
-        )
-        self.assertRegex(
-            html,
-            r'<div[^>]*id="toast"[^>]*role="status"[^>]*aria-live="polite"',
-        )
+        # Every static form control has an explicit <label for="...">
+        label_fors = set(re.findall(r'<label[^>]*\bfor="([^"]+)"', markup))
+        static_controls = re.findall(r'<(?:input|textarea|select)\b[^>]*\bid="([^"]+)"', markup)
+        self.assertGreaterEqual(len(static_controls), 23)
+        for ctrl_id in static_controls:
+            self.assertIn(ctrl_id, label_fors, msg=f"Static form control #{ctrl_id} lacks <label for=\"{ctrl_id}\">")
+
+        # No orphan <label> elements without a `for` attribute
+        orphan_labels = [m.group(0) for m in re.finditer(r"<label\b[^>]*>", markup) if 'for="' not in m.group(0)]
+        self.assertEqual(orphan_labels, [], msg=f"Orphan <label> elements without for=: {orphan_labels}")
+
+        # Auth/login inputs have valid autocomplete attributes
+        self.assertRegex(markup, r'<input[^>]*id="auth-user"[^>]*autocomplete="username"')
+        self.assertRegex(markup, r'<input[^>]*id="auth-pass"[^>]*autocomplete="current-password"')
+        self.assertRegex(markup, r'<input[^>]*id="api-key"[^>]*autocomplete="off"')
+
+        # All 9 static <pre> panels are keyboard-scrollable regions with accessible names
+        pre_tags = re.findall(r"<pre\b[^>]*>", markup)
+        self.assertEqual(len(pre_tags), 9, msg=f"Expected 9 static <pre> panels, found {len(pre_tags)}")
+        for tag in pre_tags:
+            self.assertIn('tabindex="0"', tag, msg=f"<pre> missing tabindex=0: {tag}")
+            self.assertIn('role="region"', tag, msg=f"<pre> missing role=region: {tag}")
+            self.assertTrue(
+                'aria-label="' in tag or 'aria-labelledby="' in tag,
+                msg=f"<pre> missing aria-label/aria-labelledby: {tag}",
+            )
+
+        # WAI-ARIA Tabs & tabpanels across all 7 tabs
+        self.assertRegex(markup, r'<div[^>]*id="studio-tablist"[^>]*role="tablist"')
+        for idx, tab in enumerate(("explorer", "agg", "indexes", "search", "schema", "ops", "tx")):
+            sel = "true" if idx == 0 else "false"
+            tidx = "0" if idx == 0 else "-1"
+            self.assertRegex(
+                markup,
+                rf'<button[^>]*id="tab-btn-{tab}"[^>]*role="tab"[^>]*aria-selected="{sel}"[^>]*aria-controls="tab-{tab}"[^>]*tabindex="{tidx}"',
+            )
+            self.assertRegex(
+                markup,
+                rf'<div[^>]*id="tab-{tab}"[^>]*role="tabpanel"[^>]*aria-labelledby="tab-btn-{tab}"',
+            )
+
+        # Disclosure and contextual button attributes
+        self.assertRegex(markup, r'<button[^>]*id="btn-add-col"[^>]*aria-label="Add collection"')
+        self.assertRegex(markup, r'<button[^>]*id="btn-toggle-insert"[^>]*aria-expanded="false"[^>]*aria-controls="insert-box"')
+
+        # Live regions & existing ops backup/PITR contracts
+        self.assertRegex(markup, r'<input[^>]*id="bk-dest"[^>]*aria-describedby="bk-root-hint"')
+        self.assertRegex(markup, r'<input[^>]*id="pitr-src"[^>]*aria-describedby="pitr-root-hint"')
+        self.assertRegex(markup, r'<input[^>]*id="pitr-dest"[^>]*aria-describedby="pitr-root-hint"')
+        self.assertRegex(markup, r'<input[^>]*id="pitr-lsn"[^>]*type="text"[^>]*inputmode="numeric"')
+        self.assertRegex(markup, r'<div[^>]*id="ops-auth-warn"[^>]*class="notice warn hidden"[^>]*role="alert"')
+        self.assertRegex(markup, r'<div[^>]*id="toast"[^>]*role="status"[^>]*aria-live="polite"')
+        self.assertRegex(markup, r'<div[^>]*id="toast-alert"[^>]*role="alert"[^>]*aria-live="assertive"')
+        for live_id in ("active-col-badge", "tx-badge", "plan-badge", "stats-text"):
+            self.assertRegex(markup, rf'<span[^>]*id="{live_id}"[^>]*role="status"[^>]*aria-live="polite"')
+        self.assertRegex(markup, r'<dialog[^>]*id="confirm-dialog"[^>]*aria-labelledby="confirm-title"[^>]*aria-describedby="confirm-msg"')
 
     def test_studio_backup_and_pitr_js_behavior(self) -> None:
         node_bin = shutil.which("node")

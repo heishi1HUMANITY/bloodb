@@ -13,10 +13,12 @@ priv const STUDIO_HTML_HEAD: str = r#"<!DOCTYPE html>
 :root{--bg:#0d0f14;--panel:#151821;--panel2:#1c202c;--line:#2a3042;--fg:#e6eaf2;--muted:#8d96ad;--accent:#dc1f3a;--accent2:#ff7b72;--ok:#3fb950;--blue:#58a6ff;--warn:#d29922;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 button,input,textarea,select{font:inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,pre:focus-visible,[role="tabpanel"]:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 button{cursor:pointer;font-weight:600;transition:.12s}button:hover{border-color:var(--accent)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.primary:hover{background:#c93d4d}
 button.sm{padding:3px 8px;font-size:12px}
 textarea{font-family:var(--mono);font-size:12.5px;width:100%;resize:vertical;line-height:1.4}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .app{display:grid;grid-template-columns:250px 1fr;height:100vh}
 .side{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px;gap:12px;overflow:auto}
 .brand{display:flex;align-items:center;gap:8px;font-weight:800;font-size:18px;letter-spacing:.3px}
@@ -27,7 +29,7 @@ textarea{font-family:var(--mono);font-size:12.5px;width:100%;resize:vertical;lin
 .stat{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:7px}
 .stat .k{font-size:10px;text-transform:uppercase;color:var(--muted)}.stat .v{font-family:var(--mono);font-size:13px;font-weight:700}
 .col-list{display:flex;flex-direction:column;gap:4px}
-.col-item{display:flex;justify-content:space-between;align-items:center;padding:7px 9px;border-radius:6px;cursor:pointer;border:1px solid transparent}
+.col-item{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:transparent;padding:7px 9px;border-radius:6px;cursor:pointer;border:1px solid transparent;font-weight:400}
 .col-item:hover{background:var(--panel2)}.col-item.active{background:var(--panel2);border-color:var(--accent)}
 .main{display:flex;flex-direction:column;overflow:hidden}
 .top{display:flex;align-items:center;justify-content:space-between;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel);gap:10px;flex-wrap:wrap}
@@ -40,12 +42,20 @@ pre{margin:0;padding:10px;background:#0a0c10;border:1px solid var(--line);border
 .doc-card{background:#0f1219;border:1px solid var(--line);border-radius:6px;padding:10px}
 .doc-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-family:var(--mono);font-size:12px;color:var(--muted)}
 .hidden{display:none!important}
-.toast{position:fixed;bottom:16px;right:16px;padding:10px 14px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-size:13px;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
-.toast.err{border-color:var(--accent);color:var(--accent2)}.toast.ok{border-color:var(--ok);color:var(--ok)}.toast.warn{border-color:var(--warn);color:#f3cf7a}
+.toast-stack{position:fixed;bottom:16px;right:16px;display:flex;flex-direction:column;gap:8px;align-items:flex-end;z-index:50;max-width:440px}
+.toast{padding:10px 14px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-size:13px;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+.toast.err{border-color:var(--accent);color:var(--accent2);display:flex;align-items:center;gap:10px}.toast.ok{border-color:var(--ok);color:var(--ok)}.toast.warn{border-color:var(--warn);color:#f3cf7a}
+.field-err{color:var(--accent2);font-size:12px;margin-top:4px}
+[aria-invalid="true"]{border-color:var(--accent)!important}
+dialog.confirm-dlg{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:18px;max-width:440px;width:calc(100% - 32px);box-shadow:0 16px 40px rgba(0,0,0,.65)}
+dialog.confirm-dlg::backdrop{background:rgba(0,0,0,.65)}
+.dlg-title{margin:0 0 8px;font-size:16px;font-weight:700}
+.dlg-msg{margin:0 0 14px;font-size:13px;color:var(--muted);line-height:1.45}
+.dlg-actions{justify-content:flex-end}
 .notice{margin:0;padding:8px 11px;border-radius:6px;font-size:12px;line-height:1.45;background:var(--panel2);border:1px solid var(--line);color:var(--fg)}
 .notice code{font-family:var(--mono);font-size:11.5px;background:#0a0c10;padding:1px 4px;border-radius:4px}
 .notice.warn{background:#241c0f;border-color:var(--warn);color:#f3cf7a}
-label.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:700;display:block;margin-bottom:3px}
+.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:700;display:block;margin-bottom:3px}
 </style>
 </head>
 <body>
@@ -54,166 +64,171 @@ label.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight
     <div class="brand"><svg viewBox='26 12 76 104' width='15' height='20' fill='#dc1f3a' aria-hidden='true'><path d='M60.02 16.1A4.6 4.6 0 0 1 67.98 16.1L94.31 61.7A35 35 0 0 1 99 79.2H69.7L62.91 72.42H29.66A35 35 0 0 1 33.69 61.7ZM29.04 77.62H60.76L67.54 84.4H98.61A35 35 0 0 1 93.74 97.65H56.54L49.76 90.87H31A35 35 0 0 1 29.04 77.62ZM33.33 96.07H47.6L54.38 102.85H89.8A35 35 0 0 1 33.33 96.07Z'/></svg><span>BlooDB</span><span class="badge">v"#
 
 priv const STUDIO_HTML_TAIL: str = r#"</span></div>
-    <div class="stats">
+    <div class="stats" aria-live="polite">
       <div class="stat"><div class="k">Last LSN</div><div class="v" id="st-lsn">0</div></div>
       <div class="stat"><div class="k">Gen</div><div class="v" id="st-gen">0</div></div>
       <div class="stat"><div class="k">WAL Bytes</div><div class="v" id="st-wal">0</div></div>
       <div class="stat"><div class="k">Documents</div><div class="v" id="st-docs">0</div></div>
     </div>
     <div class="row">
-      <button class="sm primary" onclick="doCheckpoint()">Checkpoint</button>
-      <button class="sm" onclick="refreshStats()">Refresh</button>
+      <button type="button" class="sm primary" onclick="doCheckpoint()">Checkpoint</button>
+      <button type="button" class="sm" onclick="refreshStats()">Refresh</button>
     </div>
     <div>
-      <label class="lbl">Collections</label>
+      <div class="lbl" id="lbl-collections">Collections</div>
       <div class="row" style="margin-bottom:6px">
-        <input id="new-col" placeholder="name..." style="flex:1;min-width:0">
-        <button class="sm" onclick="addCol()">+</button>
+        <label for="new-col" class="sr-only">New collection name</label>
+        <input id="new-col" placeholder="name..." style="flex:1;min-width:0" onkeydown="if(event.key==='Enter')addCol()">
+        <button type="button" class="sm" id="btn-add-col" aria-label="Add collection" onclick="addCol()">+</button>
       </div>
-      <div class="col-list" id="col-list"></div>
+      <div class="col-list" id="col-list" aria-labelledby="lbl-collections"></div>
     </div>
     <div style="margin-top:auto">
-      <label class="lbl">API Key / Session Token</label>
-      <input id="api-key" type="password" placeholder="X-API-Key / token" style="width:100%" oninput="sessionStorage.setItem('bloodb_key',this.value)">
+      <label for="api-key" class="lbl">API Key / Session Token</label>
+      <input id="api-key" type="password" autocomplete="off" placeholder="X-API-Key / token" style="width:100%" oninput="sessionStorage.setItem('bloodb_key',this.value)">
     </div>
   </aside>
   <section class="main">
     <header class="top">
-      <div class="tabs">
-        <button class="tab active" data-tab="explorer" onclick="switchTab('explorer')">Explorer</button>
-        <button class="tab" data-tab="agg" onclick="switchTab('agg')">Aggregation</button>
-        <button class="tab" data-tab="indexes" onclick="switchTab('indexes')">Indexes</button>
-        <button class="tab" data-tab="search" onclick="switchTab('search')">Search</button>
-        <button class="tab" data-tab="schema" onclick="switchTab('schema')">Schema &amp; Auth</button>
-        <button class="tab" data-tab="ops" onclick="switchTab('ops')">Ops</button>
-        <button class="tab" data-tab="tx" onclick="switchTab('tx')">Transactions</button>
+      <div class="tabs" id="studio-tablist" role="tablist" aria-label="BlooDB Studio sections" onkeydown="onTabKeydown(event)">
+        <button type="button" class="tab active" id="tab-btn-explorer" role="tab" aria-selected="true" aria-controls="tab-explorer" tabindex="0" data-tab="explorer" onclick="switchTab('explorer')">Explorer</button>
+        <button type="button" class="tab" id="tab-btn-agg" role="tab" aria-selected="false" aria-controls="tab-agg" tabindex="-1" data-tab="agg" onclick="switchTab('agg')">Aggregation</button>
+        <button type="button" class="tab" id="tab-btn-indexes" role="tab" aria-selected="false" aria-controls="tab-indexes" tabindex="-1" data-tab="indexes" onclick="switchTab('indexes')">Indexes</button>
+        <button type="button" class="tab" id="tab-btn-search" role="tab" aria-selected="false" aria-controls="tab-search" tabindex="-1" data-tab="search" onclick="switchTab('search')">Search</button>
+        <button type="button" class="tab" id="tab-btn-schema" role="tab" aria-selected="false" aria-controls="tab-schema" tabindex="-1" data-tab="schema" onclick="switchTab('schema')">Schema &amp; Auth</button>
+        <button type="button" class="tab" id="tab-btn-ops" role="tab" aria-selected="false" aria-controls="tab-ops" tabindex="-1" data-tab="ops" onclick="switchTab('ops')">Ops</button>
+        <button type="button" class="tab" id="tab-btn-tx" role="tab" aria-selected="false" aria-controls="tab-tx" tabindex="-1" data-tab="tx" onclick="switchTab('tx')">Transactions</button>
       </div>
       <div class="row">
-        <span id="active-col-badge" class="badge">collection: —</span>
-        <span id="tx-badge" class="badge tx hidden"></span>
-        <button class="sm" id="btn-tx-begin" onclick="txBegin()">Begin Tx</button>
-        <button class="sm primary hidden" id="btn-tx-commit" onclick="txCommit()">Commit</button>
-        <button class="sm hidden" id="btn-tx-abort" onclick="txAbort()">Abort</button>
+        <span id="active-col-badge" class="badge" role="status" aria-live="polite" aria-atomic="true">collection: —</span>
+        <span id="tx-badge" class="badge tx hidden" role="status" aria-live="polite" aria-atomic="true"></span>
+        <button type="button" class="sm" id="btn-tx-begin" onclick="txBegin()">Begin Tx</button>
+        <button type="button" class="sm primary hidden" id="btn-tx-commit" onclick="txCommit()">Commit</button>
+        <button type="button" class="sm hidden" id="btn-tx-abort" onclick="txAbort()">Abort</button>
       </div>
     </header>
     <div class="body">
-      <div id="tab-explorer">
+      <div id="tab-explorer" role="tabpanel" aria-labelledby="tab-btn-explorer" tabindex="0">
         <div class="card">
           <div class="grid2">
-            <div><label class="lbl">Filter (MQL JSON)</label><textarea id="q-filter" rows="3">{}</textarea></div>
-            <div><label class="lbl">Sort / Projection</label><div class="grid2"><textarea id="q-sort" rows="3" placeholder="{}">{}</textarea><textarea id="q-proj" rows="3" placeholder="{}">{}</textarea></div></div>
+            <div><label for="q-filter" class="lbl">Filter (MQL JSON)</label><textarea id="q-filter" rows="3">{}</textarea></div>
+            <div class="grid2">
+              <div><label for="q-sort" class="lbl">Sort (JSON)</label><textarea id="q-sort" rows="3" placeholder="{}">{}</textarea></div>
+              <div><label for="q-proj" class="lbl">Projection (JSON)</label><textarea id="q-proj" rows="3" placeholder="{}">{}</textarea></div>
+            </div>
           </div>
           <div class="row">
-            <label style="font-size:12px;color:var(--muted)">Limit <input id="q-limit" type="number" value="25" style="width:70px"></label>
-            <button class="primary" onclick="runFind()">Run Query</button>
-            <button onclick="runExplain()">Explain</button>
-            <button onclick="toggleInsert()">+ Insert Doc</button>
-            <span id="plan-badge" class="badge">plan: —</span>
-            <span id="stats-text" style="font-family:var(--mono);font-size:12px;color:var(--muted)"></span>
+            <label for="q-limit" style="font-size:12px;color:var(--muted)">Limit <input id="q-limit" type="number" value="25" style="width:70px"></label>
+            <button type="button" id="btn-run-query" class="primary" onclick="runFind()">Run Query</button>
+            <button type="button" onclick="runExplain()">Explain</button>
+            <button type="button" id="btn-toggle-insert" aria-expanded="false" aria-controls="insert-box" onclick="toggleInsert()">+ Insert Doc</button>
+            <span id="plan-badge" class="badge" role="status" aria-live="polite" aria-atomic="true">plan: —</span>
+            <span id="stats-text" role="status" aria-live="polite" aria-atomic="true" style="font-family:var(--mono);font-size:12px;color:var(--muted)"></span>
           </div>
           <div id="insert-box" class="hidden" style="border-top:1px solid var(--line);padding-top:10px">
-            <label class="lbl">New Document JSON</label>
+            <label for="insert-json" class="lbl">New Document JSON</label>
             <textarea id="insert-json" rows="4">{"name":"Ada","role":"engineer","score":100}</textarea>
-            <div class="row" style="margin-top:6px"><button class="primary sm" onclick="doInsert()">Insert One</button><button class="sm" onclick="toggleInsert()">Close</button></div>
+            <div class="row" style="margin-top:6px"><button type="button" class="primary sm" onclick="doInsert()">Insert One</button><button type="button" class="sm" onclick="toggleInsert()">Close</button></div>
           </div>
         </div>
         <div id="docs-out" style="display:flex;flex-direction:column;gap:8px"></div>
       </div>
 
-      <div id="tab-agg" class="hidden">
+      <div id="tab-agg" class="hidden" role="tabpanel" aria-labelledby="tab-btn-agg" tabindex="0">
         <div class="card">
           <div class="row">
-            <label class="lbl" style="margin:0">Aggregation Pipeline</label>
-            <button class="sm" onclick="setAggTpl('group')">$group</button>
-            <button class="sm" onclick="setAggTpl('lookup')">$lookup</button>
-            <button class="sm" onclick="setAggTpl('facet')">$facet</button>
-            <button class="primary sm" style="margin-left:auto" onclick="runAgg()">Run Pipeline</button>
+            <label for="agg-pipe" class="lbl" style="margin:0">Aggregation Pipeline</label>
+            <button type="button" class="sm" onclick="setAggTpl('group')">$group</button>
+            <button type="button" class="sm" onclick="setAggTpl('lookup')">$lookup</button>
+            <button type="button" class="sm" onclick="setAggTpl('facet')">$facet</button>
+            <button type="button" class="primary sm" style="margin-left:auto" onclick="runAgg()">Run Pipeline</button>
           </div>
           <textarea id="agg-pipe" rows="8">[
   {"$match": {}},
   {"$group": {"_id": "$role", "count": {"$count": {}}, "avgScore": {"$avg": "$score"}}},
   {"$sort": {"count": -1}}
 ]</textarea>
-          <pre id="agg-out">[]</pre>
+          <pre id="agg-out" tabindex="0" role="region" aria-label="Aggregation pipeline output">[]</pre>
         </div>
       </div>
 
-      <div id="tab-indexes" class="hidden">
+      <div id="tab-indexes" class="hidden" role="tabpanel" aria-labelledby="tab-btn-indexes" tabindex="0">
         <div class="card">
           <div class="grid2">
-            <div><label class="lbl">Index Keys JSON</label><input id="ix-keys" style="width:100%;font-family:var(--mono)" value='{"name":1}'></div>
-            <div><label class="lbl">Optional Name</label><input id="ix-name" style="width:100%;font-family:var(--mono)" placeholder="auto"></div>
+            <div><label for="ix-keys" class="lbl">Index Keys JSON</label><input id="ix-keys" style="width:100%;font-family:var(--mono)" value='{"name":1}'></div>
+            <div><label for="ix-name" class="lbl">Optional Name</label><input id="ix-name" style="width:100%;font-family:var(--mono)" placeholder="auto"></div>
           </div>
           <div class="row">
-            <label><input type="checkbox" id="ix-unique"> Unique</label>
-            <label><input type="checkbox" id="ix-sparse"> Sparse</label>
-            <button class="primary sm" onclick="doCreateIndex()">Create Index</button>
+            <label for="ix-unique"><input type="checkbox" id="ix-unique"> Unique</label>
+            <label for="ix-sparse"><input type="checkbox" id="ix-sparse"> Sparse</label>
+            <button type="button" class="primary sm" onclick="doCreateIndex()">Create Index</button>
           </div>
         </div>
         <div class="card">
-          <label class="lbl">Active Indexes</label>
-          <div id="ix-list"></div>
+          <div class="lbl" id="lbl-active-indexes">Active Indexes</div>
+          <div id="ix-list" aria-labelledby="lbl-active-indexes"></div>
         </div>
       </div>
 
-      <div id="tab-search" class="hidden">
+      <div id="tab-search" class="hidden" role="tabpanel" aria-labelledby="tab-btn-search" tabindex="0">
         <div class="card">
-          <label class="lbl">BM25 Full-Text Search ($text)</label>
+          <label for="bm25-q" class="lbl">BM25 Full-Text Search ($text)</label>
           <div class="row">
             <input id="bm25-q" placeholder="English or 日本語 query..." style="flex:1">
-            <button class="primary sm" onclick="runBm25()">Search BM25</button>
+            <button type="button" class="primary sm" onclick="runBm25()">Search BM25</button>
           </div>
-          <pre id="bm25-out">[]</pre>
+          <pre id="bm25-out" tabindex="0" role="region" aria-label="BM25 full-text search results">[]</pre>
         </div>
         <div class="card">
-          <label class="lbl">Vector Similarity Search ($vectorSearch)</label>
+          <div class="lbl" id="lbl-vector-search">Vector Similarity Search ($vectorSearch)</div>
           <div class="grid2">
-            <div><label class="lbl">Query Vector JSON</label><input id="vec-q" style="width:100%;font-family:var(--mono)" value="[1.0, 0.0, 0.0]"></div>
-            <div><label class="lbl">Limit</label><input id="vec-lim" type="number" value="5" style="width:100%"></div>
+            <div><label for="vec-q" class="lbl">Query Vector JSON</label><input id="vec-q" style="width:100%;font-family:var(--mono)" value="[1.0, 0.0, 0.0]"></div>
+            <div><label for="vec-lim" class="lbl">Limit</label><input id="vec-lim" type="number" value="5" style="width:100%"></div>
           </div>
-          <div class="row"><button class="primary sm" onclick="runVector()">Run Vector Search</button></div>
-          <pre id="vec-out">[]</pre>
+          <div class="row"><button type="button" class="primary sm" onclick="runVector()">Run Vector Search</button></div>
+          <pre id="vec-out" tabindex="0" role="region" aria-label="Vector similarity search results">[]</pre>
         </div>
       </div>
 
-      <div id="tab-schema" class="hidden">
+      <div id="tab-schema" class="hidden" role="tabpanel" aria-labelledby="tab-btn-schema" tabindex="0">
         <div class="card">
-          <label class="lbl">Collection JSON Schema Validator</label>
+          <label for="sc-json" class="lbl">Collection JSON Schema Validator</label>
           <textarea id="sc-json" rows="6">{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}</textarea>
           <div class="row">
+            <label for="sc-level" class="lbl" style="margin:0">Validation Level</label>
             <select id="sc-level"><option value="strict">strict</option><option value="moderate">moderate</option><option value="warn">warn</option></select>
-            <button class="primary sm" onclick="saveSchema()">Set Schema</button>
-            <button class="sm" onclick="loadSchema()">Get Schema</button>
+            <button type="button" id="btn-set-schema" class="primary sm" onclick="saveSchema()">Set Schema</button>
+            <button type="button" class="sm" onclick="loadSchema()">Get Schema</button>
           </div>
-          <pre id="sc-out">{}</pre>
+          <pre id="sc-out" tabindex="0" role="region" aria-label="Collection schema output">{}</pre>
         </div>
         <div class="card">
-          <label class="lbl">RBAC Login (Argon2id)</label>
+          <div class="lbl" id="lbl-rbac-login">RBAC Login (Argon2id)</div>
           <div class="grid2">
-            <input id="auth-user" placeholder="username">
-            <input id="auth-pass" type="password" placeholder="password">
+            <div><label for="auth-user" class="lbl">Username</label><input id="auth-user" autocomplete="username" placeholder="username" style="width:100%"></div>
+            <div><label for="auth-pass" class="lbl">Password</label><input id="auth-pass" type="password" autocomplete="current-password" placeholder="password" style="width:100%"></div>
           </div>
           <div class="row">
-            <button class="primary sm" onclick="doLogin()">Login</button>
-            <button class="sm" onclick="doWhoami()">WhoAmI</button>
+            <button type="button" class="primary sm" onclick="doLogin()">Login</button>
+            <button type="button" class="sm" onclick="doWhoami()">WhoAmI</button>
           </div>
-          <pre id="auth-out">{}</pre>
+          <pre id="auth-out" tabindex="0" role="region" aria-label="Authentication output">{}</pre>
         </div>
       </div>
 
-      <div id="tab-ops" class="hidden">
+      <div id="tab-ops" class="hidden" role="tabpanel" aria-labelledby="tab-btn-ops" tabindex="0">
         <div class="card">
           <div class="row">
             <button type="button" class="primary sm" onclick="loadMetrics()">Refresh Metrics</button>
             <button type="button" class="sm" onclick="loadChanges()">Watch Changes</button>
           </div>
           <div class="grid2">
-            <div><label class="lbl">Metrics</label><pre id="ops-metrics">{}</pre></div>
-            <div><label class="lbl">Change Stream</label><pre id="ops-changes">[]</pre></div>
+            <div><div class="lbl" id="lbl-ops-metrics">Metrics</div><pre id="ops-metrics" tabindex="0" role="region" aria-labelledby="lbl-ops-metrics">{}</pre></div>
+            <div><div class="lbl" id="lbl-ops-changes">Change Stream</div><pre id="ops-changes" tabindex="0" role="region" aria-labelledby="lbl-ops-changes">[]</pre></div>
           </div>
         </div>
         <div class="card">
-          <label class="lbl">Hot Backup</label>
+          <div class="lbl" id="lbl-hot-backup">Hot Backup</div>
           <p id="bk-root-hint" class="notice"><strong>Backup root required:</strong> HTTP/CGI <code>backup</code> fails with <code>403 Forbidden</code> unless configured via <code>bloodb serve --backup-dir DIR</code> or <code>BLOODB_BACKUP_DIR</code> (<code>--backup-dir</code> takes precedence; CGI requires <code>BLOODB_BACKUP_DIR</code> outside webroots). Relative paths resolve under the backup root; absolute paths outside it are rejected. Non-root callers (e.g. <code>dbAdmin</code>) omit <code>auth.bdb</code> (<code>authIncluded: false</code>).</p>
           <div class="row">
             <div><label for="bk-dest" class="lbl">Destination Path (under backup root)</label><input id="bk-dest" placeholder="nightly-backup" aria-describedby="bk-root-hint" style="width:220px"></div>
@@ -221,46 +236,63 @@ priv const STUDIO_HTML_TAIL: str = r#"</span></div>
           </div>
         </div>
         <div class="card">
-          <label class="lbl">Point-in-Time Recovery (PITR)</label>
+          <div class="lbl" id="lbl-pitr">Point-in-Time Recovery (PITR)</div>
           <p id="pitr-root-hint" class="notice"><strong>Backup root required:</strong> HTTP/CGI <code>restorePitr</code> fails with <code>403 Forbidden</code> unless <code>--backup-dir DIR</code> or <code>BLOODB_BACKUP_DIR</code> is configured (CGI requires a path outside webroots). Both <code>destDir</code> and any explicit <code>sourceDir</code> are confined to the backup root (leave <code>sourceDir</code> blank to restore from the server's active <code>--data</code> directory). Non-root restores omit <code>auth.bdb</code> (<code>authIncluded: false</code>).</p>
           <div class="row">
             <div><label for="pitr-src" class="lbl">Source Dir (optional, under backup root)</label><input id="pitr-src" placeholder="(active --data dir)" aria-describedby="pitr-root-hint" style="width:200px"></div>
             <div><label for="pitr-dest" class="lbl">Destination Path (under backup root)</label><input id="pitr-dest" placeholder="restored-db" aria-describedby="pitr-root-hint" style="width:200px"></div>
             <div><label for="pitr-lsn" class="lbl">Target LSN (optional)</label><input id="pitr-lsn" type="text" inputmode="numeric" placeholder="targetLsn" style="width:120px"></div>
-            <button type="button" class="sm" style="align-self:flex-end" onclick="runPitr()">Restore PITR</button>
+            <button type="button" id="btn-run-pitr" class="sm" style="align-self:flex-end" onclick="runPitr()">Restore PITR</button>
           </div>
-          <label class="lbl">Backup / PITR Output</label>
+          <div class="lbl" id="lbl-ops-pitr">Backup / PITR Output</div>
           <div id="ops-auth-warn" class="notice warn hidden" role="alert"></div>
-          <pre id="ops-pitr">{}</pre>
+          <pre id="ops-pitr" tabindex="0" role="region" aria-labelledby="lbl-ops-pitr">{}</pre>
         </div>
       </div>
 
-      <div id="tab-tx" class="hidden">
+      <div id="tab-tx" class="hidden" role="tabpanel" aria-labelledby="tab-btn-tx" tabindex="0">
         <div class="card">
-          <label class="lbl">Atomic Multi-Document Transaction Batch (ops array)</label>
+          <label for="tx-ops" class="lbl">Atomic Multi-Document Transaction Batch (ops array)</label>
           <textarea id="tx-ops" rows="10">[
   {"action":"insertOne","collection":"accounts","document":{"_id":"a1","balance":100}},
   {"action":"insertOne","collection":"accounts","document":{"_id":"a2","balance":50}},
   {"action":"updateOne","collection":"accounts","filter":{"_id":"a1"},"update":{"$inc":{"balance":-25}}},
   {"action":"updateOne","collection":"accounts","filter":{"_id":"a2"},"update":{"$inc":{"balance":25}}}
 ]</textarea>
-          <div class="row"><button class="primary" onclick="runTxBatch()">Execute Atomic Batch</button></div>
-          <pre id="tx-out">{}</pre>
+          <div class="row"><button type="button" class="primary" onclick="runTxBatch()">Execute Atomic Batch</button></div>
+          <pre id="tx-out" tabindex="0" role="region" aria-label="Transaction batch output">{}</pre>
         </div>
       </div>
     </div>
   </section>
 </div>
-<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<dialog id="confirm-dialog" class="confirm-dlg" aria-labelledby="confirm-title" aria-describedby="confirm-msg">
+  <h2 id="confirm-title" class="dlg-title">Confirm Action</h2>
+  <p id="confirm-msg" class="dlg-msg"></p>
+  <div class="row dlg-actions">
+    <button type="button" id="confirm-cancel" class="sm">Cancel</button>
+    <button type="button" id="confirm-ok" class="sm primary">Confirm</button>
+  </div>
+</dialog>
+<div class="toast-stack">
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <div id="toast-alert" class="toast err hidden" role="alert" aria-live="assertive"><span id="toast-alert-msg"></span><button type="button" id="toast-alert-close" class="sm" aria-label="Dismiss error notification" onclick="dismissAlert()">Dismiss</button></div>
+</div>
 <script>
 const ENDPOINT = location.pathname.endsWith(".cgi") ? location.pathname : "/api";
 const MAX_SAFE_INT = 9007199254740991n;
 const MIN_SAFE_INT = -9007199254740991n;
 const I64_MAX = 9223372036854775807n;
 const I64_MIN = -9223372036854775808n;
+const TAB_IDS = ["explorer", "agg", "indexes", "search", "schema", "ops", "tx"];
 let activeCol = "";
 let activeTxId = "";
+let activeConfirmResolve = null;
 document.getElementById("api-key").value = sessionStorage.getItem("bloodb_key") || "";
+
+function focusEl(el) {
+  if (el && typeof el.focus === "function") el.focus();
+}
 
 function quoteUnsafeInts(text) {
   let out = "";
@@ -330,12 +362,158 @@ function formatId(id) {
   return JSON.stringify(id);
 }
 
+function dismissAlert() {
+  const alertEl = document.getElementById("toast-alert");
+  const msgEl = document.getElementById("toast-alert-msg");
+  if (msgEl) msgEl.textContent = "";
+  if (alertEl) alertEl.classList.add("hidden");
+}
+
 function toast(msg, isErr, isWarn) {
+  if (isErr) {
+    const alertEl = document.getElementById("toast-alert");
+    const msgEl = document.getElementById("toast-alert-msg");
+    if (msgEl) msgEl.textContent = msg;
+    if (alertEl) alertEl.className = "toast err";
+    return;
+  }
   const el = document.getElementById("toast");
   el.textContent = msg;
-  el.className = "toast " + (isErr ? "err" : isWarn ? "warn" : "ok");
+  el.className = "toast " + (isWarn ? "warn" : "ok");
   clearTimeout(el._t);
   el._t = setTimeout(() => el.className = "toast hidden", isWarn ? 6000 : 3400);
+}
+
+function getFieldErrEl(el, createIfMissing) {
+  if (!el || !el.id) return null;
+  const errId = el.id + "-err";
+  let errEl = document.getElementById(errId);
+  if (!errEl && createIfMissing && typeof document.createElement === "function") {
+    errEl = document.createElement("div");
+    errEl.id = errId;
+    errEl.className = "field-err hidden";
+    const anchor = el.parentElement && el.parentElement.classList && el.parentElement.classList.contains("row") ? el.parentElement : el;
+    if (typeof anchor.insertAdjacentElement === "function") {
+      anchor.insertAdjacentElement("afterend", errEl);
+    }
+  }
+  return errEl;
+}
+
+function setFieldError(el, msg) {
+  if (!el) return;
+  if (el.dataset && el.dataset.baseDescribedby === undefined) {
+    const cur = typeof el.getAttribute === "function" ? (el.getAttribute("aria-describedby") || "") : "";
+    el.dataset.baseDescribedby = cur;
+  }
+  if (typeof el.setAttribute === "function") el.setAttribute("aria-invalid", "true");
+  const errEl = getFieldErrEl(el, true);
+  if (errEl) {
+    errEl.textContent = msg;
+    if (errEl.classList) errEl.classList.remove("hidden");
+    const base = el.dataset ? (el.dataset.baseDescribedby || "") : "";
+    const ids = (base ? base.split(/\s+/) : []).filter(Boolean);
+    if (!ids.includes(errEl.id)) ids.push(errEl.id);
+    if (typeof el.setAttribute === "function") el.setAttribute("aria-describedby", ids.join(" "));
+  }
+}
+
+function clearFieldError(el) {
+  if (!el) return;
+  if (typeof el.removeAttribute === "function") el.removeAttribute("aria-invalid");
+  const errEl = getFieldErrEl(el, false);
+  if (errEl) {
+    errEl.textContent = "";
+    if (errEl.classList) errEl.classList.add("hidden");
+  }
+  if (el.dataset && el.dataset.baseDescribedby !== undefined) {
+    if (el.dataset.baseDescribedby) {
+      if (typeof el.setAttribute === "function") el.setAttribute("aria-describedby", el.dataset.baseDescribedby);
+    } else if (typeof el.removeAttribute === "function") {
+      el.removeAttribute("aria-describedby");
+    }
+  }
+}
+
+function parseJsonField(el, label, fallback) {
+  clearFieldError(el);
+  const raw = el && typeof el.value === "string" && el.value.trim() ? el.value : fallback;
+  try {
+    return parseSafeJson(raw);
+  } catch (e) {
+    const msg = label + " must be valid JSON: " + e.message;
+    setFieldError(el, msg);
+    focusEl(el);
+    toast(msg, true);
+    const err = new Error(msg);
+    err._fieldHandled = true;
+    throw err;
+  }
+}
+
+function requireActiveCol(actionDesc) {
+  if (activeCol) return true;
+  toast("Select or create a collection first before " + actionDesc + ".", true);
+  focusEl(document.getElementById("new-col"));
+  return false;
+}
+
+function confirmAction({ title, message, confirmLabel, opener }) {
+  const dlg = document.getElementById("confirm-dialog");
+  const titleEl = document.getElementById("confirm-title");
+  const msgEl = document.getElementById("confirm-msg");
+  const okBtn = document.getElementById("confirm-ok");
+  const cancelBtn = document.getElementById("confirm-cancel");
+  if (!dlg || !okBtn || !cancelBtn) return Promise.resolve(true);
+  if (activeConfirmResolve) {
+    const prev = activeConfirmResolve;
+    activeConfirmResolve = null;
+    prev(false);
+  }
+  const returnFocusTo = opener || (typeof document.activeElement !== "undefined" ? document.activeElement : null);
+  if (titleEl) titleEl.textContent = title || "Confirm Action";
+  if (msgEl) msgEl.textContent = message || "Are you sure you want to continue?";
+  okBtn.textContent = confirmLabel || "Confirm";
+  return new Promise(resolve => {
+    let settled = false;
+    function finish(confirmed) {
+      if (settled) return;
+      settled = true;
+      activeConfirmResolve = null;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      dlg.oncancel = null;
+      if (typeof dlg.close === "function") {
+        try { if (dlg.open) dlg.close(confirmed ? "confirm" : "cancel"); } catch (_) {}
+      } else if (typeof dlg.removeAttribute === "function") {
+        dlg.removeAttribute("open");
+      }
+      if (!confirmed) focusEl(returnFocusTo);
+      resolve(confirmed);
+    }
+    activeConfirmResolve = finish;
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    dlg.oncancel = (ev) => {
+      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+      finish(false);
+    };
+    if (typeof dlg.showModal === "function") {
+      dlg.showModal();
+    } else if (typeof dlg.setAttribute === "function") {
+      dlg.setAttribute("open", "");
+    }
+    focusEl(cancelBtn);
+  });
+}
+
+if (typeof document.addEventListener === "function") {
+  document.addEventListener("input", (ev) => {
+    const t = ev && ev.target;
+    if (t && typeof t.getAttribute === "function" && t.getAttribute("aria-invalid") === "true") {
+      clearFieldError(t);
+    }
+  });
 }
 
 async function rpc(payload, skipTx) {
@@ -352,38 +530,84 @@ async function rpc(payload, skipTx) {
   return data.result;
 }
 
-function switchTab(t) {
-  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
-  ["explorer","agg","indexes","search","schema","ops","tx"].forEach(n => document.getElementById("tab-" + n).classList.toggle("hidden", n !== t));
+function switchTab(t, moveFocus) {
+  document.querySelectorAll(".tab").forEach(b => {
+    const selected = b.dataset.tab === t;
+    b.classList.toggle("active", selected);
+    if (typeof b.setAttribute === "function") {
+      b.setAttribute("aria-selected", selected ? "true" : "false");
+      b.setAttribute("tabindex", selected ? "0" : "-1");
+    }
+    if (selected && moveFocus) focusEl(b);
+  });
+  TAB_IDS.forEach(n => document.getElementById("tab-" + n).classList.toggle("hidden", n !== t));
   if (t === "indexes" && activeCol) loadIndexes();
   if (t === "ops") { loadMetrics(); loadChanges(); }
+}
+
+function onTabKeydown(ev) {
+  if (!ev) return;
+  const tabs = Array.from(document.querySelectorAll(".tab"));
+  if (!tabs.length) return;
+  const current = tabs.findIndex(b => b === ev.target || (b.getAttribute && b.getAttribute("aria-selected") === "true"));
+  let nextIdx = -1;
+  if (ev.key === "ArrowRight") nextIdx = (current + 1 + tabs.length) % tabs.length;
+  else if (ev.key === "ArrowLeft") nextIdx = (current - 1 + tabs.length) % tabs.length;
+  else if (ev.key === "Home") nextIdx = 0;
+  else if (ev.key === "End") nextIdx = tabs.length - 1;
+  else return;
+  if (typeof ev.preventDefault === "function") ev.preventDefault();
+  const nextBtn = tabs[nextIdx];
+  if (nextBtn && nextBtn.dataset && nextBtn.dataset.tab) switchTab(nextBtn.dataset.tab, true);
 }
 
 function selectCol(name) {
   activeCol = name;
   document.getElementById("active-col-badge").textContent = "collection: " + (name || "—");
-  document.querySelectorAll(".col-item").forEach(el => el.classList.toggle("active", el.dataset.name === name));
+  document.querySelectorAll(".col-item").forEach(el => {
+    const isCur = el.dataset.name === name;
+    el.classList.toggle("active", isCur);
+    if (isCur && typeof el.setAttribute === "function") el.setAttribute("aria-current", "true");
+    else if (!isCur && typeof el.removeAttribute === "function") el.removeAttribute("aria-current");
+  });
   if (name) { runFind(); loadIndexes(); }
 }
 
 async function refreshStats() {
   try {
+    const list = document.getElementById("col-list");
+    const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+    let prevColFocus = "";
+    if (activeEl && activeEl.classList && activeEl.classList.contains("col-item") && activeEl.dataset) {
+      prevColFocus = activeEl.dataset.name || "";
+    }
     const s = await rpc({action: "stats"}, true);
     document.getElementById("st-lsn").textContent = s.lastLsn;
     document.getElementById("st-gen").textContent = s.checkpointGen;
     document.getElementById("st-wal").textContent = s.walBytes;
     document.getElementById("st-docs").textContent = s.totalDocuments;
-    const list = document.getElementById("col-list");
     list.innerHTML = "";
+    let focusTarget = null;
+    let activeBtn = null;
     (s.collections || []).forEach(c => {
-      const div = document.createElement("div");
-      div.className = "col-item" + (c.name === activeCol ? " active" : "");
-      div.dataset.name = c.name;
-      div.innerHTML = `<span>${esc(c.name)}</span><span class="badge">${c.docs}</span>`;
-      div.onclick = () => selectCol(c.name);
-      list.appendChild(div);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "col-item" + (c.name === activeCol ? " active" : "");
+      btn.dataset.name = c.name;
+      if (typeof btn.setAttribute === "function") {
+        btn.setAttribute("aria-label", c.name + " (" + c.docs + " documents)");
+        if (c.name === activeCol) btn.setAttribute("aria-current", "true");
+      }
+      btn.innerHTML = `<span>${esc(c.name)}</span><span class="badge" aria-hidden="true">${c.docs}</span>`;
+      btn.onclick = () => selectCol(c.name);
+      list.appendChild(btn);
+      if (prevColFocus && c.name === prevColFocus) focusTarget = btn;
+      if (c.name === activeCol) activeBtn = btn;
     });
     if (!activeCol && s.collections && s.collections.length > 0) selectCol(s.collections[0].name);
+    if (prevColFocus) {
+      focusEl(focusTarget || activeBtn || document.getElementById("new-col"));
+    }
   } catch (e) { toast(e.message, true); }
 }
 
@@ -392,16 +616,33 @@ function esc(s) {
 }
 
 function addCol() {
-  const n = document.getElementById("new-col").value.trim();
-  if (!n) return;
-  document.getElementById("new-col").value = "";
+  const input = document.getElementById("new-col");
+  const n = input.value.trim();
+  if (!n) {
+    setFieldError(input, "Enter a collection name.");
+    focusEl(input);
+    toast("Enter a collection name before adding.", true);
+    return;
+  }
+  clearFieldError(input);
+  input.value = "";
   selectCol(n);
   toggleInsert(true);
 }
 
 function toggleInsert(forceOpen) {
   const el = document.getElementById("insert-box");
-  el.classList.toggle("hidden", forceOpen ? false : !el.classList.contains("hidden"));
+  const btn = document.getElementById("btn-toggle-insert");
+  const shouldOpen = forceOpen === true ? true : forceOpen === false ? false : el.classList.contains("hidden");
+  el.classList.toggle("hidden", !shouldOpen);
+  if (btn && typeof btn.setAttribute === "function") {
+    btn.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+  }
+  if (shouldOpen) {
+    focusEl(document.getElementById("insert-json"));
+  } else {
+    focusEl(btn);
+  }
 }
 
 async function doCheckpoint() {
@@ -420,71 +661,121 @@ function setPlanBadge(stats) {
   document.getElementById("stats-text").textContent = `keys:${stats.keysExamined} docs:${stats.docsExamined} ret:${stats.nReturned} ${stats.elapsedUs}us`;
 }
 
-async function runFind() {
-  if (!activeCol) return;
+async function runFind(focusOpts) {
+  if (!requireActiveCol("running a query")) return;
   try {
-    const filter = parseSafeJson(document.getElementById("q-filter").value || "{}");
-    const sort = parseSafeJson(document.getElementById("q-sort").value || "{}");
-    const projection = parseSafeJson(document.getElementById("q-proj").value || "{}");
-    const limit = parseInt(document.getElementById("q-limit").value || "25", 10);
+    const filter = parseJsonField(document.getElementById("q-filter"), "Filter", "{}");
+    const sort = parseJsonField(document.getElementById("q-sort"), "Sort", "{}");
+    const projection = parseJsonField(document.getElementById("q-proj"), "Projection", "{}");
+    const limEl = document.getElementById("q-limit");
+    clearFieldError(limEl);
+    const limit = parseInt(limEl.value || "25", 10);
+    if (!Number.isFinite(limit) || limit < 1) {
+      setFieldError(limEl, "Limit must be a positive integer.");
+      focusEl(limEl);
+      toast("Limit must be a positive integer.", true);
+      return;
+    }
     const r = await rpc({action: "find", collection: activeCol, filter, sort, projection, limit});
     setPlanBadge(r.stats);
     const box = document.getElementById("docs-out");
+    const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+    const hadFocusInside = Boolean(activeEl && typeof box.contains === "function" && box.contains(activeEl));
     box.innerHTML = "";
-    if (!r.documents.length) { box.innerHTML = '<div class="card" style="color:var(--muted)">No matching documents.</div>'; return; }
-    r.documents.forEach(doc => {
+    if (!r.documents.length) {
+      box.innerHTML = '<div class="card" style="color:var(--muted)">No matching documents.</div>';
+      if (focusOpts || hadFocusInside) focusEl(document.getElementById("btn-toggle-insert") || document.getElementById("btn-run-query"));
+      return;
+    }
+    const editButtons = [];
+    let targetEditBtn = null;
+    r.documents.forEach((doc, idx) => {
       const card = document.createElement("div");
       card.className = "doc-card";
       const idDisp = formatId(doc._id);
       const idRaw = JSON.stringify(doc._id);
-      card.innerHTML = `<div class="doc-head"><span>_id: ${esc(idDisp)}</span><div class="row"><button class="sm" data-act="edit">Edit</button><button class="sm" data-act="del" data-id="${esc(idRaw)}">Delete</button></div></div><pre>${esc(JSON.stringify(doc, null, 2))}</pre><div class="hidden" data-edit-box style="margin-top:8px"><textarea rows="6"></textarea><div class="row" style="margin-top:6px"><button class="sm primary" data-act="save">Save</button><button class="sm" data-act="cancel">Cancel</button></div></div>`;
+      const editBoxId = "doc-edit-box-" + idx;
+      const editTaId = "doc-edit-ta-" + idx;
+      card.innerHTML = `<div class="doc-head"><span>_id: ${esc(idDisp)}</span><div class="row"><button type="button" class="sm" data-act="edit" aria-expanded="false" aria-controls="${editBoxId}" aria-label="Edit document ${esc(idDisp)}">Edit</button><button type="button" class="sm" data-act="del" data-id="${esc(idRaw)}" aria-label="Delete document ${esc(idDisp)}">Delete</button></div></div><pre tabindex="0" role="region" aria-label="Document ${esc(idDisp)} JSON">${esc(JSON.stringify(doc, null, 2))}</pre><div class="hidden" data-edit-box style="margin-top:8px"><label for="${editTaId}" class="lbl">Edit document ${esc(idDisp)} JSON</label><textarea rows="6"></textarea><div class="row" style="margin-top:6px"><button type="button" class="sm primary" data-act="save" aria-label="Save document ${esc(idDisp)}">Save</button><button type="button" class="sm" data-act="cancel" aria-label="Cancel editing document ${esc(idDisp)}">Cancel</button></div></div>`;
       const editBox = card.querySelector("[data-edit-box]");
+      editBox.id = editBoxId;
       const editTa = editBox.querySelector("textarea");
-      card.querySelector('[data-act="edit"]').onclick = () => {
-        editTa.value = JSON.stringify(doc, null, 2);
-        editBox.classList.toggle("hidden");
+      editTa.id = editTaId;
+      const editBtn = card.querySelector('[data-act="edit"]');
+      const delBtn = card.querySelector('[data-act="del"]');
+      editButtons.push(editBtn);
+      if (focusOpts && focusOpts.docId === idRaw) targetEditBtn = editBtn;
+      editBtn.onclick = () => {
+        const isOpening = editBox.classList.contains("hidden");
+        if (isOpening) {
+          editTa.value = JSON.stringify(doc, null, 2);
+          clearFieldError(editTa);
+        }
+        editBox.classList.toggle("hidden", !isOpening);
+        if (typeof editBtn.setAttribute === "function") editBtn.setAttribute("aria-expanded", isOpening ? "true" : "false");
+        focusEl(isOpening ? editTa : editBtn);
       };
       card.querySelector('[data-act="cancel"]').onclick = () => {
+        clearFieldError(editTa);
         editBox.classList.add("hidden");
+        if (typeof editBtn.setAttribute === "function") editBtn.setAttribute("aria-expanded", "false");
+        focusEl(editBtn);
       };
       card.querySelector('[data-act="save"]').onclick = async () => {
         try {
-          const updated = parseSafeJson(editTa.value);
+          const updated = parseJsonField(editTa, "Document " + idDisp, "{}");
           await rpc({action: "updateOne", collection: activeCol, filter: {_id: doc._id}, update: updated});
           toast("Updated " + idDisp, false);
-          runFind(); refreshStats();
-        } catch (e) { toast(e.message, true); }
+          await runFind({ docId: idRaw });
+          refreshStats();
+        } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
       };
-      card.querySelector('[data-act="del"]').onclick = async () => {
+      delBtn.onclick = async () => {
+        const ok = await confirmAction({
+          title: "Delete document?",
+          message: `Permanently delete document _id ${idDisp} from collection "${activeCol}"?`,
+          confirmLabel: "Delete Document",
+          opener: delBtn
+        });
+        if (!ok) return;
         try {
           await rpc({action: "deleteOne", collection: activeCol, filter: {_id: doc._id}});
           toast("Deleted " + idDisp, false);
-          runFind(); refreshStats();
+          await runFind({ docIndex: idx });
+          refreshStats();
         } catch (e) { toast(e.message, true); }
       };
       box.appendChild(card);
     });
-  } catch (e) { toast(e.message, true); }
+    if (targetEditBtn) {
+      focusEl(targetEditBtn);
+    } else if (focusOpts && typeof focusOpts.docIndex === "number") {
+      const nextIdx = Math.min(focusOpts.docIndex, editButtons.length - 1);
+      focusEl(editButtons[nextIdx] || document.getElementById("btn-run-query"));
+    } else if (hadFocusInside) {
+      focusEl(document.getElementById("btn-run-query"));
+    }
+  } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 
 async function runExplain() {
-  if (!activeCol) return;
+  if (!requireActiveCol("explaining a query")) return;
   try {
-    const filter = parseSafeJson(document.getElementById("q-filter").value || "{}");
+    const filter = parseJsonField(document.getElementById("q-filter"), "Filter", "{}");
     const r = await rpc({action: "explain", collection: activeCol, filter});
     setPlanBadge(r);
     toast("Plan: " + r.plan, false);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 
 async function doInsert() {
-  if (!activeCol) { toast("Select or create a collection first", true); return; }
+  if (!requireActiveCol("inserting a document")) return;
   try {
-    const doc = parseSafeJson(document.getElementById("insert-json").value);
+    const doc = parseJsonField(document.getElementById("insert-json"), "New Document JSON", "{}");
     const r = await rpc({action: "insertOne", collection: activeCol, document: doc});
     toast("Inserted _id " + formatId(r.insertedId), false);
     runFind(); refreshStats();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 
 function setAggTpl(k) {
@@ -493,24 +784,36 @@ function setAggTpl(k) {
     lookup: '[\n  {"$lookup": {"from": "orders", "localField": "_id", "foreignField": "userId", "as": "orders"}}\n]',
     facet: '[\n  {"$facet": {"top": [{"$sort": {"score": -1}}, {"$limit": 3}], "total": [{"$count": "n"}]}}\n]'
   };
-  document.getElementById("agg-pipe").value = m[k];
+  const el = document.getElementById("agg-pipe");
+  el.value = m[k];
+  clearFieldError(el);
 }
 
 async function runAgg() {
-  if (!activeCol) return;
+  if (!requireActiveCol("running an aggregation pipeline")) return;
   try {
-    const pipeline = parseSafeJson(document.getElementById("agg-pipe").value);
+    const pipeEl = document.getElementById("agg-pipe");
+    const pipeline = parseJsonField(pipeEl, "Aggregation Pipeline", "[]");
+    if (!Array.isArray(pipeline)) {
+      setFieldError(pipeEl, "Aggregation Pipeline must be a JSON array.");
+      focusEl(pipeEl);
+      toast("Aggregation Pipeline must be a JSON array.", true);
+      return;
+    }
     const r = await rpc({action: "aggregate", collection: activeCol, pipeline});
     document.getElementById("agg-out").textContent = JSON.stringify(r.documents, null, 2);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 
-async function loadIndexes() {
-  if (!activeCol) return;
+async function loadIndexes(focusOpts) {
+  if (!requireActiveCol("loading indexes")) return;
   try {
-    const r = await rpc({action: "listIndexes", collection: activeCol});
     const el = document.getElementById("ix-list");
+    const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+    const hadFocusInside = Boolean(activeEl && typeof el.contains === "function" && el.contains(activeEl));
+    const r = await rpc({action: "listIndexes", collection: activeCol});
     el.innerHTML = "";
+    const dropButtons = [];
     (r.indexes || []).forEach(ix => {
       const row = document.createElement("div");
       row.className = "row";
@@ -518,34 +821,61 @@ async function loadIndexes() {
       row.innerHTML = `<span style="font-family:var(--mono)">${esc(ix.name)} — ${esc(JSON.stringify(ix.key))} ${ix.unique?'<span class="badge ix">unique</span>':''} ${ix.sparse?'<span class="badge">sparse</span>':''}</span>`;
       if (ix.name !== "_id_") {
         const btn = document.createElement("button");
+        btn.type = "button";
         btn.className = "sm"; btn.textContent = "Drop";
+        if (typeof btn.setAttribute === "function") btn.setAttribute("aria-label", "Drop index " + ix.name + " on " + activeCol);
+        const dropIdx = dropButtons.length;
+        dropButtons.push(btn);
         btn.onclick = async () => {
-          try { await rpc({action: "dropIndex", collection: activeCol, name: ix.name}); loadIndexes(); toast("Dropped " + ix.name, false); }
-          catch (e) { toast(e.message, true); }
+          const ok = await confirmAction({
+            title: "Drop index?",
+            message: `Drop index "${ix.name}" from collection "${activeCol}"?`,
+            confirmLabel: "Drop Index",
+            opener: btn
+          });
+          if (!ok) return;
+          try {
+            await rpc({action: "dropIndex", collection: activeCol, name: ix.name});
+            toast("Dropped " + ix.name, false);
+            await loadIndexes({ dropIndex: dropIdx });
+          } catch (e) { toast(e.message, true); }
         };
         row.appendChild(btn);
       }
       el.appendChild(row);
     });
+    if (focusOpts && typeof focusOpts.dropIndex === "number") {
+      const nextBtn = dropButtons[Math.min(focusOpts.dropIndex, dropButtons.length - 1)];
+      focusEl(nextBtn || document.getElementById("ix-keys"));
+    } else if (hadFocusInside) {
+      focusEl(dropButtons[0] || document.getElementById("ix-keys"));
+    }
   } catch (e) { toast(e.message, true); }
 }
 
 async function doCreateIndex() {
-  if (!activeCol) return;
+  if (!requireActiveCol("creating an index")) return;
   try {
-    const key = parseSafeJson(document.getElementById("ix-keys").value);
+    const key = parseJsonField(document.getElementById("ix-keys"), "Index Keys JSON", "{}");
     const name = document.getElementById("ix-name").value.trim();
     const unique = document.getElementById("ix-unique").checked;
     const sparse = document.getElementById("ix-sparse").checked;
     const r = await rpc({action: "createIndex", collection: activeCol, key, name, unique, sparse});
     toast("Created index " + r.created, false);
     loadIndexes(); refreshStats();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 
 async function runTxBatch() {
   try {
-    const ops = parseSafeJson(document.getElementById("tx-ops").value);
+    const opsEl = document.getElementById("tx-ops");
+    const ops = parseJsonField(opsEl, "Transaction Batch ops", "[]");
+    if (!Array.isArray(ops)) {
+      setFieldError(opsEl, "Transaction Batch must be a JSON array.");
+      focusEl(opsEl);
+      toast("Transaction Batch must be a JSON array.", true);
+      return;
+    }
     const r = await rpc({action: "transaction", ops}, true);
     document.getElementById("tx-out").textContent = JSON.stringify(r, null, 2);
     toast(`Committed ${r.opCount} ops at LSN ${r.commitLsn}`, false);
@@ -553,86 +883,143 @@ async function runTxBatch() {
     if (activeCol) runFind();
   } catch (e) {
     document.getElementById("tx-out").textContent = e.message;
-    toast(e.message, true);
+    if (!e._fieldHandled) toast(e.message, true);
   }
 }
 
-function updateTxUi() {
+function updateTxUi(moveFocus) {
   const active = !!activeTxId;
+  const beginBtn = document.getElementById("btn-tx-begin");
+  const commitBtn = document.getElementById("btn-tx-commit");
+  const abortBtn = document.getElementById("btn-tx-abort");
+  const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+  const activeWasTxBtn = activeEl === beginBtn || activeEl === commitBtn || activeEl === abortBtn;
   document.getElementById("tx-badge").classList.toggle("hidden", !active);
   document.getElementById("tx-badge").textContent = active ? activeTxId : "";
-  document.getElementById("btn-tx-begin").classList.toggle("hidden", active);
-  document.getElementById("btn-tx-commit").classList.toggle("hidden", !active);
-  document.getElementById("btn-tx-abort").classList.toggle("hidden", !active);
+  beginBtn.classList.toggle("hidden", active);
+  commitBtn.classList.toggle("hidden", !active);
+  abortBtn.classList.toggle("hidden", !active);
+  if (moveFocus || activeWasTxBtn) {
+    focusEl(active ? commitBtn : beginBtn);
+  }
 }
 
 async function txBegin() {
   try {
     const r = await rpc({action: "beginTransaction"}, true);
-    activeTxId = r.txId; updateTxUi();
+    activeTxId = r.txId; updateTxUi(true);
     toast(`Started ${r.txId} (readLsn ${r.readLsn})`, false);
   } catch (e) { toast(e.message, true); }
 }
 
 async function txCommit() {
-  if (!activeTxId) return;
+  if (!activeTxId) { toast("No active transaction to commit.", true); return; }
   try {
     const r = await rpc({action: "commitTransaction", txId: activeTxId}, true);
     toast(`Committed ${r.txId} at LSN ${r.commitLsn}`, false);
-    activeTxId = ""; updateTxUi(); refreshStats(); if (activeCol) runFind();
+    activeTxId = ""; updateTxUi(true); refreshStats(); if (activeCol) runFind();
   } catch (e) {
     toast(e.message, true);
-    activeTxId = ""; updateTxUi();
+    activeTxId = ""; updateTxUi(true);
   }
 }
 
 async function txAbort() {
-  if (!activeTxId) return;
+  if (!activeTxId) { toast("No active transaction to abort.", true); return; }
+  const abortBtn = document.getElementById("btn-tx-abort");
+  const ok = await confirmAction({
+    title: "Abort transaction?",
+    message: `Discard all uncommitted changes in transaction ${activeTxId}?`,
+    confirmLabel: "Abort Transaction",
+    opener: abortBtn
+  });
+  if (!ok) return;
   try {
     await rpc({action: "abortTransaction", txId: activeTxId}, true);
     toast("Aborted " + activeTxId, false);
   } catch (e) { toast(e.message, true); }
-  activeTxId = ""; updateTxUi(); if (activeCol) runFind();
+  activeTxId = ""; updateTxUi(true); if (activeCol) runFind();
 }
 
 async function runBm25() {
-  if (!activeCol) return;
+  if (!requireActiveCol("running BM25 search")) return;
+  const qEl = document.getElementById("bm25-q");
+  const q = qEl.value.trim();
+  if (!q) {
+    setFieldError(qEl, "Enter a search query.");
+    focusEl(qEl);
+    toast("Enter a BM25 search query.", true);
+    return;
+  }
+  clearFieldError(qEl);
   try {
-    const q = document.getElementById("bm25-q").value;
     const r = await rpc({action:"find",collection:activeCol,filter:{$text:{$search:q}},projection:{score:{$meta:"textScore"}},sort:{score:{$meta:"textScore"}}});
     document.getElementById("bm25-out").textContent = JSON.stringify(r.documents, null, 2);
   } catch (e) { toast(e.message, true); }
 }
 async function runVector() {
-  if (!activeCol) return;
+  if (!requireActiveCol("running vector search")) return;
   try {
-    const qv = parseSafeJson(document.getElementById("vec-q").value);
-    const lim = parseInt(document.getElementById("vec-lim").value || "5", 10);
+    const qv = parseJsonField(document.getElementById("vec-q"), "Query Vector JSON", "[]");
+    const limEl = document.getElementById("vec-lim");
+    clearFieldError(limEl);
+    const lim = parseInt(limEl.value || "5", 10);
+    if (!Number.isFinite(lim) || lim < 1) {
+      setFieldError(limEl, "Limit must be a positive integer.");
+      focusEl(limEl);
+      toast("Vector search limit must be a positive integer.", true);
+      return;
+    }
     const r = await rpc({action:"vectorSearch",collection:activeCol,queryVector:qv,limit:lim});
     document.getElementById("vec-out").textContent = JSON.stringify(r.documents, null, 2);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 async function saveSchema() {
-  if (!activeCol) return;
+  if (!requireActiveCol("setting a schema")) return;
   try {
-    const schema = parseSafeJson(document.getElementById("sc-json").value);
+    const schema = parseJsonField(document.getElementById("sc-json"), "Collection JSON Schema", "{}");
     const level = document.getElementById("sc-level").value;
+    const btn = document.getElementById("btn-set-schema");
+    const ok = await confirmAction({
+      title: "Update collection schema?",
+      message: `Apply ${level} JSON schema validation to collection "${activeCol}"? Subsequent writes failing validation may be rejected.`,
+      confirmLabel: "Set Schema",
+      opener: btn
+    });
+    if (!ok) return;
     const r = await rpc({action:"setSchema",collection:activeCol,schema,level});
     document.getElementById("sc-out").textContent = JSON.stringify(r, null, 2);
     toast("Schema saved", false);
-  } catch (e) { toast(e.message, true); }
+    focusEl(btn);
+  } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 async function loadSchema() {
-  if (!activeCol) return;
+  if (!requireActiveCol("loading a schema")) return;
   try {
     const r = await rpc({action:"getSchema",collection:activeCol});
     document.getElementById("sc-out").textContent = JSON.stringify(r, null, 2);
   } catch (e) { toast(e.message, true); }
 }
 async function doLogin() {
+  const userEl = document.getElementById("auth-user");
+  const passEl = document.getElementById("auth-pass");
+  const username = userEl.value.trim();
+  const password = passEl.value;
+  clearFieldError(userEl);
+  clearFieldError(passEl);
+  if (!username) {
+    setFieldError(userEl, "Username is required.");
+    focusEl(userEl);
+    toast("Username is required.", true);
+    return;
+  }
+  if (!password) {
+    setFieldError(passEl, "Password is required.");
+    focusEl(passEl);
+    toast("Password is required.", true);
+    return;
+  }
   try {
-    const username = document.getElementById("auth-user").value.trim();
-    const password = document.getElementById("auth-pass").value;
     const r = await rpc({action:"login",username,password}, true);
     document.getElementById("api-key").value = r.token;
     sessionStorage.setItem("bloodb_key", r.token);
@@ -695,8 +1082,16 @@ function parseTargetLsn(raw) {
   return big <= MAX_SAFE_INT ? Number(big) : {"$numberLong": big.toString()};
 }
 async function runBackup() {
+  const destEl = document.getElementById("bk-dest");
+  clearFieldError(destEl);
+  const destDir = destEl.value.trim();
+  if (!destDir) {
+    setFieldError(destEl, "Destination path is required.");
+    focusEl(destEl);
+    toast("Destination path is required for hot backup.", true);
+    return;
+  }
   try {
-    const destDir = document.getElementById("bk-dest").value.trim();
     const r = await rpc({action:"backup",destDir}, true);
     document.getElementById("ops-pitr").textContent = JSON.stringify(r, null, 2);
     const authState = showBackupAuthNotice("Hot backup", r);
@@ -713,14 +1108,40 @@ async function runBackup() {
   }
 }
 async function runPitr() {
+  const srcEl = document.getElementById("pitr-src");
+  const destEl = document.getElementById("pitr-dest");
+  const lsnEl = document.getElementById("pitr-lsn");
+  clearFieldError(destEl);
+  clearFieldError(lsnEl);
   try {
-    const srcEl = document.getElementById("pitr-src");
     const sourceDir = srcEl ? srcEl.value.trim() : "";
-    const destDir = document.getElementById("pitr-dest").value.trim();
-    const lv = document.getElementById("pitr-lsn").value.trim();
+    const destDir = destEl.value.trim();
+    if (!destDir) {
+      setFieldError(destEl, "Destination path is required.");
+      focusEl(destEl);
+      toast("Destination path is required for PITR restore.", true);
+      return;
+    }
+    const lv = lsnEl.value.trim();
     const body = {action:"restorePitr",destDir};
     if (sourceDir) body.sourceDir = sourceDir;
-    if (lv) body.targetLsn = parseTargetLsn(lv);
+    if (lv) {
+      try {
+        body.targetLsn = parseTargetLsn(lv);
+      } catch (lsnErr) {
+        setFieldError(lsnEl, lsnErr.message);
+        focusEl(lsnEl);
+        throw lsnErr;
+      }
+    }
+    const btn = document.getElementById("btn-run-pitr");
+    const ok = await confirmAction({
+      title: "Restore Point-in-Time Recovery (PITR)?",
+      message: `Restore database to "${destDir}"${lv ? " at target LSN " + lv : ""}? Existing files in the destination may be overwritten.`,
+      confirmLabel: "Restore PITR",
+      opener: btn
+    });
+    if (!ok) return;
     const r = await rpc(body, true);
     document.getElementById("ops-pitr").textContent = JSON.stringify(r, null, 2);
     const authState = showBackupAuthNotice("PITR restore", r);
@@ -731,6 +1152,7 @@ async function runPitr() {
         ? "PITR restored LSN " + lsnLabel + " (authIncluded=false: auth.bdb NOT included)"
         : "PITR restored LSN " + lsnLabel + " (authIncluded unverified: check auth.bdb)";
     toast(msg, false, authState !== "included");
+    focusEl(btn);
   } catch (e) {
     clearBackupAuthNotice();
     document.getElementById("ops-pitr").textContent = JSON.stringify({ok:false,error:e.message}, null, 2);
