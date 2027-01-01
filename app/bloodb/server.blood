@@ -1,6 +1,6 @@
 namespace bloodb
 
-/// Server launch configuration for BlooDB v0.3.2.
+/// Server launch configuration for BlooDB.
 pub struct ServeOpts {
     pub data_dir: str,
     pub host: str,

@@ -23,7 +23,7 @@ body:
     attributes:
       label: BlooDB Version
       description: Output of `bloodb --version` or `@bloodb/bloodb` package version.
-      placeholder: "e.g. 0.3.2"
+      placeholder: "e.g. output of bloodb --version"
     validations:
       required: true
 
