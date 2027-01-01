@@ -1,0 +1,106 @@
+name: Release Health Audit
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      online:
+        description: "Include online git tag, GitHub Release asset, and npm registry checks"
+        required: false
+        type: boolean
+        default: true
+      strict:
+        description: "Fail on warnings (such as stale benchmark or compatibility provenance)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Release Health & Security Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run release audit and write step summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ONLINE: ${{ inputs.online }}
+          INPUT_STRICT: ${{ inputs.strict }}
+        run: |
+          set -euo pipefail
+          ARGS=(audit --repo "$GITHUB_REPOSITORY" --json)
+          if [[ "$EVENT_NAME" == "schedule" || "$INPUT_ONLINE" == "true" ]]; then
+            ARGS+=(--online)
+          fi
+          if [[ "$INPUT_STRICT" == "true" ]]; then
+            ARGS+=(--strict)
+          fi
+
+          REPORT_JSON="$RUNNER_TEMP/release-audit.json"
+          AUDIT_RC=0
+          python3 scripts/release.py "${ARGS[@]}" > "$REPORT_JSON" || AUDIT_RC=$?
+
+          python3 - "$REPORT_JSON" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          report_path = pathlib.Path(sys.argv[1])
+          summary_path = pathlib.Path(sys.argv[2])
+          data = json.loads(report_path.read_text(encoding="utf-8"))
+
+          counts = data.get("summary", {})
+          ver = data.get("version") or "unknown"
+          repo = data.get("repo") or "unknown"
+          mode = "online" if data.get("online") else "offline"
+          if data.get("strict"):
+              mode += ", strict"
+          overall = "PASS" if data.get("ok") else "FAIL"
+
+          md = [
+              f"## BlooDB Release Health Audit — `{overall}`",
+              "",
+              f"- **SSOT Version:** `v{ver}`",
+              f"- **Repository:** `{repo}`",
+              f"- **Mode:** `{mode}`",
+              f"- **Checks:** {counts.get('pass', 0)} passed, {counts.get('warn', 0)} warning(s), {counts.get('fail', 0)} failed ({counts.get('total', 0)} total)",
+              "",
+              "| Check | Scope | Status | Summary |",
+              "| --- | --- | --- | --- |",
+          ]
+          for chk in data.get("checks", []):
+              status_badge = chk["status"].upper()
+              summary_text = str(chk.get("summary", "")).replace("|", "\\|")
+              md.append(f"| `{chk['id']}` | {chk['scope']} | **{status_badge}** | {summary_text} |")
+
+          details_lines = []
+          for chk in data.get("checks", []):
+              for warn in chk.get("warnings", []):
+                  details_lines.append(f"- **[WARN] `{chk['id']}`:** {warn}")
+              for err in chk.get("errors", []):
+                  details_lines.append(f"- **[FAIL] `{chk['id']}`:** {err}")
+          if details_lines:
+              md.extend(["", "### Notices & Errors", "", *details_lines])
+
+          md_text = "\n".join(md) + "\n"
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write(md_text)
+          print(md_text)
+          PY
+
+          exit "$AUDIT_RC"
