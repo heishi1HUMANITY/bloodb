@@ -221,6 +221,180 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             assert not overflow_320, "Horizontal overflow detected at 320px (400% zoom reflow)"
             print("[PASS] Zero horizontal overflow at 320px (WCAG 2.2 Reflow)")
 
+            # 8. Verify 64-bit integer preservation end-to-end (Format JSON, Run, JSON + Table inspector)
+            page.set_viewport_size({"width": 1280, "height": 900})
+            page.locator("#pg-reset-btn").click()
+            page.wait_for_function(
+                "() => (document.getElementById('pg-timing')?.textContent || '').includes('Reset in')",
+                timeout=10000,
+            )
+            int64_payload = (
+                '[{"action":"insertMany","collection":"ledger","documents":['
+                '{"_id":9007199254740992,"tag":"even"},'
+                '{"_id":9007199254740993,"tag":"odd"}]},'
+                '{"action":"find","collection":"ledger","filter":{"_id":9007199254740993}},'
+                '{"action":"find","collection":"ledger","filter":{"_id":9007199254740992}}]'
+            )
+            page.fill("#pg-editor", int64_payload)
+            page.locator("#pg-format-btn").click()
+            formatted_editor = page.locator("#pg-editor").input_value()
+            assert "9007199254740992" in formatted_editor, "Format JSON lost 9007199254740992"
+            assert "9007199254740993" in formatted_editor, "Format JSON rounded 9007199254740993"
+            page.locator("#pg-run-btn").click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('.step-chip').length === 3 && !document.getElementById('pg-run-btn').disabled",
+                timeout=10000,
+            )
+            # Step 2: find _id 9007199254740993
+            page.locator(".step-chip").nth(1).click()
+            step2_json = page.locator("#pg-json-output").inner_text()
+            assert "9007199254740993" in step2_json and '"tag": "odd"' in step2_json, f"Step 2 mismatch: {step2_json}"
+            assert "9007199254740992" not in step2_json, f"Step 2 leaked adjacent ID: {step2_json}"
+            page.locator("#pg-tab-table").click()
+            step2_table = page.locator("#pg-panel-table").inner_text()
+            assert "9007199254740993" in step2_table and "odd" in step2_table, f"Step 2 table mismatch: {step2_table}"
+            page.locator("#pg-tab-json").click()
+            # Step 3: find _id 9007199254740992
+            page.locator(".step-chip").nth(2).click()
+            step3_json = page.locator("#pg-json-output").inner_text()
+            assert "9007199254740992" in step3_json and '"tag": "even"' in step3_json, f"Step 3 mismatch: {step3_json}"
+            assert "9007199254740993" not in step3_json, f"Step 3 leaked adjacent ID: {step3_json}"
+            print("[PASS] 64-bit adjacent IDs (9007199254740992 / 9007199254740993) preserved end-to-end")
+
+            # 9. Verify atomic command batching & Ctrl+Enter guard with a delayed Worker stub
+            batch_page = browser.new_page(viewport={"width": 1280, "height": 900})
+            batch_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            batch_page.on("pageerror", lambda err: page_errors.append(str(err)))
+            batch_page.add_init_script("""
+                window.__workerLog = [];
+                window.Worker = class DelayedStubWorker {
+                    constructor() {
+                        this.onmessage = null;
+                        this.onerror = null;
+                    }
+                    postMessage(msg) {
+                        const label = msg.type === "exec"
+                            ? ("exec:" + (JSON.parse(msg.request).action || "cmd"))
+                            : msg.type;
+                        window.__workerLog.push(label);
+                        setTimeout(() => {
+                            if (!this.onmessage) return;
+                            if (msg.type === "init") {
+                                this.onmessage({ data: { id: msg.id, ok: true, type: "init", initMs: 1.0 } });
+                            } else if (msg.type === "reset") {
+                                this.onmessage({ data: { id: msg.id, ok: true, type: "reset", resetMs: 0.5 } });
+                            } else if (msg.type === "exec") {
+                                const raw = '{"ok":true,"result":{"documents":[{"_id":9007199254740993,"pair":9007199254740992}],"action":"' + label + '"}}';
+                                this.onmessage({
+                                    data: {
+                                        id: msg.id,
+                                        ok: true,
+                                        type: "exec",
+                                        status: 200,
+                                        elapsedMs: 1.0,
+                                        bodyText: raw,
+                                        body: JSON.parse(raw),
+                                    },
+                                });
+                            }
+                        }, 30);
+                    }
+                    terminate() {}
+                };
+            """)
+            batch_page.goto(url, wait_until="domcontentloaded")
+            # Wait until CRUD batch has started (first insertMany posted) while still in flight
+            batch_page.wait_for_function("() => window.__workerLog.includes('exec:insertMany')", timeout=10000)
+            # Rapidly click Aggregation, fire Ctrl+Enter while busy, and click Indexes
+            batch_page.locator('.preset-btn[data-preset-id="aggregation"]').click()
+            batch_page.locator("#pg-editor").focus()
+            batch_page.keyboard.press("Control+Enter")
+            batch_page.locator('.preset-btn[data-preset-id="indexes"]').click()
+            # Wait until all queued batches finish and Run button re-enables
+            batch_page.wait_for_function(
+                "() => window.__workerLog.length >= 17 && !document.getElementById('pg-run-btn').disabled",
+                timeout=15000,
+            )
+            worker_log = batch_page.evaluate("() => window.__workerLog")
+            expected_log = [
+                "init",
+                "exec:insertMany",
+                "exec:updateOne",
+                "exec:deleteOne",
+                "exec:find",
+                "exec:countDocuments",
+                "reset",
+                "exec:insertMany",
+                "exec:insertMany",
+                "exec:aggregate",
+                "reset",
+                "exec:insertMany",
+                "exec:createIndex",
+                "exec:createIndex",
+                "exec:listIndexes",
+                "exec:explain",
+                "exec:find",
+            ]
+            assert worker_log == expected_log, f"Batch messages interleaved! got={worker_log} want={expected_log}"
+            # Also verify raw unquoted 64-bit integer reply is preserved in JSON and Table inspector
+            stub_json = batch_page.locator("#pg-json-output").inner_text()
+            assert "9007199254740993" in stub_json and "9007199254740992" in stub_json, (
+                f"JSON inspector failed to preserve raw bodyText integers: {stub_json}"
+            )
+            batch_page.locator("#pg-tab-table").click()
+            stub_table = batch_page.locator("#pg-panel-table").inner_text()
+            assert "9007199254740993" in stub_table and "9007199254740992" in stub_table, (
+                f"Table inspector failed to preserve raw bodyText integers: {stub_table}"
+            )
+            batch_page.close()
+            print("[PASS] Delayed Worker batching kept all batches atomic & guarded Ctrl+Enter")
+
+            # 10. Verify Plan C static fallback when WebAssembly is unavailable
+            no_wasm_page = browser.new_page(viewport={"width": 1280, "height": 900})
+            no_wasm_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            no_wasm_page.on("pageerror", lambda err: page_errors.append(str(err)))
+            no_wasm_page.add_init_script("delete window.WebAssembly;")
+            no_wasm_page.goto(url, wait_until="networkidle")
+            no_wasm_page.wait_for_function(
+                "() => !document.getElementById('pg-fallback-banner').classList.contains('hidden')",
+                timeout=10000,
+            )
+            assert no_wasm_page.locator("#pg-run-btn").is_disabled(), "Run button must stay disabled without WebAssembly"
+            assert no_wasm_page.locator("#pg-reset-btn").is_disabled(), "Reset button must stay disabled without WebAssembly"
+            initial_fallback_json = no_wasm_page.locator("#pg-json-output").inner_text()
+            assert "Initializing bloodb.wasm" not in initial_fallback_json, "Inspector stuck on initializing text"
+            assert "Pre-executed static snapshot" in initial_fallback_json, "Missing pre-executed label"
+            assert '"count": 2' in initial_fallback_json, f"Missing CRUD pre-executed output: {initial_fallback_json}"
+            for preset_id, expected_substr in EXPECTED_PRESETS:
+                no_wasm_page.locator(f'.preset-btn[data-preset-id="{preset_id}"]').click()
+                out_text = no_wasm_page.locator("#pg-json-output").inner_text()
+                assert "Pre-executed static snapshot" in out_text, f"Missing pre-executed label for {preset_id}"
+                assert expected_substr in out_text, f"Missing fallback output for {preset_id}: {out_text}"
+            # Verify Ctrl+Enter keeps custom execution disabled
+            no_wasm_page.fill("#pg-editor", '{"action":"ping"}')
+            no_wasm_page.locator("#pg-editor").focus()
+            no_wasm_page.keyboard.press("Control+Enter")
+            assert no_wasm_page.locator("#pg-run-btn").is_disabled()
+            no_wasm_page.close()
+            print("[PASS] Static fallback (WebAssembly unavailable) renders all 6 pre-executed presets")
+
+            # 11. Verify Plan C static fallback when bloodb.wasm fails to load
+            bad_wasm_page = browser.new_page(viewport={"width": 1280, "height": 900})
+            bad_wasm_page.on("pageerror", lambda err: page_errors.append(str(err)))
+            bad_wasm_page.goto(f"{url}?wasmUrl=./wasm/does-not-exist.wasm", wait_until="networkidle")
+            bad_wasm_page.wait_for_function(
+                "() => !document.getElementById('pg-fallback-banner').classList.contains('hidden') && (document.getElementById('pg-json-output')?.textContent || '').includes('Pre-executed static snapshot')",
+                timeout=10000,
+            )
+            assert bad_wasm_page.locator("#pg-run-btn").is_disabled(), "Run button must stay disabled on failed module load"
+            assert bad_wasm_page.locator("#pg-reset-btn").is_disabled(), "Reset button must stay disabled on failed module load"
+            assert '"count": 2' in bad_wasm_page.locator("#pg-json-output").inner_text()
+            bad_wasm_page.locator('.preset-btn[data-preset-id="aggregation"]').click()
+            agg_fallback = bad_wasm_page.locator("#pg-json-output").inner_text()
+            assert "Pre-executed static snapshot" in agg_fallback and '"categoryCount": 2' in agg_fallback
+            bad_wasm_page.close()
+            print("[PASS] Static fallback (failed module loading) renders pre-executed presets cleanly")
+
             browser.close()
     finally:
         server.shutdown()

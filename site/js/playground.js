@@ -1,9 +1,16 @@
 // Interactive BlooDB Browser Playground (Plan A: 100% Client-Side WebAssembly in Web Worker).
-// Supports configurable WASM asset URL and graceful Plan C static fallback notice if unavailable.
+// Supports configurable WASM asset URL and Plan C pre-executed static fallback if unavailable.
 
 import { PLAYGROUND_PRESETS } from "./presets.mjs";
+import { PRESET_FALLBACK_STEPS } from "./preset_fallbacks.mjs";
+import {
+  formatJsonPreservingNumbers,
+  parseJsonForDisplay,
+  splitTopLevelCommands,
+} from "./json_exact.mjs";
 
 const DEFAULT_WASM_URL = "./wasm/bloodb.wasm";
+const PRE_EXECUTED_HEADER = "// [Pre-executed static snapshot — live bloodb.wasm unavailable]\n";
 
 function resolveWasmUrl() {
   try {
@@ -28,29 +35,35 @@ function resolveWasmUrl() {
   return new URL(DEFAULT_WASM_URL, window.location.href).href;
 }
 
+function stringifySafe(val) {
+  return JSON.stringify(val, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+}
+
 function summarizeValue(val) {
   if (val === null || val === undefined) return "null";
+  if (typeof val === "bigint") return val.toString();
   if (typeof val === "boolean" || typeof val === "number") return String(val);
   if (typeof val === "string") return val;
   if (Array.isArray(val)) {
     if (val.length > 6 && typeof val[0] === "number") {
       return `[${val.slice(0, 3).join(", ")}, … (${val.length}d)]`;
     }
-    return JSON.stringify(val);
+    return stringifySafe(val);
   }
   if (typeof val === "object") {
     if ("$oid" in val) return `ObjectId("${val.$oid}")`;
+    if ("$numberLong" in val) return String(val.$numberLong);
     if ("$numberDecimal" in val) return `Decimal128("${val.$numberDecimal}")`;
     if ("$date" in val) {
       const d = new Date(Number(val.$date));
-      return Number.isNaN(d.getTime()) ? JSON.stringify(val) : d.toISOString();
+      return Number.isNaN(d.getTime()) ? stringifySafe(val) : d.toISOString();
     }
     if ("$binary" in val) {
       const sub = val.$binary && val.$binary.subType ? val.$binary.subType : "00";
       const b64 = val.$binary && val.$binary.base64 ? val.$binary.base64 : "";
       return `Binary(subType=${sub}, ${b64.slice(0, 12)}…)`;
     }
-    return JSON.stringify(val);
+    return stringifySafe(val);
   }
   return String(val);
 }
@@ -68,9 +81,21 @@ function extractTableRows(body) {
   return null;
 }
 
+function getDisplayBody(stepResult) {
+  if (!stepResult) return null;
+  if (typeof stepResult.bodyText === "string" && stepResult.bodyText.trim()) {
+    try {
+      return parseJsonForDisplay(stepResult.bodyText);
+    } catch {
+      /* fall back to parsed body object if bodyText is not JSON */
+    }
+  }
+  return stepResult.body || null;
+}
+
 function renderTableInto(container, stepResult) {
   container.textContent = "";
-  const rows = extractTableRows(stepResult ? stepResult.body : null);
+  const rows = extractTableRows(getDisplayBody(stepResult));
   if (!rows || rows.length === 0) {
     const p = document.createElement("p");
     p.className = "kpi-sub";
@@ -150,6 +175,9 @@ export function initPlayground() {
   let activePresetId = PLAYGROUND_PRESETS[0].id;
   let lastSteps = [];
   let selectedStepIndex = 0;
+  let batchQueue = Promise.resolve();
+  let inFlightCount = 0;
+  let latestBatchId = 0;
 
   function announce(msg) {
     if (liveRegion) liveRegion.textContent = msg;
@@ -158,6 +186,27 @@ export function initPlayground() {
   function setStatus(kind, text) {
     statusDot.className = `status-dot ${kind}`;
     statusText.textContent = text;
+  }
+
+  function syncControlState() {
+    const busy = inFlightCount > 0;
+    runBtn.disabled = !wasmReady || busy;
+    resetBtn.disabled = !wasmReady || busy;
+  }
+
+  function enqueueBatch(taskFn) {
+    inFlightCount += 1;
+    syncControlState();
+    const run = batchQueue.then(async () => {
+      try {
+        return await taskFn();
+      } finally {
+        inFlightCount = Math.max(0, inFlightCount - 1);
+        syncControlState();
+      }
+    });
+    batchQueue = run.catch(() => {});
+    return run;
   }
 
   function postWorker(payload) {
@@ -172,10 +221,26 @@ export function initPlayground() {
     });
   }
 
+  function formatStepJson(step) {
+    if (typeof step.bodyText === "string" && step.bodyText.length > 0) {
+      try {
+        return formatJsonPreservingNumbers(step.bodyText, 2);
+      } catch {
+        return step.bodyText;
+      }
+    }
+    if (step.body !== null && step.body !== undefined) {
+      return JSON.stringify(step.body, null, 2);
+    }
+    return "";
+  }
+
   function renderOutput() {
     stepsEl.textContent = "";
     if (!lastSteps.length) {
-      jsonPre.textContent = "// Press Run (Ctrl+Enter) to execute commands in bloodb.wasm";
+      jsonPre.textContent = wasmFallback
+        ? `${PRE_EXECUTED_HEADER}// Select a preset above to inspect pre-executed results.`
+        : "// Press Run (Ctrl+Enter) to execute commands in bloodb.wasm";
       tablePanel.textContent = "";
       return;
     }
@@ -190,7 +255,8 @@ export function initPlayground() {
       btn.className = "step-chip";
       btn.setAttribute("aria-pressed", String(idx === selectedStepIndex));
       const okMark = step.ok ? "OK" : `HTTP ${step.status}`;
-      btn.textContent = `#${idx + 1} ${step.action} · ${okMark} (${step.elapsedMs.toFixed(2)} ms)`;
+      const suffix = step.preExecuted ? "pre-executed" : `${step.elapsedMs.toFixed(2)} ms`;
+      btn.textContent = `#${idx + 1} ${step.action} · ${okMark} (${suffix})`;
       btn.addEventListener("click", () => {
         selectedStepIndex = idx;
         renderOutput();
@@ -199,9 +265,38 @@ export function initPlayground() {
     });
 
     const current = lastSteps[selectedStepIndex];
-    const formatted = current.body ? JSON.stringify(current.body, null, 2) : current.bodyText || "";
-    jsonPre.textContent = formatted;
+    const formatted = formatStepJson(current);
+    jsonPre.textContent = current.preExecuted ? `${PRE_EXECUTED_HEADER}${formatted}` : formatted;
     renderTableInto(tablePanel, current);
+  }
+
+  function showFallbackPreset(presetId) {
+    const preset = PLAYGROUND_PRESETS.find((p) => p.id === presetId) || PLAYGROUND_PRESETS[0];
+    const fallbackSteps = PRESET_FALLBACK_STEPS[preset.id] || [];
+    lastSteps = fallbackSteps.map((step) => ({
+      ...step,
+      elapsedMs: 0,
+      preExecuted: true,
+    }));
+    selectedStepIndex = lastSteps.length > 0 ? lastSteps.length - 1 : 0;
+    renderOutput();
+    timingBadge.textContent = `Pre-executed · ${lastSteps.length} step${lastSteps.length === 1 ? "" : "s"} (read-only)`;
+    announce(
+      `Showing pre-executed static results for ${preset.label} (${lastSteps.length} steps). Live custom execution is disabled.`
+    );
+  }
+
+  function enterStaticFallback(statusLabel, detailText) {
+    wasmFallback = true;
+    wasmReady = false;
+    setStatus("fallback", statusLabel);
+    fallbackBanner.classList.remove("hidden");
+    const detail = document.getElementById("pg-fallback-detail");
+    if (detail) {
+      detail.textContent = detailText;
+    }
+    syncControlState();
+    showFallbackPreset(activePresetId);
   }
 
   function selectPreset(presetId, { autoRun = false } = {}) {
@@ -214,22 +309,44 @@ export function initPlayground() {
       btn.setAttribute("aria-pressed", String(btn.dataset.presetId === preset.id));
     }
 
+    if (wasmFallback) {
+      showFallbackPreset(preset.id);
+      return;
+    }
+
     if (autoRun && wasmReady) {
-      void runCommands({ resetFirst: true });
+      void runCommands({ resetFirst: true, rawInput: editorEl.value });
     }
   }
 
-  async function runCommands({ resetFirst = false } = {}) {
+  function resolveStepOk(res) {
+    if (res.status !== 200) return false;
+    if (res.body && typeof res.body === "object") {
+      return Boolean(res.body.ok);
+    }
+    if (typeof res.bodyText === "string" && res.bodyText.trim()) {
+      try {
+        const parsed = JSON.parse(res.bodyText);
+        return Boolean(parsed && parsed.ok);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  async function runCommands({ resetFirst = false, rawInput = null } = {}) {
     if (!wasmReady) {
       if (wasmFallback) {
-        announce("Live WebAssembly engine is unavailable in this environment.");
+        announce("Live WebAssembly engine is unavailable; custom execution is disabled in static preview mode.");
       }
       return;
     }
 
-    let parsed;
+    const sourceText = rawInput !== null ? rawInput : editorEl.value;
+    let commands;
     try {
-      parsed = JSON.parse(editorEl.value);
+      commands = splitTopLevelCommands(sourceText);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       lastSteps = [
@@ -249,78 +366,87 @@ export function initPlayground() {
       return;
     }
 
-    const list = Array.isArray(parsed) ? parsed : [parsed];
-    if (list.length === 0) {
+    if (commands.length === 0) {
       announce("Command list is empty.");
       return;
     }
 
-    runBtn.disabled = true;
-    resetBtn.disabled = true;
-    const t0 = performance.now();
-    const results = [];
+    const myBatchId = ++latestBatchId;
 
-    try {
-      if (resetFirst) {
-        await postWorker({ type: "reset" });
+    return enqueueBatch(async () => {
+      const t0 = performance.now();
+      const results = [];
+
+      try {
+        if (resetFirst) {
+          await postWorker({ type: "reset" });
+        }
+        for (const cmd of commands) {
+          const res = await postWorker({ type: "exec", request: cmd.rawJson });
+          results.push({
+            action: cmd.action,
+            status: res.status,
+            ok: resolveStepOk(res),
+            elapsedMs: typeof res.elapsedMs === "number" ? res.elapsedMs : 0,
+            body: res.body || null,
+            bodyText: typeof res.bodyText === "string" ? res.bodyText : "",
+          });
+        }
+        const totalMs = performance.now() - t0;
+        if (myBatchId === latestBatchId) {
+          lastSteps = results;
+          selectedStepIndex = results.length - 1;
+          renderOutput();
+          const passedCount = results.filter((r) => r.ok).length;
+          timingBadge.textContent = `${results.length} step${results.length === 1 ? "" : "s"} · ${totalMs.toFixed(2)} ms`;
+          announce(
+            `Executed ${results.length} command${results.length === 1 ? "" : "s"} (${passedCount}/${results.length} OK) in ${totalMs.toFixed(2)} ms.`
+          );
+        }
+      } catch (err) {
+        if (myBatchId === latestBatchId) {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastSteps = [
+            {
+              action: "workerError",
+              status: 500,
+              ok: false,
+              elapsedMs: 0,
+              body: { ok: false, error: msg },
+              bodyText: "",
+            },
+          ];
+          selectedStepIndex = 0;
+          renderOutput();
+          timingBadge.textContent = "Error";
+          announce(`Execution error: ${msg}`);
+        }
       }
-      for (const cmd of list) {
-        const res = await postWorker({ type: "exec", request: cmd });
-        const actionName = cmd && typeof cmd === "object" && cmd.action ? String(cmd.action) : "command";
-        results.push({
-          action: actionName,
-          status: res.status,
-          ok: res.status === 200 && Boolean(res.body && res.body.ok),
-          elapsedMs: res.elapsedMs,
-          body: res.body,
-          bodyText: res.bodyText,
-        });
-      }
-      const totalMs = performance.now() - t0;
-      lastSteps = results;
-      selectedStepIndex = results.length - 1;
-      renderOutput();
-      const passedCount = results.filter((r) => r.ok).length;
-      timingBadge.textContent = `${results.length} step${results.length === 1 ? "" : "s"} · ${totalMs.toFixed(2)} ms`;
-      announce(`Executed ${results.length} command${results.length === 1 ? "" : "s"} (${passedCount}/${results.length} OK) in ${totalMs.toFixed(2)} ms.`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      lastSteps = [
-        {
-          action: "workerError",
-          status: 500,
-          ok: false,
-          elapsedMs: 0,
-          body: { ok: false, error: msg },
-          bodyText: "",
-        },
-      ];
-      selectedStepIndex = 0;
-      renderOutput();
-      timingBadge.textContent = "Error";
-      announce(`Execution error: ${msg}`);
-    } finally {
-      runBtn.disabled = false;
-      resetBtn.disabled = false;
-    }
+    });
   }
 
   async function resetSession() {
-    if (!wasmReady) return;
-    resetBtn.disabled = true;
-    try {
-      const res = await postWorker({ type: "reset" });
-      lastSteps = [];
-      selectedStepIndex = 0;
-      renderOutput();
-      timingBadge.textContent = `Reset in ${res.resetMs.toFixed(2)} ms`;
-      announce(`In-memory WASM session reset cleanly in ${res.resetMs.toFixed(2)} ms.`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      announce(`Reset failed: ${msg}`);
-    } finally {
-      resetBtn.disabled = false;
-    }
+    if (!wasmReady || inFlightCount > 0 || resetBtn.disabled) return;
+    const myBatchId = ++latestBatchId;
+
+    return enqueueBatch(async () => {
+      try {
+        const res = await postWorker({ type: "reset" });
+        if (myBatchId === latestBatchId) {
+          lastSteps = [];
+          selectedStepIndex = 0;
+          renderOutput();
+          const resetMs = typeof res.resetMs === "number" ? res.resetMs : 0;
+          timingBadge.textContent = `Reset in ${resetMs.toFixed(2)} ms`;
+          announce(`In-memory WASM session reset cleanly in ${resetMs.toFixed(2)} ms.`);
+        }
+      } catch (err) {
+        if (myBatchId === latestBatchId) {
+          const msg = err instanceof Error ? err.message : String(err);
+          announce(`Reset failed: ${msg}`);
+        }
+      }
+    });
   }
 
   // Render preset buttons
@@ -337,11 +463,14 @@ export function initPlayground() {
   selectPreset(activePresetId, { autoRun: false });
 
   // Wire buttons & shortcuts
-  runBtn.addEventListener("click", () => void runCommands({ resetFirst: false }));
+  runBtn.addEventListener("click", () => {
+    if (!wasmReady || inFlightCount > 0 || runBtn.disabled) return;
+    void runCommands({ resetFirst: false });
+  });
   resetBtn.addEventListener("click", () => void resetSession());
   formatBtn.addEventListener("click", () => {
     try {
-      editorEl.value = JSON.stringify(JSON.parse(editorEl.value), null, 2);
+      editorEl.value = formatJsonPreservingNumbers(editorEl.value, 2);
       announce("Formatted JSON commands.");
     } catch {
       announce("Cannot format: editor contains invalid JSON.");
@@ -350,6 +479,13 @@ export function initPlayground() {
   editorEl.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
       ev.preventDefault();
+      if (wasmFallback) {
+        announce("Live WebAssembly engine is unavailable; custom execution is disabled in static preview mode.");
+        return;
+      }
+      if (!wasmReady || inFlightCount > 0 || runBtn.disabled) {
+        return;
+      }
       void runCommands({ resetFirst: false });
     }
   });
@@ -368,11 +504,10 @@ export function initPlayground() {
   // Boot Plan A WebAssembly Worker
   async function bootWasm() {
     if (typeof WebAssembly === "undefined" || typeof Worker === "undefined") {
-      wasmFallback = true;
-      setStatus("fallback", "Static Preview (WebAssembly/Worker unavailable)");
-      fallbackBanner.classList.remove("hidden");
-      runBtn.disabled = true;
-      resetBtn.disabled = true;
+      enterStaticFallback(
+        "Static Preview · Pre-Executed Results (WebAssembly unavailable)",
+        "Live WebAssembly execution is unavailable in this browser. Showing clearly labeled pre-executed preset results; custom command execution is disabled."
+      );
       return;
     }
 
@@ -402,21 +537,15 @@ export function initPlayground() {
       const initRes = await postWorker({ type: "init", wasmUrl, deterministic: false });
       wasmReady = true;
       setStatus("ready", `Live WASM · Ready (${initRes.initMs.toFixed(1)} ms cold init)`);
-      runBtn.disabled = false;
-      resetBtn.disabled = false;
-      // Auto-run the initial CRUD preset so visitors see live output immediately.
-      await runCommands({ resetFirst: false });
+      syncControlState();
+      // Auto-run the initial active preset so visitors see live output immediately.
+      await runCommands({ resetFirst: false, rawInput: editorEl.value });
     } catch (err) {
-      wasmFallback = true;
       const msg = err instanceof Error ? err.message : String(err);
-      setStatus("fallback", "Static Mode (bloodb.wasm not staged at URL)");
-      fallbackBanner.classList.remove("hidden");
-      const detail = document.getElementById("pg-fallback-detail");
-      if (detail) {
-        detail.textContent = `Could not initialize WASM engine (${msg}). Build and stage bloodb.wasm via python3 scripts/build_site.py sync --build-wasm or configure ?wasmUrl=...`;
-      }
-      runBtn.disabled = true;
-      resetBtn.disabled = true;
+      enterStaticFallback(
+        "Static Preview · Pre-Executed Results (bloodb.wasm unavailable)",
+        `Could not initialize WASM engine (${msg}). Showing clearly labeled pre-executed preset results; custom command execution is disabled. Build and stage bloodb.wasm via python3 scripts/build_site.py sync --build-wasm or configure ?wasmUrl=...`
+      );
     }
   }
 

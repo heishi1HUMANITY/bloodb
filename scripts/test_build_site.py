@@ -54,12 +54,62 @@ class BuildSiteTests(unittest.TestCase):
             "site/css/style.css",
             "site/js/app.js",
             "site/js/dashboard.js",
+            "site/js/json_exact.mjs",
             "site/js/playground.js",
             "site/js/playground_worker.mjs",
+            "site/js/preset_fallbacks.mjs",
             "site/js/presets.mjs",
             "site/README.md",
         ):
             self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing {rel}")
+
+    def test_json_exact_preserves_64bit_integers(self) -> None:
+        import subprocess
+
+        script = r"""
+import assert from "node:assert/strict";
+import {
+  formatJsonPreservingNumbers,
+  parseJsonForDisplay,
+  splitTopLevelCommands,
+} from "./site/js/json_exact.mjs";
+import { PLAYGROUND_PRESETS } from "./site/js/presets.mjs";
+import { PRESET_FALLBACK_STEPS } from "./site/js/preset_fallbacks.mjs";
+
+const raw = '[{"action":"find","collection":"ledger","filter":{"_id":9007199254740993}},{"action":"find","collection":"ledger","filter":{"_id":9007199254740992}}]';
+const formatted = formatJsonPreservingNumbers(raw, 2);
+assert.ok(formatted.includes("9007199254740993"), "9007199254740993 must be preserved");
+assert.ok(formatted.includes("9007199254740992"), "9007199254740992 must be preserved");
+
+const cmds = splitTopLevelCommands(raw);
+assert.equal(cmds.length, 2);
+assert.equal(cmds[0].action, "find");
+assert.ok(cmds[0].rawJson.includes("9007199254740993"));
+assert.ok(cmds[1].rawJson.includes("9007199254740992"));
+
+const display = parseJsonForDisplay('{"_id":9007199254740993,"prev":9007199254740992,"safe":42}');
+assert.equal(display._id, 9007199254740993n);
+assert.equal(display.prev, 9007199254740992n);
+assert.equal(display.safe, 42);
+
+for (const preset of PLAYGROUND_PRESETS) {
+  const steps = PRESET_FALLBACK_STEPS[preset.id];
+  assert.ok(Array.isArray(steps) && steps.length === preset.commands.length, `Fallback steps mismatch for ${preset.id}`);
+  for (const step of steps) {
+    assert.equal(step.ok, true);
+    assert.equal(step.preExecuted, true);
+    assert.ok(typeof step.bodyText === "string" && step.bodyText.length > 0);
+  }
+}
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node check failed:\n{proc.stderr}\n{proc.stdout}")
 
 
 if __name__ == "__main__":
