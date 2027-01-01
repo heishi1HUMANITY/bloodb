@@ -966,6 +966,78 @@ class VerifyReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Refusing to overwrite existing draft release asset"):
                     vr.publish_release_assets(tag="v0.3.2", version="0.3.2", release_dir=rel_dir)
 
+    def test_publish_release_assets_with_notes_file_and_fail_closed_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_dir = root / "release"
+            _build_full_release_dir(rel_dir, version="1.2.0")
+
+            notes_file = root / "release-notes.md"
+            notes_file.write_text("### Features\n- Added release notes extraction (#99)\n", encoding="utf-8")
+
+            recorded: list[list[str]] = []
+
+            def fake_create(cmd, text=None, capture_output=None, check=False):
+                recorded.append(list(cmd))
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="release not found")
+                if cmd[:3] == ["gh", "release", "create"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/o/r/releases/tag/v1.2.0\n", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_create):
+                res = vr.publish_release_assets(
+                    tag="v1.2.0",
+                    version="1.2.0",
+                    release_dir=rel_dir,
+                    notes_file=notes_file,
+                    repo="heishi1HUMANITY/bloodb",
+                )
+            self.assertEqual(res["action"], "created")
+            self.assertEqual(res["notes_source"], "file")
+            create_cmds = [c for c in recorded if c[:3] == ["gh", "release", "create"]]
+            self.assertEqual(len(create_cmds), 1)
+            self.assertIn("--notes-file", create_cmds[0])
+            self.assertIn(str(notes_file), create_cmds[0])
+            self.assertNotIn("--generate-notes", create_cmds[0])
+
+            # Missing notes file fails closed before invoking gh
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaises(FileNotFoundError):
+                    vr.publish_release_assets(
+                        tag="v1.2.0",
+                        version="1.2.0",
+                        release_dir=rel_dir,
+                        notes_file=root / "missing.md",
+                    )
+            mock_run.assert_not_called()
+
+            # Empty notes file fails closed before invoking gh
+            empty_notes = root / "empty.md"
+            empty_notes.write_text("   \n\n", encoding="utf-8")
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "empty"):
+                    vr.publish_release_assets(
+                        tag="v1.2.0",
+                        version="1.2.0",
+                        release_dir=rel_dir,
+                        notes_file=empty_notes,
+                    )
+            mock_run.assert_not_called()
+
+            # Symlinked notes file fails closed before invoking gh
+            link_notes = root / "notes-link.md"
+            link_notes.symlink_to(notes_file)
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    vr.publish_release_assets(
+                        tag="v1.2.0",
+                        version="1.2.0",
+                        release_dir=rel_dir,
+                        notes_file=link_notes,
+                    )
+            mock_run.assert_not_called()
+
     def test_verify_tag_rejects_prerelease_when_requested(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
