@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from typing import Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,6 +34,15 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_BASE_URL_TEMPLATE = "https://github.com/heishi1HUMANITY/bloodb/releases/download/v{version}"
 DEFAULT_NPM_PACKAGE = "@bloodb/bloodb"
 STRICT_SUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._-]+)$", re.ASCII)
+GH_DIGEST_SHA256_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$", re.ASCII)
+STABLE_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$", re.ASCII)
+NPM_ERR_CODE_RE = re.compile(
+    r"\bE(?:[0-9]{3}|NOTFOUND|TIMEDOUT|CONNRESET|CONNREFUSED|AI_AGAIN|HOSTUNREACH|NETUNREACH|PIPE|SOCK|INVALID)\b"
+)
+DEFAULT_NPM_RETRIES = 0
+DEFAULT_NPM_RETRY_DELAY = 5.0
+DEFAULT_NPM_RETRY_BACKOFF = 1.5
+MAX_NPM_RETRY_DELAY = 30.0
 
 
 def read_versions(repo_root: Path = REPO_ROOT) -> str:
@@ -77,10 +88,18 @@ def verify_tag(
     tag: str | None = None,
     require_clean: bool = False,
     require_tag_commit: bool = False,
+    reject_prerelease: bool = False,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, object]:
     version = read_versions(repo_root)
     resolved_tag = tag.strip() if tag and tag.strip() else f"v{version}"
+    if reject_prerelease:
+        raw_tag_ver = resolved_tag[1:] if resolved_tag.startswith("v") else ""
+        if not STABLE_SEMVER_RE.fullmatch(raw_tag_ver) or not STABLE_SEMVER_RE.fullmatch(version):
+            raise ValueError(
+                f"Unsupported prerelease or non-stable release tag '{resolved_tag}' "
+                f"(package version '{version}'): only stable vX.Y.Z tags are supported"
+            )
     expected_tag = f"v{version}"
     if resolved_tag != expected_tag:
         raise ValueError(f"Release tag '{resolved_tag}' does not match package version '{expected_tag}'")
@@ -363,6 +382,204 @@ def verify_assets(
     return result
 
 
+def plan_immutable_release_uploads(
+    tag: str,
+    local_checksums: dict[str, str],
+    existing_assets: dict[str, dict[str, object]],
+    is_draft: bool,
+    fetch_remote_sha256: Callable[[str, dict[str, object]], str],
+) -> tuple[list[str], list[str]]:
+    """Plan immutable release asset uploads without clobbering published assets.
+
+    Returns (to_upload, skipped):
+      - Missing assets are queued in `to_upload`.
+      - Existing assets whose SHA-256 matches the local artifact are added to `skipped` (idempotent).
+      - Existing assets whose SHA-256 does NOT match fail closed with ValueError.
+    """
+    to_upload: list[str] = []
+    skipped: list[str] = []
+    state_label = "draft" if is_draft else "published"
+
+    for name, local_sha in local_checksums.items():
+        if name not in existing_assets:
+            to_upload.append(name)
+            continue
+
+        asset_meta = existing_assets[name]
+        raw_digest = asset_meta.get("digest")
+        remote_sha: str | None = None
+        if isinstance(raw_digest, str):
+            m = GH_DIGEST_SHA256_RE.fullmatch(raw_digest.strip())
+            if m:
+                remote_sha = m.group(1).lower()
+        if remote_sha is None:
+            remote_sha = fetch_remote_sha256(name, asset_meta).strip().lower()
+
+        if remote_sha == local_sha.lower():
+            skipped.append(name)
+        else:
+            raise ValueError(
+                f"Refusing to overwrite existing {state_label} release asset '{name}' on {tag}: "
+                f"remote SHA-256 {remote_sha} != local SHA-256 {local_sha.lower()}"
+            )
+
+    return to_upload, skipped
+
+
+def _is_gh_release_not_found(stderr: str, stdout: str) -> bool:
+    combined = f"{stderr}\n{stdout}".lower()
+    return "release not found" in combined or "not found" in combined or "404" in combined
+
+
+def publish_release_assets(
+    tag: str,
+    version: str | None = None,
+    release_dir: Path | None = None,
+    platforms: tuple[str, ...] | list[str] = pr.SUPPORTED_PLATFORMS,
+    repo: str | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, object]:
+    """Create a GitHub Release or immutably upload only missing assets (never --clobber)."""
+    clean_version = pr._normalize_clean_version(
+        version.strip() if version and version.strip() else pr.read_package_version(repo_root)
+    )
+    resolved_tag = tag.strip() if tag and tag.strip() else f"v{clean_version}"
+    expected_tag = f"v{clean_version}"
+    if resolved_tag != expected_tag:
+        raise ValueError(f"Release tag '{resolved_tag}' does not match version '{expected_tag}'")
+
+    valid_platforms = pr._validate_platforms_list(platforms)
+    resolved_dir = release_dir if release_dir is not None else (repo_root / "dist" / "release")
+    if resolved_dir.is_symlink():
+        raise ValueError(f"Release directory must not be a symlink: {resolved_dir}")
+    if not resolved_dir.is_dir():
+        raise FileNotFoundError(f"Release directory not found: {resolved_dir}")
+
+    ordered_names = [f"bloodb-v{clean_version}-{plat}.tar.gz" for plat in valid_platforms] + ["SHA256SUMS.txt"]
+    asset_paths: dict[str, Path] = {}
+    local_checksums: dict[str, str] = {}
+    for name in ordered_names:
+        if any(ch in name for ch in "*?["):
+            raise ValueError(f"Unsafe asset filename: {name!r}")
+        path = resolved_dir / name
+        if path.is_symlink():
+            raise ValueError(f"Release asset must not be a symlink: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"Release asset not found: {path}")
+        asset_paths[name] = path
+        local_checksums[name] = pr.sha256_file(path)
+
+    repo_args = ["--repo", repo.strip()] if repo and repo.strip() else []
+    view_cmd = ["gh", "release", "view", resolved_tag, *repo_args, "--json", "isDraft,assets,tagName,url"]
+    view_proc = subprocess.run(view_cmd, text=True, capture_output=True, check=False)
+
+    if view_proc.returncode != 0:
+        if _is_gh_release_not_found(view_proc.stderr, view_proc.stdout):
+            create_cmd = [
+                "gh",
+                "release",
+                "create",
+                resolved_tag,
+                *[str(asset_paths[name]) for name in ordered_names],
+                *repo_args,
+                "--title",
+                f"BlooDB {resolved_tag}",
+                "--generate-notes",
+            ]
+            create_proc = subprocess.run(create_cmd, text=True, capture_output=True, check=False)
+            if create_proc.returncode != 0:
+                err = create_proc.stderr.strip() or create_proc.stdout.strip()
+                raise RuntimeError(
+                    f"gh release create {resolved_tag} failed (exit {create_proc.returncode}): {err}"
+                )
+            return {
+                "tag": resolved_tag,
+                "version": clean_version,
+                "action": "created",
+                "is_draft": False,
+                "uploaded": ordered_names,
+                "skipped": [],
+            }
+        err = view_proc.stderr.strip() or view_proc.stdout.strip()
+        raise RuntimeError(f"gh release view {resolved_tag} failed (exit {view_proc.returncode}): {err}")
+
+    try:
+        release_info = json.loads(view_proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"gh release view {resolved_tag} returned invalid JSON: {exc}") from exc
+    if not isinstance(release_info, dict):
+        raise RuntimeError(f"gh release view {resolved_tag} returned non-object JSON")
+
+    is_draft = bool(release_info.get("isDraft", False))
+    raw_assets = release_info.get("assets") or []
+    existing_assets: dict[str, dict[str, object]] = {}
+    for item in raw_assets:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            existing_assets[item["name"]] = item
+
+    with tempfile.TemporaryDirectory(prefix="bloodb-release-check-") as td:
+        tmp_dir = Path(td)
+
+        def _fetch_remote_sha256(name: str, _meta: dict[str, object]) -> str:
+            out_path = tmp_dir / name
+            if out_path.exists():
+                out_path.unlink()
+            dl_cmd = [
+                "gh",
+                "release",
+                "download",
+                resolved_tag,
+                *repo_args,
+                "--pattern",
+                name,
+                "--output",
+                str(out_path),
+            ]
+            dl_proc = subprocess.run(dl_cmd, text=True, capture_output=True, check=False)
+            if dl_proc.returncode != 0 or not out_path.is_file():
+                err = dl_proc.stderr.strip() or dl_proc.stdout.strip()
+                raise RuntimeError(
+                    f"gh release download {resolved_tag} ({name}) failed (exit {dl_proc.returncode}): {err}"
+                )
+            return pr.sha256_file(out_path)
+
+        to_upload, skipped = plan_immutable_release_uploads(
+            tag=resolved_tag,
+            local_checksums=local_checksums,
+            existing_assets=existing_assets,
+            is_draft=is_draft,
+            fetch_remote_sha256=_fetch_remote_sha256,
+        )
+
+    if to_upload:
+        upload_cmd = [
+            "gh",
+            "release",
+            "upload",
+            resolved_tag,
+            *[str(asset_paths[name]) for name in to_upload],
+            *repo_args,
+        ]
+        upload_proc = subprocess.run(upload_cmd, text=True, capture_output=True, check=False)
+        if upload_proc.returncode != 0:
+            err = upload_proc.stderr.strip() or upload_proc.stdout.strip()
+            raise RuntimeError(
+                f"gh release upload {resolved_tag} failed (exit {upload_proc.returncode}): {err}"
+            )
+        action = "uploaded_missing"
+    else:
+        action = "noop_verified"
+
+    return {
+        "tag": resolved_tag,
+        "version": clean_version,
+        "action": action,
+        "is_draft": is_draft,
+        "uploaded": to_upload,
+        "skipped": skipped,
+    }
+
+
 def _unwrap_npm_view_json(raw: object, context: str) -> dict[str, object]:
     if isinstance(raw, list):
         if len(raw) != 1:
@@ -442,6 +659,42 @@ def _build_stripped_npm_env(
     return env
 
 
+def _retry_with_backoff(
+    label: str,
+    retries: int,
+    retry_delay: float,
+    retry_backoff: float,
+    fn: Callable[[int], object],
+    retryable_exceptions: tuple[type[BaseException], ...],
+) -> object:
+    delay = retry_delay
+    max_attempts = retries + 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn(attempt)
+        except retryable_exceptions as exc:
+            if attempt >= max_attempts:
+                raise
+            sleep_s = min(delay, MAX_NPM_RETRY_DELAY)
+            print(
+                f"{label} failed on attempt {attempt}/{max_attempts} ({exc}); "
+                f"retrying in {sleep_s:.1f}s for npm registry propagation...",
+                file=sys.stderr,
+            )
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+            delay = min(delay * retry_backoff, MAX_NPM_RETRY_DELAY)
+    raise AssertionError("unreachable")
+
+
+class _TransientNpmPropagationError(RuntimeError):
+    """Internal marker for transient npm registry propagation errors."""
+
+
+class _TransientDistTagMismatchError(ValueError):
+    """Internal marker for transient npm dist-tag propagation lag."""
+
+
 def verify_npm(
     version: str | None = None,
     package_name: str = DEFAULT_NPM_PACKAGE,
@@ -450,8 +703,18 @@ def verify_npm(
     allow_non_latest: bool = False,
     npm_tarball: Path | None = None,
     download_base_url: str | None = None,
+    retries: int = DEFAULT_NPM_RETRIES,
+    retry_delay: float = DEFAULT_NPM_RETRY_DELAY,
+    retry_backoff: float = DEFAULT_NPM_RETRY_BACKOFF,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, object]:
+    if retries < 0:
+        raise ValueError(f"--retries must be >= 0 (got {retries})")
+    if retry_delay < 0:
+        raise ValueError(f"--retry-delay must be >= 0 (got {retry_delay})")
+    if retry_backoff < 1.0:
+        raise ValueError(f"--retry-backoff must be >= 1.0 (got {retry_backoff})")
+
     if expected_git_head and expected_git_head.strip():
         if npm_tarball is not None:
             raise ValueError("Cannot combine --expected-git-head with --npm-tarball")
@@ -482,58 +745,83 @@ def verify_npm(
 
         metadata_verified = False
         if npm_tarball is None:
-            view_proc = subprocess.run(
-                ["npm", "view", f"{package_name}@{clean_version}", "--json"],
-                cwd=str(proj_dir),
-                env=env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if view_proc.returncode != 0:
-                raise RuntimeError(
-                    f"npm view {package_name}@{clean_version} failed (exit {view_proc.returncode}): {view_proc.stderr.strip()}"
-                )
-            raw_view = view_proc.stdout.strip()
-            if not raw_view:
-                raise RuntimeError(f"npm view {package_name}@{clean_version} returned empty/invalid JSON output")
-            try:
-                meta = json.loads(raw_view)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(
-                    f"npm view {package_name}@{clean_version} returned empty/invalid JSON output: {exc}"
-                ) from exc
-            verify_npm_metadata(meta, clean_version, resolved_git_head)
-            metadata_verified = True
-
-            if "-" not in clean_version and not allow_non_latest:
-                tags_proc = subprocess.run(
-                    ["npm", "view", package_name, "dist-tags", "--json"],
+            def _fetch_npm_view(_attempt: int) -> object:
+                view_proc = subprocess.run(
+                    ["npm", "view", f"{package_name}@{clean_version}", "--json"],
                     cwd=str(proj_dir),
                     env=env,
                     text=True,
                     capture_output=True,
                     check=False,
                 )
-                if tags_proc.returncode != 0:
-                    raise RuntimeError(
-                        f"npm view {package_name} dist-tags failed (exit {tags_proc.returncode}): {tags_proc.stderr.strip()}"
+                if view_proc.returncode != 0:
+                    raise _TransientNpmPropagationError(
+                        f"npm view {package_name}@{clean_version} failed (exit {view_proc.returncode}): {view_proc.stderr.strip()}"
                     )
-                raw_tags = tags_proc.stdout.strip()
-                if not raw_tags:
-                    raise RuntimeError(f"npm view {package_name} dist-tags returned empty/invalid JSON output")
+                raw_view = view_proc.stdout.strip()
+                if not raw_view:
+                    raise _TransientNpmPropagationError(
+                        f"npm view {package_name}@{clean_version} returned empty/invalid JSON output"
+                    )
                 try:
-                    raw_dist_tags = json.loads(raw_tags)
+                    return json.loads(raw_view)
                 except json.JSONDecodeError as exc:
-                    raise RuntimeError(
-                        f"npm view {package_name} dist-tags returned empty/invalid JSON output: {exc}"
+                    raise _TransientNpmPropagationError(
+                        f"npm view {package_name}@{clean_version} returned empty/invalid JSON output: {exc}"
                     ) from exc
-                dist_tags = _unwrap_npm_view_json(raw_dist_tags, "npm dist-tags")
-                if dist_tags.get("latest") != clean_version:
-                    latest_val = dist_tags.get("latest")
-                    raise ValueError(
-                        f"npm dist-tag 'latest' for {package_name} is {latest_val!r}, expected {clean_version!r}"
+
+            meta = _retry_with_backoff(
+                label=f"npm view {package_name}@{clean_version}",
+                retries=retries,
+                retry_delay=retry_delay,
+                retry_backoff=retry_backoff,
+                fn=_fetch_npm_view,
+                retryable_exceptions=(_TransientNpmPropagationError,),
+            )
+            verify_npm_metadata(meta, clean_version, resolved_git_head)
+            metadata_verified = True
+
+            if "-" not in clean_version and not allow_non_latest:
+                def _check_dist_tags(_attempt: int) -> dict[str, object]:
+                    tags_proc = subprocess.run(
+                        ["npm", "view", package_name, "dist-tags", "--json"],
+                        cwd=str(proj_dir),
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                        check=False,
                     )
+                    if tags_proc.returncode != 0:
+                        raise _TransientNpmPropagationError(
+                            f"npm view {package_name} dist-tags failed (exit {tags_proc.returncode}): {tags_proc.stderr.strip()}"
+                        )
+                    raw_tags = tags_proc.stdout.strip()
+                    if not raw_tags:
+                        raise _TransientNpmPropagationError(
+                            f"npm view {package_name} dist-tags returned empty/invalid JSON output"
+                        )
+                    try:
+                        raw_dist_tags = json.loads(raw_tags)
+                    except json.JSONDecodeError as exc:
+                        raise _TransientNpmPropagationError(
+                            f"npm view {package_name} dist-tags returned empty/invalid JSON output: {exc}"
+                        ) from exc
+                    dist_tags = _unwrap_npm_view_json(raw_dist_tags, "npm dist-tags")
+                    if dist_tags.get("latest") != clean_version:
+                        latest_val = dist_tags.get("latest")
+                        raise _TransientDistTagMismatchError(
+                            f"npm dist-tag 'latest' for {package_name} is {latest_val!r}, expected {clean_version!r}"
+                        )
+                    return dist_tags
+
+                _retry_with_backoff(
+                    label=f"npm view {package_name} dist-tags",
+                    retries=retries,
+                    retry_delay=retry_delay,
+                    retry_backoff=retry_backoff,
+                    fn=_check_dist_tags,
+                    retryable_exceptions=(_TransientNpmPropagationError, _TransientDistTagMismatchError),
+                )
                 install_spec = package_name
             else:
                 install_spec = f"{package_name}@{clean_version}"
@@ -542,10 +830,11 @@ def verify_npm(
                 raise FileNotFoundError(f"npm tarball not found: {npm_tarball}")
             install_spec = str(npm_tarball.resolve())
 
-        (proj_dir / "package.json").write_text(
-            json.dumps({"name": "bloodb-verify-npm-consumer", "version": "1.0.0", "private": True}, indent=2),
-            encoding="utf-8",
+        pkg_json_text = json.dumps(
+            {"name": "bloodb-verify-npm-consumer", "version": "1.0.0", "private": True},
+            indent=2,
         )
+        (proj_dir / "package.json").write_text(pkg_json_text, encoding="utf-8")
 
         # Explicitly test postinstall binary materialization (works on npm <=11 and npm 12+).
         install_env = {
@@ -553,18 +842,34 @@ def verify_npm(
             "npm_config_ignore_scripts": "false",
             "npm_config_dangerously_allow_all_scripts": "true",
         }
-        install_proc = subprocess.run(
-            ["npm", "install", "-D", "--no-audit", "--no-fund", install_spec],
-            cwd=str(proj_dir),
-            env=install_env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if install_proc.returncode != 0:
-            raise RuntimeError(
-                f"npm install {install_spec} failed (exit {install_proc.returncode}): {install_proc.stderr.strip() or install_proc.stdout.strip()}"
+
+        def _run_npm_install(attempt: int) -> None:
+            if attempt > 1:
+                shutil.rmtree(proj_dir / "node_modules", ignore_errors=True)
+                (proj_dir / "package-lock.json").unlink(missing_ok=True)
+                (proj_dir / "package.json").write_text(pkg_json_text, encoding="utf-8")
+            install_proc = subprocess.run(
+                ["npm", "install", "-D", "--no-audit", "--no-fund", install_spec],
+                cwd=str(proj_dir),
+                env=install_env,
+                text=True,
+                capture_output=True,
+                check=False,
             )
+            if install_proc.returncode != 0:
+                raise _TransientNpmPropagationError(
+                    f"npm install {install_spec} failed (exit {install_proc.returncode}): "
+                    f"{install_proc.stderr.strip() or install_proc.stdout.strip()}"
+                )
+
+        _retry_with_backoff(
+            label=f"npm install {install_spec}",
+            retries=retries if npm_tarball is None else 0,
+            retry_delay=retry_delay,
+            retry_backoff=retry_backoff,
+            fn=_run_npm_install,
+            retryable_exceptions=(_TransientNpmPropagationError,),
+        )
 
         installed_pkg_dir = proj_dir.joinpath("node_modules", *package_name.split("/"))
         installed_pkg_json = installed_pkg_dir / "package.json"
@@ -646,6 +951,166 @@ try {{
     }
 
 
+def _classify_npm_view_absence(returncode: int, stdout: str, stderr: str) -> bool:
+    """Return True ONLY when `npm view <pkg>@<ver> --json` confirms E404 absence.
+
+    Any non-404 error (5xx, 401/403, 429, DNS/network failure, timeout,
+    malformed response, or missing error code) returns False so callers fail closed.
+    """
+    if returncode == 0:
+        return False
+
+    raw_out = stdout.strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+            err_code = parsed["error"].get("code")
+            return isinstance(err_code, str) and err_code.upper() == "E404"
+
+    combined_err = stderr.strip()
+    if not combined_err:
+        return False
+    codes = NPM_ERR_CODE_RE.findall(combined_err)
+    if codes:
+        return all(code == "E404" for code in codes)
+    return False
+
+
+def publish_npm_package(
+    version: str | None = None,
+    package_name: str = DEFAULT_NPM_PACKAGE,
+    expected_git_head: str | None = None,
+    npm_dir: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, object]:
+    """Idempotently publish @bloodb/bloodb to npm via Trusted Publishing (OIDC).
+
+    Verifies that `<npm_dir>/package.json` matches the exact `package_name` and
+    `version` before invoking npm, then queries `<package_name>@<version>`:
+      - Publishes ONLY on confirmed E404 absence.
+      - If the exact version already exists, requires matching `version` and `gitHead`,
+        skips the upload, and returns success so verification can proceed.
+      - Fails closed on any manifest mismatch, version/gitHead mismatch, or
+        inconclusive registry lookup.
+    """
+    resolved_package_name = package_name.strip() if isinstance(package_name, str) else ""
+    if not resolved_package_name:
+        raise ValueError("npm package name must not be empty")
+
+    clean_version = pr._normalize_clean_version(
+        version.strip() if version and version.strip() else pr.read_package_version(repo_root)
+    )
+    if not STABLE_SEMVER_RE.fullmatch(clean_version):
+        raise ValueError(
+            f"Unsupported prerelease or non-stable version '{clean_version}' for npm publish: "
+            "only stable X.Y.Z versions are supported"
+        )
+
+    if expected_git_head and expected_git_head.strip():
+        resolved_git_head = expected_git_head.strip()
+    else:
+        resolved_git_head = _git_rev_parse(repo_root, f"refs/tags/v{clean_version}^{{commit}}", required=True)
+    assert resolved_git_head is not None
+
+    resolved_npm_dir = npm_dir if npm_dir is not None else (repo_root / "npm")
+    if resolved_npm_dir.is_symlink():
+        raise ValueError(f"npm package directory must not be a symlink: {resolved_npm_dir}")
+    if not resolved_npm_dir.is_dir():
+        raise FileNotFoundError(f"npm package directory not found: {resolved_npm_dir}")
+
+    package_json_path = resolved_npm_dir / "package.json"
+    if package_json_path.is_symlink():
+        raise ValueError(f"npm package manifest must not be a symlink: {package_json_path}")
+    if not package_json_path.is_file():
+        raise FileNotFoundError(f"npm package manifest not found: {package_json_path}")
+    try:
+        manifest = json.loads(package_json_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {package_json_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected JSON object in {package_json_path}")
+
+    manifest_name = manifest.get("name")
+    if not isinstance(manifest_name, str) or manifest_name != resolved_package_name:
+        raise ValueError(
+            f"npm package.json name mismatch in {package_json_path}: "
+            f"expected {resolved_package_name!r}, found {manifest_name!r}"
+        )
+    manifest_version = manifest.get("version")
+    if not isinstance(manifest_version, str) or manifest_version != clean_version:
+        raise ValueError(
+            f"npm package.json version mismatch in {package_json_path}: "
+            f"expected {clean_version!r}, found {manifest_version!r}"
+        )
+
+    spec = f"{resolved_package_name}@{clean_version}"
+    view_proc = subprocess.run(
+        ["npm", "view", spec, "--json"],
+        cwd=str(resolved_npm_dir),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    if view_proc.returncode == 0:
+        raw_view = view_proc.stdout.strip()
+        if not raw_view:
+            raise RuntimeError(
+                f"Inconclusive npm registry lookup for {spec}: npm view returned empty output"
+            )
+        try:
+            raw_meta = json.loads(raw_view)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Inconclusive npm registry lookup for {spec}: invalid JSON output: {exc}"
+            ) from exc
+        if isinstance(raw_meta, dict) and "error" in raw_meta and "version" not in raw_meta:
+            raise RuntimeError(
+                f"Inconclusive npm registry lookup for {spec}: unexpected error payload on exit 0"
+            )
+        meta_obj = verify_npm_metadata(raw_meta, clean_version, resolved_git_head)
+        return {
+            "package_name": resolved_package_name,
+            "version": clean_version,
+            "expected_git_head": resolved_git_head,
+            "published_git_head": meta_obj.get("gitHead"),
+            "action": "skipped_already_published",
+        }
+
+    if not _classify_npm_view_absence(view_proc.returncode, view_proc.stdout, view_proc.stderr):
+        detail = view_proc.stderr.strip() or view_proc.stdout.strip() or f"exit {view_proc.returncode}"
+        raise RuntimeError(
+            f"Inconclusive npm registry lookup for {spec} (exit {view_proc.returncode}): {detail}"
+        )
+
+    pub_proc = subprocess.run(
+        ["npm", "publish", "--access", "public", "--provenance"],
+        cwd=str(resolved_npm_dir),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if pub_proc.returncode != 0:
+        detail = pub_proc.stderr.strip() or pub_proc.stdout.strip() or f"exit {pub_proc.returncode}"
+        raise RuntimeError(
+            f"npm publish {spec} failed (exit {pub_proc.returncode}): {detail}"
+        )
+    if pub_proc.stdout.strip():
+        print(pub_proc.stdout.strip(), file=sys.stderr)
+    if pub_proc.stderr.strip():
+        print(pub_proc.stderr.strip(), file=sys.stderr)
+
+    return {
+        "package_name": resolved_package_name,
+        "version": clean_version,
+        "expected_git_head": resolved_git_head,
+        "action": "published",
+    }
+
+
 def prepublish_gate(
     repo_root: Path = REPO_ROOT,
     base_url: str | None = None,
@@ -685,6 +1150,11 @@ def main() -> int:
     p_tag.add_argument("--tag", default="", help="Git release tag (defaults to v<package.blood version>)")
     p_tag.add_argument("--require-clean", action="store_true", help="Fail if tracked files or npm/ have uncommitted/untracked edits")
     p_tag.add_argument("--require-tag-commit", action="store_true", help="Fail unless refs/tags/<tag>^{commit} == HEAD^{commit}")
+    p_tag.add_argument(
+        "--reject-prerelease",
+        action="store_true",
+        help="Reject prerelease or non-stable tags (require stable vX.Y.Z)",
+    )
     p_tag.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
 
     p_assets = subparsers.add_parser("verify-assets", help="Verify release SHA256SUMS.txt and tarballs")
@@ -708,7 +1178,50 @@ def main() -> int:
     p_npm.add_argument("--allow-non-latest", action="store_true", help="Allow verifying a stable version that is not dist-tag latest")
     p_npm.add_argument("--npm-tarball", default=None, help="Local packed .tgz file for hermetic verification")
     p_npm.add_argument("--download-base-url", default=None, help="BLOODB_DOWNLOAD_BASE_URL override for hermetic verification")
+    p_npm.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_NPM_RETRIES,
+        help="Retry count on transient npm registry propagation failures (default: 0)",
+    )
+    p_npm.add_argument(
+        "--retry-delay",
+        type=float,
+        default=DEFAULT_NPM_RETRY_DELAY,
+        help="Initial backoff delay in seconds between retries (default: 5.0)",
+    )
+    p_npm.add_argument(
+        "--retry-backoff",
+        type=float,
+        default=DEFAULT_NPM_RETRY_BACKOFF,
+        help="Exponential backoff multiplier between retries (default: 1.5)",
+    )
     p_npm.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
+
+    p_pub = subparsers.add_parser(
+        "publish-release",
+        help="Create GitHub Release or immutably upload only missing assets (never --clobber)",
+    )
+    p_pub.add_argument("--tag", default="", help="Git release tag (defaults to v<version>)")
+    p_pub.add_argument("--version", default="", help="Release version (default: app/bloodb/package.blood)")
+    p_pub.add_argument("--release-dir", default="dist/release", help="Local release directory containing tarballs & SHA256SUMS.txt")
+    p_pub.add_argument(
+        "--platforms",
+        default=",".join(pr.SUPPORTED_PLATFORMS),
+        help="Comma-separated platform list (default: linux-x64,linux-arm64,darwin-arm64)",
+    )
+    p_pub.add_argument("--repo", default="", help="Optional owner/repo override passed to gh --repo")
+    p_pub.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
+
+    p_pub_npm = subparsers.add_parser(
+        "publish-npm",
+        help="Idempotently publish @bloodb/bloodb via npm Trusted Publishing (OIDC)",
+    )
+    p_pub_npm.add_argument("--version", default="", help="Release version (default: app/bloodb/package.blood)")
+    p_pub_npm.add_argument("--package-name", default=DEFAULT_NPM_PACKAGE, help="npm package name (default: @bloodb/bloodb)")
+    p_pub_npm.add_argument("--expected-git-head", default="", help="Expected gitHead SHA (default: refs/tags/v<ver>^{commit})")
+    p_pub_npm.add_argument("--npm-dir", default=None, help="Path to npm package directory (default: <repo-root>/npm)")
+    p_pub_npm.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
 
     p_gate = subparsers.add_parser("prepublish-gate", help="Run npm prepublishOnly release/tag/asset verification gate")
     p_gate.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
@@ -727,6 +1240,7 @@ def main() -> int:
             tag=args.tag,
             require_clean=args.require_clean,
             require_tag_commit=args.require_tag_commit,
+            reject_prerelease=args.reject_prerelease,
             repo_root=repo_root,
         )
     elif args.subcommand == "verify-assets":
@@ -758,6 +1272,31 @@ def main() -> int:
             allow_non_latest=args.allow_non_latest,
             npm_tarball=npm_tarball,
             download_base_url=args.download_base_url,
+            retries=args.retries,
+            retry_delay=args.retry_delay,
+            retry_backoff=args.retry_backoff,
+            repo_root=repo_root,
+        )
+    elif args.subcommand == "publish-release":
+        repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
+        platforms = [p.strip() for p in args.platforms.split(",")]
+        release_dir = pr.resolve_cli_path(args.release_dir, "dist/release")
+        summary = publish_release_assets(
+            tag=args.tag,
+            version=args.version,
+            release_dir=release_dir,
+            platforms=platforms,
+            repo=args.repo or None,
+            repo_root=repo_root,
+        )
+    elif args.subcommand == "publish-npm":
+        repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
+        npm_dir = Path(args.npm_dir).resolve() if args.npm_dir else None
+        summary = publish_npm_package(
+            version=args.version,
+            package_name=args.package_name,
+            expected_git_head=args.expected_git_head or None,
+            npm_dir=npm_dir,
             repo_root=repo_root,
         )
     elif args.subcommand == "prepublish-gate":

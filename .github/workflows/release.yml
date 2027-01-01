@@ -26,12 +26,16 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      tag_commit: ${{ steps.meta.outputs.tag_commit }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify static version parity across manifests & doc constant
+        run: python3 scripts/verify_version_parity.py
 
       - name: Resolve and validate release tag
         id: meta
@@ -51,7 +55,7 @@ jobs:
             TARGET_TAG="${INPUT_TAG}"
           fi
 
-          ARGS=(verify-tag)
+          ARGS=(verify-tag --reject-prerelease)
           if [[ -n "$TARGET_TAG" ]]; then
             ARGS+=(--tag "$TARGET_TAG")
           fi
@@ -60,8 +64,10 @@ jobs:
           echo "$RESULT_JSON"
           TAG="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$RESULT_JSON")"
           VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$RESULT_JSON")"
+          TAG_COMMIT="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["tag_commit"] or d["head_commit"])' "$RESULT_JSON")"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_commit=${TAG_COMMIT}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build & Package (${{ matrix.platform }})
@@ -373,26 +379,19 @@ jobs:
             --platforms linux-x64,linux-arm64,darwin-arm64 \
             --check-git-tag
 
-      - name: Create or update GitHub Release
+      - name: Create or immutably sync GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          ASSETS=(
-            "dist/release/bloodb-v${VERSION}-linux-x64.tar.gz"
-            "dist/release/bloodb-v${VERSION}-linux-arm64.tar.gz"
-            "dist/release/bloodb-v${VERSION}-darwin-arm64.tar.gz"
-            "dist/release/SHA256SUMS.txt"
-          )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --title "BlooDB ${TAG}" \
-              --generate-notes
-          fi
+          python3 scripts/verify_release.py publish-release \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --release-dir dist/release \
+            --platforms linux-x64,linux-arm64,darwin-arm64 \
+            --repo "$GITHUB_REPOSITORY"
 
       - name: Verify live published GitHub Release assets
         env:
@@ -415,9 +414,109 @@ jobs:
             sleep 5
           done
 
-# Manual release publish order (never run npm publish before GitHub Release assets are live):
-#   1. Run `python3 scripts/verify_release.py verify-tag --require-clean --require-tag-commit` before/after tagging vX.Y.Z.
-#   2. Push tag vX.Y.Z so this workflow builds, verifies, and publishes linux-x64, linux-arm64, darwin-arm64 tarballs + SHA256SUMS.txt.
-#   3. Verify live GitHub Release assets: `python3 scripts/verify_release.py verify-assets --version X.Y.Z`.
-#   4. Publish from npm/: `cd npm && npm publish --access public`.
-#   5. Verify published npm package end-to-end: `python3 scripts/verify_release.py verify-npm --version X.Y.Z`.
+  publish-npm:
+    name: Publish @bloodb/bloodb to npm (OIDC)
+    needs: [prepare, publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Verify npm CLI supports Trusted Publishing (OIDC >= 11.5.1)
+        run: |
+          set -euo pipefail
+          NPM_VER="$(npm --version)"
+          echo "npm version: ${NPM_VER}"
+          python3 - "$NPM_VER" <<'PY'
+          import sys
+          ver = tuple(int(p) for p in sys.argv[1].split("-")[0].split(".")[:3])
+          if ver < (11, 5, 1):
+              raise SystemExit(
+                  f"ERROR: npm {sys.argv[1]} < 11.5.1; npm Trusted Publishing (OIDC) requires npm >= 11.5.1"
+              )
+          PY
+
+      - name: Re-verify tag-to-commit parity before npm publish
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release.py verify-tag \
+            --tag "$TAG" \
+            --require-clean \
+            --require-tag-commit \
+            --reject-prerelease
+
+      - name: Publish @bloodb/bloodb via npm Trusted Publishing (OIDC)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_GIT_HEAD: ${{ needs.prepare.outputs.tag_commit }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release.py publish-npm \
+            --version "$RELEASE_VERSION" \
+            --expected-git-head "$EXPECTED_GIT_HEAD"
+
+  verify-npm:
+    name: Verify Published npm Package (${{ matrix.platform }})
+    needs: [prepare, publish-npm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Verify published @bloodb/bloodb on npm (zero Blood toolchain)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_GIT_HEAD: ${{ needs.prepare.outputs.tag_commit }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release.py verify-npm \
+            --version "$RELEASE_VERSION" \
+            --expected-git-head "$EXPECTED_GIT_HEAD" \
+            --retries 6 \
+            --retry-delay 10 \
+            --retry-backoff 1.5
+
+# Automated release pipeline order (tag push vX.Y.Z):
+#   1. `prepare` validates static version parity and git tag == HEAD commit parity.
+#   2. `build` -> `assemble` -> `verify-release` build, checksum, and verify linux-x64, linux-arm64, darwin-arm64 tarballs + SHA256SUMS.txt.
+#   3. `publish` creates the GitHub Release (or immutably uploads only missing assets; never overwrites published assets) and checksum-verifies live download URLs.
+#   4. `publish-npm` publishes @bloodb/bloodb via npm Trusted Publishing (OIDC + provenance, no NPM_TOKEN) ONLY AFTER Step 3 succeeds.
+#      Prerequisite: configure Trusted Publisher on npmjs.com for @bloodb/bloodb linking heishi1HUMANITY/bloodb and .github/workflows/release.yml.
+#   5. `verify-npm` smoke-tests `npm install -D @bloodb/bloodb`, gitHead == tag commit parity, binary execution, and /health across Linux x64, Linux arm64, and macOS arm64.
