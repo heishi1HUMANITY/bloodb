@@ -1082,6 +1082,310 @@ class StudioUiTests(unittest.TestCase):
             self.assertRegex(markup, rf'<span[^>]*id="{live_id}"[^>]*role="status"[^>]*aria-live="polite"')
         self.assertRegex(markup, r'<dialog[^>]*id="confirm-dialog"[^>]*aria-labelledby="confirm-title"[^>]*aria-describedby="confirm-msg"')
 
+    def test_studio_dark_mode_contrast_focus_landmarks_and_reflow(self) -> None:
+        html, _ = extract_studio_html_and_script()
+        markup = html.split("<script>", 1)[0]
+        style_m = re.search(r"<style>(.*?)</style>", markup, re.DOTALL)
+        self.assertIsNotNone(style_m, "Studio HTML must include embedded <style> block")
+        css = style_m.group(1)
+
+        # 1. Dark-mode color-scheme & accessible placeholder contrast (>= 4.5:1)
+        self.assertIn('<meta name="color-scheme" content="dark">', markup)
+        self.assertRegex(css, r":root\{[^}]*color-scheme:\s*dark")
+        self.assertRegex(css, r"::placeholder\{[^}]*color:\s*#949eb8[^}]*opacity:\s*1")
+
+        # 2. High-contrast :focus-visible outlines across interactive controls, links, tabs, .col-item, and <pre>
+        focus_m = re.search(r"([^{}]*:focus-visible[^{}]*)\{([^}]*)\}", css)
+        self.assertIsNotNone(focus_m, "Studio CSS must define a :focus-visible rule")
+        focus_sel, focus_body = focus_m.group(1), focus_m.group(2)
+        for token in (
+            "a:focus-visible",
+            "button:focus-visible",
+            "input:focus-visible",
+            "textarea:focus-visible",
+            "select:focus-visible",
+            ".col-item:focus-visible",
+            ".tab:focus-visible",
+            "pre:focus-visible",
+        ):
+            self.assertIn(token, focus_sel, msg=f":focus-visible selector missing {token}")
+        self.assertIn("outline:2px solid var(--blue)", focus_body)
+        self.assertIn("outline-offset:2px", focus_body)
+
+        # 3. Accessible control/input border contrast token (>= 3:1)
+        self.assertIn("--border-control:#636e8c", css)
+        self.assertRegex(css, r"button,input,textarea,select\{[^}]*border:1px solid var\(--border-control\)")
+        self.assertRegex(css, r"\.tab\.active\{[^}]*border-color:var\(--border-control\)")
+
+        # 4. Skip link, top-level <header>, <nav>, <main id="main-content">, and <h1>/<h2>/<h3> headings
+        self.assertRegex(markup, r"""<a[^>]*class="skip-link"[^>]*href=['"]#main-content['"][^>]*>Skip to main content</a>""")
+        self.assertIn(".skip-link:focus", css)
+        self.assertRegex(markup, r'<nav[^>]*aria-label="Collections"')
+        self.assertRegex(markup, r'<main[^>]*id="main-content"')
+        self.assertNotIn('<section class="main">', markup)
+
+        # Top-level <header class="top"> must not be nested inside <main> or <aside>
+        body_markup = markup.split("<body>", 1)[1]
+        header_idx = body_markup.find('<header class="top">')
+        header_end = body_markup.find("</header>")
+        aside_idx = body_markup.find("<aside ")
+        main_idx = body_markup.find('<main id="main-content"')
+        self.assertGreaterEqual(header_idx, 0, "Missing <header class=\"top\">")
+        self.assertGreater(header_end, header_idx)
+        self.assertLess(header_end, aside_idx, "<header class=\"top\"> must close before <aside>")
+        self.assertLess(header_end, main_idx, "<header class=\"top\"> must close before <main>")
+
+        # Logical heading hierarchy: exactly one <h1>, plus <h2> and <h3> headings
+        h1_matches = re.findall(r"<h1\b[^>]*>.*?</h1>", body_markup, re.DOTALL)
+        h2_matches = re.findall(r"<h2\b[^>]*>.*?</h2>", body_markup, re.DOTALL)
+        h3_matches = re.findall(r"<h3\b[^>]*>.*?</h3>", body_markup, re.DOTALL)
+        self.assertEqual(len(h1_matches), 1, msg=f"Expected exactly 1 <h1>, found {len(h1_matches)}")
+        self.assertIn('class="brand"', h1_matches[0])
+        self.assertIn("0.3.2-test", h1_matches[0], "<h1> brand must preserve BLOODB_VERSION concatenation")
+        self.assertGreaterEqual(len(h2_matches), 8)
+        self.assertGreaterEqual(len(h3_matches), 8)
+
+        # 5. Responsive 400% zoom reflow rules
+        self.assertRegex(css, r"\.tabs\{[^}]*flex-wrap:\s*wrap")
+        self.assertIn("calc(100vw - 32px)", css)
+        m768 = re.search(r"@media\s*\(max-width:\s*768px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(m768, "Missing @media (max-width:768px) block")
+        css768 = m768.group(1)
+        self.assertRegex(css768, r"\.app\{[^}]*grid-template-columns:\s*1fr")
+        self.assertRegex(css768, r"\.app\{[^}]*min-height:\s*100vh")
+        self.assertRegex(css768, r"\.main\{[^}]*overflow:\s*visible")
+        self.assertRegex(css768, r"\.grid2\{[^}]*grid-template-columns:\s*1fr")
+        self.assertRegex(css, r"@media\s*\(max-width:\s*480px\)\{")
+        # Fixed pixel widths on inputs must be accompanied by fluid max-width constraints
+        for inp_id in ("q-limit", "bk-dest", "pitr-src", "pitr-dest", "pitr-lsn"):
+            self.assertRegex(markup, rf'<input[^>]*id="{inp_id}"[^>]*max-width:')
+        # Long unbroken collection names must shrink and wrap in header badge and collection list without truncation
+        badge_m = re.search(r"\.badge\{([^}]*)\}", css)
+        self.assertIsNotNone(badge_m, "Missing .badge CSS rule")
+        self.assertIn("min-width:0", badge_m.group(1))
+        self.assertIn("max-width:100%", badge_m.group(1))
+        self.assertIn("overflow-wrap:anywhere", badge_m.group(1))
+        self.assertNotIn("text-overflow:ellipsis", badge_m.group(1))
+        self.assertNotIn("overflow:hidden", badge_m.group(1))
+        self.assertRegex(css, r"\.col-list\{[^}]*min-width:0")
+        self.assertRegex(css, r"\.col-item\{[^}]*min-width:0")
+        col_span_m = re.search(r"\.col-item>span:first-child\{([^}]*)\}", css)
+        self.assertIsNotNone(col_span_m, "Missing .col-item>span:first-child CSS rule")
+        self.assertIn("min-width:0", col_span_m.group(1))
+        self.assertIn("overflow-wrap:anywhere", col_span_m.group(1))
+        self.assertNotIn("text-overflow:ellipsis", col_span_m.group(1))
+        self.assertNotIn("overflow:hidden", col_span_m.group(1))
+        self.assertRegex(css, r"\.col-item \.badge\{[^}]*flex-shrink:0")
+        self.assertRegex(css, r"\.row\{[^}]*min-width:0[^}]*max-width:100%")
+
+    def test_studio_narrow_viewport_long_collection_name_reflow(self) -> None:
+        chrome_bin = (
+            shutil.which("google-chrome")
+            or shutil.which("chromium")
+            or shutil.which("chromium-browser")
+        )
+        if not chrome_bin:
+            self.skipTest("Headless Chrome/Chromium not available on PATH")
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required to drive headless Chrome CDP check")
+
+        html, _ = extract_studio_html_and_script()
+        long_col = "customer_order_processing_events_archive_2026_01"
+        cdp_driver = r"""
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const chromeBin = payload.chromeBin;
+const longCol = payload.longCol;
+
+const mockScript = `<script>
+const LONG_COL = ${JSON.stringify(longCol)};
+window.fetch = async (url, opts) => {
+  const body = JSON.parse(opts.body);
+  if (body.action === "stats") {
+    return {
+      text: async () => JSON.stringify({
+        ok: true,
+        result: {
+          lastLsn: 10,
+          checkpointGen: 1,
+          walBytes: 128,
+          totalDocuments: 3,
+          collections: [{ name: LONG_COL, docs: 3 }, { name: "users", docs: 12 }],
+        },
+      }),
+    };
+  }
+  if (body.action === "find") {
+    return { text: async () => JSON.stringify({ ok: true, result: { documents: [], stats: { plan: "COLLSCAN", scanned: 0, returned: 0 } } }) };
+  }
+  if (body.action === "listIndexes") {
+    return { text: async () => JSON.stringify({ ok: true, result: { indexes: [] } }) };
+  }
+  if (body.action === "metrics") {
+    return { text: async () => JSON.stringify({ ok: true, result: { queries: 1 } }) };
+  }
+  if (body.action === "watch") {
+    return { text: async () => JSON.stringify({ ok: true, result: { events: [] } }) };
+  }
+  return { text: async () => JSON.stringify({ ok: true, result: {} }) };
+};
+</script>`;
+
+const html = payload.html.replace("<script>", mockScript + "\n<script>");
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-reflow-"));
+const htmlPath = path.join(tmpDir, "studio.html");
+fs.writeFileSync(htmlPath, html, "utf8");
+
+(async () => {
+  const chrome = spawn(chromeBin, [
+    "--headless=new",
+    "--no-sandbox",
+    "--disable-gpu",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${path.join(tmpDir, "profile")}`,
+    "about:blank",
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+
+  const exitPromise = new Promise((resolve) => chrome.once("close", resolve));
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      let stderr = "";
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for Chrome DevTools:\n" + stderr)), 15000);
+      chrome.stderr.on("data", (chunk) => {
+        stderr += chunk.toString();
+        const m = stderr.match(/DevTools listening on (ws:\/\/\S+)/);
+        if (m) { clearTimeout(timer); resolve(m[1]); }
+      });
+      chrome.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Chrome exited ${code}: ${stderr}`)); });
+    });
+
+    const port = new URL(wsUrl).port;
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const pageTarget = targets.find((t) => t.type === "page");
+    assert.ok(pageTarget, "Chrome did not expose a page target");
+
+    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+
+    let seq = 1;
+    const pending = new Map();
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      }
+    };
+    const send = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = seq++;
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+    await send("Page.enable");
+    await send("Runtime.enable");
+    await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: false });
+    await send("Page.navigate", { url: `file://${htmlPath}` });
+    await new Promise((r) => setTimeout(r, 400));
+
+    const evalRes = await send("Runtime.evaluate", {
+      returnByValue: true,
+      expression: `(() => {
+        const longCol = ${JSON.stringify(longCol)};
+        const inp = document.getElementById("new-col");
+        inp.value = longCol;
+        document.getElementById("btn-add-col").click();
+        const badge = document.getElementById("active-col-badge");
+        const colItem = Array.from(document.querySelectorAll(".col-item")).find((el) => el.dataset.name === longCol);
+        const colSpan = colItem ? colItem.querySelector("span") : null;
+        const badgeCs = getComputedStyle(badge);
+        const colSpanCs = colSpan ? getComputedStyle(colSpan) : null;
+        const tabs = ["explorer", "agg", "indexes", "search", "schema", "ops", "tx"];
+        const tabScrollWidths = {};
+        for (const t of tabs) {
+          switchTab(t);
+          tabScrollWidths[t] = document.documentElement.scrollWidth;
+        }
+        switchTab("explorer");
+        return {
+          innerWidth: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          tabScrollWidths,
+          badgeText: badge.textContent,
+          badgeRect: badge.getBoundingClientRect().toJSON(),
+          badgeScrollWidth: badge.scrollWidth,
+          badgeClientWidth: badge.clientWidth,
+          badgeOverflow: badgeCs.overflow,
+          badgeTextOverflow: badgeCs.textOverflow,
+          badgeOverflowWrap: badgeCs.overflowWrap,
+          colItemRect: colItem ? colItem.getBoundingClientRect().toJSON() : null,
+          colSpanText: colSpan ? colSpan.textContent : null,
+          colSpanRect: colSpan ? colSpan.getBoundingClientRect().toJSON() : null,
+          colSpanScrollWidth: colSpan ? colSpan.scrollWidth : null,
+          colSpanClientWidth: colSpan ? colSpan.clientWidth : null,
+          colSpanOverflow: colSpanCs ? colSpanCs.overflow : null,
+          colSpanTextOverflow: colSpanCs ? colSpanCs.textOverflow : null,
+          colSpanOverflowWrap: colSpanCs ? colSpanCs.overflowWrap : null,
+        };
+      })()`,
+    });
+    const m = evalRes.result.value;
+    assert.equal(m.innerWidth, 320, "Viewport width must be 320 CSS px");
+    assert.ok(m.scrollWidth <= m.innerWidth, `Page overflowed 320px viewport: scrollWidth=${m.scrollWidth}`);
+    for (const [tab, sw] of Object.entries(m.tabScrollWidths)) {
+      assert.ok(sw <= m.innerWidth, `Tab ${tab} overflowed 320px viewport: scrollWidth=${sw}`);
+    }
+
+    assert.equal(m.badgeText, "collection: " + longCol);
+    assert.ok(m.badgeRect.right <= m.innerWidth, `Active collection badge exceeded viewport: right=${m.badgeRect.right}`);
+    assert.ok(m.badgeScrollWidth <= m.badgeClientWidth + 1, `Active collection badge overflowed its box: ${m.badgeScrollWidth} > ${m.badgeClientWidth}`);
+    assert.equal(m.badgeOverflow, "visible", "Active collection badge must not clip or truncate text");
+    assert.notEqual(m.badgeTextOverflow, "ellipsis", "Active collection badge must not ellipsize text");
+    assert.equal(m.badgeOverflowWrap, "anywhere");
+
+    assert.ok(m.colItemRect, "Long collection item must be rendered in #col-list");
+    assert.equal(m.colSpanText, longCol);
+    assert.ok(m.colItemRect.right <= m.innerWidth, `Collection list item exceeded viewport: right=${m.colItemRect.right}`);
+    assert.ok(m.colSpanRect.right <= m.colItemRect.right + 1, `Collection name span exceeded .col-item: ${m.colSpanRect.right} > ${m.colItemRect.right}`);
+    assert.ok(m.colSpanScrollWidth <= m.colSpanClientWidth + 1, `Collection name span overflowed its box: ${m.colSpanScrollWidth} > ${m.colSpanClientWidth}`);
+    assert.equal(m.colSpanOverflow, "visible", "Collection list item must not clip or truncate text");
+    assert.notEqual(m.colSpanTextOverflow, "ellipsis", "Collection list item must not ellipsize text");
+    assert.equal(m.colSpanOverflowWrap, "anywhere");
+
+    ws.close();
+    console.log("STUDIO_REFLOW_320PX_OK");
+  } finally {
+    chrome.kill();
+    await exitPromise;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", cdp_driver],
+            input=json.dumps({"chromeBin": chrome_bin, "html": html, "longCol": long_col}),
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"320px narrow-viewport reflow check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("STUDIO_REFLOW_320PX_OK", proc.stdout)
+
     def test_studio_backup_and_pitr_js_behavior(self) -> None:
         node_bin = shutil.which("node")
         self.assertIsNotNone(node_bin, "Node.js is required to execute Studio UI behavioral tests")

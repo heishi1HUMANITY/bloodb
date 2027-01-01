@@ -676,3 +676,21 @@ test "studio html includes wcag 2.2 aa form labels aria tabs dialog and live reg
     assert html.contains("aria-label=\"Add collection\"")
     assert html.contains("aria-current")
 }
+
+test "studio html includes dark color scheme focus indicators landmarks and zoom reflow" {
+    let html = studio_html()
+    assert html.contains("<meta name=\"color-scheme\" content=\"dark\">")
+    assert html.contains("color-scheme:dark")
+    assert html.contains("::placeholder{color:#949eb8;opacity:1}")
+    assert html.contains("--border-control:#636e8c")
+    assert html.contains("a:focus-visible")
+    assert html.contains(".col-item:focus-visible")
+    assert html.contains("<a class=\"skip-link\" href='#main-content'>Skip to main content</a>")
+    assert html.contains("<header class=\"top\">")
+    assert html.contains("<h1 class=\"brand\">")
+    assert html.contains("<nav aria-label=\"Collections\">")
+    assert html.contains("<main id=\"main-content\"")
+    assert html.contains("@media (max-width:768px)")
+    assert html.contains("@media (max-width:480px)")
+    assert html.contains("calc(100vw - 32px)")
+}
