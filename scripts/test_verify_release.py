@@ -474,6 +474,86 @@ class VerifyReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vr.verify_npm_metadata({"version": "0.3.0", "gitHead": head}, "0.3.1", head)
 
+    def test_verify_npm_12_array_metadata_and_postinstall_env(self):
+        head = "a" * 40
+        meta_obj = {"name": "@bloodb/bloodb", "version": "0.3.2", "gitHead": head}
+
+        # npm 12+ single-element array metadata is unwrapped and accepted
+        self.assertEqual(vr.verify_npm_metadata([meta_obj], "0.3.2", head)["version"], "0.3.2")
+
+        # Empty, multi-element, or non-object arrays fail closed
+        for bad_meta in ([], [meta_obj, meta_obj], ["not-an-object"], [123]):
+            with self.assertRaises(ValueError):
+                vr.verify_npm_metadata(bad_meta, "0.3.2", head)
+
+        recorded_calls: list[tuple[list[str], dict[str, str]]] = []
+        host_plat = "linux-x64"
+
+        def make_fake_run(view_payload: object, tags_payload: object = None):
+            if tags_payload is None:
+                tags_payload = [{"latest": "0.3.2"}]
+
+            def fake_run(cmd, cwd=None, env=None, text=None, capture_output=None, check=False):
+                recorded_calls.append((list(cmd), dict(env or {})))
+                if cmd[:2] == ["npm", "view"] and "dist-tags" not in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(view_payload), stderr="")
+                if cmd[:2] == ["npm", "view"] and "dist-tags" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(tags_payload), stderr="")
+                if cmd[:2] == ["npm", "install"]:
+                    pkg_dir = Path(cwd) / "node_modules" / "@bloodb" / "bloodb"
+                    pkg_dir.mkdir(parents=True, exist_ok=True)
+                    (pkg_dir / "package.json").write_text(
+                        json.dumps({"name": "@bloodb/bloodb", "version": "0.3.2"}),
+                        encoding="utf-8",
+                    )
+                    vendor_dir = pkg_dir / "vendor"
+                    vendor_dir.mkdir(parents=True, exist_ok=True)
+                    vb = vendor_dir / f"bloodb-{host_plat}"
+                    vb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    vb.chmod(0o755)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:2] == ["npx", "--no-install"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="bloodb 0.3.2\n", stderr="")
+                if cmd[0] == "node":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"ok": True, "engine": "BlooDB 0.3.2", "httpUrl": "http://127.0.0.1:12345"}) + "\n",
+                        stderr="",
+                    )
+                raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+            return fake_run
+
+        with (
+            mock.patch.object(pr, "detect_host_platform", return_value=host_plat),
+            mock.patch.object(vr.os, "access", return_value=True),
+        ):
+            # Happy path with npm 12+ single-element arrays and postinstall env flags
+            with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run([meta_obj])):
+                summary = vr.verify_npm(version="0.3.2", expected_git_head=head)
+            self.assertEqual(summary["version"], "0.3.2")
+            install_envs = [e for c, e in recorded_calls if c[:2] == ["npm", "install"]]
+            self.assertEqual(len(install_envs), 1)
+            self.assertEqual(install_envs[0].get("npm_config_ignore_scripts"), "false")
+            self.assertEqual(install_envs[0].get("npm_config_dangerously_allow_all_scripts"), "true")
+
+            # Empty and multi-element arrays from npm view fail closed
+            for bad_payload in ([], [meta_obj, meta_obj]):
+                with mock.patch.object(vr.subprocess, "run", side_effect=make_fake_run(bad_payload)):
+                    with self.assertRaises(ValueError):
+                        vr.verify_npm(version="0.3.2", expected_git_head=head)
+
+            # Empty and multi-element arrays from dist-tags fail closed
+            for bad_tags in ([], [{"latest": "0.3.2"}, {"latest": "0.3.2"}]):
+                with mock.patch.object(
+                    vr.subprocess,
+                    "run",
+                    side_effect=make_fake_run([meta_obj], tags_payload=bad_tags),
+                ):
+                    with self.assertRaises(ValueError):
+                        vr.verify_npm(version="0.3.2", expected_git_head=head)
+
     def test_verify_npm_conflict_checks_empty_view_vendor_binary_and_skip_download(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
