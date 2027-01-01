@@ -988,12 +988,18 @@ def publish_npm_package(
 ) -> dict[str, object]:
     """Idempotently publish @bloodb/bloodb to npm via Trusted Publishing (OIDC).
 
-    Queries `<package_name>@<version>` on the registry first:
+    Verifies that `<npm_dir>/package.json` matches the exact `package_name` and
+    `version` before invoking npm, then queries `<package_name>@<version>`:
       - Publishes ONLY on confirmed E404 absence.
       - If the exact version already exists, requires matching `version` and `gitHead`,
         skips the upload, and returns success so verification can proceed.
-      - Fails closed on any version/gitHead mismatch or inconclusive registry lookup.
+      - Fails closed on any manifest mismatch, version/gitHead mismatch, or
+        inconclusive registry lookup.
     """
+    resolved_package_name = package_name.strip() if isinstance(package_name, str) else ""
+    if not resolved_package_name:
+        raise ValueError("npm package name must not be empty")
+
     clean_version = pr._normalize_clean_version(
         version.strip() if version and version.strip() else pr.read_package_version(repo_root)
     )
@@ -1015,7 +1021,32 @@ def publish_npm_package(
     if not resolved_npm_dir.is_dir():
         raise FileNotFoundError(f"npm package directory not found: {resolved_npm_dir}")
 
-    spec = f"{package_name}@{clean_version}"
+    package_json_path = resolved_npm_dir / "package.json"
+    if package_json_path.is_symlink():
+        raise ValueError(f"npm package manifest must not be a symlink: {package_json_path}")
+    if not package_json_path.is_file():
+        raise FileNotFoundError(f"npm package manifest not found: {package_json_path}")
+    try:
+        manifest = json.loads(package_json_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {package_json_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected JSON object in {package_json_path}")
+
+    manifest_name = manifest.get("name")
+    if not isinstance(manifest_name, str) or manifest_name != resolved_package_name:
+        raise ValueError(
+            f"npm package.json name mismatch in {package_json_path}: "
+            f"expected {resolved_package_name!r}, found {manifest_name!r}"
+        )
+    manifest_version = manifest.get("version")
+    if not isinstance(manifest_version, str) or manifest_version != clean_version:
+        raise ValueError(
+            f"npm package.json version mismatch in {package_json_path}: "
+            f"expected {clean_version!r}, found {manifest_version!r}"
+        )
+
+    spec = f"{resolved_package_name}@{clean_version}"
     view_proc = subprocess.run(
         ["npm", "view", spec, "--json"],
         cwd=str(resolved_npm_dir),
@@ -1042,7 +1073,7 @@ def publish_npm_package(
             )
         meta_obj = verify_npm_metadata(raw_meta, clean_version, resolved_git_head)
         return {
-            "package_name": package_name,
+            "package_name": resolved_package_name,
             "version": clean_version,
             "expected_git_head": resolved_git_head,
             "published_git_head": meta_obj.get("gitHead"),
@@ -1073,7 +1104,7 @@ def publish_npm_package(
         print(pub_proc.stderr.strip(), file=sys.stderr)
 
     return {
-        "package_name": package_name,
+        "package_name": resolved_package_name,
         "version": clean_version,
         "expected_git_head": resolved_git_head,
         "action": "published",

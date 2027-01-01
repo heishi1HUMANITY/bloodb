@@ -1171,6 +1171,79 @@ class VerifyReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "npm publish @bloodb/bloodb@0.4.0 failed"):
                     vr.publish_npm_package(version="0.4.0", expected_git_head=head, repo_root=repo)
 
+            # 8. Local package.json version mismatch -> fails before invoking npm (no view or publish)
+            stale_npm_dir = repo / "npm-stale-version"
+            stale_npm_dir.mkdir()
+            (stale_npm_dir / "package.json").write_text(
+                json.dumps({"name": "@bloodb/bloodb", "version": "0.3.2"}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "npm package.json version mismatch"):
+                    vr.publish_npm_package(
+                        version="0.4.0",
+                        package_name="@bloodb/bloodb",
+                        expected_git_head=head,
+                        npm_dir=stale_npm_dir,
+                        repo_root=repo,
+                    )
+            mock_run.assert_not_called()
+
+            # 9. Local package.json name mismatch -> fails before invoking npm (no view or publish)
+            wrong_name_dir = repo / "npm-wrong-name"
+            wrong_name_dir.mkdir()
+            (wrong_name_dir / "package.json").write_text(
+                json.dumps({"name": "@other/bloodb", "version": "0.4.0"}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "npm package.json name mismatch"):
+                    vr.publish_npm_package(
+                        version="0.4.0",
+                        package_name="@bloodb/bloodb",
+                        expected_git_head=head,
+                        npm_dir=wrong_name_dir,
+                        repo_root=repo,
+                    )
+            mock_run.assert_not_called()
+
+            # Also verify querying a custom package_name against default @bloodb/bloodb manifest fails
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "npm package.json name mismatch"):
+                    vr.publish_npm_package(
+                        version="0.4.0",
+                        package_name="@other/bloodb",
+                        expected_git_head=head,
+                        repo_root=repo,
+                    )
+            mock_run.assert_not_called()
+
+            # 10. Missing or invalid package.json -> fails before invoking npm
+            empty_npm_dir = repo / "npm-missing-manifest"
+            empty_npm_dir.mkdir()
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaises(FileNotFoundError):
+                    vr.publish_npm_package(
+                        version="0.4.0",
+                        expected_git_head=head,
+                        npm_dir=empty_npm_dir,
+                        repo_root=repo,
+                    )
+            mock_run.assert_not_called()
+
+            bad_json_dir = repo / "npm-bad-json"
+            bad_json_dir.mkdir()
+            (bad_json_dir / "package.json").write_text("{not-json", encoding="utf-8")
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "Invalid JSON"):
+                    vr.publish_npm_package(
+                        version="0.4.0",
+                        expected_git_head=head,
+                        npm_dir=bad_json_dir,
+                        repo_root=repo,
+                    )
+            mock_run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
