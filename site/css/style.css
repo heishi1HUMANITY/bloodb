@@ -125,8 +125,10 @@ a:hover {
   outline-offset: 2px;
 }
 
-:target {
-  scroll-margin-top: 72px;
+:target,
+.section,
+details.disclosure {
+  scroll-margin-top: 80px;
 }
 
 .sr-only {
@@ -144,8 +146,13 @@ a:hover {
 .skip-link {
   position: fixed;
   left: 12px;
-  top: -100px;
+  top: 12px;
   z-index: 1000;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
   background: var(--crimson);
   color: #ffffff;
   font-family: var(--mono);
@@ -157,7 +164,10 @@ a:hover {
 }
 
 .skip-link:focus {
-  top: 12px;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  clip-path: none;
 }
 
 .hidden {
@@ -455,28 +465,28 @@ td code {
 }
 
 /* ==========================================================================
-   2. Hero + Performance Comparison
+   2. Hero + Interactive Performance Comparison
    ========================================================================== */
 .hero {
-  padding-block: clamp(48px, 8vw, 96px);
+  padding-block: clamp(48px, 7.5vw, 92px);
 }
 
 .hero-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
-  gap: clamp(32px, 5vw, 68px);
+  gap: clamp(32px, 5vw, 72px);
   align-items: center;
 }
 
 @media (max-width: 920px) {
   .hero-grid {
     grid-template-columns: minmax(0, 1fr);
-    gap: 36px;
+    gap: 40px;
   }
 }
 
 .hero-copy,
-.hero-chart {
+.hero-perf {
   min-width: 0;
 }
 
@@ -484,21 +494,30 @@ td code {
   color: var(--muted);
   font-size: 1.05rem;
   line-height: 1.55;
-  max-width: 48ch;
-  margin: 0 0 26px;
+  max-width: 44ch;
+  margin: 0 0 24px;
 }
 
 .install-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-control);
   border-radius: var(--radius);
   padding: 6px 6px 6px 14px;
   width: 100%;
-  max-width: 440px;
+  max-width: 430px;
   margin-bottom: 20px;
+}
+
+.install-cmd-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .install-prompt {
@@ -513,28 +532,10 @@ td code {
   font-family: var(--mono);
   font-size: 0.88rem;
   color: var(--ink-strong);
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow-x: auto;
   white-space: nowrap;
   background: transparent;
   border: 0;
   padding: 0;
-}
-
-@media (max-width: 420px) {
-  .install-bar {
-    gap: 6px;
-    padding: 5px 5px 5px 10px;
-  }
-  .install-prompt,
-  .install-bar code {
-    font-size: 0.78rem;
-  }
-  .btn-copy {
-    padding: 5px 8px;
-    font-size: 0.74rem;
-  }
 }
 
 .btn-copy {
@@ -556,6 +557,27 @@ td code {
   color: var(--ink-strong);
 }
 
+/* On narrow mobile screens (<= 440px, incl. 320px/375px/390px), stack Copy below
+   and omit the leading $ prompt so the entire install command renders without scrolling */
+@media (max-width: 440px) {
+  .install-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 9px 11px;
+  }
+  .install-prompt {
+    display: none;
+  }
+  .install-bar code {
+    font-size: 0.8125rem;
+    line-height: 1.35;
+  }
+  .btn-copy {
+    align-self: flex-end;
+  }
+}
+
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
@@ -571,7 +593,7 @@ td code {
   font-size: 0.84rem;
   line-height: 1.5;
   color: var(--muted);
-  max-width: 52ch;
+  max-width: 48ch;
 }
 
 .hero-scope-note strong {
@@ -579,32 +601,195 @@ td code {
   font-weight: 600;
 }
 
-/* Hero Chart & Shared Linear Horizontal Bar Charts */
-.hero-chart {
+/* Hero Right Column: Bold Performance Typography + Borderless Interactive Timeline */
+.hero-perf {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.hero-stat-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hero-multiplier {
+  font-family: var(--sans);
+  font-size: clamp(4.25rem, 8.2vw, 7rem);
+  font-weight: 800;
+  line-height: 0.92;
+  letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+  color: var(--crimson);
+}
+
+.hero-multiplier-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hero-multiplier-title {
   margin: 0;
-  padding: 24px 24px 20px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  font-size: 1.125rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--ink-strong);
 }
 
-@media (max-width: 480px) {
-  .hero-chart {
-    padding: 18px 14px 16px;
-  }
+.hero-multiplier-sub {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--muted);
 }
 
-.hero-chart-head {
+.hero-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+.tl-head {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 6px 12px;
-  padding-bottom: 16px;
-  margin-bottom: 18px;
-  border-bottom: 1px solid var(--border);
+  gap: 4px 12px;
 }
 
+.tl-eyebrow {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.tl-scale-note {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.tl-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tl-row-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.tl-label {
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.tl-label-strong {
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+
+.tl-val {
+  font-family: var(--mono);
+  font-size: 0.88rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-strong);
+  white-space: nowrap;
+}
+
+.tl-val-accent {
+  color: var(--crimson-text);
+}
+
+.tl-track {
+  position: relative;
+  width: 100%;
+  height: 14px;
+  background: var(--bar-track);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+/* Strictly proportional width without artificial min-width distortion */
+.tl-bar {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  height: 100%;
+  width: 0;
+}
+
+.tl-bar-baseline {
+  background: var(--bar-baseline);
+}
+
+.tl-bar-accent {
+  background: var(--crimson);
+}
+
+.tl-cycles-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.tl-cycle-rect {
+  fill: var(--crimson);
+}
+
+.tl-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-height: 1.45em;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-equiv {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.tl-elapsed {
+  color: var(--muted);
+}
+
+.hero-perf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.hero-perf-footnote {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* Shared Linear Horizontal Bar Charts (Benchmarks section) */
 .chart-title {
   font-family: var(--mono);
   font-size: 0.9rem;
@@ -715,7 +900,7 @@ td code {
 
 .bar-fill {
   height: 100%;
-  min-width: 4px;
+  min-width: 3px;
   border-radius: 2px;
 }
 
@@ -747,28 +932,11 @@ td code {
   color: var(--muted);
 }
 
-.hero-chart-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 14px;
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-}
-
-.chart-meta {
-  font-family: var(--mono);
-  font-size: 0.74rem;
-  color: var(--muted);
-}
-
 /* ==========================================================================
-   3. How it works — SVG Architecture & Interactive Lifecycle
+   3. How it works — Simplified Bidirectional SVG & Compact Lifecycle Rail
    ========================================================================== */
 .arch-figure {
-  margin: 0 0 32px;
+  margin: 0 0 24px;
   padding: 20px;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
@@ -777,7 +945,7 @@ td code {
 
 @media (max-width: 520px) {
   .arch-figure {
-    padding: 12px;
+    padding: 12px 8px;
   }
 }
 
@@ -785,6 +953,11 @@ td code {
   width: 100%;
   height: auto;
   display: block;
+}
+
+.arch-svg-desktop {
+  max-width: 860px;
+  margin: 0 auto;
 }
 
 .arch-svg-mobile {
@@ -797,7 +970,7 @@ td code {
   }
   .arch-svg-mobile {
     display: block;
-    max-width: 340px;
+    max-width: 300px;
     margin: 0 auto;
   }
 }
@@ -813,19 +986,13 @@ td code {
   font-family: var(--mono);
   font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
 }
 
 .arch-node rect {
   fill: var(--bg-elevated);
   stroke: var(--border-control);
   stroke-width: 1.2;
-}
-
-.arch-node-wire rect {
-  fill: var(--bg);
-  stroke: var(--border-control);
-  stroke-dasharray: 3 3;
 }
 
 .arch-node-accent rect {
@@ -849,7 +1016,7 @@ td code {
 .svg-node-title {
   fill: var(--ink-strong);
   font-family: var(--sans);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -859,47 +1026,63 @@ td code {
   font-size: 10px;
 }
 
+.svg-edge-label {
+  fill: var(--ink);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.svg-edge-sub {
+  fill: var(--muted);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
 .arch-edge {
   stroke: var(--border-control);
-  stroke-width: 1.5;
+  stroke-width: 1.4;
   color: var(--border-control);
+  opacity: 0.7;
 }
 
-.arch-edge.is-active {
+.arch-svg.has-active-step .arch-edge:not(.is-active) {
+  opacity: 0.2;
+}
+
+.arch-edge-query.is-active {
   stroke: var(--crimson);
-  stroke-width: 2.2;
+  stroke-width: 2.3;
   color: var(--crimson);
+  opacity: 1;
 }
 
-/* Lifecycle Strip */
+.arch-svg-desktop .arch-edge-query.is-active {
+  marker-end: url(#arrow-query-h);
+}
+
+.arch-svg-mobile .arch-edge-query.is-active {
+  marker-end: url(#arrow-query-v);
+}
+
+.arch-edge-result.is-active {
+  stroke: var(--st-verified);
+  stroke-width: 2.3;
+  color: var(--st-verified);
+  opacity: 1;
+}
+
+.arch-svg-desktop .arch-edge-result.is-active {
+  marker-end: url(#arrow-result-h);
+}
+
+.arch-svg-mobile .arch-edge-result.is-active {
+  marker-end: url(#arrow-result-v);
+}
+
+/* Compact Lifecycle Rail */
 .lifecycle-block {
-  margin-bottom: 28px;
-}
-
-.lifecycle-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
-}
-
-.lifecycle-title {
-  margin: 0 0 2px;
-}
-
-.lifecycle-sub {
-  margin: 0;
-  font-family: var(--mono);
-  font-size: 0.78rem;
-  color: var(--muted);
-}
-
-.lifecycle-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  margin-bottom: 18px;
 }
 
 .lifecycle-steps {
@@ -912,9 +1095,9 @@ td code {
   border-bottom: 1px solid var(--border);
 }
 
-@media (max-width: 900px) {
+@media (max-width: 680px) {
   .lifecycle-steps {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -927,31 +1110,34 @@ td code {
   border-right: 0;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 680px) {
   .lifecycle-step {
-    border-right: 0;
     border-bottom: 1px solid var(--border);
   }
+  .lifecycle-step:nth-child(even) {
+    border-right: 0;
+  }
   .lifecycle-step:last-child {
+    grid-column: 1 / -1;
+    border-right: 0;
     border-bottom: 0;
   }
 }
 
 .lifecycle-step-btn {
   width: 100%;
-  height: 100%;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding: 14px 14px 16px;
+  align-items: baseline;
+  gap: 8px;
+  padding: 12px 14px;
   text-align: left;
   background: transparent;
   border: 0;
   border-top: 2px solid transparent;
   color: var(--ink);
   cursor: pointer;
-  font-family: var(--sans);
+  font-family: var(--mono);
+  white-space: nowrap;
 }
 
 .lifecycle-step-btn:hover {
@@ -963,8 +1149,11 @@ td code {
   border-top-color: var(--crimson);
 }
 
+.lifecycle-step[data-dir="result"] .lifecycle-step-btn[aria-pressed="true"] {
+  border-top-color: var(--st-verified);
+}
+
 .step-num {
-  font-family: var(--mono);
   font-size: 0.72rem;
   color: var(--muted);
 }
@@ -973,58 +1162,49 @@ td code {
   color: var(--crimson-text);
 }
 
+.lifecycle-step[data-dir="result"] .lifecycle-step-btn[aria-pressed="true"] .step-num {
+  color: var(--st-verified);
+}
+
 .step-phase {
-  font-family: var(--mono);
-  font-size: 0.84rem;
+  font-size: 0.82rem;
   font-weight: 600;
   color: var(--ink-strong);
 }
 
-.step-desc {
-  font-size: 0.8rem;
-  line-height: 1.45;
-  color: var(--muted);
+.lifecycle-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-top: 12px;
 }
 
 .lifecycle-caption {
-  margin: 10px 0 0;
-  font-size: 0.82rem;
-  color: var(--muted);
-}
-
-.lifecycle-caption strong {
-  color: var(--ink);
-}
-
-/* Native vs WASM Runtime Distinction */
-.runtime-split {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 24px;
-  padding-top: 20px;
-  border-top: 1px solid var(--border);
-}
-
-@media (max-width: 700px) {
-  .runtime-split {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
-  }
-}
-
-.runtime-label {
-  display: block;
-  font-family: var(--mono);
-  font-size: 0.8rem;
-  font-weight: 600;
-  color: var(--ink-strong);
-  margin-bottom: 4px;
-}
-
-.runtime-item p {
   margin: 0;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
   color: var(--muted);
+}
+
+.lifecycle-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.how-footnote {
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.how-footnote a {
+  margin-left: 6px;
+  white-space: nowrap;
 }
 
 /* ==========================================================================
@@ -1654,7 +1834,7 @@ td code {
 .compat-cat-row {
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 8.5rem;
   align-items: center;
   gap: 8px 20px;
   padding: 9px 6px;
@@ -1693,6 +1873,7 @@ td code {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   white-space: nowrap;
+  text-align: right;
 }
 
 .stacked-bar {
@@ -2088,6 +2269,8 @@ tbody tr:last-child td {
    ========================================================================== */
 @media (forced-colors: active) {
   .bar-fill,
+  .tl-bar,
+  .tl-cycle-rect,
   .stacked-bar > span,
   .score-mini-fill {
     forced-color-adjust: none;

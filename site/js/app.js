@@ -173,47 +173,84 @@ function initTabs() {
 }
 
 function initDisclosureAnchors() {
-  function openTargetDetails(id) {
+  function openTargetDetails(id, scrollIntoView = false) {
     if (!id) return;
     const el = document.getElementById(id);
     if (!el) return;
     const details = el.tagName === "DETAILS" ? el : el.closest("details");
     if (details) details.open = true;
+    if (scrollIntoView) {
+      const reduced =
+        Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      window.requestAnimationFrame(() => {
+        el.scrollIntoView({ block: "start", behavior: reduced ? "auto" : "smooth" });
+      });
+    }
   }
 
   for (const link of document.querySelectorAll("[data-open-details]")) {
-    link.addEventListener("click", () => {
-      openTargetDetails(link.dataset.openDetails);
+    link.addEventListener("click", (ev) => {
+      const targetId = link.dataset.openDetails;
+      if (!targetId) return;
+      const el = document.getElementById(targetId);
+      if (!el) return;
+      ev.preventDefault();
+      openTargetDetails(targetId, true);
+      if (window.location.hash !== `#${targetId}`) {
+        try {
+          window.history.pushState(null, "", `#${targetId}`);
+        } catch {
+          window.location.hash = `#${targetId}`;
+        }
+      }
+      const summary = el.tagName === "DETAILS" ? el.querySelector(":scope > summary") : null;
+      if (summary && typeof summary.focus === "function") {
+        summary.focus({ preventScroll: true });
+      }
     });
   }
 
-  const openFromHash = () => {
+  const openFromHash = (shouldScroll) => {
     const hash = window.location.hash.replace(/^#/, "");
-    if (hash) openTargetDetails(hash);
+    if (hash) openTargetDetails(hash, shouldScroll);
   };
-  openFromHash();
-  window.addEventListener("hashchange", openFromHash);
+  openFromHash(false);
+  window.addEventListener("hashchange", () => openFromHash(true));
+
+  return () => {
+    const hash = window.location.hash.replace(/^#/, "");
+    if (!hash) return;
+    const el = document.getElementById(hash);
+    if (el && (el.tagName === "DETAILS" || el.closest("details"))) {
+      openTargetDetails(hash, true);
+    }
+  };
 }
 
 function initLifecycleDiagram() {
   const stepItems = Array.from(document.querySelectorAll("#lifecycle-steps .lifecycle-step"));
+  const svgs = Array.from(document.querySelectorAll(".arch-svg"));
   const playBtn = document.getElementById("lifecycle-play-btn");
   const resetBtn = document.getElementById("lifecycle-reset-btn");
   const statusEl = document.getElementById("lifecycle-status");
   if (!stepItems.length || !playBtn) return;
 
+  const DEFAULT_CAPTION_HTML = statusEl ? statusEl.innerHTML : "";
   const STEP_CAPTIONS = [
-    "Step 1/5 — Process spawn: await start() launches a standalone bloodb child process on an OS-assigned ephemeral port.",
-    "Step 2/5 — Driver connect: Your MongoDB driver opens a Wire TCP session to db.getUri('test').",
-    "Step 3/5 — Query sent: Standard OP_MSG BSON commands flow over TCP into BlooDB's wire gateway and query engine.",
-    "Step 4/5 — Result returned: BlooDB evaluates filters, indexes, or aggregations against storage and returns BSON documents.",
-    "Step 5/5 — Process terminated: await db.stop() sends SIGTERM and releases the ephemeral port and in-memory state.",
+    "01 Start — await start() spawns a local bloodb child process on an ephemeral port.",
+    "02 Connect — Your MongoDB driver opens a Wire Protocol TCP session to db.getUri().",
+    "03 Query → — Tests → Driver → BlooDB Engine → Storage (OP_MSG BSON request).",
+    "04 ← Result — Storage → BlooDB Engine → Driver → Tests (BSON response).",
+    "05 Dispose — await db.stop() terminates the process and releases memory.",
   ];
 
   let timer = null;
   let activeIndex = -1;
 
   function clearDiagramHighlights() {
+    for (const svg of svgs) {
+      svg.classList.remove("has-active-step");
+    }
     for (const el of document.querySelectorAll(".arch-node.is-active, .arch-edge.is-active")) {
       el.classList.remove("is-active");
     }
@@ -224,7 +261,8 @@ function initLifecycleDiagram() {
       window.clearInterval(timer);
       timer = null;
     }
-    playBtn.textContent = "Replay lifecycle";
+    playBtn.textContent = "▶ Run lifecycle";
+    playBtn.setAttribute("aria-pressed", "false");
   }
 
   function setStep(idx) {
@@ -236,11 +274,12 @@ function initLifecycleDiagram() {
     });
 
     if (idx < 0 || idx >= stepItems.length) {
-      if (statusEl) {
-        statusEl.textContent =
-          "Select any step or press Replay lifecycle to highlight each phase across the architecture diagram.";
-      }
+      if (statusEl) statusEl.innerHTML = DEFAULT_CAPTION_HTML;
       return;
+    }
+
+    for (const svg of svgs) {
+      svg.classList.add("has-active-step");
     }
 
     const item = stepItems[idx];
@@ -278,10 +317,11 @@ function initLifecycleDiagram() {
       return;
     }
     const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const intervalMs = reduced ? 1600 : 1150;
+    const intervalMs = reduced ? 1500 : 1100;
     let current = 0;
     setStep(current);
-    playBtn.textContent = "Stop";
+    playBtn.textContent = "■ Stop";
+    playBtn.setAttribute("aria-pressed", "true");
     timer = window.setInterval(() => {
       current += 1;
       if (current >= stepItems.length) {
@@ -305,8 +345,10 @@ document.addEventListener("DOMContentLoaded", () => {
   initMobileNav();
   initCopyButtons();
   initTabs();
-  initDisclosureAnchors();
+  const resyncDisclosureHash = initDisclosureAnchors();
   initLifecycleDiagram();
-  void initDashboards();
+  void initDashboards().then(() => {
+    resyncDisclosureHash();
+  });
   initPlayground();
 });

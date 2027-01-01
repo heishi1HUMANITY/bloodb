@@ -85,13 +85,14 @@
         <div class="hero-copy">
           <h1 id="hero-heading">MongoDB for tests.<br>Ready in milliseconds.</h1>
           <p class="hero-lead">
-            A lightweight MongoDB-compatible database for local development and CI.
-            Single standalone binary, zero runtime dependencies, no Docker required.
+            A lightweight MongoDB-compatible database for local development and CI. No Docker required.
           </p>
 
           <div class="install-bar" role="group" aria-label="Install command">
-            <span class="install-prompt" aria-hidden="true">$</span>
-            <code id="hero-install-cmd">npm install -D @bloodb/bloodb</code>
+            <div class="install-cmd-wrap">
+              <span class="install-prompt" aria-hidden="true">$</span>
+              <code id="hero-install-cmd">npm install -D @bloodb/bloodb</code>
+            </div>
             <button
               type="button"
               class="btn-copy"
@@ -106,26 +107,80 @@
           </div>
 
           <p class="hero-scope-note" role="note">
-            <strong>Development &amp; testing only:</strong> BlooDB v0.3 is not recommended for production deployments yet.
-            <a href="#docs-nonprod" data-open-details="docs-nonprod">Read scope &amp; limitations</a>.
+            <strong>Development &amp; testing only:</strong> BlooDB v0.3 is not recommended for production yet.
+            <a href="#docs-nonprod" data-open-details="docs-nonprod">Scope &amp; limitations</a>.
           </p>
         </div>
 
-        <figure class="hero-chart" id="hero-bench-panel" aria-labelledby="hero-chart-title">
-          <div class="hero-chart-head">
-            <figcaption id="hero-chart-title" class="chart-title">Start + Ping + Stop</figcaption>
-            <span class="chart-direction">Lower is better</span>
+        <div class="hero-perf" id="hero-bench-panel" aria-labelledby="hero-perf-label">
+          <div class="hero-stat-header">
+            <div id="hero-multiplier-value" class="hero-multiplier" aria-label="Lifecycle speedup multiplier">—</div>
+            <div class="hero-multiplier-meta">
+              <p id="hero-perf-label" class="hero-multiplier-title">faster lifecycle</p>
+              <p class="hero-multiplier-sub">Start + Ping + Stop vs <code>mongodb-memory-server</code></p>
+            </div>
           </div>
 
-          <div id="hero-bench-bars" class="bar-chart" role="img" aria-label="Startup, ping, and stop latency comparison loading from benchmark data">
-            <div class="chart-loading">Loading measured benchmark data…</div>
+          <div
+            id="hero-timeline"
+            class="hero-timeline"
+            data-timeline-state="idle"
+            role="figure"
+            aria-label="Start, ping, and stop latency comparison loading from benchmark data"
+          >
+            <div class="tl-head">
+              <span id="hero-tl-eyebrow" class="tl-eyebrow">START + PING + STOP</span>
+              <span class="tl-scale-note">Linear scale · Lower is better</span>
+            </div>
+
+            <div class="tl-row">
+              <div class="tl-row-meta">
+                <span class="tl-label">mongodb-memory-server</span>
+                <span id="hero-mongo-ms" class="tl-val">—</span>
+              </div>
+              <div id="hero-track-mongo" class="tl-track">
+                <div id="hero-bar-mongo" class="tl-bar tl-bar-baseline"></div>
+              </div>
+            </div>
+
+            <div class="tl-row">
+              <div class="tl-row-meta">
+                <span class="tl-label tl-label-strong">BlooDB · In-memory</span>
+                <span id="hero-bloodb-ms" class="tl-val tl-val-accent">—</span>
+              </div>
+              <div id="hero-track-bloodb" class="tl-track">
+                <div id="hero-bar-bloodb" class="tl-bar tl-bar-accent"></div>
+                <svg
+                  id="hero-cycles-svg"
+                  class="tl-cycles-svg"
+                  viewBox="0 0 1000 14"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                ></svg>
+              </div>
+            </div>
+
+            <div class="tl-summary-row">
+              <span id="hero-equiv-readout" class="tl-equiv">≈ — equivalent lifecycles</span>
+              <span id="hero-elapsed-readout" class="tl-elapsed" aria-hidden="true"></span>
+            </div>
           </div>
 
-          <div class="hero-chart-foot">
-            <span id="hero-bench-meta" class="chart-meta">Median of 5 interleaved runs</span>
-            <a class="text-link text-link-sm" href="#benchmarks">View methodology <span aria-hidden="true">↓</span></a>
+          <div class="hero-perf-actions">
+            <button id="hero-replay-btn" type="button" class="btn-ghost btn-sm">▶ Replay comparison</button>
+            <a
+              id="hero-methodology-link"
+              class="text-link text-link-sm"
+              href="#bench-method-details"
+              data-open-details="bench-method-details"
+            >View methodology <span aria-hidden="true">↗</span></a>
           </div>
-        </figure>
+
+          <p id="hero-bench-meta" class="hero-perf-footnote">
+            Equivalent lifecycles calculated from median benchmark times.
+          </p>
+          <div id="hero-tl-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+        </div>
       </div>
     </section>
 
@@ -135,223 +190,193 @@
         <header class="section-head">
           <h2 id="how-heading">How it works</h2>
           <p class="section-lead">
-            Your existing MongoDB driver connects to a local BlooDB process over the standard TCP Wire Protocol — no Docker daemon or test rewrite.
+            Your existing MongoDB driver connects to a local BlooDB process over the MongoDB Wire Protocol.
           </p>
         </header>
 
-        <!-- Architecture Schematic: Desktop horizontal + Mobile vertical -->
+        <!-- Simplified Architecture Schematic: Desktop horizontal + Mobile vertical -->
         <figure class="arch-figure" aria-labelledby="arch-caption">
           <svg
             class="arch-svg arch-svg-desktop"
-            viewBox="0 0 1040 184"
+            viewBox="0 0 860 226"
             role="img"
             aria-labelledby="arch-svg-title arch-svg-desc"
           >
-            <title id="arch-svg-title">BlooDB test runtime architecture flow</title>
-            <desc id="arch-svg-desc">Your application or test suite talks through an existing MongoDB driver over the MongoDB Wire Protocol (TCP OP_MSG) to a local BlooDB process containing the Query Engine and In-Memory or Disk Storage.</desc>
+            <title id="arch-svg-title">BlooDB test runtime architecture</title>
+            <desc id="arch-svg-desc">Your tests connect via a MongoDB driver over TCP Wire Protocol to a local BlooDB process running the query engine and in-memory or disk storage, with bidirectional query and result flow.</desc>
             <defs>
-              <marker id="arrow-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+              <marker id="arrow-muted-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--border-control)" stroke-width="1.7" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-query-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--crimson)" stroke-width="1.9" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-result-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--st-verified)" stroke-width="1.9" stroke-linecap="square"/>
               </marker>
             </defs>
 
-            <!-- Process boundary frame around BlooDB Process -> Query Engine -> Storage -->
-            <rect class="svg-boundary" x="518" y="12" width="510" height="160" rx="3" stroke-dasharray="4 4"/>
-            <text class="svg-boundary-label" x="534" y="31">BLOODB CHILD PROCESS (STANDALONE BINARY · EPHEMERAL PORT)</text>
+            <!-- BlooDB Process boundary -->
+            <rect class="svg-boundary" x="582" y="14" width="262" height="198" rx="3" stroke-dasharray="4 4"/>
+            <text class="svg-boundary-label" x="596" y="32">BLOODB PROCESS</text>
 
-            <!-- Node 1: App / Tests -->
+            <!-- Node 1: Your tests -->
             <g class="arch-node" data-arch-node="app">
-              <rect x="12" y="50" width="144" height="84" rx="3"/>
-              <text class="svg-node-title" x="84" y="83" text-anchor="middle">App / Tests</text>
-              <text class="svg-node-sub" x="84" y="105" text-anchor="middle">Vitest · Jest · Pytest</text>
+              <rect x="16" y="44" width="180" height="72" rx="3"/>
+              <text class="svg-node-title" x="106" y="75" text-anchor="middle">Your tests</text>
+              <text class="svg-node-sub" x="106" y="96" text-anchor="middle">Vitest · Jest · Pytest</text>
             </g>
 
-            <!-- Edge 1->2 -->
-            <line class="arch-edge" data-arch-edge="driver" x1="156" y1="92" x2="184" y2="92" marker-end="url(#arrow-h)"/>
+            <!-- Bidirectional edges 1 <-> 2 -->
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-driver" x1="196" y1="69" x2="274" y2="69" marker-end="url(#arrow-muted-h)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-driver" x1="278" y1="91" x2="200" y2="91" marker-end="url(#arrow-muted-h)"/>
 
             <!-- Node 2: MongoDB Driver -->
             <g class="arch-node" data-arch-node="driver">
-              <rect x="188" y="50" width="148" height="84" rx="3"/>
-              <text class="svg-node-title" x="262" y="82" text-anchor="middle">MongoDB Driver</text>
-              <text class="svg-node-sub" x="262" y="103" text-anchor="middle">mongodb · mongoose</text>
-              <text class="svg-node-sub" x="262" y="118" text-anchor="middle">pymongo</text>
+              <rect x="280" y="44" width="196" height="72" rx="3"/>
+              <text class="svg-node-title" x="378" y="75" text-anchor="middle">MongoDB Driver</text>
+              <text class="svg-node-sub" x="378" y="96" text-anchor="middle">mongodb · mongoose · pymongo</text>
             </g>
 
-            <!-- Edge 2->3 -->
-            <line class="arch-edge" data-arch-edge="wire" x1="336" y1="92" x2="364" y2="92" marker-end="url(#arrow-h)"/>
+            <!-- Bidirectional edges 2 <-> 3 (Wire Protocol) -->
+            <text class="svg-edge-label" x="529" y="54" text-anchor="middle">Wire Protocol</text>
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-wire" x1="476" y1="69" x2="590" y2="69" marker-end="url(#arrow-muted-h)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-wire" x1="594" y1="91" x2="480" y2="91" marker-end="url(#arrow-muted-h)"/>
+            <text class="svg-edge-sub" x="529" y="111" text-anchor="middle">OP_MSG · TCP</text>
 
-            <!-- Node 3: Wire Protocol -->
-            <g class="arch-node arch-node-wire" data-arch-node="wire">
-              <rect x="368" y="50" width="128" height="84" rx="3"/>
-              <text class="svg-node-title" x="432" y="82" text-anchor="middle">Wire Protocol</text>
-              <text class="svg-node-sub" x="432" y="103" text-anchor="middle">OP_MSG / BSON</text>
-              <text class="svg-node-sub" x="432" y="118" text-anchor="middle">127.0.0.1:&lt;port&gt;</text>
-            </g>
-
-            <!-- Edge 3->4 -->
-            <line class="arch-edge" data-arch-edge="process" x1="496" y1="92" x2="532" y2="92" marker-end="url(#arrow-h)"/>
-
-            <!-- Node 4: Wire Gateway -->
-            <g class="arch-node arch-node-accent" data-arch-node="process">
-              <rect x="536" y="50" width="134" height="84" rx="3"/>
-              <text class="svg-node-title" x="603" y="82" text-anchor="middle">Wire Gateway</text>
-              <text class="svg-node-sub" x="603" y="103" text-anchor="middle">TCP reactor</text>
-              <text class="svg-node-sub" x="603" y="118" text-anchor="middle">command router</text>
-            </g>
-
-            <!-- Edge 4->5 -->
-            <line class="arch-edge" data-arch-edge="engine" x1="670" y1="92" x2="696" y2="92" marker-end="url(#arrow-h)"/>
-
-            <!-- Node 5: Query Engine -->
+            <!-- Node 3: BlooDB Engine -->
             <g class="arch-node arch-node-accent" data-arch-node="engine">
-              <rect x="700" y="50" width="138" height="84" rx="3"/>
-              <text class="svg-node-title" x="769" y="82" text-anchor="middle">Query Engine</text>
-              <text class="svg-node-sub" x="769" y="103" text-anchor="middle">MQL · Aggregation</text>
-              <text class="svg-node-sub" x="769" y="118" text-anchor="middle">B-Tree · BM25 · Vec</text>
+              <rect x="596" y="44" width="234" height="72" rx="3"/>
+              <text class="svg-node-title" x="713" y="75" text-anchor="middle">BlooDB Engine</text>
+              <text class="svg-node-sub" x="713" y="96" text-anchor="middle">MQL · Aggregation · Search</text>
             </g>
 
-            <!-- Edge 5->6 -->
-            <line class="arch-edge" data-arch-edge="storage" x1="838" y1="92" x2="864" y2="92" marker-end="url(#arrow-h)"/>
+            <!-- Bidirectional vertical edges 3 <-> 4 -->
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-storage" x1="699" y1="116" x2="699" y2="146" marker-end="url(#arrow-muted-h)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-storage" x1="727" y1="150" x2="727" y2="120" marker-end="url(#arrow-muted-h)"/>
 
-            <!-- Node 6: Storage -->
+            <!-- Node 4: Storage -->
             <g class="arch-node arch-node-storage" data-arch-node="storage">
-              <rect x="868" y="50" width="146" height="84" rx="3"/>
-              <text class="svg-node-title" x="941" y="82" text-anchor="middle">Storage</text>
-              <text class="svg-node-sub" x="941" y="103" text-anchor="middle">In-memory (default)</text>
-              <text class="svg-node-sub" x="941" y="118" text-anchor="middle">Disk (WAL + Pages)</text>
+              <rect x="596" y="152" width="234" height="48" rx="3"/>
+              <text class="svg-node-title" x="713" y="173" text-anchor="middle">Storage</text>
+              <text class="svg-node-sub" x="713" y="190" text-anchor="middle">In-memory / Disk</text>
             </g>
           </svg>
 
-          <!-- Mobile vertical diagram (shown < 768px) -->
+          <!-- Mobile vertical diagram (shown <= 760px) -->
           <svg
             class="arch-svg arch-svg-mobile"
-            viewBox="0 0 320 510"
+            viewBox="0 0 300 412"
             role="img"
             aria-labelledby="arch-svg-m-title arch-svg-m-desc"
           >
-            <title id="arch-svg-m-title">BlooDB test runtime architecture flow</title>
-            <desc id="arch-svg-m-desc">Vertical schematic from Your App and Tests through MongoDB Driver and Wire Protocol to the BlooDB process, Query Engine, and In-Memory or Disk Storage.</desc>
+            <title id="arch-svg-m-title">BlooDB test runtime architecture</title>
+            <desc id="arch-svg-m-desc">Vertical flow from Your tests through MongoDB Driver over Wire Protocol into the BlooDB Engine and In-memory or Disk storage.</desc>
             <defs>
-              <marker id="arrow-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+              <marker id="arrow-muted-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--border-control)" stroke-width="1.7" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-query-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--crimson)" stroke-width="1.9" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-result-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--st-verified)" stroke-width="1.9" stroke-linecap="square"/>
               </marker>
             </defs>
 
-            <rect class="svg-boundary" x="14" y="250" width="292" height="250" rx="3" stroke-dasharray="4 4"/>
-            <text class="svg-boundary-label" x="26" y="268">BLOODB CHILD PROCESS</text>
+            <rect class="svg-boundary" x="14" y="216" width="272" height="186" rx="3" stroke-dasharray="4 4"/>
+            <text class="svg-boundary-label" x="28" y="233">BLOODB PROCESS</text>
 
             <g class="arch-node" data-arch-node="app">
-              <rect x="28" y="10" width="264" height="54" rx="3"/>
-              <text class="svg-node-title" x="160" y="34" text-anchor="middle">Your Application / Tests</text>
-              <text class="svg-node-sub" x="160" y="52" text-anchor="middle">Vitest · Jest · Pytest</text>
+              <rect x="28" y="10" width="244" height="56" rx="3"/>
+              <text class="svg-node-title" x="150" y="34" text-anchor="middle">Your tests</text>
+              <text class="svg-node-sub" x="150" y="52" text-anchor="middle">Vitest · Jest · Pytest</text>
             </g>
-            <line class="arch-edge" data-arch-edge="driver" x1="160" y1="64" x2="160" y2="88" marker-end="url(#arrow-v)"/>
+
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-driver" x1="138" y1="66" x2="138" y2="100" marker-end="url(#arrow-muted-v)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-driver" x1="162" y1="104" x2="162" y2="70" marker-end="url(#arrow-muted-v)"/>
 
             <g class="arch-node" data-arch-node="driver">
-              <rect x="28" y="92" width="264" height="54" rx="3"/>
-              <text class="svg-node-title" x="160" y="116" text-anchor="middle">Existing MongoDB Driver</text>
-              <text class="svg-node-sub" x="160" y="134" text-anchor="middle">mongodb · mongoose · pymongo</text>
+              <rect x="28" y="106" width="244" height="56" rx="3"/>
+              <text class="svg-node-title" x="150" y="130" text-anchor="middle">MongoDB Driver</text>
+              <text class="svg-node-sub" x="150" y="148" text-anchor="middle">mongodb · mongoose · pymongo</text>
             </g>
-            <line class="arch-edge" data-arch-edge="wire" x1="160" y1="146" x2="160" y2="170" marker-end="url(#arrow-v)"/>
 
-            <g class="arch-node arch-node-wire" data-arch-node="wire">
-              <rect x="28" y="174" width="264" height="54" rx="3"/>
-              <text class="svg-node-title" x="160" y="198" text-anchor="middle">MongoDB Wire Protocol</text>
-              <text class="svg-node-sub" x="160" y="216" text-anchor="middle">OP_MSG / BSON over TCP 127.0.0.1:&lt;port&gt;</text>
-            </g>
-            <line class="arch-edge" data-arch-edge="process" x1="160" y1="228" x2="160" y2="278" marker-end="url(#arrow-v)"/>
-
-            <g class="arch-node arch-node-accent" data-arch-node="process">
-              <rect x="28" y="282" width="264" height="52" rx="3"/>
-              <text class="svg-node-title" x="160" y="305" text-anchor="middle">BlooDB Wire Gateway</text>
-              <text class="svg-node-sub" x="160" y="323" text-anchor="middle">Non-blocking TCP reactor &amp; command router</text>
-            </g>
-            <line class="arch-edge" data-arch-edge="engine" x1="160" y1="334" x2="160" y2="354" marker-end="url(#arrow-v)"/>
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-wire" x1="138" y1="162" x2="138" y2="238" marker-end="url(#arrow-muted-v)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-wire" x1="162" y1="242" x2="162" y2="166" marker-end="url(#arrow-muted-v)"/>
+            <text class="svg-edge-label" x="176" y="192" text-anchor="start">Wire Protocol</text>
+            <text class="svg-edge-sub" x="176" y="206" text-anchor="start">OP_MSG · TCP</text>
 
             <g class="arch-node arch-node-accent" data-arch-node="engine">
-              <rect x="28" y="358" width="264" height="52" rx="3"/>
-              <text class="svg-node-title" x="160" y="381" text-anchor="middle">Query Engine</text>
-              <text class="svg-node-sub" x="160" y="399" text-anchor="middle">MQL · 12-stage Aggregation · B-Tree / BM25 / Vector</text>
+              <rect x="28" y="244" width="244" height="56" rx="3"/>
+              <text class="svg-node-title" x="150" y="268" text-anchor="middle">BlooDB Engine</text>
+              <text class="svg-node-sub" x="150" y="286" text-anchor="middle">MQL · Aggregation · Search</text>
             </g>
-            <line class="arch-edge" data-arch-edge="storage" x1="160" y1="410" x2="160" y2="430" marker-end="url(#arrow-v)"/>
+
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-storage" x1="138" y1="300" x2="138" y2="332" marker-end="url(#arrow-muted-v)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-storage" x1="162" y1="336" x2="162" y2="304" marker-end="url(#arrow-muted-v)"/>
 
             <g class="arch-node arch-node-storage" data-arch-node="storage">
-              <rect x="28" y="434" width="264" height="52" rx="3"/>
-              <text class="svg-node-title" x="160" y="457" text-anchor="middle">In-Memory / Disk Storage</text>
-              <text class="svg-node-sub" x="160" y="475" text-anchor="middle">In-memory (0 disk writes) or durable WAL + slotted pages</text>
+              <rect x="28" y="338" width="244" height="52" rx="3"/>
+              <text class="svg-node-title" x="150" y="360" text-anchor="middle">Storage</text>
+              <text class="svg-node-sub" x="150" y="378" text-anchor="middle">In-memory / Disk</text>
             </g>
           </svg>
           <figcaption id="arch-caption" class="sr-only">
-            Request flow from application tests through a standard MongoDB driver and Wire Protocol into a local BlooDB process, query engine, and in-memory or disk storage.
+            Bidirectional flow between your tests, a MongoDB driver, the Wire Protocol, and a local BlooDB process with in-memory or disk storage.
           </figcaption>
         </figure>
 
-        <!-- Test Lifecycle interactive strip -->
+        <!-- Compact Test Lifecycle Rail -->
         <div class="lifecycle-block">
-          <div class="lifecycle-head">
-            <div>
-              <h3 class="lifecycle-title">Test Lifecycle</h3>
-              <p class="lifecycle-sub">Start → Connect → Run tests → Dispose</p>
-            </div>
-            <div class="lifecycle-controls">
-              <button id="lifecycle-play-btn" type="button" class="btn btn-sm">Replay lifecycle</button>
-              <button id="lifecycle-reset-btn" type="button" class="btn-ghost btn-sm">Reset</button>
-            </div>
-          </div>
-
-          <ol class="lifecycle-steps" id="lifecycle-steps">
-            <li class="lifecycle-step" data-step="0" data-nodes="app,process" data-edges="process">
+          <ol class="lifecycle-steps" id="lifecycle-steps" aria-label="Test lifecycle phases">
+            <li class="lifecycle-step" data-step="0" data-dir="idle" data-nodes="app,engine" data-edges="">
               <button type="button" class="lifecycle-step-btn" aria-pressed="false">
                 <span class="step-num">01</span>
                 <span class="step-phase">Start</span>
-                <span class="step-desc">Spawn local <code>bloodb</code> child process on ephemeral port</span>
               </button>
             </li>
-            <li class="lifecycle-step" data-step="1" data-nodes="driver,wire,process" data-edges="driver,wire,process">
+            <li class="lifecycle-step" data-step="1" data-dir="query" data-nodes="driver,engine" data-edges="q-driver,q-wire">
               <button type="button" class="lifecycle-step-btn" aria-pressed="false">
                 <span class="step-num">02</span>
                 <span class="step-phase">Connect</span>
-                <span class="step-desc">Driver connects via <code>db.getUri("test")</code> over TCP</span>
               </button>
             </li>
-            <li class="lifecycle-step" data-step="2" data-nodes="app,driver,wire,process,engine" data-edges="driver,wire,process,engine">
+            <li class="lifecycle-step" data-step="2" data-dir="query" data-nodes="app,driver,engine,storage" data-edges="q-driver,q-wire,q-storage">
               <button type="button" class="lifecycle-step-btn" aria-pressed="false">
                 <span class="step-num">03</span>
-                <span class="step-phase">Send query</span>
-                <span class="step-desc"><code>OP_MSG</code> command routed to query &amp; index engine</span>
+                <span class="step-phase">Query <span aria-hidden="true">→</span></span>
               </button>
             </li>
-            <li class="lifecycle-step" data-step="3" data-nodes="storage,engine,wire,driver,app" data-edges="storage,engine,wire,driver">
+            <li class="lifecycle-step" data-step="3" data-dir="result" data-nodes="storage,engine,driver,app" data-edges="r-storage,r-wire,r-driver">
               <button type="button" class="lifecycle-step-btn" aria-pressed="false">
                 <span class="step-num">04</span>
-                <span class="step-phase">Return result</span>
-                <span class="step-desc">Read/write storage and return BSON response to test</span>
+                <span class="step-phase"><span aria-hidden="true">←</span> Result</span>
               </button>
             </li>
-            <li class="lifecycle-step" data-step="4" data-nodes="app,process,storage" data-edges="">
+            <li class="lifecycle-step" data-step="4" data-dir="idle" data-nodes="app,engine,storage" data-edges="">
               <button type="button" class="lifecycle-step-btn" aria-pressed="false">
                 <span class="step-num">05</span>
                 <span class="step-phase">Dispose</span>
-                <span class="step-desc"><code>await db.stop()</code> stops process and frees ephemeral state</span>
               </button>
             </li>
           </ol>
-          <p id="lifecycle-status" class="lifecycle-caption" aria-live="polite">
-            Select any step or press <strong>Replay lifecycle</strong> to highlight each phase across the architecture diagram.
-          </p>
+
+          <div class="lifecycle-bar">
+            <p id="lifecycle-status" class="lifecycle-caption" aria-live="polite">
+              <code>await start()</code> → connect via <code>getUri()</code> → run queries → <code>await db.stop()</code>
+            </p>
+            <div class="lifecycle-controls">
+              <button id="lifecycle-play-btn" type="button" class="btn-ghost btn-sm">▶ Run lifecycle</button>
+              <button id="lifecycle-reset-btn" type="button" class="btn-ghost btn-sm">Reset</button>
+            </div>
+          </div>
         </div>
 
-        <!-- Explicit runtime boundary distinction -->
-        <div class="runtime-split" role="note" aria-label="Native process vs browser WebAssembly runtime distinction">
-          <div class="runtime-item">
-            <span class="runtime-label">Node.js &amp; CI (<code>@bloodb/bloodb</code>)</span>
-            <p>Manages a native standalone <code>bloodb</code> child process with TCP Wire Protocol and optional disk persistence.</p>
-          </div>
-          <div class="runtime-item">
-            <span class="runtime-label">Browser Playground (below)</span>
-            <p>Runs the same core query and in-memory engine compiled to WebAssembly inside a local Web Worker — no TCP sockets or child process.</p>
-          </div>
-        </div>
+        <p class="how-footnote">
+          <code>@bloodb/bloodb</code> spawns a native <code>bloodb</code> child process over TCP; the browser Playground below runs the same core engine via WebAssembly.
+          <a href="#docs-architecture" data-open-details="docs-architecture">Architecture details <span aria-hidden="true">↓</span></a>
+        </p>
       </div>
     </section>
 

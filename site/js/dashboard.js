@@ -22,20 +22,25 @@ function fmtRangeMs(stat) {
   return `${stat.median.toFixed(1)} ms (${stat.min.toFixed(1)}–${stat.max.toFixed(1)})`;
 }
 
-function fmtRatio(baseline, candidate) {
-  if (!candidate || candidate <= 0) return "";
+function fmtTimeRatio(baseline, candidate, suffix = "") {
+  if (!baseline || !candidate || baseline <= 0 || candidate <= 0) return "";
   const ratio = baseline / candidate;
-  if (ratio >= 1.05) return `${ratio.toFixed(1)}× faster`;
-  if (ratio <= 0.95) return `${(candidate / baseline).toFixed(1)}× slower`;
-  return "~1.0×";
+  const tail = suffix ? ` ${suffix}` : "";
+  if (ratio >= 1.05) return `${ratio.toFixed(1)}× faster${tail}`;
+  if (ratio <= 0.95) return `${(candidate / baseline).toFixed(1)}× slower${tail}`;
+  return `~1.0×${tail}`;
 }
 
-function fmtSizeRatio(baseline, candidate) {
-  if (!candidate || candidate <= 0) return "";
+function fmtMagnitudeRatio(baseline, candidate, lowerWord, higherWord, suffix = "") {
+  if (!baseline || !candidate || baseline <= 0 || candidate <= 0) return "";
   const ratio = baseline / candidate;
-  if (ratio >= 10) return `~${Math.round(ratio)}× smaller`;
-  if (ratio >= 1.05) return `${ratio.toFixed(1)}× smaller`;
-  return "";
+  const tail = suffix ? ` ${suffix}` : "";
+  if (ratio >= 10) return `~${Math.round(ratio)}× ${lowerWord}${tail}`;
+  if (ratio >= 1.05) return `${ratio.toFixed(1)}× ${lowerWord}${tail}`;
+  const inv = candidate / baseline;
+  if (inv >= 10) return `~${Math.round(inv)}× ${higherWord}${tail}`;
+  if (inv >= 1.05) return `${inv.toFixed(1)}× ${higherWord}${tail}`;
+  return `~1.0×${tail}`;
 }
 
 /**
@@ -87,7 +92,7 @@ function buildLinearBarChart({ rows, unit, scaleMax, accessibleSummary }) {
     const fill = document.createElement("div");
     fill.className = `bar-fill ${row.barClass || "bar-fill-baseline"}`;
     const pct = Math.max(0, Math.min(100, (row.value / maxVal) * 100));
-    fill.style.width = `${pct.toFixed(2)}%`;
+    fill.style.width = `${pct.toFixed(4)}%`;
     track.appendChild(fill);
 
     item.append(meta, track);
@@ -143,56 +148,257 @@ function buildBenchBlock({ title, direction, rows, unit, noteHtml }) {
 }
 
 function renderHeroBenchmark(bench) {
-  const container = document.getElementById("hero-bench-bars");
+  const multEl = document.getElementById("hero-multiplier-value");
+  const labelEl = document.getElementById("hero-perf-label");
+  const timelineEl = document.getElementById("hero-timeline");
+  const mongoMsEl = document.getElementById("hero-mongo-ms");
+  const bloodbMsEl = document.getElementById("hero-bloodb-ms");
+  const mongoBarEl = document.getElementById("hero-bar-mongo");
+  const bloodbBarEl = document.getElementById("hero-bar-bloodb");
+  const cyclesSvg = document.getElementById("hero-cycles-svg");
+  const equivEl = document.getElementById("hero-equiv-readout");
+  const elapsedEl = document.getElementById("hero-elapsed-readout");
+  const replayBtn = document.getElementById("hero-replay-btn");
   const metaEl = document.getElementById("hero-bench-meta");
-  if (!container) return;
+  const liveEl = document.getElementById("hero-tl-live");
+  if (!multEl || !timelineEl || !mongoBarEl || !bloodbBarEl) return;
 
   const lc = bench.lifecycle;
   const p = bench.provenance;
-  const mongoms = lc.mongoms.total_ms.median;
-  const disk = lc.bloodb_disk.total_ms.median;
-  const mem = lc.bloodb_memory.total_ms.median;
+  const mongoms = Number(lc.mongoms.total_ms.median);
+  const bloodbMem = Number(lc.bloodb_memory.total_ms.median);
+  if (!(mongoms > 0) || !(bloodbMem > 0)) return;
 
-  const rows = [
-    {
-      label: "mongodb-memory-server",
-      sublabel: `mongod ${p.mongo_version}`,
-      value: mongoms,
-      displayValue: fmtMs(mongoms),
-      barClass: "bar-fill-baseline",
-    },
-    {
-      label: "BlooDB · Disk",
-      sublabel: "fsync",
-      value: disk,
-      displayValue: fmtMs(disk),
-      ratioText: fmtRatio(mongoms, disk),
-      barClass: "bar-fill-disk",
-      emphasis: true,
-    },
-    {
-      label: "BlooDB · In-memory",
-      sublabel: "default",
-      value: mem,
-      displayValue: fmtMs(mem),
-      ratioText: fmtRatio(mongoms, mem),
-      barClass: "bar-fill-memory",
-      emphasis: true,
-      accentValue: true,
-    },
-  ];
+  // Compute ratio strictly from unrounded medians from bench_summary.json
+  const rawRatio = mongoms / bloodbMem;
+  const maxMs = Math.max(mongoms, bloodbMem);
+  const mongoPct = (mongoms / maxMs) * 100;
+  const bloodbPct = (bloodbMem / maxMs) * 100;
+  const equivCount = Math.max(1, Math.round(rawRatio));
 
-  const summary =
-    `Start + Ping + Stop latency (median of ${p.pairs} runs, lower is better): ` +
-    `mongodb-memory-server ${fmtMs(mongoms)}, BlooDB Disk ${fmtMs(disk)} (${fmtRatio(mongoms, disk)}), ` +
-    `BlooDB In-memory ${fmtMs(mem)} (${fmtRatio(mongoms, mem)}).`;
+  let multDisplay;
+  let directionTitle;
+  if (rawRatio >= 10) {
+    multDisplay = `${equivCount}×`;
+    directionTitle = "faster lifecycle";
+  } else if (rawRatio >= 1.05) {
+    multDisplay = `${rawRatio.toFixed(1)}×`;
+    directionTitle = "faster lifecycle";
+  } else if (rawRatio <= 0.95) {
+    const inv = bloodbMem / mongoms;
+    multDisplay = inv >= 10 ? `${Math.round(inv)}×` : `${inv.toFixed(1)}×`;
+    directionTitle = "slower lifecycle";
+  } else {
+    multDisplay = "~1.0×";
+    directionTitle = "comparable lifecycle";
+  }
 
-  const chart = buildLinearBarChart({ rows, unit: "ms", accessibleSummary: summary });
-  container.replaceWith(chart);
-  chart.id = "hero-bench-bars";
+  // Populate final measured numbers immediately (zero count-up animation)
+  multEl.textContent = multDisplay;
+  multEl.setAttribute("aria-label", `${multDisplay} ${directionTitle}`);
+  if (labelEl) labelEl.textContent = directionTitle;
+  if (mongoMsEl) mongoMsEl.textContent = fmtMs(mongoms);
+  if (bloodbMsEl) bloodbMsEl.textContent = fmtMs(bloodbMem);
+
+  const equivStaticText =
+    rawRatio >= 1.05
+      ? `≈ ${equivCount} equivalent lifecycles`
+      : `≈ ${rawRatio.toFixed(2)} equivalent lifecycles`;
+
+  if (equivEl) equivEl.textContent = equivStaticText;
+  if (elapsedEl) elapsedEl.textContent = "";
+
+  timelineEl.setAttribute(
+    "aria-label",
+    `Start + Ping + Stop median latency (lower is better): mongodb-memory-server ${fmtMs(mongoms)} vs BlooDB In-memory ${fmtMs(bloodbMem)} (${multDisplay} ${directionTitle}, ${equivStaticText} calculated from median benchmark times).`
+  );
 
   if (metaEl) {
-    metaEl.textContent = `Median of ${p.pairs} runs · mongod ${p.mongo_version} vs BlooDB v${p.bloodb_version}`;
+    metaEl.textContent =
+      `Median of ${p.pairs} runs · mongod ${p.mongo_version} vs BlooDB v${p.bloodb_version}. ` +
+      `Equivalent lifecycles calculated from median benchmark times.`;
+  }
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const VIEW_W = 1000;
+  const VIEW_H = 14;
+  const DURATION_MS = 3600; // Identical linear time dilation for both series (3.6s)
+
+  let rafId = null;
+  let renderedCycles = 0;
+
+  function applyIdleState() {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    renderedCycles = 0;
+    if (cyclesSvg) cyclesSvg.textContent = "";
+    mongoBarEl.style.width = `${mongoPct.toFixed(6)}%`;
+    bloodbBarEl.style.width = `${bloodbPct.toFixed(6)}%`;
+    bloodbBarEl.style.visibility = "visible";
+    if (equivEl) equivEl.textContent = equivStaticText;
+    if (elapsedEl) elapsedEl.textContent = "";
+    timelineEl.dataset.timelineState = "idle";
+    delete timelineEl.dataset.reducedMotion;
+    if (replayBtn) {
+      replayBtn.textContent = "▶ Replay comparison";
+      replayBtn.setAttribute("aria-pressed", "false");
+    }
+  }
+
+  function appendCyclesUpTo(targetCount) {
+    if (!cyclesSvg || rawRatio < 1.05) return;
+    const clamped = Math.min(equivCount, Math.max(0, targetCount));
+    if (clamped <= renderedCycles) return;
+    const slotW = VIEW_W / rawRatio;
+    const rectW = Math.max(1.2, slotW * 0.65);
+    const frag = document.createDocumentFragment();
+    for (let i = renderedCycles; i < clamped; i += 1) {
+      const x = i * slotW;
+      if (x >= VIEW_W) break;
+      const rect = document.createElementNS(SVG_NS, "rect");
+      rect.setAttribute("class", "tl-cycle-rect");
+      rect.setAttribute("x", x.toFixed(2));
+      rect.setAttribute("y", "0");
+      rect.setAttribute("width", Math.min(rectW, VIEW_W - x).toFixed(2));
+      rect.setAttribute("height", String(VIEW_H));
+      frag.appendChild(rect);
+    }
+    cyclesSvg.appendChild(frag);
+    renderedCycles = clamped;
+  }
+
+  function renderCompletedState(isReducedMotion) {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    mongoBarEl.style.width = `${mongoPct.toFixed(6)}%`;
+    if (rawRatio >= 1.05 && cyclesSvg) {
+      bloodbBarEl.style.visibility = "hidden";
+      appendCyclesUpTo(equivCount);
+    } else {
+      bloodbBarEl.style.width = `${bloodbPct.toFixed(6)}%`;
+      bloodbBarEl.style.visibility = "visible";
+    }
+    if (equivEl) equivEl.textContent = equivStaticText;
+    if (elapsedEl) elapsedEl.textContent = `${fmtMs(maxMs)} / ${fmtMs(maxMs)}`;
+    timelineEl.dataset.timelineState = "completed";
+    if (isReducedMotion) {
+      timelineEl.dataset.reducedMotion = "true";
+    } else {
+      delete timelineEl.dataset.reducedMotion;
+    }
+    if (replayBtn) {
+      replayBtn.textContent = "▶ Replay comparison";
+      replayBtn.setAttribute("aria-pressed", "false");
+    }
+    if (liveEl) {
+      liveEl.textContent =
+        `Comparison complete: approximately ${equivCount} BlooDB in-memory lifecycles (${fmtMs(bloodbMem)} each) fit within one ${fmtMs(mongoms)} mongodb-memory-server lifecycle.`;
+    }
+  }
+
+  function stopPlayback() {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    timelineEl.dataset.timelineState = "stopped";
+    if (replayBtn) {
+      replayBtn.textContent = "▶ Replay comparison";
+      replayBtn.setAttribute("aria-pressed", "false");
+    }
+    if (liveEl) {
+      liveEl.textContent = `Comparison stopped at ${renderedCycles} of ${equivCount} equivalent lifecycles.`;
+    }
+  }
+
+  function startPlayback() {
+    const reduced =
+      Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+    if (reduced) {
+      renderedCycles = 0;
+      if (cyclesSvg) cyclesSvg.textContent = "";
+      renderCompletedState(true);
+      return;
+    }
+
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+
+    renderedCycles = 0;
+    if (cyclesSvg) cyclesSvg.textContent = "";
+    mongoBarEl.style.width = "0%";
+    if (rawRatio >= 1.05) {
+      bloodbBarEl.style.visibility = "hidden";
+    } else {
+      bloodbBarEl.style.width = "0%";
+      bloodbBarEl.style.visibility = "visible";
+    }
+
+    timelineEl.dataset.timelineState = "playing";
+    delete timelineEl.dataset.reducedMotion;
+    if (replayBtn) {
+      replayBtn.textContent = "■ Stop";
+      replayBtn.setAttribute("aria-pressed", "true");
+    }
+    if (liveEl) {
+      liveEl.textContent = "Playing linear lifecycle time comparison.";
+    }
+
+    const startTs = performance.now();
+
+    function frame(now) {
+      if (timelineEl.dataset.timelineState !== "playing") return;
+      const progress = Math.min(1, Math.max(0, (now - startTs) / DURATION_MS));
+      const elapsedMs = progress * maxMs;
+
+      const curMongoPct = Math.min(mongoPct, (elapsedMs / maxMs) * 100);
+      mongoBarEl.style.width = `${curMongoPct.toFixed(4)}%`;
+
+      if (rawRatio >= 1.05) {
+        const cyclesNow = Math.min(equivCount, Math.floor(elapsedMs / bloodbMem));
+        appendCyclesUpTo(cyclesNow);
+        if (equivEl) {
+          equivEl.textContent = `≈ ${cyclesNow} / ${equivCount} equivalent lifecycles`;
+        }
+      } else {
+        const curBloodbPct = Math.min(bloodbPct, (elapsedMs / maxMs) * 100);
+        bloodbBarEl.style.width = `${curBloodbPct.toFixed(4)}%`;
+      }
+
+      if (elapsedEl) {
+        elapsedEl.textContent = `${fmtMs(elapsedMs)} / ${fmtMs(maxMs)}`;
+      }
+
+      if (progress >= 1) {
+        renderCompletedState(false);
+        return;
+      }
+
+      rafId = window.requestAnimationFrame(frame);
+    }
+
+    rafId = window.requestAnimationFrame(frame);
+  }
+
+  // Initial static state: exact proportional bars visible immediately, never auto-plays
+  applyIdleState();
+
+  if (replayBtn && !replayBtn.dataset.boundTimeline) {
+    replayBtn.dataset.boundTimeline = "true";
+    replayBtn.addEventListener("click", () => {
+      if (timelineEl.dataset.timelineState === "playing") {
+        stopPlayback();
+      } else {
+        startPlayback();
+      }
+    });
   }
 }
 
@@ -225,8 +431,8 @@ function renderBenchmarksSection(bench) {
         unit: "ms",
         rows: [
           { label: "mongodb-memory-server", sublabel: `mongod ${p.mongo_version}`, value: mTot, displayValue: fmtMs(mTot), barClass: "bar-fill-baseline" },
-          { label: "BlooDB · Disk", sublabel: "fsync", value: dTot, displayValue: fmtMs(dTot), ratioText: fmtRatio(mTot, dTot), barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB · In-memory", sublabel: "default", value: iTot, displayValue: fmtMs(iTot), ratioText: fmtRatio(mTot, iTot), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dTot, displayValue: fmtMs(dTot), ratioText: fmtTimeRatio(mTot, dTot), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iTot, displayValue: fmtMs(iTot), ratioText: fmtTimeRatio(mTot, iTot), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
         noteHtml: "End-to-end test fixture lifecycle from child process spawn through readiness ping to clean shutdown.",
       })
@@ -242,8 +448,8 @@ function renderBenchmarksSection(bench) {
         unit: "ms",
         rows: [
           { label: "mongodb-memory-server", value: mStart, displayValue: fmtMs(mStart), barClass: "bar-fill-baseline" },
-          { label: "BlooDB · Disk", value: dStart, displayValue: fmtMs(dStart), ratioText: fmtRatio(mStart, dStart), barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB · In-memory", value: iStart, displayValue: fmtMs(iStart), ratioText: fmtRatio(mStart, iStart), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "BlooDB · Disk", value: dStart, displayValue: fmtMs(dStart), ratioText: fmtTimeRatio(mStart, dStart), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", value: iStart, displayValue: fmtMs(iStart), ratioText: fmtTimeRatio(mStart, iStart), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
         noteHtml: `Teardown medians: mongodb-memory-server ${fmtMs(lc.mongoms.teardown_ms.median)}, BlooDB Disk ${fmtMs(lc.bloodb_disk.teardown_ms.median)}, BlooDB In-memory ${fmtMs(lc.bloodb_memory.teardown_ms.median)}.`,
       })
@@ -263,6 +469,11 @@ function renderBenchmarksSection(bench) {
     const dW = crud.bloodb_disk.workload_ms.median;
     const iW = crud.bloodb_memory.workload_ms.median;
 
+    const crudTradeoffNote =
+      dW > mDefW
+        ? "<strong>Tradeoff disclosure:</strong> Durable disk mode executes synchronous per-append WAL <code>fsync</code>, so its workload-only latency is slower than <code>mongod</code>. In-memory mode eliminates disk sync syscalls."
+        : "Durable disk mode executes synchronous per-append WAL <code>fsync</code>; in-memory mode eliminates disk sync syscalls.";
+
     grid.appendChild(
       buildBenchBlock({
         title: "140-op OP_MSG CRUD — Workload Only",
@@ -271,11 +482,10 @@ function renderBenchmarksSection(bench) {
         rows: [
           { label: "mongodb-memory-server", sublabel: "w:1, j:false", value: mDefW, displayValue: fmtMs(mDefW), barClass: "bar-fill-baseline" },
           { label: "mongodb-memory-server", sublabel: "w:1, j:true", value: mJTW, displayValue: fmtMs(mJTW), barClass: "bar-fill-baseline-alt" },
-          { label: "BlooDB · Disk", sublabel: "per-append fsync", value: dW, displayValue: fmtMs(dW), ratioText: `${(dW / mDefW).toFixed(1)}× slower vs j:false`, barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB · In-memory", sublabel: "0 sync calls", value: iW, displayValue: fmtMs(iW), ratioText: fmtRatio(mDefW, iW), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "BlooDB · Disk", sublabel: "per-append fsync", value: dW, displayValue: fmtMs(dW), ratioText: fmtTimeRatio(mDefW, dW, "vs j:false"), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "0 sync calls", value: iW, displayValue: fmtMs(iW), ratioText: fmtTimeRatio(mDefW, iW, "vs j:false"), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
-        noteHtml:
-          "<strong>Tradeoff disclosure:</strong> Durable disk mode executes synchronous per-append WAL <code>fsync</code>, so its workload-only latency is slower than <code>mongod</code>. In-memory mode eliminates disk sync syscalls.",
+        noteHtml: crudTradeoffNote,
       })
     );
 
@@ -292,8 +502,8 @@ function renderBenchmarksSection(bench) {
         rows: [
           { label: "mongodb-memory-server", sublabel: "w:1, j:false", value: mDefT, displayValue: fmtMs(mDefT), barClass: "bar-fill-baseline" },
           { label: "mongodb-memory-server", sublabel: "w:1, j:true", value: mJTT, displayValue: fmtMs(mJTT), barClass: "bar-fill-baseline-alt" },
-          { label: "BlooDB · Disk", sublabel: "fsync", value: dT, displayValue: fmtMs(dT), ratioText: `${(mDefT / dT).toFixed(1)}× faster vs j:false`, barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB · In-memory", sublabel: "default", value: iT, displayValue: fmtMs(iT), ratioText: `${(mDefT / iT).toFixed(1)}× faster vs j:false`, barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dT, displayValue: fmtMs(dT), ratioText: fmtTimeRatio(mDefT, dT, "vs j:false"), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iT, displayValue: fmtMs(iT), ratioText: fmtTimeRatio(mDefT, iT, "vs j:false"), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
         noteHtml:
           "Includes startup, 140 verified Wire operations (~80 writes + read/count checks), and process teardown inside the timed window.",
@@ -320,8 +530,8 @@ function renderBenchmarksSection(bench) {
         unit: "ms",
         rows: [
           { label: "mongodb-memory-server", value: mTot, displayValue: fmtMs(mTot), barClass: "bar-fill-baseline" },
-          { label: "BlooDB · Disk", sublabel: "fsync", value: dTot, displayValue: fmtMs(dTot), ratioText: fmtRatio(mTot, dTot), barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB · In-memory", sublabel: "default", value: iTot, displayValue: fmtMs(iTot), ratioText: fmtRatio(mTot, iTot), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dTot, displayValue: fmtMs(dTot), ratioText: fmtTimeRatio(mTot, dTot), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iTot, displayValue: fmtMs(iTot), ratioText: fmtTimeRatio(mTot, iTot), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
         noteHtml: `Full end-to-end test run (start + all ${mg.cases} verified Mongoose v9 cases + stop).`,
       })
@@ -337,8 +547,8 @@ function renderBenchmarksSection(bench) {
         unit: "ms",
         rows: [
           { label: "mongodb-memory-server", value: mSuite, displayValue: fmtMs(mSuite), barClass: "bar-fill-baseline" },
-          { label: "BlooDB · Disk", sublabel: "fsync", value: dSuite, displayValue: fmtMs(dSuite), ratioText: fmtRatio(mSuite, dSuite), barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB · In-memory", sublabel: "default", value: iSuite, displayValue: fmtMs(iSuite), ratioText: fmtRatio(mSuite, iSuite), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dSuite, displayValue: fmtMs(dSuite), ratioText: fmtTimeRatio(mSuite, dSuite), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iSuite, displayValue: fmtMs(iSuite), ratioText: fmtTimeRatio(mSuite, iSuite), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
         noteHtml: "Timed execution of CRUD, unique indexes, validation, and aggregation cases after connection is established.",
       })
@@ -365,8 +575,8 @@ function renderBenchmarksSection(bench) {
         unit: "MiB",
         rows: [
           { label: "mongodb-memory-server", sublabel: `mongod ${p.mongo_version}`, value: mRss, displayValue: `${mRss.toFixed(1)} MiB`, barClass: "bar-fill-baseline" },
-          { label: "BlooDB · Disk", value: dRss, displayValue: `${dRss.toFixed(1)} MiB`, ratioText: `~${Math.round(mRss / dRss)}× less`, barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB · In-memory", value: iRss, displayValue: `${iRss.toFixed(1)} MiB`, ratioText: `~${Math.round(mRss / iRss)}× less`, barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "BlooDB · Disk", value: dRss, displayValue: `${dRss.toFixed(1)} MiB`, ratioText: fmtMagnitudeRatio(mRss, dRss, "less", "more"), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", value: iRss, displayValue: `${iRss.toFixed(1)} MiB`, ratioText: fmtMagnitudeRatio(mRss, iRss, "less", "more"), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
         noteHtml:
           "Measured via Linux <code>VmHWM</code> across the 13-case Mongoose v9 suite. Both disk and in-memory modes stay under 8 MiB peak RSS for typical test workloads.",
@@ -376,7 +586,7 @@ function renderBenchmarksSection(bench) {
     memPanel.appendChild(grid);
   }
 
-  // 5. Binary Size Panel
+  // 5. Binary Size Panel (fair apples-to-apples uncompressed executable comparison)
   const sizePanel = document.getElementById("bench-panel-size");
   if (sizePanel) {
     sizePanel.textContent = "";
@@ -385,15 +595,14 @@ function renderBenchmarksSection(bench) {
 
     grid.appendChild(
       buildBenchBlock({
-        title: "Executable Binary & Download Archive",
+        title: "Executable Size (Uncompressed)",
         direction: "Lower is better",
         unit: "MiB",
         rows: [
-          { label: `mongod ${p.mongo_version}`, sublabel: "uncompressed binary", value: fp.mongod_binary_mib, displayValue: `${fp.mongod_binary_mib.toFixed(1)} MiB`, barClass: "bar-fill-baseline" },
-          { label: "BlooDB portable binary", sublabel: "uncompressed", value: fp.bloodb_portable_mib, displayValue: `${fp.bloodb_portable_mib.toFixed(2)} MiB`, ratioText: fmtSizeRatio(fp.mongod_binary_mib, fp.bloodb_portable_mib), barClass: "bar-fill-disk", emphasis: true },
-          { label: "BlooDB release archive", sublabel: ".tar.gz download", value: fp.bloodb_tarball_mib, displayValue: `${fp.bloodb_tarball_mib.toFixed(2)} MiB`, ratioText: fmtSizeRatio(fp.mongod_binary_mib, fp.bloodb_tarball_mib), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: `mongod ${p.mongo_version}`, sublabel: "uncompressed binary", value: fp.mongod_binary_mib, displayValue: `${fp.mongod_binary_mib.toFixed(2)} MiB`, barClass: "bar-fill-baseline" },
+          { label: "BlooDB", sublabel: "uncompressed portable binary", value: fp.bloodb_portable_mib, displayValue: `${fp.bloodb_portable_mib.toFixed(2)} MiB`, ratioText: fmtMagnitudeRatio(fp.mongod_binary_mib, fp.bloodb_portable_mib, "smaller", "larger"), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
-        noteHtml: `Host-native build size is ${fp.bloodb_native_mib.toFixed(2)} MiB; npm installs verify the ${fp.bloodb_tarball_mib.toFixed(2)} MiB portable archive against SHA256SUMS.`,
+        noteHtml: `<strong>Download archive:</strong> ${fp.bloodb_tarball_mib.toFixed(2)} MiB (<code>.tar.gz</code>, SHA-256 verified on install). Host-native uncompressed binary: ${fp.bloodb_native_mib.toFixed(2)} MiB.`,
       })
     );
 
@@ -405,7 +614,7 @@ function renderBenchmarksSection(bench) {
         unit: "MiB",
         rows: [
           { label: "mongodb-memory-server", sublabel: `${fp.mongoms_npm_packages} packages`, value: fp.mongoms_npm_mib, displayValue: `${fp.mongoms_npm_mib.toFixed(2)} MiB`, barClass: "bar-fill-baseline" },
-          { label: "@bloodb/bloodb", sublabel: `${fp.bloodb_npm_deps} dependencies`, value: bloodbNpmMib, displayValue: `${fp.bloodb_npm_kib.toFixed(1)} KiB`, ratioText: `~${Math.round(fp.mongoms_npm_mib / bloodbNpmMib)}× smaller`, barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+          { label: "@bloodb/bloodb", sublabel: `${fp.bloodb_npm_deps} dependencies`, value: bloodbNpmMib, displayValue: `${fp.bloodb_npm_kib.toFixed(1)} KiB`, ratioText: fmtMagnitudeRatio(fp.mongoms_npm_mib, bloodbNpmMib, "smaller", "larger"), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
         ],
         noteHtml:
           "<code>@bloodb/bloodb</code> ships zero transitive npm dependencies and downloads only the single platform executable on install.",
@@ -434,8 +643,8 @@ function renderBenchmarksSection(bench) {
       [
         "Start + Ping + Stop (Total)",
         fmtRangeMs(lc.mongoms.total_ms),
-        `${fmtRangeMs(lc.bloodb_disk.total_ms)} · ${fmtRatio(lc.mongoms.total_ms.median, lc.bloodb_disk.total_ms.median)}`,
-        `${fmtRangeMs(lc.bloodb_memory.total_ms)} · ${fmtRatio(lc.mongoms.total_ms.median, lc.bloodb_memory.total_ms.median)}`,
+        `${fmtRangeMs(lc.bloodb_disk.total_ms)} · ${fmtTimeRatio(lc.mongoms.total_ms.median, lc.bloodb_disk.total_ms.median)}`,
+        `${fmtRangeMs(lc.bloodb_memory.total_ms)} · ${fmtTimeRatio(lc.mongoms.total_ms.median, lc.bloodb_memory.total_ms.median)}`,
       ],
       [
         "140-op OP_MSG CRUD (Workload only)",

@@ -109,37 +109,252 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             status_text = page.locator("#pg-status-text").inner_text()
             print(f"[PASS] Playground initialized live (Table-first): {status_text}")
 
-            # 2. Verify Hero copy, data-driven Hero benchmark chart, non-production note, and clean UI copy
+            # 2. Verify Hero copy, unrounded JSON multiplier, exact linear bar ratios, timeline controls, and View methodology
             hero_h1 = page.locator("h1").inner_text()
             assert "MongoDB for tests." in hero_h1 and "Ready in milliseconds." in hero_h1, f"Unexpected H1: {hero_h1}"
             scope_note = page.locator(".hero-scope-note").inner_text()
             assert "not recommended for production" in scope_note.lower()
 
+            mongo_med = float(bench_data["lifecycle"]["mongoms"]["total_ms"]["median"])
+            bloodb_med = float(bench_data["lifecycle"]["bloodb_memory"]["total_ms"]["median"])
+            expected_raw_ratio = mongo_med / bloodb_med
+            expected_equiv = round(expected_raw_ratio)
+            expected_mult_str = f"{expected_equiv}×"
+
             page.wait_for_function(
-                "() => document.querySelectorAll('#hero-bench-bars .bar-row').length === 3",
+                "(want) => (document.getElementById('hero-multiplier-value')?.textContent || '').trim() === want",
+                arg=expected_mult_str,
                 timeout=10000,
             )
-            hero_chart_text = page.locator("#hero-bench-panel").inner_text()
-            for expected_ms in (
-                f"{bench_data['lifecycle']['mongoms']['total_ms']['median']:.1f} ms",
-                f"{bench_data['lifecycle']['bloodb_disk']['total_ms']['median']:.1f} ms",
-                f"{bench_data['lifecycle']['bloodb_memory']['total_ms']['median']:.1f} ms",
-            ):
-                assert expected_ms in hero_chart_text, f"Hero chart missing {expected_ms}: {hero_chart_text}"
+
+            hero_panel_text = page.locator("#hero-bench-panel").inner_text()
+            assert f"{mongo_med:.1f} ms" in hero_panel_text, f"Hero missing mongoms median: {hero_panel_text}"
+            assert f"{bloodb_med:.1f} ms" in hero_panel_text, f"Hero missing BlooDB median: {hero_panel_text}"
+            assert "equivalent lifecycles calculated from median benchmark times" in hero_panel_text.lower(), (
+                f"Hero must disclose calculated equivalent lifecycles: {hero_panel_text}"
+            )
+
+            # Verify initial idle state (no auto-play), shared left edge, and undistorted linear ratio
+            hero_geom = page.evaluate("""() => {
+                const tl = document.getElementById('hero-timeline');
+                const mTrack = document.getElementById('hero-track-mongo').getBoundingClientRect();
+                const bTrack = document.getElementById('hero-track-bloodb').getBoundingClientRect();
+                const mBar = document.getElementById('hero-bar-mongo').getBoundingClientRect();
+                const bBar = document.getElementById('hero-bar-bloodb').getBoundingClientRect();
+                const rects = document.querySelectorAll('#hero-cycles-svg rect').length;
+                const btnText = document.getElementById('hero-replay-btn').textContent.trim();
+                return {
+                    state: tl.dataset.timelineState,
+                    rects,
+                    btnText,
+                    mTrackLeft: mTrack.left,
+                    bTrackLeft: bTrack.left,
+                    mBarLeft: mBar.left,
+                    bBarLeft: bBar.left,
+                    mBarWidth: mBar.width,
+                    bBarWidth: bBar.width,
+                    mTrackWidth: mTrack.width,
+                    bTrackWidth: bTrack.width,
+                };
+            }""")
+            assert hero_geom["state"] == "idle", f"Timeline must start idle, got {hero_geom['state']}"
+            assert hero_geom["rects"] == 0, f"Timeline must not pre-play cycle rects, got {hero_geom['rects']}"
+            assert "Replay" in hero_geom["btnText"], f"Unexpected replay button label: {hero_geom['btnText']}"
+            assert abs(hero_geom["mTrackLeft"] - hero_geom["bTrackLeft"]) <= 1.0, f"Hero tracks misaligned: {hero_geom}"
+            assert abs(hero_geom["mBarLeft"] - hero_geom["bBarLeft"]) <= 1.0, f"Hero bars left edge misaligned: {hero_geom}"
+            assert abs(hero_geom["mTrackWidth"] - hero_geom["bTrackWidth"]) <= 1.0, f"Hero track widths differ: {hero_geom}"
+            measured_ratio = hero_geom["bBarWidth"] / hero_geom["mBarWidth"]
+            expected_bar_ratio = bloodb_med / mongo_med
+            assert abs(measured_ratio - expected_bar_ratio) < 0.004, (
+                f"Hero bar ratio distorted: got {measured_ratio:.6f}, want {expected_bar_ratio:.6f} ({hero_geom})"
+            )
+
+            # Verify Replay -> Stop -> Replay to Completion -> No Auto-Loop -> Re-run
+            page.locator("#hero-replay-btn").click()
+            page.wait_for_function(
+                "() => document.getElementById('hero-timeline')?.dataset?.timelineState === 'playing'",
+                timeout=3000,
+            )
+            assert "Stop" in page.locator("#hero-replay-btn").inner_text()
+            page.wait_for_function(
+                "() => document.querySelectorAll('#hero-cycles-svg rect').length >= 5",
+                timeout=3000,
+            )
+            page.locator("#hero-replay-btn").click()
+            assert page.evaluate("() => document.getElementById('hero-timeline').dataset.timelineState") == "stopped"
+            assert "Replay" in page.locator("#hero-replay-btn").inner_text()
+            stopped_count = page.locator("#hero-cycles-svg rect").count()
+            page.wait_for_timeout(300)
+            assert page.locator("#hero-cycles-svg rect").count() == stopped_count, (
+                "Stopped timeline must remain frozen"
+            )
+
+            # Replay to completion and confirm zero auto-loop
+            page.locator("#hero-replay-btn").click()
+            page.wait_for_function(
+                "() => document.getElementById('hero-timeline')?.dataset?.timelineState === 'completed'",
+                timeout=8000,
+            )
+            completed_rects = page.locator("#hero-cycles-svg rect").count()
+            assert completed_rects == expected_equiv, (
+                f"Completed timeline should draw {expected_equiv} cycle rects, got {completed_rects}"
+            )
+            assert "Replay" in page.locator("#hero-replay-btn").inner_text()
+            page.wait_for_timeout(500)
+            assert page.evaluate("() => document.getElementById('hero-timeline').dataset.timelineState") == "completed", (
+                "Completed timeline must NOT auto-loop"
+            )
+
+            # Confirm re-run works cleanly from completed state
+            page.locator("#hero-replay-btn").click()
+            assert page.evaluate("() => document.getElementById('hero-timeline').dataset.timelineState") == "playing"
+            page.wait_for_function(
+                "() => document.querySelectorAll('#hero-cycles-svg rect').length >= 3",
+                timeout=3000,
+            )
+            page.locator("#hero-replay-btn").click()
+            assert page.evaluate("() => document.getElementById('hero-timeline').dataset.timelineState") == "stopped"
+
+            # Verify View methodology link opens #bench-method-details and clears sticky header
+            assert page.locator("#bench-method-details").evaluate("el => el.open === false")
+            page.locator("#hero-methodology-link").click()
+            page.wait_for_function(
+                "() => document.getElementById('bench-method-details')?.open === true",
+                timeout=5000,
+            )
+            page.wait_for_timeout(600)
+            method_pos = page.evaluate("""() => {
+                const headerH = document.getElementById('site-header').getBoundingClientRect().height;
+                const r = document.getElementById('bench-method-details').getBoundingClientRect();
+                return { headerH, top: r.top, vh: window.innerHeight };
+            }""")
+            assert method_pos["top"] >= method_pos["headerH"] - 2, (
+                f"Opened methodology disclosure hidden behind sticky header: {method_pos}"
+            )
+            assert method_pos["top"] < method_pos["vh"], (
+                f"Opened methodology disclosure not scrolled into view: {method_pos}"
+            )
+            page.locator("#bench-method-details > summary").click()
+            page.evaluate("window.scrollTo(0, 0)")
 
             # Confirm internal jargon is absent from Hero and Playground headings/copy
             pg_visible = page.locator("#playground").inner_text()
             for forbidden in ("Plan A", "Plan C", "wasm32-unknown-unknown", "bloodb.doc", "bloodb.engine"):
                 assert forbidden not in pg_visible, f"Internal term '{forbidden}' leaked into Playground UI"
-            print("[PASS] Hero copy, non-production scope note, and JSON-backed Hero chart verified")
+            print(f"[PASS] Hero {expected_mult_str} ratio, linear timeline replay/stop/no-loop, and View methodology verified")
 
-            # 3. Verify "How it works" SVG diagram and interactive lifecycle highlighting
-            assert page.locator(".arch-svg-desktop .arch-node").count() == 6
+            # Verify prefers-reduced-motion timeline behavior and direct #bench-method-details hash load
+            rm_ctx = browser.new_context(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
+            rm_page = rm_ctx.new_page()
+            rm_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            rm_page.on("pageerror", lambda err: page_errors.append(str(err)))
+            rm_page.goto(f"{url}#bench-method-details", wait_until="networkidle")
+            rm_page.wait_for_function(
+                "(want) => (document.getElementById('hero-multiplier-value')?.textContent || '').trim() === want",
+                arg=expected_mult_str,
+                timeout=10000,
+            )
+            assert rm_page.locator("#bench-method-details").evaluate("el => el.open === true"), (
+                "Direct URL hash #bench-method-details must auto-open methodology disclosure"
+            )
+            rm_page.evaluate("window.scrollTo(0, 0)")
+            assert rm_page.evaluate("() => document.getElementById('hero-timeline').dataset.timelineState") == "idle"
+            rm_page.locator("#hero-replay-btn").click()
+            rm_state = rm_page.evaluate("""() => ({
+                state: document.getElementById('hero-timeline').dataset.timelineState,
+                reduced: document.getElementById('hero-timeline').dataset.reducedMotion,
+                rects: document.querySelectorAll('#hero-cycles-svg rect').length,
+            })""")
+            assert rm_state["state"] == "completed" and rm_state["reduced"] == "true", (
+                f"prefers-reduced-motion should jump immediately to completed state: {rm_state}"
+            )
+            assert rm_state["rects"] == expected_equiv, (
+                f"Reduced-motion completed state should render {expected_equiv} cycle rects: {rm_state}"
+            )
+            rm_ctx.close()
+            print("[PASS] prefers-reduced-motion timeline & direct #bench-method-details hash navigation verified")
+
+            # 3. Verify simplified "How it works" SVG diagram, text bounds, and bidirectional Query/Result highlighting
+            assert page.locator(".arch-svg-desktop .arch-node").count() == 4
+
+            def assert_visible_svg_text_bounds(target_page: Any, label: str) -> None:
+                svg_audit = target_page.evaluate("""() => {
+                    const svgs = Array.from(document.querySelectorAll('.arch-svg')).filter(
+                        el => getComputedStyle(el).display !== 'none'
+                    );
+                    if (svgs.length !== 1) return { error: 'Expected 1 visible arch-svg, found ' + svgs.length };
+                    const svg = svgs[0];
+                    const sr = svg.getBoundingClientRect();
+                    const nodeViolations = [];
+                    const viewportViolations = [];
+                    const textRects = [];
+
+                    for (const node of svg.querySelectorAll('.arch-node')) {
+                        const rect = node.querySelector('rect');
+                        if (!rect) continue;
+                        const rr = rect.getBoundingClientRect();
+                        for (const txt of node.querySelectorAll('text')) {
+                            const tr = txt.getBoundingClientRect();
+                            if (tr.left < rr.left + 1.5 || tr.right > rr.right - 1.5 || tr.top < rr.top + 0.5 || tr.bottom > rr.bottom - 0.5) {
+                                nodeViolations.push({
+                                    text: txt.textContent.trim(),
+                                    textBox: { l: +tr.left.toFixed(1), r: +tr.right.toFixed(1), t: +tr.top.toFixed(1), b: +tr.bottom.toFixed(1) },
+                                    rectBox: { l: +rr.left.toFixed(1), r: +rr.right.toFixed(1), t: +rr.top.toFixed(1), b: +rr.bottom.toFixed(1) },
+                                });
+                            }
+                        }
+                    }
+
+                    for (const txt of svg.querySelectorAll('text')) {
+                        const tr = txt.getBoundingClientRect();
+                        textRects.push({ text: txt.textContent.trim(), r: tr });
+                        if (tr.left < sr.left - 0.5 || tr.right > sr.right + 0.5 || tr.top < sr.top - 0.5 || tr.bottom > sr.bottom + 0.5) {
+                            viewportViolations.push({
+                                text: txt.textContent.trim(),
+                                textBox: { l: +tr.left.toFixed(1), r: +tr.right.toFixed(1), t: +tr.top.toFixed(1), b: +tr.bottom.toFixed(1) },
+                                svgBox: { l: +sr.left.toFixed(1), r: +sr.right.toFixed(1), t: +sr.top.toFixed(1), b: +sr.bottom.toFixed(1) },
+                            });
+                        }
+                    }
+
+                    const overlaps = [];
+                    for (let i = 0; i < textRects.length; i++) {
+                        for (let j = i + 1; j < textRects.length; j++) {
+                            const a = textRects[i].r;
+                            const b = textRects[j].r;
+                            const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                            const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                            if (ox > 1 && oy > 1) {
+                                overlaps.push([textRects[i].text, textRects[j].text]);
+                            }
+                        }
+                    }
+
+                    return { nodeViolations, viewportViolations, overlaps, textCount: textRects.length };
+                }""")
+                assert "error" not in svg_audit, f"{label}: {svg_audit}"
+                assert svg_audit["textCount"] >= 8, f"{label}: unexpectedly few SVG text elements: {svg_audit}"
+                assert not svg_audit["nodeViolations"], f"{label}: SVG text overflows node rect: {svg_audit['nodeViolations']}"
+                assert not svg_audit["viewportViolations"], f"{label}: SVG text overflows viewBox: {svg_audit['viewportViolations']}"
+                assert not svg_audit["overlaps"], f"{label}: SVG text labels overlap: {svg_audit['overlaps']}"
+
+            assert_visible_svg_text_bounds(page, "Desktop 1440px SVG")
+
+            # Verify Query step highlights forward arrows only, and Result step highlights return arrows only
             page.locator('#lifecycle-steps .lifecycle-step[data-step="2"] button').click()
-            assert page.locator(".arch-svg-desktop .arch-node.is-active").count() >= 2
+            assert page.locator(".arch-svg-desktop .arch-node.is-active").count() == 4
+            assert page.locator(".arch-svg-desktop .arch-edge-query.is-active").count() == 3
+            assert page.locator(".arch-svg-desktop .arch-edge-result.is-active").count() == 0
+
+            page.locator('#lifecycle-steps .lifecycle-step[data-step="3"] button').click()
+            assert page.locator(".arch-svg-desktop .arch-node.is-active").count() == 4
+            assert page.locator(".arch-svg-desktop .arch-edge-result.is-active").count() == 3
+            assert page.locator(".arch-svg-desktop .arch-edge-query.is-active").count() == 0
+
             page.locator("#lifecycle-reset-btn").click()
             assert page.locator(".arch-svg-desktop .arch-node.is-active").count() == 0
-            print("[PASS] How it works SVG architecture and lifecycle controls verified")
+            assert page.locator(".arch-svg-desktop .arch-edge.is-active").count() == 0
+            print("[PASS] How it works simplified SVG bounds & bidirectional Query/Result lifecycle verified")
 
             # 4. Execute all 6 Playground presets live in WebAssembly Web Worker (both Table & JSON)
             for preset_id, expected_json_substr, expected_table_substr in EXPECTED_PRESETS:
@@ -202,7 +417,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 timeout=10000,
             )
 
-            # 6. Verify 5-tab Benchmarks section and honest disk workload disclosure
+            # 6. Verify 5-tab Benchmarks section, honest disk workload disclosure, and fair Binary Size comparison
             for tab_id, panel_id in (
                 ("bench-tab-lifecycle", "bench-panel-lifecycle"),
                 ("bench-tab-crud", "bench-panel-crud"),
@@ -219,11 +434,30 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                     assert disk_w in crud_text and "slower" in crud_text.lower(), (
                         f"CRUD tab must transparently disclose disk fsync workload latency ({disk_w}): {crud_text}"
                     )
+                if tab_id == "bench-tab-size":
+                    size_text = page.locator(f"#{panel_id}").inner_text()
+                    fp = bench_data["footprint"]
+                    expected_uncomp_ratio = round(fp["mongod_binary_mib"] / fp["bloodb_portable_mib"])
+                    assert f"{fp['mongod_binary_mib']:.2f} MiB" in size_text
+                    assert f"{fp['bloodb_portable_mib']:.2f} MiB" in size_text
+                    assert f"~{expected_uncomp_ratio}× smaller" in size_text, (
+                        f"Binary Size must compare uncompressed binaries (~{expected_uncomp_ratio}× smaller): {size_text}"
+                    )
+                    assert f"{fp['bloodb_tarball_mib']:.2f} MiB" in size_text, (
+                        f"Binary Size must list compressed download archive as supplementary note: {size_text}"
+                    )
+                    assert "52×" not in size_text, (
+                        f"Binary Size must NOT compare compressed archive against uncompressed mongod: {size_text}"
+                    )
+                    first_chart_rows = page.locator(f"#{panel_id} .bench-chart-block").first.locator(".bar-row").count()
+                    assert first_chart_rows == 2, (
+                        f"Executable Size chart must compare only 2 uncompressed binaries, got {first_chart_rows}"
+                    )
             page.locator("#bench-tab-lifecycle").click()
             assert page.locator("#bench-table-body tr").count() >= 8
-            print("[PASS] Benchmarks 5 tabs, JSON sync, and honest disk tradeoff verified")
+            print("[PASS] Benchmarks 5 tabs, JSON sync, disk tradeoff, and fair uncompressed Binary Size verified")
 
-            # 7. Verify MongoDB Compatibility progressive disclosure, summary numbers, search & filter
+            # 7. Verify MongoDB Compatibility progressive disclosure, summary numbers, aligned category bars, search & filter
             overview_text = page.locator("#compat-overview").inner_text()
             driver = compat_data["metrics"]["driver_compatibility"]["overall"]
             crud_m = compat_data["metrics"]["core_crud_coverage"]
@@ -231,6 +465,25 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             assert f"{driver['match']} / {driver['total']}" in overview_text
             assert f"{crud_m['numerator']} / {crud_m['denominator']}" in overview_text
             assert f"{ver_m['numerator']} / {ver_m['denominator']}" in overview_text
+
+            def assert_compat_bars_aligned(target_page: Any, label: str) -> None:
+                bars = target_page.evaluate("""() => {
+                    return Array.from(document.querySelectorAll('#compat-categories .stacked-bar')).map(el => {
+                        const r = el.getBoundingClientRect();
+                        return { left: r.left, right: r.right, width: r.width };
+                    });
+                }""")
+                assert len(bars) == len(compat_data["categories"]), (
+                    f"{label}: expected {len(compat_data['categories'])} category bars, got {len(bars)}"
+                )
+                lefts = [b["left"] for b in bars]
+                rights = [b["right"] for b in bars]
+                widths = [b["width"] for b in bars]
+                assert max(lefts) - min(lefts) <= 1.0, f"{label}: stacked-bar left misaligned: {bars}"
+                assert max(rights) - min(rights) <= 1.0, f"{label}: stacked-bar right misaligned: {bars}"
+                assert max(widths) - min(widths) <= 1.0, f"{label}: stacked-bar width misaligned: {bars}"
+
+            assert_compat_bars_aligned(page, "Desktop 1440px Compatibility")
 
             # Feature explorer must be collapsed initially
             assert page.locator("#compat-explorer").evaluate("el => el.open === false"), (
@@ -255,7 +508,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             )
             page.select_option("#compat-category-filter", "all")
             page.locator("#compat-explorer > summary").click()
-            print("[PASS] Compatibility overview, progressive disclosure, search & category filters verified")
+            print("[PASS] Compatibility overview, aligned category bars (<= 1px), progressive disclosure, search & filters verified")
 
             # 8. Verify Documentation Quickstart and expandable disclosures
             assert "npm install" in page.locator("#docs").inner_text() or "@bloodb/bloodb" in page.locator("#docs").inner_text()
@@ -265,7 +518,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 page.locator(f"#{details_id} > summary").click()
             print("[PASS] Documentation Quickstart and expandable reference sections verified")
 
-            # 9. Verify WCAG 2.2 AA landmarks, single H1, Dark/Light toggle, and 5-viewport reflow
+            # 9. Verify WCAG 2.2 AA landmarks, single H1, Dark/Light toggle, and 7-viewport reflow + SVG/Compat/Install checks
             a11y = page.evaluate("""() => {
                 const skip = document.querySelector('a.skip-link[href="#main-content"]');
                 const main = document.querySelector('main#main-content');
@@ -301,29 +554,79 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 page.evaluate("document.getElementById('compatibility').scrollIntoView({ block: 'start' })")
                 page.screenshot(path=str(screenshots_dir / "site-compat-dark.png"))
 
-            # Verify zero horizontal overflow AND zero right-edge clipping across all 5 required screen widths
-            for vw, vh in ((1440, 900), (1280, 800), (768, 1024), (390, 844), (320, 640)):
-                page.set_viewport_size({"width": vw, "height": vh})
-                layout_check = page.evaluate("""() => {
-                    const overflow = document.documentElement.scrollWidth > window.innerWidth;
-                    const menuVisible = getComputedStyle(document.getElementById('nav-menu-btn')).display !== 'none';
-                    const clipped = [];
-                    const sels = 'h1, h2, .install-bar, .hero-chart, .hero-scope-note, .playground-shell, .bench-chart-block, .compat-overview';
-                    for (const el of document.querySelectorAll(sels)) {
-                        const r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.right > window.innerWidth + 1) {
-                            clipped.push({ tag: el.tagName, cls: el.className, right: Math.round(r.right), vw: window.innerWidth });
+            # Verify all 7 required viewports in both Dark & Light modes
+            viewports = (
+                (1440, 900),
+                (1280, 800),
+                (1024, 768),
+                (768, 1024),
+                (390, 844),
+                (375, 812),
+                (320, 640),
+            )
+            for theme in ("dark", "light"):
+                current_theme = page.evaluate("document.documentElement.dataset.theme")
+                if current_theme != theme:
+                    page.locator("#theme-toggle").click()
+                    assert page.evaluate("document.documentElement.dataset.theme") == theme
+
+                for vw, vh in viewports:
+                    page.set_viewport_size({"width": vw, "height": vh})
+                    layout_check = page.evaluate("""() => {
+                        const overflow = document.documentElement.scrollWidth > window.innerWidth;
+                        const menuVisible = getComputedStyle(document.getElementById('nav-menu-btn')).display !== 'none';
+                        const clipped = [];
+                        const sels = 'h1, h2, .install-bar, #hero-install-cmd, .hero-perf, #hero-multiplier-value, .hero-scope-note, .arch-figure, .playground-shell, .bench-chart-block, .compat-overview';
+                        for (const el of document.querySelectorAll(sels)) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && r.right > window.innerWidth + 1) {
+                                clipped.push({ tag: el.tagName, id: el.id, cls: el.className, right: Math.round(r.right), vw: window.innerWidth });
+                            }
                         }
-                    }
-                    return { overflow, menuVisible, clipped };
-                }""")
-                assert not layout_check["overflow"], f"Horizontal overflow detected at {vw}px width"
-                assert not layout_check["clipped"], f"Element clipped past viewport at {vw}px: {layout_check['clipped']}"
-                if vw >= 1280:
-                    assert not layout_check["menuVisible"], f"Mobile Menu button must be hidden at {vw}px"
-                else:
-                    assert layout_check["menuVisible"], f"Mobile Menu button must be visible at {vw}px"
-            print("[PASS] Landmarks, Dark/Light toggle, responsive nav, and 0 overflow/clipping at 1440/1280/768/390/320px verified")
+                        const cmd = document.getElementById('hero-install-cmd');
+                        const bar = document.querySelector('.install-bar');
+                        const cmdRect = cmd.getBoundingClientRect();
+                        const barRect = bar.getBoundingClientRect();
+                        const mTrack = document.getElementById('hero-track-mongo').getBoundingClientRect();
+                        const bTrack = document.getElementById('hero-track-bloodb').getBoundingClientRect();
+                        return {
+                            overflow,
+                            menuVisible,
+                            clipped,
+                            cmdText: cmd.textContent.trim(),
+                            cmdScrollW: cmd.scrollWidth,
+                            cmdClientW: cmd.clientWidth,
+                            cmdFitsBar: cmdRect.right <= barRect.right + 1,
+                            heroTracksAligned: Math.abs(mTrack.left - bTrack.left) <= 1.0,
+                        };
+                    }""")
+                    assert not layout_check["overflow"], f"Horizontal overflow at {vw}px ({theme})"
+                    assert not layout_check["clipped"], f"Element clipped past viewport at {vw}px ({theme}): {layout_check['clipped']}"
+                    assert layout_check["heroTracksAligned"], f"Hero tracks misaligned at {vw}px ({theme})"
+                    assert layout_check["cmdText"] == "npm install -D @bloodb/bloodb"
+                    assert layout_check["cmdScrollW"] <= layout_check["cmdClientW"] + 1 and layout_check["cmdFitsBar"], (
+                        f"Install command truncated/scrolling at {vw}px ({theme}): {layout_check}"
+                    )
+                    if vw >= 1024:
+                        assert not layout_check["menuVisible"], f"Mobile Menu button must be hidden at {vw}px"
+                    else:
+                        assert layout_check["menuVisible"], f"Mobile Menu button must be visible at {vw}px"
+
+                    # Verify Compatibility bar alignment & SVG text bounds at Desktop + Mobile widths
+                    if theme == "dark" and vw in (1440, 1024, 768, 390, 375, 320):
+                        assert_compat_bars_aligned(page, f"{vw}px Compatibility")
+                        assert_visible_svg_text_bounds(page, f"{vw}px SVG")
+
+            # Verify interactive tap operation at 320px mobile width
+            page.locator("#theme-toggle").click()
+            assert page.evaluate("document.documentElement.dataset.theme === 'dark'")
+            page.set_viewport_size({"width": 320, "height": 640})
+            page.evaluate("window.scrollTo(0, 0)")
+            page.locator("#hero-replay-btn").click()
+            assert page.evaluate("() => document.getElementById('hero-timeline').dataset.timelineState") == "playing"
+            page.locator("#hero-replay-btn").click()
+            assert page.evaluate("() => document.getElementById('hero-timeline').dataset.timelineState") == "stopped"
+            print("[PASS] All 7 viewports (1440..320px) in Dark & Light, SVG bounds, Compat alignment, and 320px install/tap verified")
 
             # 10. Verify 64-bit integer preservation end-to-end (Format JSON, Run, Table + JSON)
             page.set_viewport_size({"width": 1280, "height": 900})
