@@ -261,13 +261,15 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             assert "9007199254740993" not in step3_json, f"Step 3 leaked adjacent ID: {step3_json}"
             print("[PASS] 64-bit adjacent IDs (9007199254740992 / 9007199254740993) preserved end-to-end")
 
-            # 9. Verify atomic command batching & Ctrl+Enter guard with a delayed Worker stub
+            # 9. Verify atomic command batching & Ctrl+Enter guard with a deterministic gated Worker stub
             batch_page = browser.new_page(viewport={"width": 1280, "height": 900})
             batch_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
             batch_page.on("pageerror", lambda err: page_errors.append(str(err)))
             batch_page.add_init_script("""
                 window.__workerLog = [];
-                window.Worker = class DelayedStubWorker {
+                window.__firstExecHeld = false;
+                window.__releaseFirstExec = null;
+                window.Worker = class GatedStubWorker {
                     constructor() {
                         this.onmessage = null;
                         this.onerror = null;
@@ -277,7 +279,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                             ? ("exec:" + (JSON.parse(msg.request).action || "cmd"))
                             : msg.type;
                         window.__workerLog.push(label);
-                        setTimeout(() => {
+                        const deliver = () => {
                             if (!this.onmessage) return;
                             if (msg.type === "init") {
                                 this.onmessage({ data: { id: msg.id, ok: true, type: "init", initMs: 1.0 } });
@@ -297,19 +299,42 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                                     },
                                 });
                             }
-                        }, 30);
+                        };
+                        if (msg.type === "exec" && !window.__firstExecHeld) {
+                            window.__firstExecHeld = true;
+                            window.__releaseFirstExec = () => {
+                                window.__releaseFirstExec = null;
+                                setTimeout(deliver, 0);
+                            };
+                            return;
+                        }
+                        setTimeout(deliver, 0);
                     }
                     terminate() {}
                 };
             """)
             batch_page.goto(url, wait_until="domcontentloaded")
-            # Wait until CRUD batch has started (first insertMany posted) while still in flight
-            batch_page.wait_for_function("() => window.__workerLog.includes('exec:insertMany')", timeout=10000)
-            # Rapidly click Aggregation, fire Ctrl+Enter while busy, and click Indexes
+            # Wait until CRUD batch has started and the first exec reply is held in the stub
+            batch_page.wait_for_function(
+                "() => window.__firstExecHeld && typeof window.__releaseFirstExec === 'function'",
+                timeout=10000,
+            )
+            assert batch_page.locator("#pg-run-btn").is_disabled(), (
+                "Run button must be disabled while the first exec reply is held"
+            )
+            # Rapidly click Aggregation, fire Ctrl+Enter while guaranteed busy, and click Indexes
             batch_page.locator('.preset-btn[data-preset-id="aggregation"]').click()
+            assert batch_page.locator("#pg-run-btn").is_disabled(), (
+                "Run button must remain disabled before Ctrl+Enter"
+            )
             batch_page.locator("#pg-editor").focus()
             batch_page.keyboard.press("Control+Enter")
             batch_page.locator('.preset-btn[data-preset-id="indexes"]').click()
+            assert batch_page.evaluate("() => window.__workerLog") == ["init", "exec:insertMany"], (
+                "No additional Worker messages should be dispatched while the first exec is still held"
+            )
+            # Release the held first exec reply and let all queued batches drain
+            batch_page.evaluate("() => window.__releaseFirstExec()")
             # Wait until all queued batches finish and Run button re-enables
             batch_page.wait_for_function(
                 "() => window.__workerLog.length >= 17 && !document.getElementById('pg-run-btn').disabled",
@@ -347,7 +372,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 f"Table inspector failed to preserve raw bodyText integers: {stub_table}"
             )
             batch_page.close()
-            print("[PASS] Delayed Worker batching kept all batches atomic & guarded Ctrl+Enter")
+            print("[PASS] Gated Worker batching kept all batches atomic & guarded Ctrl+Enter")
 
             # 10. Verify Plan C static fallback when WebAssembly is unavailable
             no_wasm_page = browser.new_page(viewport={"width": 1280, "height": 900})
