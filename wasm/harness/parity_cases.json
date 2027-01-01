@@ -1,0 +1,176 @@
+{
+  "description": "Shared native-vs-WASM parity suite for GitHub issue #24 (CRUD, multi-stage aggregation, secondary indexing, regex, multi-call persistence, reset, and error handling).",
+  "cases": [
+    {
+      "name": "ping",
+      "request": { "action": "ping" }
+    },
+    {
+      "name": "crud_insert_one",
+      "request": {
+        "action": "insertOne",
+        "collection": "products",
+        "document": { "_id": "p1", "name": "BlooDB Core", "category": "db", "price": 100, "tags": ["wasm", "safe"] }
+      }
+    },
+    {
+      "name": "crud_insert_many",
+      "request": {
+        "action": "insertMany",
+        "collection": "products",
+        "documents": [
+          { "_id": "p2", "name": "BlooDB Index", "category": "db", "price": 250, "tags": ["btree", "fast"] },
+          { "_id": "p3", "name": "BlooDB CLI", "category": "tools", "price": 50, "tags": ["cli", "safe"] },
+          { "_id": "p4", "name": "BlooDB Studio", "category": "tools", "price": 150, "tags": ["ui", "wasm"] }
+        ]
+      }
+    },
+    {
+      "name": "crud_find_sorted",
+      "request": {
+        "action": "find",
+        "collection": "products",
+        "filter": { "price": { "$gte": 100 } },
+        "sort": { "price": -1, "_id": 1 }
+      }
+    },
+    {
+      "name": "crud_update_one",
+      "request": {
+        "action": "updateOne",
+        "collection": "products",
+        "filter": { "_id": "p1" },
+        "update": { "$inc": { "price": 25 }, "$set": { "featured": true } }
+      }
+    },
+    {
+      "name": "crud_find_one_persisted",
+      "request": {
+        "action": "findOne",
+        "collection": "products",
+        "filter": { "_id": "p1" }
+      }
+    },
+    {
+      "name": "crud_regex_query",
+      "request": {
+        "action": "find",
+        "collection": "products",
+        "filter": { "name": { "$regex": "^BlooDB (Core|CLI)$" } },
+        "sort": { "_id": 1 }
+      }
+    },
+    {
+      "name": "index_create_compound",
+      "request": {
+        "action": "createIndex",
+        "collection": "products",
+        "key": { "category": 1, "price": -1 },
+        "name": "idx_cat_price"
+      }
+    },
+    {
+      "name": "index_create_unique",
+      "request": {
+        "action": "createIndex",
+        "collection": "products",
+        "key": { "name": 1 },
+        "name": "idx_name_unique",
+        "unique": true
+      }
+    },
+    {
+      "name": "index_list",
+      "request": {
+        "action": "listIndexes",
+        "collection": "products"
+      }
+    },
+    {
+      "name": "index_find_via_secondary",
+      "request": {
+        "action": "find",
+        "collection": "products",
+        "filter": { "category": "db", "price": { "$gte": 100 } },
+        "sort": { "price": -1 }
+      }
+    },
+    {
+      "name": "index_explain_ixscan",
+      "request": {
+        "action": "explain",
+        "collection": "products",
+        "filter": { "category": "db", "price": { "$gte": 100 } },
+        "sort": { "price": -1 }
+      }
+    },
+    {
+      "name": "index_unique_duplicate_error",
+      "request": {
+        "action": "insertOne",
+        "collection": "products",
+        "document": { "_id": "p_dup", "name": "BlooDB Core", "category": "db", "price": 99 }
+      }
+    },
+    {
+      "name": "agg_multistage_group_sort_project",
+      "request": {
+        "action": "aggregate",
+        "collection": "products",
+        "pipeline": [
+          { "$match": { "price": { "$gte": 50 } } },
+          { "$group": { "_id": "$category", "count": { "$sum": 1 }, "totalPrice": { "$sum": "$price" }, "maxPrice": { "$max": "$price" } } },
+          { "$sort": { "totalPrice": -1, "_id": 1 } },
+          { "$project": { "category": "$_id", "count": 1, "totalPrice": 1, "maxPrice": 1, "_id": 0 } }
+        ]
+      }
+    },
+    {
+      "name": "agg_unwind_tags",
+      "request": {
+        "action": "aggregate",
+        "collection": "products",
+        "pipeline": [
+          { "$unwind": "$tags" },
+          { "$group": { "_id": "$tags", "uses": { "$sum": 1 } } },
+          { "$sort": { "uses": -1, "_id": 1 } },
+          { "$limit": 3 }
+        ]
+      }
+    },
+    {
+      "name": "crud_delete_one",
+      "request": {
+        "action": "deleteOne",
+        "collection": "products",
+        "filter": { "_id": "p3" }
+      }
+    },
+    {
+      "name": "crud_count_after_delete",
+      "request": {
+        "action": "countDocuments",
+        "collection": "products",
+        "filter": {}
+      }
+    },
+    {
+      "name": "index_drop",
+      "request": {
+        "action": "dropIndex",
+        "collection": "products",
+        "name": "idx_cat_price"
+      }
+    },
+    {
+      "name": "error_unknown_action",
+      "request": {
+        "action": "notARealAction"
+      }
+    },
+    {
+      "name": "error_malformed_json",
+      "raw": "{not valid json"
+    }
+  ]
+}
