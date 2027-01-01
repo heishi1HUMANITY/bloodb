@@ -499,7 +499,7 @@ function confirmAction({ title, message, confirmLabel, opener }) {
       } else if (typeof dlg.removeAttribute === "function") {
         dlg.removeAttribute("open");
       }
-      if (!confirmed) focusEl(returnFocusTo);
+      focusEl(returnFocusTo);
       resolve(confirmed);
     }
     activeConfirmResolve = finish;
@@ -696,7 +696,7 @@ async function runFind(focusOpts) {
     box.innerHTML = "";
     if (!r.documents.length) {
       box.innerHTML = '<div class="card" style="color:var(--muted)">No matching documents.</div>';
-      if (focusOpts || hadFocusInside) focusEl(document.getElementById("btn-toggle-insert") || document.getElementById("btn-run-query"));
+      if (hadFocusInside) focusEl(document.getElementById("btn-toggle-insert") || document.getElementById("btn-run-query"));
       return;
     }
     const editButtons = [];
@@ -759,13 +759,15 @@ async function runFind(focusOpts) {
       };
       box.appendChild(card);
     });
-    if (targetEditBtn) {
-      focusEl(targetEditBtn);
-    } else if (focusOpts && typeof focusOpts.docIndex === "number") {
-      const nextIdx = Math.min(focusOpts.docIndex, editButtons.length - 1);
-      focusEl(editButtons[nextIdx] || document.getElementById("btn-run-query"));
-    } else if (hadFocusInside) {
-      focusEl(document.getElementById("btn-run-query"));
+    if (hadFocusInside) {
+      if (targetEditBtn) {
+        focusEl(targetEditBtn);
+      } else if (focusOpts && typeof focusOpts.docIndex === "number") {
+        const nextIdx = Math.min(focusOpts.docIndex, editButtons.length - 1);
+        focusEl(editButtons[nextIdx] || document.getElementById("btn-run-query"));
+      } else {
+        focusEl(document.getElementById("btn-run-query"));
+      }
     }
   } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
@@ -860,11 +862,13 @@ async function loadIndexes(focusOpts) {
       }
       el.appendChild(row);
     });
-    if (focusOpts && typeof focusOpts.dropIndex === "number") {
-      const nextBtn = dropButtons[Math.min(focusOpts.dropIndex, dropButtons.length - 1)];
-      focusEl(nextBtn || document.getElementById("ix-keys"));
-    } else if (hadFocusInside) {
-      focusEl(focusTarget || dropButtons[0] || document.getElementById("ix-keys"));
+    if (hadFocusInside) {
+      if (focusOpts && typeof focusOpts.dropIndex === "number") {
+        const nextBtn = dropButtons[Math.min(focusOpts.dropIndex, dropButtons.length - 1)];
+        focusEl(nextBtn || document.getElementById("ix-keys"));
+      } else {
+        focusEl(focusTarget || dropButtons[0] || document.getElementById("ix-keys"));
+      }
     }
   } catch (e) { toast(e.message, true); }
 }
@@ -1006,7 +1010,6 @@ async function saveSchema() {
     const r = await rpc({action:"setSchema",collection:activeCol,schema,level});
     document.getElementById("sc-out").textContent = JSON.stringify(r, null, 2);
     toast("Schema saved", false);
-    focusEl(btn);
   } catch (e) { if (!e._fieldHandled) toast(e.message, true); }
 }
 async function loadSchema() {
@@ -1168,7 +1171,6 @@ async function runPitr() {
         ? "PITR restored LSN " + lsnLabel + " (authIncluded=false: auth.bdb NOT included)"
         : "PITR restored LSN " + lsnLabel + " (authIncluded unverified: check auth.bdb)";
     toast(msg, false, authState !== "included");
-    focusEl(btn);
   } catch (e) {
     clearBackupAuthNotice();
     document.getElementById("ops-pitr").textContent = JSON.stringify({ok:false,error:e.message}, null, 2);

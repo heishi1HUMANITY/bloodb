@@ -771,14 +771,25 @@ function createStudioEnv({ pathname = "/", fetchHandler, statsHandler, initialCo
     assert.deepEqual(calls[0].body.filter, {});
   }
 
-  // 5. Delayed RPC focus checks in refreshStats() and loadIndexes() (both directions: moving into and out of list while pending)
+  // 5. Delayed RPC focus checks in refreshStats(), loadIndexes(), and runFind() (moving into/out of list while pending, plus post-drop/save/delete targets)
   {
     let pendingStatsResolve = null;
     let pendingIndexesResolve = null;
+    let pendingFindResolve = null;
     let delayStats = false;
     let delayIndexes = false;
+    let delayFind = false;
+    let currentIndexes = [
+      { name: "_id_", key: { _id: 1 } },
+      { name: "name_1", key: { name: 1 } },
+      { name: "email_1", key: { email: 1 } },
+    ];
+    let currentDocs = [
+      { _id: "u1", name: "Ada" },
+      { _id: "u2", name: "Grace" },
+    ];
 
-    const { ctx, doc, getEl } = createStudioEnv({
+    const { ctx, doc, getEl, confirmNext } = createStudioEnv({
       initialCollections: [{ name: "users", docs: 2 }, { name: "orders", docs: 1 }],
       statsHandler: async () => {
         if (delayStats) {
@@ -805,26 +816,31 @@ function createStudioEnv({ pathname = "/", fetchHandler, statsHandler, initialCo
           return {
             text: async () => JSON.stringify({
               ok: true,
-              result: {
-                indexes: [
-                  { name: "_id_", key: { _id: 1 } },
-                  { name: "name_1", key: { name: 1 } },
-                  { name: "email_1", key: { email: 1 } },
-                ],
-              },
+              result: { indexes: currentIndexes },
             }),
           };
         }
+        if (reqBody.action === "dropIndex") {
+          currentIndexes = currentIndexes.filter((ix) => ix.name !== reqBody.name);
+          return { text: async () => JSON.stringify({ ok: true, result: { dropped: reqBody.name } }) };
+        }
         if (reqBody.action === "find") {
+          if (delayFind) {
+            await new Promise((resolve) => { pendingFindResolve = resolve; });
+          }
           return {
             text: async () => JSON.stringify({
               ok: true,
               result: {
-                stats: { plan: "COLLSCAN", keysExamined: 0, docsExamined: 0, nReturned: 0, elapsedUs: 1 },
-                documents: [],
+                stats: { plan: "COLLSCAN", keysExamined: 0, docsExamined: currentDocs.length, nReturned: currentDocs.length, elapsedUs: 1 },
+                documents: currentDocs,
               },
             }),
           };
+        }
+        if (reqBody.action === "deleteOne") {
+          currentDocs = currentDocs.filter((d) => d._id !== reqBody.filter._id);
+          return { text: async () => JSON.stringify({ ok: true, result: { deletedCount: 1 } }) };
         }
         return { text: async () => JSON.stringify({ ok: true, result: {} }) };
       },
@@ -879,6 +895,93 @@ function createStudioEnv({ pathname = "/", fetchHandler, statsHandler, initialCo
     pendingIndexesResolve = null;
     await ixOutPromise;
     assert.equal(doc.activeElement, getEl("ix-name"), "loadIndexes must not pull focus back when user moved out during RPC");
+
+    // 5e. Post-drop loadIndexes({ dropIndex: 1 }): user moves OUT to #ix-name while RPC is pending -> focus stays on #ix-name
+    getEl("ix-list").children[2].children[0].focus();
+    const ixDropOutPromise = ctx.loadIndexes({ dropIndex: 1 });
+    assert.ok(pendingIndexesResolve, "listIndexes RPC must be pending");
+    getEl("ix-name").focus();
+    pendingIndexesResolve();
+    pendingIndexesResolve = null;
+    await ixDropOutPromise;
+    assert.equal(doc.activeElement, getEl("ix-name"), "post-drop loadIndexes must not pull focus back when user moved out during RPC");
+
+    // 5f. Post-drop full confirmation flow: focus stays inside #ix-list -> neighboring Drop button receives focus (and #ix-keys when last dropped)
+    delayIndexes = false;
+    const emailDropBtn = getEl("ix-list").children[2].children[0];
+    assert.equal(emailDropBtn.dataset.indexName, "email_1");
+    emailDropBtn.focus();
+    const dropEmailFlow = emailDropBtn.onclick();
+    await confirmNext(true);
+    await dropEmailFlow;
+    assert.equal(getEl("ix-list").contains(doc.activeElement), true, "focus must move to neighboring Drop button inside #ix-list");
+    assert.equal(doc.activeElement.dataset.indexName, "name_1");
+
+    const lastDropBtn = getEl("ix-list").children[1].children[0];
+    assert.equal(lastDropBtn.dataset.indexName, "name_1");
+    const dropLastFlow = lastDropBtn.onclick();
+    await confirmNext(true);
+    await dropLastFlow;
+    assert.equal(doc.activeElement, getEl("ix-keys"), "dropping the last index while focused inside #ix-list must fall back to #ix-keys");
+
+    // 5g. runFind({ docId }) (post-save): moving OUT to #q-filter while pending preserves #q-filter; staying INSIDE focuses updated doc Edit button
+    delayFind = true;
+    getEl("docs-out").children[0]._saveBtn.focus();
+    const findSaveOutPromise = ctx.runFind({ docId: JSON.stringify("u1") });
+    assert.ok(pendingFindResolve, "find RPC must be pending");
+    getEl("q-filter").focus();
+    pendingFindResolve();
+    pendingFindResolve = null;
+    await findSaveOutPromise;
+    assert.equal(doc.activeElement, getEl("q-filter"), "post-save runFind must not pull focus back when user moved out during RPC");
+
+    getEl("docs-out").children[0]._saveBtn.focus();
+    const findSaveInPromise = ctx.runFind({ docId: JSON.stringify("u1") });
+    assert.ok(pendingFindResolve, "find RPC must be pending");
+    pendingFindResolve();
+    pendingFindResolve = null;
+    await findSaveInPromise;
+    assert.equal(doc.activeElement, getEl("docs-out").children[0]._editBtn, "post-save runFind must focus updated doc Edit button when focus stayed inside");
+
+    // 5h. runFind({ docIndex }) (post-delete): moving OUT to #q-filter while pending preserves #q-filter (both non-empty and empty); staying INSIDE focuses neighbor / #btn-toggle-insert
+    getEl("docs-out").children[1]._delBtn.focus();
+    const findDelOutPromise = ctx.runFind({ docIndex: 1 });
+    assert.ok(pendingFindResolve, "find RPC must be pending");
+    getEl("q-filter").focus();
+    pendingFindResolve();
+    pendingFindResolve = null;
+    await findDelOutPromise;
+    assert.equal(doc.activeElement, getEl("q-filter"), "post-delete runFind must not pull focus back when user moved out during RPC");
+
+    // Empty-result post-delete when user moved OUT while pending must also preserve #q-filter
+    const savedDocs = currentDocs;
+    currentDocs = [];
+    getEl("docs-out").children[0]._delBtn.focus();
+    const findDelEmptyOutPromise = ctx.runFind({ docIndex: 0 });
+    assert.ok(pendingFindResolve, "find RPC must be pending");
+    getEl("q-filter").focus();
+    pendingFindResolve();
+    pendingFindResolve = null;
+    await findDelEmptyOutPromise;
+    assert.equal(doc.activeElement, getEl("q-filter"), "empty post-delete runFind must not pull focus back when user moved out during RPC");
+
+    // Full deleteOne confirmation flow when user does NOT move focus away -> neighboring Edit button, then #btn-toggle-insert when last doc is deleted
+    currentDocs = savedDocs;
+    delayFind = false;
+    delayStats = false;
+    await ctx.runFind();
+    const secondDelBtn = getEl("docs-out").children[1]._delBtn;
+    secondDelBtn.focus();
+    const delSecondFlow = secondDelBtn.onclick();
+    await confirmNext(true);
+    await delSecondFlow;
+    assert.equal(doc.activeElement, getEl("docs-out").children[0]._editBtn, "deleting focused doc must move focus to neighboring doc Edit button");
+
+    const lastDelBtn = getEl("docs-out").children[0]._delBtn;
+    const delLastFlow = lastDelBtn.onclick();
+    await confirmNext(true);
+    await delLastFlow;
+    assert.equal(doc.activeElement, getEl("btn-toggle-insert"), "deleting the last doc while focused inside #docs-out must fall back to #btn-toggle-insert");
   }
 
   console.log("STUDIO_UI_JS_TESTS_OK");
