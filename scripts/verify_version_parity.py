@@ -2,9 +2,14 @@
 """Verify static and full-surface runtime version parity for BlooDB.
 
 Static mode (default):
-  Checks that `app/bloodb/package.blood`, `packages/doc/doc.blood` (`BLOODB_VERSION`),
-  `npm/package.json`, and `benchmarks/results/compat_coverage.json` all declare the
-  exact same valid semver version.
+  Checks that synchronized release artifacts (`app/bloodb/package.blood`,
+  `packages/doc/doc.blood` (`BLOODB_VERSION`), and `npm/package.json`) all
+  declare the exact same valid semver version. Also validates measured
+  compatibility provenance in `benchmarks/results/compat_coverage.json`
+  fail-closed (must be valid JSON with a valid semver `bloodb_version`) and
+  reports staleness when it was measured on an earlier BlooDB version.
+  Pass `--strict-provenance` to require measured compatibility provenance to
+  match `app/bloodb/package.blood` (release-time gate).
 
 Runtime mode (`--binary <path>`):
   Runs all static checks, then probes the built `bloodb` binary across every
@@ -103,7 +108,7 @@ def read_npm_version(repo_root: Path = REPO_ROOT) -> str:
     return ver
 
 
-def read_compat_coverage_version(repo_root: Path = REPO_ROOT) -> str:
+def read_compat_coverage_provenance(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     compat_file = repo_root / "benchmarks" / "results" / "compat_coverage.json"
     if not compat_file.is_file():
         raise FileNotFoundError(
@@ -118,10 +123,23 @@ def read_compat_coverage_version(repo_root: Path = REPO_ROOT) -> str:
     ver = data.get("bloodb_version")
     if not isinstance(ver, str) or not pr.SEMVER_RE.fullmatch(ver):
         raise ValueError(f"Invalid bloodb_version in {compat_file}: {ver!r}")
-    return ver
+    prov: dict[str, Any] = {"bloodb_version": ver}
+    if isinstance(data.get("bloodb_commit"), str) and data["bloodb_commit"].strip():
+        prov["bloodb_commit"] = data["bloodb_commit"].strip()
+    if isinstance(data.get("last_verified_date"), str) and data["last_verified_date"].strip():
+        prov["last_verified_date"] = data["last_verified_date"].strip()
+    return prov
 
 
-def check_static_parity(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+def read_compat_coverage_version(repo_root: Path = REPO_ROOT) -> str:
+    return str(read_compat_coverage_provenance(repo_root)["bloodb_version"])
+
+
+def check_static_parity(
+    repo_root: Path = REPO_ROOT,
+    *,
+    strict_provenance: bool = False,
+) -> dict[str, Any]:
     pkg_ver = pr.read_package_version(repo_root)
     if not pr.SEMVER_RE.fullmatch(pkg_ver):
         raise ValueError(f"Invalid version in app/bloodb/package.blood: {pkg_ver!r}")
@@ -130,9 +148,6 @@ def check_static_parity(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         "app/bloodb/package.blood": pkg_ver,
         "packages/doc/doc.blood": read_doc_version(repo_root),
         "npm/package.json": read_npm_version(repo_root),
-        "benchmarks/results/compat_coverage.json": read_compat_coverage_version(
-            repo_root
-        ),
     }
 
     mismatches = [
@@ -145,7 +160,32 @@ def check_static_parity(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             "Static version mismatch against app/bloodb/package.blood: "
             + ", ".join(mismatches)
         )
-    return {"version": pkg_ver, "sources": sources}
+
+    compat_prov = read_compat_coverage_provenance(repo_root)
+    compat_ver = compat_prov["bloodb_version"]
+    compat_matches = compat_ver == pkg_ver
+    compat_prov["matches_product_version"] = compat_matches
+
+    provenance_warnings: list[str] = []
+    if not compat_matches:
+        msg = (
+            f"benchmarks/results/compat_coverage.json={compat_ver!r} "
+            f"(measured provenance differs from app/bloodb/package.blood {pkg_ver!r})"
+        )
+        if strict_provenance:
+            raise ValueError(
+                "Strict provenance mismatch against app/bloodb/package.blood: " + msg
+            )
+        provenance_warnings.append(msg)
+
+    return {
+        "version": pkg_ver,
+        "sources": sources,
+        "provenance": {
+            "benchmarks/results/compat_coverage.json": compat_prov,
+        },
+        "provenance_warnings": provenance_warnings,
+    }
 
 
 def _bson_encode_doc(doc: dict[str, Any]) -> bytes:
@@ -508,6 +548,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional path to built bloodb binary to run full-surface runtime checks.",
     )
     parser.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Require measured compatibility provenance in benchmarks/results/compat_coverage.json to match app/bloodb/package.blood.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON summary.",
@@ -515,7 +560,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        static_res = check_static_parity(args.repo_root)
+        static_res = check_static_parity(
+            args.repo_root,
+            strict_provenance=args.strict_provenance,
+        )
         summary: dict[str, Any] = {"static": static_res}
         if args.binary is not None:
             bin_path = args.binary if args.binary.is_absolute() else (Path.cwd() / args.binary)
@@ -528,13 +576,23 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         ver = static_res["version"]
+        n_sync = len(static_res["sources"])
+        compat_ver = static_res["provenance"]["benchmarks/results/compat_coverage.json"][
+            "bloodb_version"
+        ]
         if "runtime" in summary:
             n_checks = len(summary["runtime"]["checks"])
             print(
-                f"[VERSION PARITY OK] static (4 files) + runtime ({n_checks} surfaces) match v{ver}"
+                f"[VERSION PARITY OK] static ({n_sync} synchronized files) + runtime ({n_checks} surfaces) "
+                f"match v{ver} (compat provenance: v{compat_ver})"
             )
         else:
-            print(f"[VERSION PARITY OK] static (4 files) match v{ver}")
+            print(
+                f"[VERSION PARITY OK] static ({n_sync} synchronized files) match v{ver} "
+                f"(compat provenance: v{compat_ver})"
+            )
+        for warn in static_res.get("provenance_warnings", []):
+            print(f"[PROVENANCE NOTICE] {warn}")
     return 0
 
 
