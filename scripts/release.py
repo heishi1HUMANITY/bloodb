@@ -1366,18 +1366,35 @@ def _audit_online_github_release(repo: str, ssot_version: str | None) -> dict[st
                 asset_names.append(item)
 
     missing_assets = [name for name in expected_assets if name not in asset_names]
+    actual_tag = rel_data.get("tagName")
+    is_draft = rel_data.get("isDraft") is True
+    is_prerelease = rel_data.get("isPrerelease") is True
+    try:
+        is_stable_ssot = len(parse_semver(ssot_version)[3]) == 0
+    except ValueError:
+        is_stable_ssot = True
+
     errors: list[str] = []
-    if rel_data.get("isDraft") is True:
+    if not isinstance(actual_tag, str) or actual_tag != tag:
+        errors.append(
+            f"GitHub Release tagName mismatch: got {actual_tag!r}, expected {tag!r}"
+        )
+    if is_draft:
         errors.append(f"GitHub Release {tag} is still a draft")
+    if is_stable_ssot and is_prerelease:
+        errors.append(
+            f"GitHub Release {tag} is marked as a prerelease for stable SSOT version {ssot_version}"
+        )
     if missing_assets:
         errors.append(f"GitHub Release {tag} missing required asset(s): {', '.join(missing_assets)}")
 
     details = {
         "repo": repo,
         "tag": tag,
+        "tag_name": actual_tag,
         "url": rel_data.get("url", ""),
-        "is_draft": bool(rel_data.get("isDraft", False)),
-        "is_prerelease": bool(rel_data.get("isPrerelease", False)),
+        "is_draft": is_draft,
+        "is_prerelease": is_prerelease,
         "expected_assets": expected_assets,
         "present_assets": sorted(asset_names),
         "missing_assets": missing_assets,

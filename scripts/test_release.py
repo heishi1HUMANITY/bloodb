@@ -1119,6 +1119,38 @@ class ReleaseOrchestratorTests(unittest.TestCase):
             self.assertEqual(err_by_id["online_github_release"]["status"], "fail")
             self.assertEqual(err_by_id["online_npm_registry"]["status"], "fail")
 
+            # Stable SSOT marked as prerelease on GitHub Release must fail closed
+            prerelease_release = {
+                **good_release,
+                "tagName": "v0.3.2",
+                "isDraft": False,
+                "isPrerelease": True,
+            }
+            with (
+                mock.patch.object(release.build_site, "check_site", return_value=[]),
+                mock.patch.object(release, "_query_git_release_tags", return_value=["v0.3.2"]),
+                mock.patch.object(release, "_fetch_github_release", return_value=prerelease_release),
+                mock.patch.object(release, "_fetch_npm_latest_version", return_value="0.3.2"),
+            ):
+                pre_res = release.cmd_audit(root, manifest_path, online=True, repo="heishi1HUMANITY/bloodb")
+            self.assertFalse(pre_res["ok"])
+            pre_chk = next(c for c in pre_res["checks"] if c["id"] == "online_github_release")
+            self.assertEqual(pre_chk["status"], "fail")
+            self.assertTrue(pre_chk["details"]["is_prerelease"])
+            self.assertTrue(any("prerelease" in e.lower() for e in pre_chk["errors"]))
+
+            # Mismatched or missing tagName on GitHub Release must fail closed
+            for bad_tag in ("v0.3.1", None):
+                bad_tag_release = {**good_release}
+                if bad_tag is None:
+                    bad_tag_release.pop("tagName")
+                else:
+                    bad_tag_release["tagName"] = bad_tag
+                with mock.patch.object(release, "_fetch_github_release", return_value=bad_tag_release):
+                    tag_chk = release._audit_online_github_release("heishi1HUMANITY/bloodb", "0.3.2")
+                self.assertEqual(tag_chk["status"], "fail")
+                self.assertTrue(any("tagName" in e for e in tag_chk["errors"]))
+
     def test_release_audit_workflow_yaml_permissions_and_pins(self) -> None:
         audit_wf_path = REPO_ROOT / ".github" / "workflows" / "release-audit.yml"
         self.assertTrue(audit_wf_path.is_file(), "Missing .github/workflows/release-audit.yml")

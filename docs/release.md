@@ -19,7 +19,7 @@ This runbook documents the end-to-end BlooDB release lifecycle: version manageme
 
 ```bash
 # Inspect SSOT version, manifest coverage, and parity/provenance status
-python3 scripts/release.py status [--json]
+python3 scripts/release.py [--json] status
 
 # Validate strict SemVer ordering and batch-update synchronized files (never touches measured/historical)
 python3 scripts/release.py prepare --bump patch|minor|major [--dry-run]
@@ -29,7 +29,7 @@ python3 scripts/release.py prepare --version X.Y.Z [--dry-run]
 python3 scripts/release.py sync
 
 # Enforce manifest integrity, SemVer parity, and zero unmanaged product version literals
-python3 scripts/release.py check [--strict-provenance] [--json]
+python3 scripts/release.py [--json] check [--strict-provenance]
 
 # Run full release health & workflow security audit (offline by default; opt-in --online)
 python3 scripts/release.py audit [--online] [--strict] [--repo owner/repo] [--json]
@@ -99,15 +99,23 @@ python3 scripts/release_notes.py check --version X.Y.Z --source gh --changelog C
 
 1. **Prepare Release PR (`.github/workflows/release-prepare.yml`):**
    - Dispatch `release-prepare.yml` with the desired SemVer bump (`patch`, `minor`, `major`) or explicit version.
-   - The workflow runs `scripts/release.py prepare`, `scripts/release.py sync`, and `scripts/release_notes.py generate`, then opens a release preparation PR marked `release-note:skip`.
+   - The workflow runs `scripts/release.py prepare`, `scripts/release.py sync`, and `scripts/release_notes.py generate`, then opens a same-repo `release/vX.Y.Z` preparation PR marked `release-note:skip`.
    - Review the generated `CHANGELOG.md` section, refresh `benchmarks/results/compat_coverage.json` if needed, verify all CI checks pass, and **Squash Merge** the PR into `main`.
-2. **Create & Push Release Tag (`.github/workflows/release-tag.yml`):**
-   - After the release-prep PR is merged on `main`, dispatch `release-tag.yml` to validate `main` parity (`--strict-provenance`, `CHANGELOG.md` coverage, clean tree) and push the annotated tag `vX.Y.Z`.
-   - Pushing `vX.Y.Z` automatically triggers `.github/workflows/release.yml`.
+2. **Automatic Release Tagging (`.github/workflows/release-tag.yml`):**
+   - Merging a same-repo `release/vX.Y.Z` PR into `main` triggers `.github/workflows/release-tag.yml` **automatically** (`on: pull_request: types: [closed]` on `main`). Do **not** manually dispatch `release-tag.yml` or create a second local tag as part of the routine post-merge flow.
+   - `release-tag.yml` validates strict version parity & `--strict-provenance`, `scripts/build_site.py check`, and `scripts/release_notes.py check` on the merged commit, then idempotently creates and pushes the annotated tag `vX.Y.Z`.
+   - **Token & downstream `release.yml` triggering:** `release-tag.yml` pushes with `${{ secrets.RELEASE_TAG_TOKEN || github.token }}`:
+     - When the `RELEASE_TAG_TOKEN` repository secret is configured, pushing `vX.Y.Z` automatically triggers `.github/workflows/release.yml` (`on: push: tags: ['v*']`).
+     - When `RELEASE_TAG_TOKEN` is **not** configured, `release-tag.yml` falls back to the default `GITHUB_TOKEN`, and GitHub Actions suppresses downstream `push: tags: ['v*']` workflows. If publication did not start automatically, verify the tag exists on `origin` and manually dispatch `release.yml` on that tag:
+       ```bash
+       git ls-remote --tags origin refs/tags/vX.Y.Z
+       gh workflow run release.yml --ref "refs/tags/vX.Y.Z" -f "tag=vX.Y.Z"
+       ```
+   - **Recovery / fallback dispatch:** `workflow_dispatch` on `release-tag.yml` (targeting `main`) is strictly for recovery/fallback when the automatic post-merge run did not execute or after fixing a failed tagging check.
 
 ### Manual Local Fallback
 
-If automated preparation/tagging workflows are unavailable:
+Only use local tagging when automated preparation/tagging workflows are unavailable or did not run (never as a routine post-merge step):
 
 ```bash
 # 1. Create a release branch from up-to-date main
@@ -126,8 +134,10 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 # 4. Open a PR (label with `release-note:skip`), wait for green CI, and Squash Merge to main
 
-# 5. Tag the merged main commit (requires explicit maintainer approval)
+# 5. Tag the merged main commit ONLY if automated tagging (release-tag.yml) is unavailable or did not run
+#    (verify the tag does not already exist on origin first; requires explicit maintainer approval)
 git checkout main && git pull --ff-only
+git ls-remote --tags origin refs/tags/vX.Y.Z
 git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
 ```
