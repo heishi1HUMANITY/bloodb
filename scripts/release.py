@@ -536,8 +536,12 @@ def cmd_status(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
 
     static_parity_ok = True
     static_parity_error: str | None = None
+    provenance: dict[str, Any] = {}
+    provenance_warnings: list[str] = []
     try:
-        vvp.check_static_parity(repo_root)
+        static_res = vvp.check_static_parity(repo_root)
+        provenance = static_res.get("provenance", {})
+        provenance_warnings = static_res.get("provenance_warnings", [])
     except Exception as exc:  # noqa: BLE001
         static_parity_ok = False
         static_parity_error = str(exc)
@@ -556,6 +560,8 @@ def cmd_status(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
         "synchronized_errors": sync_errors,
         "static_parity_ok": static_parity_ok,
         "static_parity_error": static_parity_error,
+        "provenance": provenance,
+        "provenance_warnings": provenance_warnings,
         "in_sync": not manifest_errors and not sync_errors and static_parity_ok,
     }
 
@@ -697,7 +703,12 @@ def cmd_sync(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
     }
 
 
-def cmd_check(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
+def cmd_check(
+    repo_root: Path,
+    manifest_path: Path,
+    *,
+    strict_provenance: bool = False,
+) -> dict[str, Any]:
     manifest = load_manifest(manifest_path)
     errors: list[str] = []
 
@@ -707,6 +718,8 @@ def cmd_check(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
     ssot_version: str | None = None
     sync_details: dict[str, list[dict[str, Any]]] = {}
     unmanaged: list[dict[str, Any]] = []
+    provenance: dict[str, Any] = {}
+    provenance_warnings: list[str] = []
     hints: list[str] = []
 
     if not manifest_errors:
@@ -720,7 +733,14 @@ def cmd_check(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
         errors.extend(sync_errors)
 
         try:
-            vvp.check_static_parity(repo_root)
+            static_res = vvp.check_static_parity(
+                repo_root,
+                strict_provenance=strict_provenance,
+            )
+            provenance = static_res.get("provenance", {})
+            provenance_warnings = static_res.get("provenance_warnings", [])
+            if provenance_warnings:
+                hints.append(COMPAT_REVALIDATE_HINT)
         except Exception as exc:  # noqa: BLE001
             err_msg = f"verify_version_parity: {exc}"
             errors.append(err_msg)
@@ -738,6 +758,8 @@ def cmd_check(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
         "version": ssot_version,
         "synchronized": sync_details,
         "unmanaged_versions": unmanaged,
+        "provenance": provenance,
+        "provenance_warnings": provenance_warnings,
         "errors": errors,
         "hints": hints,
     }
@@ -785,9 +807,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "sync",
         help="Idempotently regenerate generated artifacts without mutating measured/historical files.",
     )
-    sub.add_parser(
+    p_check = sub.add_parser(
         "check",
         help="Enforce manifest integrity, SemVer parity, and unmanaged product version hygiene.",
+    )
+    p_check.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Require measured compatibility provenance in benchmarks/results/compat_coverage.json to match SSOT version (release gate).",
     )
     return parser
 
@@ -824,6 +851,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  - {res['static_parity_error']}")
                     if "benchmarks/results/compat_coverage.json" in res["static_parity_error"]:
                         print(f"Hint: {COMPAT_REVALIDATE_HINT}")
+                for warn in res.get("provenance_warnings", []):
+                    print(f"[PROVENANCE NOTICE] {warn}")
+                if res.get("provenance_warnings"):
+                    print(f"Hint: {COMPAT_REVALIDATE_HINT}")
             return 0
 
         if args.command == "prepare":
@@ -862,7 +893,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "check":
-            res = cmd_check(repo_root, manifest_path)
+            res = cmd_check(
+                repo_root,
+                manifest_path,
+                strict_provenance=bool(args.strict_provenance),
+            )
             if args.json:
                 print(json.dumps(res, indent=2))
             elif res["ok"]:
@@ -871,6 +906,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"[RELEASE CHECK OK] v{res['version']} SSOT + {n_sync} synchronized targets "
                     "in parity; 0 unmanaged product version literals."
                 )
+                for warn in res.get("provenance_warnings", []):
+                    print(f"[PROVENANCE NOTICE] {warn}")
+                for hint in res.get("hints", []):
+                    print(f"Hint: {hint}")
             else:
                 print("[RELEASE CHECK FAIL]", file=sys.stderr)
                 for err in res["errors"]:

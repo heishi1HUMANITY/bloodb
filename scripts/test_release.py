@@ -575,7 +575,21 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                         compat_before,
                     )
 
-                    # Check should have 0 unmanaged versions and only the expected compat_coverage parity error + hint
+                    # Site metadata separates updated product version from measured provenance
+                    site_meta = json.loads(
+                        (repo_copy / "site" / "data" / "site_meta.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(site_meta["bloodb_version"], expected_ver)
+                    self.assertEqual(site_meta["compat_bloodb_version"], "0.3.2")
+                    self.assertEqual(site_meta["bench_bloodb_version"], "0.3.1")
+
+                    site_compat = json.loads(
+                        (repo_copy / "site" / "data" / "compat_coverage.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(site_compat["bloodb_version"], "0.3.2")
+                    self.assertEqual(site_compat["provenance"]["bloodb_version"], "0.3.2")
+
+                    # Default check should pass with 0 unmanaged versions and report provenance staleness + hint
                     check_res = release.cmd_check(repo_copy, manifest_path)
                     self.assertEqual(check_res["version"], expected_ver)
                     self.assertEqual(
@@ -583,19 +597,39 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                         [],
                         f"Unexpected unmanaged versions after --bump {bump}: {check_res['unmanaged_versions']}",
                     )
-                    self.assertFalse(check_res["ok"])
-                    self.assertEqual(len(check_res["errors"]), 1)
-                    self.assertIn("benchmarks/results/compat_coverage.json", check_res["errors"][0])
+                    self.assertTrue(check_res["ok"], f"Unexpected default check errors: {check_res['errors']}")
+                    self.assertEqual(check_res["errors"], [])
+                    self.assertEqual(len(check_res["provenance_warnings"]), 1)
+                    self.assertIn("benchmarks/results/compat_coverage.json", check_res["provenance_warnings"][0])
                     self.assertTrue(
                         any("--update-scorecard" in h for h in check_res["hints"]),
                         f"Expected --update-scorecard hint, got: {check_res['hints']}",
                     )
 
-                    # CLI check prints the hint on stderr
+                    # Default CLI check exits 0 and prints the provenance notice + hint
+                    out_buf = io.StringIO()
+                    with mock.patch("sys.stdout", out_buf):
+                        rc_check = release.main(["--repo-root", str(repo_copy), "check"])
+                    self.assertEqual(rc_check, 0)
+                    self.assertIn("[PROVENANCE NOTICE]", out_buf.getvalue())
+                    self.assertIn("--update-scorecard", out_buf.getvalue())
+
+                    # Strict provenance gate fails closed until compat_coverage.json is re-verified
+                    strict_res = release.cmd_check(repo_copy, manifest_path, strict_provenance=True)
+                    self.assertFalse(strict_res["ok"])
+                    self.assertEqual(len(strict_res["errors"]), 1)
+                    self.assertIn("benchmarks/results/compat_coverage.json", strict_res["errors"][0])
+                    self.assertTrue(
+                        any("--update-scorecard" in h for h in strict_res["hints"]),
+                        f"Expected --update-scorecard hint, got: {strict_res['hints']}",
+                    )
+
                     err_buf = io.StringIO()
                     with mock.patch("sys.stderr", err_buf):
-                        rc_check = release.main(["--repo-root", str(repo_copy), "check"])
-                    self.assertEqual(rc_check, 1)
+                        rc_strict = release.main(
+                            ["--repo-root", str(repo_copy), "check", "--strict-provenance"]
+                        )
+                    self.assertEqual(rc_strict, 1)
                     self.assertIn("--update-scorecard", err_buf.getvalue())
 
                     # Verify README / npm/README / site/index.html keep safety wording without stale v0.3 notices
