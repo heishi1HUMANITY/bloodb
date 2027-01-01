@@ -966,6 +966,211 @@ class VerifyReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Refusing to overwrite existing draft release asset"):
                     vr.publish_release_assets(tag="v0.3.2", version="0.3.2", release_dir=rel_dir)
 
+    def test_verify_tag_rejects_prerelease_when_requested(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(repo, pkg_ver="0.4.0-rc.1", npm_ver="0.4.0-rc.1")
+            subprocess.run(["git", "tag", "v0.4.0-rc.1"], cwd=str(repo), check=True)
+
+            # Without reject_prerelease, matching prerelease tag still resolves
+            info = vr.verify_tag(tag="v0.4.0-rc.1", require_tag_commit=True, repo_root=repo)
+            self.assertEqual(info["tag"], "v0.4.0-rc.1")
+
+            # With reject_prerelease=True, prerelease tag is rejected immediately
+            with self.assertRaisesRegex(ValueError, "prerelease"):
+                vr.verify_tag(
+                    tag="v0.4.0-rc.1",
+                    require_tag_commit=True,
+                    reject_prerelease=True,
+                    repo_root=repo,
+                )
+
+            # CLI --reject-prerelease also exits non-zero on prerelease tags
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "verify_release.py"),
+                    "verify-tag",
+                    "--tag",
+                    "v0.4.0-rc.1",
+                    "--require-tag-commit",
+                    "--reject-prerelease",
+                    "--repo-root",
+                    str(repo),
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("prerelease", proc.stderr.lower())
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(repo, pkg_ver="0.4.0", npm_ver="0.4.0")
+            subprocess.run(["git", "tag", "v0.4.0"], cwd=str(repo), check=True)
+
+            # Stable tag passes with reject_prerelease=True
+            info = vr.verify_tag(
+                tag="v0.4.0",
+                require_tag_commit=True,
+                reject_prerelease=True,
+                repo_root=repo,
+            )
+            self.assertEqual(info["tag"], "v0.4.0")
+            self.assertEqual(info["version"], "0.4.0")
+
+            # Prerelease tag input against stable package is also rejected
+            with self.assertRaisesRegex(ValueError, "prerelease"):
+                vr.verify_tag(
+                    tag="v0.4.0-rc.1",
+                    reject_prerelease=True,
+                    repo_root=repo,
+                )
+
+    def test_publish_npm_package_idempotent_branches_with_mocked_registry(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            head = _init_temp_git_repo(repo, pkg_ver="0.4.0", npm_ver="0.4.0")
+            subprocess.run(["git", "tag", "v0.4.0"], cwd=str(repo), check=True)
+            npm_dir = repo / "npm"
+
+            # 1. Confirmed E404 absence (JSON error payload) -> runs npm publish
+            recorded: list[tuple[list[str], str]] = []
+
+            def fake_absent_json(cmd, cwd=None, text=None, capture_output=None, check=False):
+                recorded.append((list(cmd), str(cwd)))
+                if cmd[:2] == ["npm", "view"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout=json.dumps({"error": {"code": "E404", "summary": "No match found for version 0.4.0"}}),
+                        stderr="npm error code E404\n",
+                    )
+                if cmd[:2] == ["npm", "publish"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="+ @bloodb/bloodb@0.4.0\n", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_absent_json):
+                res = vr.publish_npm_package(version="0.4.0", expected_git_head=head, repo_root=repo)
+            self.assertEqual(res["action"], "published")
+            self.assertEqual(res["version"], "0.4.0")
+            self.assertEqual(res["expected_git_head"], head)
+            self.assertEqual(len(recorded), 2)
+            self.assertEqual(recorded[0][0], ["npm", "view", "@bloodb/bloodb@0.4.0", "--json"])
+            self.assertEqual(recorded[1][0], ["npm", "publish", "--access", "public", "--provenance"])
+            self.assertEqual(Path(recorded[1][1]), npm_dir)
+
+            # 2. Confirmed E404 absence (stderr-only E404) -> runs npm publish
+            recorded.clear()
+
+            def fake_absent_stderr(cmd, cwd=None, text=None, capture_output=None, check=False):
+                recorded.append((list(cmd), str(cwd)))
+                if cmd[:2] == ["npm", "view"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="",
+                        stderr="npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@bloodb%2fbloodb\n",
+                    )
+                if cmd[:2] == ["npm", "publish"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_absent_stderr):
+                res = vr.publish_npm_package(version="0.4.0", expected_git_head=head, repo_root=repo)
+            self.assertEqual(res["action"], "published")
+            self.assertEqual(len(recorded), 2)
+
+            # 3. Already published with matching version and gitHead (dict and npm 12+ single-element array) -> skips publish
+            for existing_payload in (
+                {"name": "@bloodb/bloodb", "version": "0.4.0", "gitHead": head},
+                [{"name": "@bloodb/bloodb", "version": "0.4.0", "gitHead": head}],
+            ):
+                recorded.clear()
+
+                def fake_already_published(cmd, cwd=None, text=None, capture_output=None, check=False, payload=existing_payload):
+                    recorded.append((list(cmd), str(cwd)))
+                    if cmd[:2] == ["npm", "view"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+                    raise AssertionError(f"Must not call {cmd} when version+gitHead already match")
+
+                with mock.patch.object(vr.subprocess, "run", side_effect=fake_already_published):
+                    res = vr.publish_npm_package(version="0.4.0", expected_git_head=head, repo_root=repo)
+                self.assertEqual(res["action"], "skipped_already_published")
+                self.assertEqual(res["published_git_head"], head)
+                self.assertEqual(len(recorded), 1)
+
+            # 4. Already published with mismatched gitHead, missing gitHead, or mismatched version -> fail closed, no publish
+            mismatch_cases = [
+                ({"name": "@bloodb/bloodb", "version": "0.4.0", "gitHead": "b" * 40}, "gitHead mismatch"),
+                ({"name": "@bloodb/bloodb", "version": "0.4.0"}, "missing gitHead"),
+                ({"name": "@bloodb/bloodb", "version": "0.3.9", "gitHead": head}, "version mismatch"),
+                ([], "single-element array"),
+                (
+                    [
+                        {"name": "@bloodb/bloodb", "version": "0.4.0", "gitHead": head},
+                        {"name": "@bloodb/bloodb", "version": "0.4.0", "gitHead": head},
+                    ],
+                    "single-element array",
+                ),
+            ]
+            for payload, expected_err in mismatch_cases:
+                with self.subTest(expected_err=expected_err, payload=payload):
+                    def fake_mismatch(cmd, cwd=None, text=None, capture_output=None, check=False, p=payload):
+                        if cmd[:2] == ["npm", "view"]:
+                            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(p), stderr="")
+                        raise AssertionError(f"Must fail closed before calling {cmd}")
+
+                    with mock.patch.object(vr.subprocess, "run", side_effect=fake_mismatch):
+                        with self.assertRaisesRegex(ValueError, expected_err):
+                            vr.publish_npm_package(version="0.4.0", expected_git_head=head, repo_root=repo)
+
+            # 5. Inconclusive lookups -> fail closed (RuntimeError), never call npm publish
+            inconclusive_cases = [
+                ("http_503_json", 1, json.dumps({"error": {"code": "E503", "summary": "Service Unavailable"}}), "npm error code E503"),
+                ("auth_401_json", 1, json.dumps({"error": {"code": "E401", "summary": "Unauthorized"}}), ""),
+                ("rate_limit_429", 1, "", "npm error code E429\nnpm error 429 Too Many Requests"),
+                ("dns_enotfound", 1, "", "npm error code ENOTFOUND\nnpm error network request failed"),
+                ("unknown_exit_1", 1, "", "something went wrong"),
+                ("exit_0_empty", 0, "   \n", ""),
+                ("exit_0_bad_json", 0, "{not-valid-json", ""),
+                ("exit_0_error_obj", 0, json.dumps({"error": {"code": "E500"}}), ""),
+            ]
+            for label, rc, out, err in inconclusive_cases:
+                with self.subTest(label=label):
+                    def fake_inconclusive(cmd, cwd=None, text=None, capture_output=None, check=False, _rc=rc, _out=out, _err=err):
+                        if cmd[:2] == ["npm", "view"]:
+                            return subprocess.CompletedProcess(cmd, _rc, stdout=_out, stderr=_err)
+                        raise AssertionError(f"Must fail closed on inconclusive lookup before calling {cmd}")
+
+                    with mock.patch.object(vr.subprocess, "run", side_effect=fake_inconclusive):
+                        with self.assertRaisesRegex(RuntimeError, "Inconclusive npm registry lookup"):
+                            vr.publish_npm_package(version="0.4.0", expected_git_head=head, repo_root=repo)
+
+            # 6. Prerelease version rejected before invoking npm
+            with mock.patch.object(vr.subprocess, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "prerelease"):
+                    vr.publish_npm_package(version="0.4.0-rc.1", expected_git_head=head, repo_root=repo)
+            mock_run.assert_not_called()
+
+            # 7. npm publish failure propagates as RuntimeError
+            def fake_publish_fail(cmd, cwd=None, text=None, capture_output=None, check=False):
+                if cmd[:2] == ["npm", "view"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout=json.dumps({"error": {"code": "E404", "summary": "Not found"}}),
+                        stderr="",
+                    )
+                if cmd[:2] == ["npm", "publish"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="npm error E403 Forbidden")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_publish_fail):
+                with self.assertRaisesRegex(RuntimeError, "npm publish @bloodb/bloodb@0.4.0 failed"):
+                    vr.publish_npm_package(version="0.4.0", expected_git_head=head, repo_root=repo)
+
 
 if __name__ == "__main__":
     unittest.main()

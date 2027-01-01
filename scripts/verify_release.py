@@ -35,6 +35,10 @@ DEFAULT_BASE_URL_TEMPLATE = "https://github.com/heishi1HUMANITY/bloodb/releases/
 DEFAULT_NPM_PACKAGE = "@bloodb/bloodb"
 STRICT_SUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._-]+)$", re.ASCII)
 GH_DIGEST_SHA256_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$", re.ASCII)
+STABLE_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$", re.ASCII)
+NPM_ERR_CODE_RE = re.compile(
+    r"\bE(?:[0-9]{3}|NOTFOUND|TIMEDOUT|CONNRESET|CONNREFUSED|AI_AGAIN|HOSTUNREACH|NETUNREACH|PIPE|SOCK|INVALID)\b"
+)
 DEFAULT_NPM_RETRIES = 0
 DEFAULT_NPM_RETRY_DELAY = 5.0
 DEFAULT_NPM_RETRY_BACKOFF = 1.5
@@ -84,10 +88,18 @@ def verify_tag(
     tag: str | None = None,
     require_clean: bool = False,
     require_tag_commit: bool = False,
+    reject_prerelease: bool = False,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, object]:
     version = read_versions(repo_root)
     resolved_tag = tag.strip() if tag and tag.strip() else f"v{version}"
+    if reject_prerelease:
+        raw_tag_ver = resolved_tag[1:] if resolved_tag.startswith("v") else ""
+        if not STABLE_SEMVER_RE.fullmatch(raw_tag_ver) or not STABLE_SEMVER_RE.fullmatch(version):
+            raise ValueError(
+                f"Unsupported prerelease or non-stable release tag '{resolved_tag}' "
+                f"(package version '{version}'): only stable vX.Y.Z tags are supported"
+            )
     expected_tag = f"v{version}"
     if resolved_tag != expected_tag:
         raise ValueError(f"Release tag '{resolved_tag}' does not match package version '{expected_tag}'")
@@ -939,6 +951,135 @@ try {{
     }
 
 
+def _classify_npm_view_absence(returncode: int, stdout: str, stderr: str) -> bool:
+    """Return True ONLY when `npm view <pkg>@<ver> --json` confirms E404 absence.
+
+    Any non-404 error (5xx, 401/403, 429, DNS/network failure, timeout,
+    malformed response, or missing error code) returns False so callers fail closed.
+    """
+    if returncode == 0:
+        return False
+
+    raw_out = stdout.strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+            err_code = parsed["error"].get("code")
+            return isinstance(err_code, str) and err_code.upper() == "E404"
+
+    combined_err = stderr.strip()
+    if not combined_err:
+        return False
+    codes = NPM_ERR_CODE_RE.findall(combined_err)
+    if codes:
+        return all(code == "E404" for code in codes)
+    return False
+
+
+def publish_npm_package(
+    version: str | None = None,
+    package_name: str = DEFAULT_NPM_PACKAGE,
+    expected_git_head: str | None = None,
+    npm_dir: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, object]:
+    """Idempotently publish @bloodb/bloodb to npm via Trusted Publishing (OIDC).
+
+    Queries `<package_name>@<version>` on the registry first:
+      - Publishes ONLY on confirmed E404 absence.
+      - If the exact version already exists, requires matching `version` and `gitHead`,
+        skips the upload, and returns success so verification can proceed.
+      - Fails closed on any version/gitHead mismatch or inconclusive registry lookup.
+    """
+    clean_version = pr._normalize_clean_version(
+        version.strip() if version and version.strip() else pr.read_package_version(repo_root)
+    )
+    if not STABLE_SEMVER_RE.fullmatch(clean_version):
+        raise ValueError(
+            f"Unsupported prerelease or non-stable version '{clean_version}' for npm publish: "
+            "only stable X.Y.Z versions are supported"
+        )
+
+    if expected_git_head and expected_git_head.strip():
+        resolved_git_head = expected_git_head.strip()
+    else:
+        resolved_git_head = _git_rev_parse(repo_root, f"refs/tags/v{clean_version}^{{commit}}", required=True)
+    assert resolved_git_head is not None
+
+    resolved_npm_dir = npm_dir if npm_dir is not None else (repo_root / "npm")
+    if resolved_npm_dir.is_symlink():
+        raise ValueError(f"npm package directory must not be a symlink: {resolved_npm_dir}")
+    if not resolved_npm_dir.is_dir():
+        raise FileNotFoundError(f"npm package directory not found: {resolved_npm_dir}")
+
+    spec = f"{package_name}@{clean_version}"
+    view_proc = subprocess.run(
+        ["npm", "view", spec, "--json"],
+        cwd=str(resolved_npm_dir),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    if view_proc.returncode == 0:
+        raw_view = view_proc.stdout.strip()
+        if not raw_view:
+            raise RuntimeError(
+                f"Inconclusive npm registry lookup for {spec}: npm view returned empty output"
+            )
+        try:
+            raw_meta = json.loads(raw_view)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Inconclusive npm registry lookup for {spec}: invalid JSON output: {exc}"
+            ) from exc
+        if isinstance(raw_meta, dict) and "error" in raw_meta and "version" not in raw_meta:
+            raise RuntimeError(
+                f"Inconclusive npm registry lookup for {spec}: unexpected error payload on exit 0"
+            )
+        meta_obj = verify_npm_metadata(raw_meta, clean_version, resolved_git_head)
+        return {
+            "package_name": package_name,
+            "version": clean_version,
+            "expected_git_head": resolved_git_head,
+            "published_git_head": meta_obj.get("gitHead"),
+            "action": "skipped_already_published",
+        }
+
+    if not _classify_npm_view_absence(view_proc.returncode, view_proc.stdout, view_proc.stderr):
+        detail = view_proc.stderr.strip() or view_proc.stdout.strip() or f"exit {view_proc.returncode}"
+        raise RuntimeError(
+            f"Inconclusive npm registry lookup for {spec} (exit {view_proc.returncode}): {detail}"
+        )
+
+    pub_proc = subprocess.run(
+        ["npm", "publish", "--access", "public", "--provenance"],
+        cwd=str(resolved_npm_dir),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if pub_proc.returncode != 0:
+        detail = pub_proc.stderr.strip() or pub_proc.stdout.strip() or f"exit {pub_proc.returncode}"
+        raise RuntimeError(
+            f"npm publish {spec} failed (exit {pub_proc.returncode}): {detail}"
+        )
+    if pub_proc.stdout.strip():
+        print(pub_proc.stdout.strip(), file=sys.stderr)
+    if pub_proc.stderr.strip():
+        print(pub_proc.stderr.strip(), file=sys.stderr)
+
+    return {
+        "package_name": package_name,
+        "version": clean_version,
+        "expected_git_head": resolved_git_head,
+        "action": "published",
+    }
+
+
 def prepublish_gate(
     repo_root: Path = REPO_ROOT,
     base_url: str | None = None,
@@ -978,6 +1119,11 @@ def main() -> int:
     p_tag.add_argument("--tag", default="", help="Git release tag (defaults to v<package.blood version>)")
     p_tag.add_argument("--require-clean", action="store_true", help="Fail if tracked files or npm/ have uncommitted/untracked edits")
     p_tag.add_argument("--require-tag-commit", action="store_true", help="Fail unless refs/tags/<tag>^{commit} == HEAD^{commit}")
+    p_tag.add_argument(
+        "--reject-prerelease",
+        action="store_true",
+        help="Reject prerelease or non-stable tags (require stable vX.Y.Z)",
+    )
     p_tag.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
 
     p_assets = subparsers.add_parser("verify-assets", help="Verify release SHA256SUMS.txt and tarballs")
@@ -1036,6 +1182,16 @@ def main() -> int:
     p_pub.add_argument("--repo", default="", help="Optional owner/repo override passed to gh --repo")
     p_pub.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
 
+    p_pub_npm = subparsers.add_parser(
+        "publish-npm",
+        help="Idempotently publish @bloodb/bloodb via npm Trusted Publishing (OIDC)",
+    )
+    p_pub_npm.add_argument("--version", default="", help="Release version (default: app/bloodb/package.blood)")
+    p_pub_npm.add_argument("--package-name", default=DEFAULT_NPM_PACKAGE, help="npm package name (default: @bloodb/bloodb)")
+    p_pub_npm.add_argument("--expected-git-head", default="", help="Expected gitHead SHA (default: refs/tags/v<ver>^{commit})")
+    p_pub_npm.add_argument("--npm-dir", default=None, help="Path to npm package directory (default: <repo-root>/npm)")
+    p_pub_npm.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
+
     p_gate = subparsers.add_parser("prepublish-gate", help="Run npm prepublishOnly release/tag/asset verification gate")
     p_gate.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
     p_gate.add_argument("--base-url", default=None, help="Base download URL for release assets")
@@ -1053,6 +1209,7 @@ def main() -> int:
             tag=args.tag,
             require_clean=args.require_clean,
             require_tag_commit=args.require_tag_commit,
+            reject_prerelease=args.reject_prerelease,
             repo_root=repo_root,
         )
     elif args.subcommand == "verify-assets":
@@ -1099,6 +1256,16 @@ def main() -> int:
             release_dir=release_dir,
             platforms=platforms,
             repo=args.repo or None,
+            repo_root=repo_root,
+        )
+    elif args.subcommand == "publish-npm":
+        repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
+        npm_dir = Path(args.npm_dir).resolve() if args.npm_dir else None
+        summary = publish_npm_package(
+            version=args.version,
+            package_name=args.package_name,
+            expected_git_head=args.expected_git_head or None,
+            npm_dir=npm_dir,
             repo_root=repo_root,
         )
     elif args.subcommand == "prepublish-gate":
