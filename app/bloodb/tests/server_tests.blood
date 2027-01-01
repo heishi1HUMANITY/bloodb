@@ -657,3 +657,22 @@ test "studio html documents backup root requirements and warns on authIncluded f
     assert html.contains("auth.bdb (RBAC users, roles, and API keys) was NOT included")
     assert html.contains("authIncluded was not confirmed")
 }
+
+test "studio html includes wcag 2.2 aa form labels aria tabs dialog and live regions" {
+    let html = studio_html()
+    assert html.contains("for=\"q-sort\"")
+    assert html.contains("for=\"q-proj\"")
+    assert html.contains("for=\"sc-level\"")
+    assert html.contains("autocomplete=\"username\"")
+    assert html.contains("autocomplete=\"current-password\"")
+    assert html.contains("autocomplete=\"off\"")
+    assert html.contains("role=\"tablist\"")
+    assert html.contains("role=\"tab\"")
+    assert html.contains("role=\"tabpanel\"")
+    assert html.contains("aria-expanded=\"false\" aria-controls=\"insert-box\"")
+    assert html.contains("id=\"confirm-dialog\"")
+    assert html.contains("id=\"toast-alert\"")
+    assert html.contains("aria-label=\"Dismiss error notification\"")
+    assert html.contains("aria-label=\"Add collection\"")
+    assert html.contains("aria-current")
+}
