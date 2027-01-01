@@ -437,6 +437,7 @@ def publish_release_assets(
     release_dir: Path | None = None,
     platforms: tuple[str, ...] | list[str] = pr.SUPPORTED_PLATFORMS,
     repo: str | None = None,
+    notes_file: Path | None = None,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, object]:
     """Create a GitHub Release or immutably upload only missing assets (never --clobber)."""
@@ -447,6 +448,14 @@ def publish_release_assets(
     expected_tag = f"v{clean_version}"
     if resolved_tag != expected_tag:
         raise ValueError(f"Release tag '{resolved_tag}' does not match version '{expected_tag}'")
+
+    if notes_file is not None:
+        if notes_file.is_symlink():
+            raise ValueError(f"Release notes file must not be a symlink: {notes_file}")
+        if not notes_file.is_file():
+            raise FileNotFoundError(f"Release notes file not found: {notes_file}")
+        if not notes_file.read_text(encoding="utf-8").strip():
+            raise ValueError(f"Release notes file is empty: {notes_file}")
 
     valid_platforms = pr._validate_platforms_list(platforms)
     resolved_dir = release_dir if release_dir is not None else (repo_root / "dist" / "release")
@@ -475,6 +484,7 @@ def publish_release_assets(
 
     if view_proc.returncode != 0:
         if _is_gh_release_not_found(view_proc.stderr, view_proc.stdout):
+            notes_args = ["--notes-file", str(notes_file)] if notes_file is not None else ["--generate-notes"]
             create_cmd = [
                 "gh",
                 "release",
@@ -484,7 +494,7 @@ def publish_release_assets(
                 *repo_args,
                 "--title",
                 f"BlooDB {resolved_tag}",
-                "--generate-notes",
+                *notes_args,
             ]
             create_proc = subprocess.run(create_cmd, text=True, capture_output=True, check=False)
             if create_proc.returncode != 0:
@@ -497,6 +507,7 @@ def publish_release_assets(
                 "version": clean_version,
                 "action": "created",
                 "is_draft": False,
+                "notes_source": "file" if notes_file is not None else "generated",
                 "uploaded": ordered_names,
                 "skipped": [],
             }
@@ -1211,6 +1222,11 @@ def main() -> int:
         help="Comma-separated platform list (default: linux-x64,linux-arm64,darwin-arm64)",
     )
     p_pub.add_argument("--repo", default="", help="Optional owner/repo override passed to gh --repo")
+    p_pub.add_argument(
+        "--notes-file",
+        default=None,
+        help="Optional Markdown file containing release notes (passed to gh release create --notes-file)",
+    )
     p_pub.add_argument("--repo-root", default=None, help="Repository root path (default: auto-detected)")
 
     p_pub_npm = subparsers.add_parser(
@@ -1281,12 +1297,18 @@ def main() -> int:
         repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
         platforms = [p.strip() for p in args.platforms.split(",")]
         release_dir = pr.resolve_cli_path(args.release_dir, "dist/release")
+        notes_file = (
+            (Path(args.notes_file) if Path(args.notes_file).is_absolute() else (Path.cwd() / args.notes_file))
+            if args.notes_file is not None
+            else None
+        )
         summary = publish_release_assets(
             tag=args.tag,
             version=args.version,
             release_dir=release_dir,
             platforms=platforms,
             repo=args.repo or None,
+            notes_file=notes_file,
             repo_root=repo_root,
         )
     elif args.subcommand == "publish-npm":
