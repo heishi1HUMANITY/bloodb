@@ -22,6 +22,9 @@ jobs:
   prepare:
     name: Validate Tag & Versions
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -68,6 +71,23 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag_commit=${TAG_COMMIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify CHANGELOG.md release notes coverage & migration checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TAG_COMMIT: ${{ steps.meta.outputs.tag_commit }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_notes.py extract \
+            --version "$RELEASE_VERSION" \
+            --changelog CHANGELOG.md > /dev/null
+          python3 scripts/release_notes.py check \
+            --version "$RELEASE_VERSION" \
+            --to-ref "$TAG_COMMIT" \
+            --source gh \
+            --repo "$GITHUB_REPOSITORY" \
+            --changelog CHANGELOG.md
 
   build:
     name: Build & Package (${{ matrix.platform }})
@@ -379,6 +399,16 @@ jobs:
             --platforms linux-x64,linux-arm64,darwin-arm64 \
             --check-git-tag
 
+      - name: Extract GitHub Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_notes.py extract \
+            --version "$VERSION" \
+            --changelog CHANGELOG.md \
+            --output "$RUNNER_TEMP/release-notes.md"
+
       - name: Create or immutably sync GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -391,6 +421,7 @@ jobs:
             --version "$VERSION" \
             --release-dir dist/release \
             --platforms linux-x64,linux-arm64,darwin-arm64 \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             --repo "$GITHUB_REPOSITORY"
 
       - name: Verify live published GitHub Release assets
@@ -514,7 +545,10 @@ jobs:
             --retry-backoff 1.5
 
 # Automated release pipeline order (tag push vX.Y.Z):
-#   1. `prepare` validates static version parity and git tag == HEAD commit parity.
+#   1. `prepare` validates static version parity, git tag == HEAD commit parity, and
+#      `CHANGELOG.md` release notes (extraction, 100% PR coverage, and breaking-change
+#      migration checks via authoritative GitHub PR metadata; mark the release
+#      preparation PR itself with `release-note:skip`).
 #   2. `build` -> `assemble` -> `verify-release` build, checksum, and verify linux-x64, linux-arm64, darwin-arm64 tarballs + SHA256SUMS.txt.
 #   3. `publish` creates the GitHub Release (or immutably uploads only missing assets; never overwrites published assets) and checksum-verifies live download URLs.
 #   4. `publish-npm` publishes @bloodb/bloodb via npm Trusted Publishing (OIDC + provenance, no NPM_TOKEN) ONLY AFTER Step 3 succeeds.
