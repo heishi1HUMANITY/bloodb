@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -130,20 +131,37 @@ def run_wasm_node_suite(wasm_path: Path, cases_path: Path) -> dict[str, Any]:
     return json.loads(proc.stdout)
 
 
+def _normalize_elapsed_us_field(container: dict[str, Any]) -> dict[str, Any]:
+    if "elapsedUs" not in container:
+        return container
+    v = container["elapsedUs"]
+    if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+        raise AssertionError(f"Expected non-negative integer elapsedUs, got {v!r}")
+    out = dict(container)
+    out["elapsedUs"] = "<elapsedUs>"
+    return out
+
+
 def normalize_for_parity(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if k == "elapsedUs":
-                if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
-                    raise AssertionError(f"Expected non-negative integer elapsedUs, got {v!r}")
-                out[k] = "<elapsedUs>"
-            else:
-                out[k] = normalize_for_parity(v)
-        return out
-    if isinstance(obj, list):
-        return [normalize_for_parity(x) for x in obj]
-    return obj
+    """Mask only command-level query timing metadata (`result.elapsedUs` and
+    `result.stats.elapsedUs`), preserving all stored user document fields."""
+    if not isinstance(obj, dict):
+        return obj
+    result = obj.get("result")
+    if not isinstance(result, dict):
+        return obj
+
+    norm_result = _normalize_elapsed_us_field(result)
+    stats = norm_result.get("stats")
+    if isinstance(stats, dict) and "elapsedUs" in stats:
+        norm_result = dict(norm_result)
+        norm_result["stats"] = _normalize_elapsed_us_field(stats)
+
+    if norm_result is result:
+        return obj
+    out = dict(obj)
+    out["result"] = norm_result
+    return out
 
 
 def compare_results(native_results: list[dict[str, Any]], wasm_results: list[dict[str, Any]]) -> list[str]:
@@ -165,6 +183,17 @@ def compare_results(native_results: list[dict[str, Any]], wasm_results: list[dic
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(
+        self,
+        *args: Any,
+        selected_wasm_route: str | None = None,
+        selected_wasm_path: Path | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._selected_wasm_route = selected_wasm_route
+        self._selected_wasm_path = selected_wasm_path
+        super().__init__(*args, **kwargs)
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
@@ -175,8 +204,52 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
             return "application/javascript"
         return super().guess_type(path)
 
+    def _maybe_serve_selected_wasm(self, *, head_only: bool) -> bool:
+        if not self._selected_wasm_route or self._selected_wasm_path is None:
+            return False
+        req_path = urllib.parse.urlsplit(self.path).path
+        if req_path != self._selected_wasm_route:
+            return False
+        data = self._selected_wasm_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/wasm")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(data)
+        return True
+
+    def do_GET(self) -> None:
+        if self._maybe_serve_selected_wasm(head_only=False):
+            return
+        super().do_GET()
+
+    def do_HEAD(self) -> None:
+        if self._maybe_serve_selected_wasm(head_only=True):
+            return
+        super().do_HEAD()
+
+
+def build_browser_harness_url(
+    port: int,
+    wasm_path: Path,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[str, str | None]:
+    resolved_wasm = wasm_path.resolve()
+    resolved_root = repo_root.resolve()
+    try:
+        rel = resolved_wasm.relative_to(resolved_root)
+        wasm_route = "/" + rel.as_posix()
+        override_route: str | None = None
+    except ValueError:
+        wasm_route = f"/__selected_wasm__/{resolved_wasm.name}"
+        override_route = wasm_route
+    query = urllib.parse.urlencode({"deterministic": "1", "wasm": wasm_route})
+    return f"http://127.0.0.1:{port}/wasm/harness/index.html?{query}", override_route
+
 
 def run_browser_worker_check(
+    wasm_path: Path,
     cases: list[dict[str, Any]],
     native_results: list[dict[str, Any]],
     screenshot_path: str | None,
@@ -184,13 +257,18 @@ def run_browser_worker_check(
     from playwright.sync_api import sync_playwright
 
     port = find_free_port()
-    handler = partial(QuietHandler, directory=str(REPO_ROOT))
+    url, override_route = build_browser_harness_url(port, wasm_path, REPO_ROOT)
+    handler = partial(
+        QuietHandler,
+        directory=str(REPO_ROOT),
+        selected_wasm_route=override_route,
+        selected_wasm_path=wasm_path.resolve() if override_route else None,
+    )
     httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
 
     try:
-        url = f"http://127.0.0.1:{port}/wasm/harness/index.html?deterministic=1"
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 executable_path="/usr/bin/google-chrome",
@@ -287,7 +365,7 @@ def main() -> int:
 
     browser_report = None
     if args.browser:
-        browser_report = run_browser_worker_check(cases, native_results, args.screenshot)
+        browser_report = run_browser_worker_check(wasm_path, cases, native_results, args.screenshot)
 
     summary = {
         "ok": True,
