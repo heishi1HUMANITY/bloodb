@@ -140,7 +140,7 @@ function makeElement(id, initialClasses = [], tagName = "div") {
   return el;
 }
 
-function createStudioEnv({ pathname = "/", fetchHandler, initialCollections = [] }) {
+function createStudioEnv({ pathname = "/", fetchHandler, statsHandler, initialCollections = [] }) {
   const els = new Map();
   const doc = {
     activeElement: null,
@@ -265,6 +265,7 @@ function createStudioEnv({ pathname = "/", fetchHandler, initialCollections = []
       const reqBody = JSON.parse(opts.body);
       calls.push({ url, headers: opts.headers, body: reqBody });
       if (reqBody.action === "stats") {
+        if (statsHandler) return statsHandler(reqBody, url, opts);
         return {
           text: async () => JSON.stringify({
             ok: true,
@@ -636,6 +637,248 @@ function createStudioEnv({ pathname = "/", fetchHandler, initialCollections = []
     await ctx.runExplain();
     assert.equal(getEl("toast-alert").classList.contains("hidden"), false);
     assert.match(getEl("toast-alert-msg").textContent, /Select or create a collection first/);
+  }
+
+  // 4. Required JSON fields reject blank/whitespace input (zero RPCs, aria-invalid, focus) while preserving explicit '{}' and optional query defaults
+  {
+    const { ctx, doc, getEl, calls, confirmNext } = createStudioEnv({
+      initialCollections: [{ name: "users", docs: 1 }],
+      fetchHandler: async (reqBody) => {
+        if (reqBody.action === "find") {
+          return {
+            text: async () => JSON.stringify({
+              ok: true,
+              result: {
+                stats: { plan: "COLLSCAN", keysExamined: 0, docsExamined: 1, nReturned: 1, elapsedUs: 5 },
+                documents: [{ _id: "u1", name: "Ada" }],
+              },
+            }),
+          };
+        }
+        if (reqBody.action === "explain") {
+          return {
+            text: async () => JSON.stringify({
+              ok: true,
+              result: { plan: "COLLSCAN", keysExamined: 0, docsExamined: 1, nReturned: 1, elapsedUs: 3 },
+            }),
+          };
+        }
+        if (reqBody.action === "insertOne") {
+          return { text: async () => JSON.stringify({ ok: true, result: { insertedId: "u2" } }) };
+        }
+        return { text: async () => JSON.stringify({ ok: true, result: {} }) };
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    await ctx.runFind();
+    const docCard = getEl("docs-out").children[0];
+    calls.length = 0;
+
+    // 4a. Blank/whitespace #insert-json must NOT send insertOne
+    for (const blank of ["", "   \n\t "]) {
+      getEl("insert-json").value = blank;
+      await ctx.doInsert();
+      assert.equal(calls.length, 0, "blank #insert-json must issue zero RPC writes");
+      assert.equal(getEl("insert-json").getAttribute("aria-invalid"), "true");
+      assert.equal(doc.activeElement, getEl("insert-json"));
+    }
+    // Explicit '{}' in #insert-json must still succeed
+    getEl("insert-json").value = "{}";
+    await ctx.doInsert();
+    assert.equal(calls[0].body.action, "insertOne");
+    assert.deepEqual(calls[0].body.document, {});
+    assert.equal(getEl("insert-json").getAttribute("aria-invalid"), null);
+
+    // 4b. Blank/whitespace inline document editor must NOT send updateOne
+    await ctx.runFind();
+    const editCard = getEl("docs-out").children[0];
+    calls.length = 0;
+    editCard._editBtn.onclick();
+    for (const blank of ["", "   "]) {
+      editCard._editTa.value = blank;
+      await editCard._saveBtn.onclick();
+      assert.equal(calls.length, 0, "blank inline doc editor must issue zero RPC writes");
+      assert.equal(editCard._editTa.getAttribute("aria-invalid"), "true");
+      assert.equal(doc.activeElement, editCard._editTa);
+    }
+    // Explicit '{}' in inline document editor must still send updateOne
+    editCard._editTa.value = "{}";
+    await editCard._saveBtn.onclick();
+    assert.equal(calls[0].body.action, "updateOne");
+    assert.deepEqual(calls[0].body.update, {});
+
+    // 4c. Blank/whitespace #sc-json must NOT open confirmation dialog or send setSchema
+    calls.length = 0;
+    for (const blank of ["", "  \n "]) {
+      getEl("sc-json").value = blank;
+      await ctx.saveSchema();
+      assert.equal(calls.length, 0, "blank #sc-json must issue zero RPC writes");
+      assert.equal(getEl("confirm-dialog").open, false, "blank #sc-json must not open confirmation dialog");
+      assert.equal(getEl("sc-json").getAttribute("aria-invalid"), "true");
+      assert.equal(doc.activeElement, getEl("sc-json"));
+    }
+    // Explicit '{}' in #sc-json must open confirmation dialog and send setSchema
+    getEl("sc-json").value = "{}";
+    const scEmptyObj = ctx.saveSchema();
+    await confirmNext(true);
+    await scEmptyObj;
+    assert.equal(calls[0].body.action, "setSchema");
+    assert.deepEqual(calls[0].body.schema, {});
+
+    // 4d. Other required JSON fields (#agg-pipe, #ix-keys, #tx-ops, #vec-q) reject blank input
+    calls.length = 0;
+    getEl("agg-pipe").value = "  ";
+    await ctx.runAgg();
+    assert.equal(calls.length, 0);
+    assert.equal(getEl("agg-pipe").getAttribute("aria-invalid"), "true");
+    assert.equal(doc.activeElement, getEl("agg-pipe"));
+
+    getEl("ix-keys").value = "";
+    await ctx.doCreateIndex();
+    assert.equal(calls.length, 0);
+    assert.equal(getEl("ix-keys").getAttribute("aria-invalid"), "true");
+    assert.equal(doc.activeElement, getEl("ix-keys"));
+
+    getEl("tx-ops").value = "   ";
+    await ctx.runTxBatch();
+    assert.equal(calls.length, 0);
+    assert.equal(getEl("tx-ops").getAttribute("aria-invalid"), "true");
+    assert.equal(doc.activeElement, getEl("tx-ops"));
+
+    getEl("vec-q").value = "";
+    await ctx.runVector();
+    assert.equal(calls.length, 0);
+    assert.equal(getEl("vec-q").getAttribute("aria-invalid"), "true");
+    assert.equal(doc.activeElement, getEl("vec-q"));
+
+    // 4e. Optional query fields (#q-filter, #q-sort, #q-proj) still default blank input to '{}'
+    calls.length = 0;
+    getEl("q-filter").value = "  ";
+    getEl("q-sort").value = "";
+    getEl("q-proj").value = "   ";
+    await ctx.runFind();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.action, "find");
+    assert.deepEqual(calls[0].body.filter, {});
+    assert.deepEqual(calls[0].body.sort, {});
+    assert.deepEqual(calls[0].body.projection, {});
+
+    calls.length = 0;
+    getEl("q-filter").value = "";
+    await ctx.runExplain();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.action, "explain");
+    assert.deepEqual(calls[0].body.filter, {});
+  }
+
+  // 5. Delayed RPC focus checks in refreshStats() and loadIndexes() (both directions: moving into and out of list while pending)
+  {
+    let pendingStatsResolve = null;
+    let pendingIndexesResolve = null;
+    let delayStats = false;
+    let delayIndexes = false;
+
+    const { ctx, doc, getEl } = createStudioEnv({
+      initialCollections: [{ name: "users", docs: 2 }, { name: "orders", docs: 1 }],
+      statsHandler: async () => {
+        if (delayStats) {
+          await new Promise((resolve) => { pendingStatsResolve = resolve; });
+        }
+        return {
+          text: async () => JSON.stringify({
+            ok: true,
+            result: {
+              lastLsn: 20,
+              checkpointGen: 2,
+              walBytes: 256,
+              totalDocuments: 3,
+              collections: [{ name: "users", docs: 2 }, { name: "orders", docs: 1 }],
+            },
+          }),
+        };
+      },
+      fetchHandler: async (reqBody) => {
+        if (reqBody.action === "listIndexes") {
+          if (delayIndexes) {
+            await new Promise((resolve) => { pendingIndexesResolve = resolve; });
+          }
+          return {
+            text: async () => JSON.stringify({
+              ok: true,
+              result: {
+                indexes: [
+                  { name: "_id_", key: { _id: 1 } },
+                  { name: "name_1", key: { name: 1 } },
+                  { name: "email_1", key: { email: 1 } },
+                ],
+              },
+            }),
+          };
+        }
+        if (reqBody.action === "find") {
+          return {
+            text: async () => JSON.stringify({
+              ok: true,
+              result: {
+                stats: { plan: "COLLSCAN", keysExamined: 0, docsExamined: 0, nReturned: 0, elapsedUs: 1 },
+                documents: [],
+              },
+            }),
+          };
+        }
+        return { text: async () => JSON.stringify({ ok: true, result: {} }) };
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+
+    // 5a. refreshStats: focus starts OUTSIDE #col-list, user tabs INTO #col-list while RPC is pending -> focus restored to new button
+    delayStats = true;
+    getEl("new-col").focus();
+    const oldOrdersBtn = getEl("col-list").children[1];
+    const refreshInPromise = ctx.refreshStats();
+    assert.ok(pendingStatsResolve, "stats RPC must be pending");
+    oldOrdersBtn.focus();
+    pendingStatsResolve();
+    pendingStatsResolve = null;
+    await refreshInPromise;
+    assert.notEqual(doc.activeElement, oldOrdersBtn, "focus must move to the newly rendered collection button");
+    assert.equal(getEl("col-list").contains(doc.activeElement), true, "focus must remain inside #col-list");
+    assert.equal(doc.activeElement.dataset.name, "orders");
+
+    // 5b. refreshStats: focus starts INSIDE #col-list, user moves OUT to #q-filter while RPC is pending -> focus stays on #q-filter
+    getEl("col-list").children[1].focus();
+    const refreshOutPromise = ctx.refreshStats();
+    assert.ok(pendingStatsResolve, "stats RPC must be pending");
+    getEl("q-filter").focus();
+    pendingStatsResolve();
+    pendingStatsResolve = null;
+    await refreshOutPromise;
+    assert.equal(doc.activeElement, getEl("q-filter"), "refreshStats must not pull focus back when user moved out during RPC");
+
+    // 5c. loadIndexes: focus starts OUTSIDE #ix-list, user tabs INTO #ix-list while RPC is pending -> focus restored to new Drop button
+    delayIndexes = true;
+    getEl("ix-keys").focus();
+    const oldEmailDropBtn = getEl("ix-list").children[2].children[0];
+    assert.equal(oldEmailDropBtn.dataset.indexName, "email_1");
+    const ixInPromise = ctx.loadIndexes();
+    assert.ok(pendingIndexesResolve, "listIndexes RPC must be pending");
+    oldEmailDropBtn.focus();
+    pendingIndexesResolve();
+    pendingIndexesResolve = null;
+    await ixInPromise;
+    assert.notEqual(doc.activeElement, oldEmailDropBtn, "focus must move to the newly rendered Drop button");
+    assert.equal(getEl("ix-list").contains(doc.activeElement), true, "focus must remain inside #ix-list");
+    assert.equal(doc.activeElement.dataset.indexName, "email_1");
+
+    // 5d. loadIndexes: focus starts INSIDE #ix-list, user moves OUT to #ix-name while RPC is pending -> focus stays on #ix-name
+    getEl("ix-list").children[2].children[0].focus();
+    const ixOutPromise = ctx.loadIndexes();
+    assert.ok(pendingIndexesResolve, "listIndexes RPC must be pending");
+    getEl("ix-name").focus();
+    pendingIndexesResolve();
+    pendingIndexesResolve = null;
+    await ixOutPromise;
+    assert.equal(doc.activeElement, getEl("ix-name"), "loadIndexes must not pull focus back when user moved out during RPC");
   }
 
   console.log("STUDIO_UI_JS_TESTS_OK");

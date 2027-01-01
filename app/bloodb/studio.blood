@@ -437,7 +437,18 @@ function clearFieldError(el) {
 
 function parseJsonField(el, label, fallback) {
   clearFieldError(el);
-  const raw = el && typeof el.value === "string" && el.value.trim() ? el.value : fallback;
+  const text = el && typeof el.value === "string" ? el.value : "";
+  const trimmed = text.trim();
+  if (!trimmed && fallback === undefined) {
+    const msg = label + " is required.";
+    setFieldError(el, msg);
+    focusEl(el);
+    toast(msg, true);
+    const err = new Error(msg);
+    err._fieldHandled = true;
+    throw err;
+  }
+  const raw = trimmed ? text : fallback;
   try {
     return parseSafeJson(raw);
   } catch (e) {
@@ -575,17 +586,18 @@ function selectCol(name) {
 
 async function refreshStats() {
   try {
-    const list = document.getElementById("col-list");
-    const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
-    let prevColFocus = "";
-    if (activeEl && activeEl.classList && activeEl.classList.contains("col-item") && activeEl.dataset) {
-      prevColFocus = activeEl.dataset.name || "";
-    }
     const s = await rpc({action: "stats"}, true);
     document.getElementById("st-lsn").textContent = s.lastLsn;
     document.getElementById("st-gen").textContent = s.checkpointGen;
     document.getElementById("st-wal").textContent = s.walBytes;
     document.getElementById("st-docs").textContent = s.totalDocuments;
+    const list = document.getElementById("col-list");
+    const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+    const hadFocusInside = Boolean(activeEl && typeof list.contains === "function" && list.contains(activeEl));
+    let prevColFocus = "";
+    if (hadFocusInside && activeEl.classList && activeEl.classList.contains("col-item") && activeEl.dataset) {
+      prevColFocus = activeEl.dataset.name || "";
+    }
     list.innerHTML = "";
     let focusTarget = null;
     let activeBtn = null;
@@ -605,8 +617,8 @@ async function refreshStats() {
       if (c.name === activeCol) activeBtn = btn;
     });
     if (!activeCol && s.collections && s.collections.length > 0) selectCol(s.collections[0].name);
-    if (prevColFocus) {
-      focusEl(focusTarget || activeBtn || document.getElementById("new-col"));
+    if (hadFocusInside) {
+      focusEl(focusTarget || activeBtn || (list.children && list.children[0]) || document.getElementById("new-col"));
     }
   } catch (e) { toast(e.message, true); }
 }
@@ -723,7 +735,7 @@ async function runFind(focusOpts) {
       };
       card.querySelector('[data-act="save"]').onclick = async () => {
         try {
-          const updated = parseJsonField(editTa, "Document " + idDisp, "{}");
+          const updated = parseJsonField(editTa, "Document " + idDisp);
           await rpc({action: "updateOne", collection: activeCol, filter: {_id: doc._id}, update: updated});
           toast("Updated " + idDisp, false);
           await runFind({ docId: idRaw });
@@ -771,7 +783,7 @@ async function runExplain() {
 async function doInsert() {
   if (!requireActiveCol("inserting a document")) return;
   try {
-    const doc = parseJsonField(document.getElementById("insert-json"), "New Document JSON", "{}");
+    const doc = parseJsonField(document.getElementById("insert-json"), "New Document JSON");
     const r = await rpc({action: "insertOne", collection: activeCol, document: doc});
     toast("Inserted _id " + formatId(r.insertedId), false);
     runFind(); refreshStats();
@@ -793,7 +805,7 @@ async function runAgg() {
   if (!requireActiveCol("running an aggregation pipeline")) return;
   try {
     const pipeEl = document.getElementById("agg-pipe");
-    const pipeline = parseJsonField(pipeEl, "Aggregation Pipeline", "[]");
+    const pipeline = parseJsonField(pipeEl, "Aggregation Pipeline");
     if (!Array.isArray(pipeline)) {
       setFieldError(pipeEl, "Aggregation Pipeline must be a JSON array.");
       focusEl(pipeEl);
@@ -808,12 +820,14 @@ async function runAgg() {
 async function loadIndexes(focusOpts) {
   if (!requireActiveCol("loading indexes")) return;
   try {
+    const r = await rpc({action: "listIndexes", collection: activeCol});
     const el = document.getElementById("ix-list");
     const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
     const hadFocusInside = Boolean(activeEl && typeof el.contains === "function" && el.contains(activeEl));
-    const r = await rpc({action: "listIndexes", collection: activeCol});
+    const prevIndexFocus = hadFocusInside && activeEl.dataset ? (activeEl.dataset.indexName || "") : "";
     el.innerHTML = "";
     const dropButtons = [];
+    let focusTarget = null;
     (r.indexes || []).forEach(ix => {
       const row = document.createElement("div");
       row.className = "row";
@@ -823,9 +837,11 @@ async function loadIndexes(focusOpts) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "sm"; btn.textContent = "Drop";
+        btn.dataset.indexName = ix.name;
         if (typeof btn.setAttribute === "function") btn.setAttribute("aria-label", "Drop index " + ix.name + " on " + activeCol);
         const dropIdx = dropButtons.length;
         dropButtons.push(btn);
+        if (prevIndexFocus && ix.name === prevIndexFocus) focusTarget = btn;
         btn.onclick = async () => {
           const ok = await confirmAction({
             title: "Drop index?",
@@ -848,7 +864,7 @@ async function loadIndexes(focusOpts) {
       const nextBtn = dropButtons[Math.min(focusOpts.dropIndex, dropButtons.length - 1)];
       focusEl(nextBtn || document.getElementById("ix-keys"));
     } else if (hadFocusInside) {
-      focusEl(dropButtons[0] || document.getElementById("ix-keys"));
+      focusEl(focusTarget || dropButtons[0] || document.getElementById("ix-keys"));
     }
   } catch (e) { toast(e.message, true); }
 }
@@ -856,7 +872,7 @@ async function loadIndexes(focusOpts) {
 async function doCreateIndex() {
   if (!requireActiveCol("creating an index")) return;
   try {
-    const key = parseJsonField(document.getElementById("ix-keys"), "Index Keys JSON", "{}");
+    const key = parseJsonField(document.getElementById("ix-keys"), "Index Keys JSON");
     const name = document.getElementById("ix-name").value.trim();
     const unique = document.getElementById("ix-unique").checked;
     const sparse = document.getElementById("ix-sparse").checked;
@@ -869,7 +885,7 @@ async function doCreateIndex() {
 async function runTxBatch() {
   try {
     const opsEl = document.getElementById("tx-ops");
-    const ops = parseJsonField(opsEl, "Transaction Batch ops", "[]");
+    const ops = parseJsonField(opsEl, "Transaction Batch ops");
     if (!Array.isArray(ops)) {
       setFieldError(opsEl, "Transaction Batch must be a JSON array.");
       focusEl(opsEl);
@@ -960,7 +976,7 @@ async function runBm25() {
 async function runVector() {
   if (!requireActiveCol("running vector search")) return;
   try {
-    const qv = parseJsonField(document.getElementById("vec-q"), "Query Vector JSON", "[]");
+    const qv = parseJsonField(document.getElementById("vec-q"), "Query Vector JSON");
     const limEl = document.getElementById("vec-lim");
     clearFieldError(limEl);
     const lim = parseInt(limEl.value || "5", 10);
@@ -977,7 +993,7 @@ async function runVector() {
 async function saveSchema() {
   if (!requireActiveCol("setting a schema")) return;
   try {
-    const schema = parseJsonField(document.getElementById("sc-json"), "Collection JSON Schema", "{}");
+    const schema = parseJsonField(document.getElementById("sc-json"), "Collection JSON Schema");
     const level = document.getElementById("sc-level").value;
     const btn = document.getElementById("btn-set-schema");
     const ok = await confirmAction({
