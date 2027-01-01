@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -554,6 +556,292 @@ class ReleaseNotesTests(unittest.TestCase):
             )
             self.assertIn("### Bug Fixes", proc_stdin.stdout)
             self.assertIn("#77", proc_stdin.stdout)
+
+    def test_check_requires_notes_input_and_never_marks_covered_without_notes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            changelog = root / "CHANGELOG.md"
+            changelog.write_text(SAMPLE_CHANGELOG, encoding="utf-8")
+            prs_file = root / "prs.json"
+            prs_file.write_text(
+                json.dumps(
+                    [
+                        {"number": 50, "title": "feat: add export"},
+                        {"number": 51, "title": "chore: internal", "labels": ["release-note:skip"]},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Neither --version nor --notes-file fails closed
+            proc_neither = self._run_cli(
+                "--repo-root",
+                str(root),
+                "check",
+                "--prs-json",
+                str(prs_file),
+                expect_returncode=1,
+            )
+            self.assertIn("requires a notes input", proc_neither.stderr)
+
+            # 2. Missing --notes-file fails closed and reports covered_prs == []
+            proc_missing = self._run_cli(
+                "--repo-root",
+                str(root),
+                "check",
+                "--notes-file",
+                str(root / "does-not-exist.md"),
+                "--prs-json",
+                str(prs_file),
+                "--json",
+                expect_returncode=1,
+            )
+            res_missing = json.loads(proc_missing.stdout)
+            self.assertFalse(res_missing["ok"])
+            self.assertEqual(res_missing["covered_prs"], [])
+            self.assertEqual(res_missing["skipped_prs"], [51])
+
+            # 3. Empty --notes-file fails closed and reports covered_prs == []
+            empty_notes = root / "empty.md"
+            empty_notes.write_text("   \n", encoding="utf-8")
+            proc_empty = self._run_cli(
+                "--repo-root",
+                str(root),
+                "check",
+                "--notes-file",
+                str(empty_notes),
+                "--prs-json",
+                str(prs_file),
+                "--json",
+                expect_returncode=1,
+            )
+            res_empty = json.loads(proc_empty.stdout)
+            self.assertFalse(res_empty["ok"])
+            self.assertEqual(res_empty["covered_prs"], [])
+
+            # 4. Missing CHANGELOG version fails closed and reports covered_prs == []
+            proc_missing_ver = self._run_cli(
+                "--repo-root",
+                str(root),
+                "check",
+                "--version",
+                "9.9.9",
+                "--prs-json",
+                str(prs_file),
+                "--json",
+                expect_returncode=1,
+            )
+            res_missing_ver = json.loads(proc_missing_ver.stdout)
+            self.assertFalse(res_missing_ver["ok"])
+            self.assertEqual(res_missing_ver["covered_prs"], [])
+
+            # 5. Valid --notes-file passes coverage check
+            valid_notes = root / "notes.md"
+            valid_notes.write_text("### Features\n- Add export (#50)\n", encoding="utf-8")
+            proc_ok = self._run_cli(
+                "--repo-root",
+                str(root),
+                "check",
+                "--notes-file",
+                str(valid_notes),
+                "--prs-json",
+                str(prs_file),
+                "--json",
+                expect_returncode=0,
+            )
+            res_ok = json.loads(proc_ok.stdout)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["covered_prs"], [50])
+            self.assertEqual(res_ok["skipped_prs"], [51])
+
+    def test_gh_metadata_authoritative_labels_release_prep_skip_and_lookup_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init"], cwd=str(repo), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+
+            (repo / "README.md").write_text("# Test\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-m", "chore: initial (#1)"], cwd=str(repo), check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "tag", "v1.0.0"], cwd=str(repo), check=True)
+
+            (repo / "feature.txt").write_text("f\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "feat: add strict mode (#10)"],
+                cwd=str(repo),
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+
+            # Release preparation PR updates CHANGELOG.md covering #10 (not itself)
+            (repo / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## [1.1.0] - 2026-12-30\n\n### Breaking Changes\n- Add strict mode (#10)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "chore(release): prepare v1.1.0 (#11)"],
+                cwd=str(repo),
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            subprocess.run(["git", "tag", "v1.1.0"], cwd=str(repo), check=True)
+
+            real_run = subprocess.run
+
+            def make_fake_run(pr_responses: dict[int, tuple[int, str, str]]):
+                def _fake_run(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and cmd and cmd[0] == "gh":
+                        pr_num = int(cmd[3])
+                        rc, out, err = pr_responses[pr_num]
+                        return subprocess.CompletedProcess(cmd, rc, out, err)
+                    return real_run(cmd, *args, **kwargs)
+                return _fake_run
+
+            def run_main_capture(argv: list[str]) -> tuple[int, str, str]:
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, "stdout", out_buf), mock.patch.object(sys, "stderr", err_buf):
+                    rc = rn.main(argv)
+                return rc, out_buf.getvalue(), err_buf.getvalue()
+
+            base_argv = [
+                "--repo-root",
+                str(repo),
+                "check",
+                "--version",
+                "1.1.0",
+                "--to-ref",
+                "v1.1.0",
+                "--repo",
+                "example/repo",
+                "--json",
+            ]
+
+            # 1. Authoritative GitHub `breaking-change` label caught even though git commit had no `!:`
+            responses_missing_mig = {
+                10: (
+                    0,
+                    json.dumps({"number": 10, "title": "feat: add strict mode", "body": "", "labels": [{"name": "breaking-change"}]}),
+                    "",
+                ),
+                11: (
+                    0,
+                    json.dumps({"number": 11, "title": "chore(release): prepare v1.1.0", "body": "", "labels": [{"name": "release-note:skip"}]}),
+                    "",
+                ),
+            }
+            with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(rn.subprocess, "run", side_effect=make_fake_run(responses_missing_mig)):
+                rc, out, _ = run_main_capture([*base_argv, "--source", "gh"])
+                self.assertEqual(rc, 1)
+                report = json.loads(out)
+                self.assertFalse(report["ok"])
+                self.assertTrue(any("missing migration notes" in e and "#10" in e for e in report["errors"]))
+
+            # 2. Release-prep PR (#11) without release-note:skip fails coverage check
+            responses_unskipped_prep = {
+                10: (
+                    0,
+                    json.dumps({
+                        "number": 10,
+                        "title": "feat: add strict mode",
+                        "body": "## Migration\nEnable --strict.",
+                        "labels": [{"name": "breaking-change"}],
+                    }),
+                    "",
+                ),
+                11: (
+                    0,
+                    json.dumps({"number": 11, "title": "chore(release): prepare v1.1.0", "body": "", "labels": []}),
+                    "",
+                ),
+            }
+            with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(rn.subprocess, "run", side_effect=make_fake_run(responses_unskipped_prep)):
+                rc, out, _ = run_main_capture([*base_argv, "--source", "gh"])
+                self.assertEqual(rc, 1)
+                report = json.loads(out)
+                self.assertFalse(report["ok"])
+                self.assertEqual([u["number"] for u in report["uncovered_prs"]], [11])
+
+            # 3. Release-prep PR (#11) accounted for via explicit release-note:skip label passes
+            responses_pass = {
+                10: responses_unskipped_prep[10],
+                11: (
+                    0,
+                    json.dumps({
+                        "number": 11,
+                        "title": "chore(release): prepare v1.1.0",
+                        "body": "Release preparation.",
+                        "labels": [{"name": "release-note:skip"}],
+                    }),
+                    "",
+                ),
+            }
+            with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(rn.subprocess, "run", side_effect=make_fake_run(responses_pass)):
+                rc, out, _ = run_main_capture([*base_argv, "--source", "gh"])
+                self.assertEqual(rc, 0)
+                report = json.loads(out)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["from_tag"], "v1.0.0")
+                self.assertEqual(report["covered_prs"], [10])
+                self.assertEqual(report["skipped_prs"], [11])
+                self.assertEqual(report["uncovered_prs"], [])
+
+            # 4. Lookup error in `gh pr view` fails closed for BOTH `--source gh` AND `--source auto`
+            responses_err = {
+                10: (1, "", "HTTP 403: API rate limit exceeded"),
+                11: responses_pass[11],
+            }
+            with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(rn.subprocess, "run", side_effect=make_fake_run(responses_err)):
+                for src in ("gh", "auto"):
+                    with self.subTest(source=src):
+                        rc, _, err = run_main_capture([*base_argv, "--source", src])
+                        self.assertEqual(rc, 1)
+                        self.assertIn("gh pr view #10 failed", err)
+
+            # 5. Malformed JSON or mismatched PR number fails closed
+            responses_bad_json = {10: (0, "{not-json", ""), 11: responses_pass[11]}
+            with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(rn.subprocess, "run", side_effect=make_fake_run(responses_bad_json)):
+                rc, _, err = run_main_capture([*base_argv, "--source", "gh"])
+                self.assertEqual(rc, 1)
+                self.assertIn("invalid JSON", err)
+
+            responses_mismatch = {
+                10: (0, json.dumps({"number": 999, "title": "wrong pr", "body": "", "labels": []}), ""),
+                11: responses_pass[11],
+            }
+            with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(rn.subprocess, "run", side_effect=make_fake_run(responses_mismatch)):
+                rc, _, err = run_main_capture([*base_argv, "--source", "gh"])
+                self.assertEqual(rc, 1)
+                self.assertIn("mismatched PR number", err)
+
+            # 6. Missing `gh` binary fails closed for `--source gh`
+            with mock.patch.object(rn.shutil, "which", return_value=None):
+                rc, _, err = run_main_capture([*base_argv, "--source", "gh"])
+                self.assertEqual(rc, 1)
+                self.assertIn("not found in PATH", err)
+
+    def test_release_workflow_runs_check_with_gh_source_before_publish(self):
+        workflow_path = rn.REPO_ROOT / ".github" / "workflows" / "release.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        # Extract the prepare job block (between `  prepare:` and `  build:`)
+        start = workflow_text.index("  prepare:")
+        end = workflow_text.index("  build:", start)
+        prepare_block = workflow_text[start:end]
+
+        self.assertIn("pull-requests: read", prepare_block)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", prepare_block)
+        self.assertIn("scripts/release_notes.py check", prepare_block)
+        self.assertIn('--version "$RELEASE_VERSION"', prepare_block)
+        self.assertIn('--to-ref "$TAG_COMMIT"', prepare_block)
+        self.assertIn("--source gh", prepare_block)
 
 
 if __name__ == "__main__":

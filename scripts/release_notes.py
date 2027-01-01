@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -450,6 +451,10 @@ def collect_prs_from_gh(
     repo: str = DEFAULT_REPO,
 ) -> list[PullRequest]:
     """Discover PR numbers from git range and enrich metadata via `gh pr view`."""
+    if shutil.which("gh") is None:
+        raise RuntimeError(
+            "GitHub CLI ('gh') not found in PATH; required for authoritative PR metadata lookup"
+        )
     git_prs = collect_prs_from_git(repo_root=repo_root, from_tag=from_tag, to_ref=to_ref, repo=repo)
     if not git_prs:
         return []
@@ -475,6 +480,10 @@ def collect_prs_from_gh(
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"gh pr view #{gpr.number} returned invalid JSON: {exc}") from exc
         parsed = parse_prs_payload([item], repo=repo)
+        if parsed[0].number != gpr.number:
+            raise RuntimeError(
+                f"gh pr view #{gpr.number} returned mismatched PR number #{parsed[0].number}"
+            )
         enriched.extend(parsed)
     return enriched
 
@@ -983,17 +992,17 @@ def _resolve_prs(
             collect_prs_from_gh(repo_root=repo_root, from_tag=from_tag, to_ref=args.to_ref, repo=repo),
             from_tag,
         )
-    # auto: try gh if available, otherwise fall back to local git
-    try:
+    # auto: use gh when installed (failing closed on lookup errors);
+    # only fall back to local git when the gh binary is unavailable.
+    if shutil.which("gh") is not None:
         return (
             collect_prs_from_gh(repo_root=repo_root, from_tag=from_tag, to_ref=args.to_ref, repo=repo),
             from_tag,
         )
-    except (FileNotFoundError, RuntimeError):
-        return (
-            collect_prs_from_git(repo_root=repo_root, from_tag=from_tag, to_ref=args.to_ref, repo=repo),
-            from_tag,
-        )
+    return (
+        collect_prs_from_git(repo_root=repo_root, from_tag=from_tag, to_ref=args.to_ref, repo=repo),
+        from_tag,
+    )
 
 
 def _cmd_generate(args: argparse.Namespace, repo_root: Path) -> int:
@@ -1084,6 +1093,10 @@ def _cmd_extract(args: argparse.Namespace, repo_root: Path) -> int:
 def _cmd_check(args: argparse.Namespace, repo_root: Path) -> int:
     repo = args.repo.strip() if args.repo else infer_github_repo(repo_root)
     norm_ver = normalize_version(args.version) if args.version else None
+    if not args.notes_file and norm_ver is None:
+        raise ValueError(
+            "check requires a notes input: pass --version <X.Y.Z> (to read from CHANGELOG.md) or --notes-file <path>"
+        )
     changelog_path = (
         Path(args.changelog).resolve() if args.changelog else (repo_root / DEFAULT_CHANGELOG_REL)
     )
@@ -1104,9 +1117,11 @@ def _cmd_check(args: argparse.Namespace, repo_root: Path) -> int:
         if not nf.is_file():
             errors.append(f"Notes file not found: {nf}")
         else:
-            notes_text = nf.read_text(encoding="utf-8")
-            if not notes_text.strip():
+            raw_notes = nf.read_text(encoding="utf-8")
+            if not raw_notes.strip():
                 errors.append(f"Notes file is empty: {nf}")
+            else:
+                notes_text = raw_notes
     elif norm_ver is not None:
         if not changelog_path.is_file():
             errors.append(f"CHANGELOG.md not found: {changelog_path}")
@@ -1123,14 +1138,11 @@ def _cmd_check(args: argparse.Namespace, repo_root: Path) -> int:
         covered, skipped, uncovered = check_pr_coverage(prs, notes_text)
         for pr in uncovered:
             errors.append(
-                f"Uncovered PR #{pr.number} ({pr.title}): include in release notes or mark 'release-note:skip'"
+                f"Uncovered PR #{pr.number} ({pr.title}): include in release notes or mark "
+                "'release-note:skip' (label or PR body trailer; e.g. for release preparation PRs)"
             )
     else:
-        for pr in prs:
-            if is_pr_skipped(pr):
-                skipped.append(pr.number)
-            else:
-                covered.append(pr.number)
+        skipped = [pr.number for pr in prs if is_pr_skipped(pr)]
 
     migration_errors = check_breaking_migrations(prs, migration_doc_path=migration_doc_path)
     errors.extend(migration_errors)
@@ -1238,7 +1250,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "check",
         help="Enforce 100%% PR coverage and breaking-change migration requirements.",
     )
-    p_chk.add_argument("--version", default=None, help="Target version section in CHANGELOG.md to check.")
+    p_chk.add_argument(
+        "--version",
+        default=None,
+        help="Target version section in CHANGELOG.md to check (required unless --notes-file is given).",
+    )
     p_chk.add_argument("--from-tag", default="", help="Previous release tag (default: auto-detected).")
     p_chk.add_argument("--to-ref", default="HEAD", help="Upper git ref for local/gh discovery (default: HEAD).")
     p_chk.add_argument(
@@ -1250,14 +1266,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--source",
         choices=("auto", "git", "gh"),
         default="auto",
-        help="PR discovery source when --prs-json is omitted (default: auto).",
+        help="PR discovery source when --prs-json is omitted (default: auto; use 'gh' for authoritative labels).",
     )
     p_chk.add_argument("--repo", default="", help="GitHub owner/repo (default: inferred from git origin).")
     p_chk.add_argument("--changelog", default=None, help="Path to CHANGELOG.md (default: <repo-root>/CHANGELOG.md).")
     p_chk.add_argument(
         "--notes-file",
         default=None,
-        help="Optional standalone release notes Markdown file to check PR coverage against.",
+        help="Standalone release notes Markdown file to check PR coverage against (required unless --version is given).",
     )
     p_chk.add_argument(
         "--migration-doc",
