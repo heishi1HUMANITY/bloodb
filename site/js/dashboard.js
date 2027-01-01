@@ -147,71 +147,139 @@ function buildBenchBlock({ title, direction, rows, unit, noteHtml }) {
   return block;
 }
 
+export function computeHeroComparison(mongomsVal, bloodbVal) {
+  const baseline = Number(mongomsVal);
+  const candidate = Number(bloodbVal);
+  if (!(baseline > 0) || !(candidate > 0)) return null;
+
+  const rawRatio = baseline / candidate;
+  const maxMs = Math.max(baseline, candidate);
+  const mongoPct = (baseline / maxMs) * 100;
+  const bloodbPct = (candidate / maxMs) * 100;
+
+  let direction;
+  let directionTitle;
+  let factor;
+  let multDisplay;
+
+  if (rawRatio >= 1.05) {
+    direction = "faster";
+    directionTitle = "faster lifecycle";
+    factor = rawRatio;
+    multDisplay = factor >= 9.95 ? `${Math.round(factor)}×` : `${factor.toFixed(1)}×`;
+  } else if (rawRatio <= 0.95) {
+    direction = "slower";
+    directionTitle = "slower lifecycle";
+    factor = candidate / baseline;
+    multDisplay = factor >= 9.95 ? `${Math.round(factor)}×` : `${factor.toFixed(1)}×`;
+  } else {
+    direction = "comparable";
+    directionTitle = "comparable lifecycle";
+    factor = rawRatio;
+    multDisplay = "~1.0×";
+  }
+
+  // How many lifecycles of the faster engine fit in one lifecycle of the slower engine
+  const cycleRatio = direction === "slower" ? candidate / baseline : rawRatio;
+  const fullCycles = Math.max(1, Math.floor(cycleRatio));
+  const partialFraction = Math.max(0, cycleRatio - Math.floor(cycleRatio));
+  const hasVisiblePartial = direction !== "comparable" && partialFraction >= 0.05;
+
+  // Format equivalent cycle count honestly without rounding fractional cycles up to full runs
+  let equivCountDisplay;
+  if (direction === "comparable") {
+    equivCountDisplay = "1.0";
+  } else if (cycleRatio >= 10) {
+    equivCountDisplay =
+      partialFraction >= 0.25 && cycleRatio < 20
+        ? cycleRatio.toFixed(1)
+        : String(Math.floor(cycleRatio));
+  } else {
+    equivCountDisplay = cycleRatio.toFixed(1);
+  }
+
+  return {
+    baseline,
+    candidate,
+    rawRatio,
+    maxMs,
+    mongoPct,
+    bloodbPct,
+    direction,
+    directionTitle,
+    factor,
+    multDisplay,
+    cycleRatio,
+    fullCycles,
+    partialFraction,
+    hasVisiblePartial,
+    equivCountDisplay,
+  };
+}
+
 function renderHeroBenchmark(bench) {
   const multEl = document.getElementById("hero-multiplier-value");
   const labelEl = document.getElementById("hero-perf-label");
   const timelineEl = document.getElementById("hero-timeline");
+  const eyebrowEl = document.getElementById("hero-tl-eyebrow");
+  const scaleEl = document.getElementById("hero-tl-scale");
   const mongoMsEl = document.getElementById("hero-mongo-ms");
   const bloodbMsEl = document.getElementById("hero-bloodb-ms");
   const mongoBarEl = document.getElementById("hero-bar-mongo");
   const bloodbBarEl = document.getElementById("hero-bar-bloodb");
-  const cyclesSvg = document.getElementById("hero-cycles-svg");
+  const mongoCyclesSvg = document.getElementById("hero-mongo-cycles-svg");
+  const bloodbCyclesSvg = document.getElementById("hero-cycles-svg");
   const equivEl = document.getElementById("hero-equiv-readout");
   const elapsedEl = document.getElementById("hero-elapsed-readout");
   const replayBtn = document.getElementById("hero-replay-btn");
+  const resetBtn = document.getElementById("hero-reset-btn");
   const metaEl = document.getElementById("hero-bench-meta");
   const liveEl = document.getElementById("hero-tl-live");
   if (!multEl || !timelineEl || !mongoBarEl || !bloodbBarEl) return;
 
   const lc = bench.lifecycle;
   const p = bench.provenance;
-  const mongoms = Number(lc.mongoms.total_ms.median);
-  const bloodbMem = Number(lc.bloodb_memory.total_ms.median);
-  if (!(mongoms > 0) || !(bloodbMem > 0)) return;
+  const cmp = computeHeroComparison(lc.mongoms.total_ms.median, lc.bloodb_memory.total_ms.median);
+  if (!cmp) return;
 
-  // Compute ratio strictly from unrounded medians from bench_summary.json
-  const rawRatio = mongoms / bloodbMem;
-  const maxMs = Math.max(mongoms, bloodbMem);
-  const mongoPct = (mongoms / maxMs) * 100;
-  const bloodbPct = (bloodbMem / maxMs) * 100;
-  const equivCount = Math.max(1, Math.round(rawRatio));
+  const {
+    baseline: mongoms,
+    candidate: bloodbMem,
+    maxMs,
+    mongoPct,
+    bloodbPct,
+    direction,
+    directionTitle,
+    multDisplay,
+    cycleRatio,
+    fullCycles,
+    partialFraction,
+    hasVisiblePartial,
+    equivCountDisplay,
+  } = cmp;
 
-  let multDisplay;
-  let directionTitle;
-  if (rawRatio >= 10) {
-    multDisplay = `${equivCount}×`;
-    directionTitle = "faster lifecycle";
-  } else if (rawRatio >= 1.05) {
-    multDisplay = `${rawRatio.toFixed(1)}×`;
-    directionTitle = "faster lifecycle";
-  } else if (rawRatio <= 0.95) {
-    const inv = bloodbMem / mongoms;
-    multDisplay = inv >= 10 ? `${Math.round(inv)}×` : `${inv.toFixed(1)}×`;
-    directionTitle = "slower lifecycle";
-  } else {
-    multDisplay = "~1.0×";
-    directionTitle = "comparable lifecycle";
-  }
+  const measuredPairText = `Measured: ${fmtMs(bloodbMem)} vs ${fmtMs(mongoms)}`;
+  const equivStaticSummary =
+    direction === "faster"
+      ? `Equivalent lifecycles: ≈ ${equivCountDisplay}`
+      : direction === "slower"
+        ? `Baseline lifecycles: ≈ ${equivCountDisplay} in ${fmtMs(maxMs)}`
+        : `Comparable: ≈ 1.0 lifecycle in ${fmtMs(maxMs)}`;
 
   // Populate final measured numbers immediately (zero count-up animation)
   multEl.textContent = multDisplay;
   multEl.setAttribute("aria-label", `${multDisplay} ${directionTitle}`);
   if (labelEl) labelEl.textContent = directionTitle;
-  if (mongoMsEl) mongoMsEl.textContent = fmtMs(mongoms);
-  if (bloodbMsEl) bloodbMsEl.textContent = fmtMs(bloodbMem);
 
-  const equivStaticText =
-    rawRatio >= 1.05
-      ? `≈ ${equivCount} equivalent lifecycles`
-      : `≈ ${rawRatio.toFixed(2)} equivalent lifecycles`;
+  const accessibleSummary =
+    direction === "faster"
+      ? `Start + Ping + Stop median latency (lower is better): mongodb-memory-server ${fmtMs(mongoms)} vs BlooDB In-memory ${fmtMs(bloodbMem)} (${multDisplay} ${directionTitle}; approximately ${equivCountDisplay} equivalent BlooDB lifecycles fit in ${fmtMs(mongoms)}, calculated from median benchmark times).`
+      : direction === "slower"
+        ? `Start + Ping + Stop median latency (lower is better): mongodb-memory-server ${fmtMs(mongoms)} vs BlooDB In-memory ${fmtMs(bloodbMem)} (${multDisplay} ${directionTitle}; approximately ${equivCountDisplay} mongodb-memory-server lifecycles fit in ${fmtMs(bloodbMem)}, calculated from median benchmark times).`
+        : `Start + Ping + Stop median latency (lower is better): mongodb-memory-server ${fmtMs(mongoms)} vs BlooDB In-memory ${fmtMs(bloodbMem)} (${multDisplay} ${directionTitle}, calculated from median benchmark times).`;
 
-  if (equivEl) equivEl.textContent = equivStaticText;
-  if (elapsedEl) elapsedEl.textContent = "";
-
-  timelineEl.setAttribute(
-    "aria-label",
-    `Start + Ping + Stop median latency (lower is better): mongodb-memory-server ${fmtMs(mongoms)} vs BlooDB In-memory ${fmtMs(bloodbMem)} (${multDisplay} ${directionTitle}, ${equivStaticText} calculated from median benchmark times).`
-  );
+  timelineEl.setAttribute("aria-label", accessibleSummary);
+  timelineEl.dataset.direction = direction;
 
   if (metaEl) {
     metaEl.textContent =
@@ -224,94 +292,189 @@ function renderHeroBenchmark(bench) {
   const VIEW_H = 14;
   const DURATION_MS = 3600; // Identical linear time dilation for both series (3.6s)
 
-  let rafId = null;
-  let renderedCycles = 0;
+  const activeCyclesSvg = direction === "slower" ? mongoCyclesSvg : bloodbCyclesSvg;
+  const cycleRectClass =
+    direction === "slower" ? "tl-cycle-rect tl-cycle-rect-baseline" : "tl-cycle-rect";
 
-  function applyIdleState() {
+  let rafId = null;
+  let runToken = 0;
+  let renderedFullCycles = 0;
+  let partialRectEl = null;
+
+  function clearAllCycleSvgs() {
+    if (bloodbCyclesSvg) bloodbCyclesSvg.textContent = "";
+    if (mongoCyclesSvg) mongoCyclesSvg.textContent = "";
+    renderedFullCycles = 0;
+    partialRectEl = null;
+  }
+
+  function setControls({ playing, canReset }) {
+    if (replayBtn) {
+      replayBtn.textContent = playing ? "■ Stop" : "▶ Replay comparison";
+      replayBtn.setAttribute("aria-pressed", String(playing));
+    }
+    if (resetBtn) {
+      resetBtn.disabled = !canReset;
+    }
+  }
+
+  function syncCycleTicks(elapsedMs, isComplete) {
+    if (!activeCyclesSvg || direction === "comparable") return;
+    const fasterMs = direction === "slower" ? mongoms : bloodbMem;
+    const slotW = VIEW_W / cycleRatio;
+    const gap = Math.min(slotW * 0.35, 6);
+    const fullRectW = Math.max(1.2, slotW - gap);
+
+    const targetFull = isComplete
+      ? fullCycles
+      : Math.min(fullCycles, Math.floor(elapsedMs / fasterMs));
+
+    if (targetFull > renderedFullCycles) {
+      const frag = document.createDocumentFragment();
+      for (let i = renderedFullCycles; i < targetFull; i += 1) {
+        const x = i * slotW;
+        if (x >= VIEW_W) break;
+        const rect = document.createElementNS(SVG_NS, "rect");
+        rect.setAttribute("class", cycleRectClass);
+        rect.setAttribute("data-cycle-kind", "full");
+        rect.setAttribute("x", x.toFixed(2));
+        rect.setAttribute("y", "0");
+        rect.setAttribute("width", Math.min(fullRectW, VIEW_W - x).toFixed(2));
+        rect.setAttribute("height", String(VIEW_H));
+        frag.appendChild(rect);
+      }
+      activeCyclesSvg.appendChild(frag);
+      renderedFullCycles = targetFull;
+    }
+
+    // Render any fractional remainder strictly as a translucent partial segment,
+    // never pretending a fractional lifecycle completed as a whole run
+    if (hasVisiblePartial && targetFull >= fullCycles) {
+      const startX = fullCycles * slotW;
+      const fracProgress = isComplete
+        ? partialFraction
+        : Math.max(0, Math.min(partialFraction, (elapsedMs - fullCycles * fasterMs) / fasterMs));
+      const partialW = Math.min(Math.max(0, fracProgress * slotW), Math.max(0, VIEW_W - startX));
+      if (partialW > 0.4) {
+        if (!partialRectEl) {
+          partialRectEl = document.createElementNS(SVG_NS, "rect");
+          partialRectEl.setAttribute("class", `${cycleRectClass} tl-cycle-partial`);
+          partialRectEl.setAttribute("data-cycle-kind", "partial");
+          partialRectEl.setAttribute("x", startX.toFixed(2));
+          partialRectEl.setAttribute("y", "0");
+          partialRectEl.setAttribute("height", String(VIEW_H));
+          activeCyclesSvg.appendChild(partialRectEl);
+        }
+        partialRectEl.setAttribute("width", partialW.toFixed(2));
+      }
+    }
+  }
+
+  function applyIdleState(announceReset = false) {
+    runToken += 1;
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
-    renderedCycles = 0;
-    if (cyclesSvg) cyclesSvg.textContent = "";
+    clearAllCycleSvgs();
+
+    if (eyebrowEl) eyebrowEl.textContent = "START + PING + STOP";
+    if (scaleEl) scaleEl.textContent = "Lower is better";
+    if (mongoMsEl) mongoMsEl.textContent = fmtMs(mongoms);
+    if (bloodbMsEl) bloodbMsEl.textContent = fmtMs(bloodbMem);
+
     mongoBarEl.style.width = `${mongoPct.toFixed(6)}%`;
+    mongoBarEl.style.visibility = "visible";
     bloodbBarEl.style.width = `${bloodbPct.toFixed(6)}%`;
     bloodbBarEl.style.visibility = "visible";
-    if (equivEl) equivEl.textContent = equivStaticText;
-    if (elapsedEl) elapsedEl.textContent = "";
+
+    if (elapsedEl) elapsedEl.textContent = measuredPairText;
+    if (equivEl) equivEl.textContent = equivStaticSummary;
+
     timelineEl.dataset.timelineState = "idle";
     delete timelineEl.dataset.reducedMotion;
-    if (replayBtn) {
-      replayBtn.textContent = "▶ Replay comparison";
-      replayBtn.setAttribute("aria-pressed", "false");
-    }
-  }
+    setControls({ playing: false, canReset: false });
 
-  function appendCyclesUpTo(targetCount) {
-    if (!cyclesSvg || rawRatio < 1.05) return;
-    const clamped = Math.min(equivCount, Math.max(0, targetCount));
-    if (clamped <= renderedCycles) return;
-    const slotW = VIEW_W / rawRatio;
-    const rectW = Math.max(1.2, slotW * 0.65);
-    const frag = document.createDocumentFragment();
-    for (let i = renderedCycles; i < clamped; i += 1) {
-      const x = i * slotW;
-      if (x >= VIEW_W) break;
-      const rect = document.createElementNS(SVG_NS, "rect");
-      rect.setAttribute("class", "tl-cycle-rect");
-      rect.setAttribute("x", x.toFixed(2));
-      rect.setAttribute("y", "0");
-      rect.setAttribute("width", Math.min(rectW, VIEW_W - x).toFixed(2));
-      rect.setAttribute("height", String(VIEW_H));
-      frag.appendChild(rect);
+    if (announceReset && liveEl) {
+      liveEl.textContent = "Comparison reset to initial single-lifecycle view.";
     }
-    cyclesSvg.appendChild(frag);
-    renderedCycles = clamped;
   }
 
   function renderCompletedState(isReducedMotion) {
+    runToken += 1;
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
-    mongoBarEl.style.width = `${mongoPct.toFixed(6)}%`;
-    if (rawRatio >= 1.05 && cyclesSvg) {
+
+    if (eyebrowEl) eyebrowEl.textContent = `IN THE SAME ${fmtMs(maxMs).toUpperCase()}`;
+    if (scaleEl) scaleEl.textContent = "Equivalent runs";
+
+    if (direction === "faster") {
+      if (mongoMsEl) mongoMsEl.textContent = "1 lifecycle";
+      if (bloodbMsEl) bloodbMsEl.textContent = `≈ ${equivCountDisplay} lifecycles`;
+      mongoBarEl.style.width = `${mongoPct.toFixed(6)}%`;
+      mongoBarEl.style.visibility = "visible";
       bloodbBarEl.style.visibility = "hidden";
-      appendCyclesUpTo(equivCount);
+      syncCycleTicks(maxMs, true);
+    } else if (direction === "slower") {
+      if (mongoMsEl) mongoMsEl.textContent = `≈ ${equivCountDisplay} lifecycles`;
+      if (bloodbMsEl) bloodbMsEl.textContent = "1 lifecycle";
+      mongoBarEl.style.visibility = "hidden";
+      bloodbBarEl.style.width = `${bloodbPct.toFixed(6)}%`;
+      bloodbBarEl.style.visibility = "visible";
+      syncCycleTicks(maxMs, true);
     } else {
+      if (mongoMsEl) mongoMsEl.textContent = "1 lifecycle";
+      if (bloodbMsEl) bloodbMsEl.textContent = "1 lifecycle";
+      mongoBarEl.style.width = `${mongoPct.toFixed(6)}%`;
+      mongoBarEl.style.visibility = "visible";
       bloodbBarEl.style.width = `${bloodbPct.toFixed(6)}%`;
       bloodbBarEl.style.visibility = "visible";
     }
-    if (equivEl) equivEl.textContent = equivStaticText;
-    if (elapsedEl) elapsedEl.textContent = `${fmtMs(maxMs)} / ${fmtMs(maxMs)}`;
+
+    if (elapsedEl) elapsedEl.textContent = measuredPairText;
+    if (equivEl) equivEl.textContent = equivStaticSummary;
+
     timelineEl.dataset.timelineState = "completed";
     if (isReducedMotion) {
       timelineEl.dataset.reducedMotion = "true";
     } else {
       delete timelineEl.dataset.reducedMotion;
     }
-    if (replayBtn) {
-      replayBtn.textContent = "▶ Replay comparison";
-      replayBtn.setAttribute("aria-pressed", "false");
-    }
+    setControls({ playing: false, canReset: true });
+
     if (liveEl) {
-      liveEl.textContent =
-        `Comparison complete: approximately ${equivCount} BlooDB in-memory lifecycles (${fmtMs(bloodbMem)} each) fit within one ${fmtMs(mongoms)} mongodb-memory-server lifecycle.`;
+      if (direction === "faster") {
+        liveEl.textContent =
+          `Comparison complete: approximately ${equivCountDisplay} BlooDB in-memory lifecycles (${fmtMs(bloodbMem)} each) fit within one ${fmtMs(mongoms)} mongodb-memory-server lifecycle.`;
+      } else if (direction === "slower") {
+        liveEl.textContent =
+          `Comparison complete: BlooDB in-memory (${fmtMs(bloodbMem)}) is ${multDisplay} slower than mongodb-memory-server (${fmtMs(mongoms)}), which fits approximately ${equivCountDisplay} lifecycles in the same window.`;
+      } else {
+        liveEl.textContent =
+          `Comparison complete: BlooDB in-memory (${fmtMs(bloodbMem)}) and mongodb-memory-server (${fmtMs(mongoms)}) have comparable lifecycle times (${multDisplay}).`;
+      }
     }
   }
 
   function stopPlayback() {
+    runToken += 1;
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
-    timelineEl.dataset.timelineState = "stopped";
-    if (replayBtn) {
-      replayBtn.textContent = "▶ Replay comparison";
-      replayBtn.setAttribute("aria-pressed", "false");
+    if (eyebrowEl) eyebrowEl.textContent = "PAUSED TIME WINDOW";
+    if (elapsedEl && elapsedEl.textContent.startsWith("Elapsed:")) {
+      elapsedEl.textContent = elapsedEl.textContent.replace(/^Elapsed:/, "Stopped:");
     }
+    timelineEl.dataset.timelineState = "stopped";
+    setControls({ playing: false, canReset: true });
     if (liveEl) {
-      liveEl.textContent = `Comparison stopped at ${renderedCycles} of ${equivCount} equivalent lifecycles.`;
+      liveEl.textContent =
+        direction === "comparable"
+          ? "Comparison stopped."
+          : `Comparison stopped at ${renderedFullCycles} of ${equivCountDisplay} equivalent lifecycles.`;
     }
   }
 
@@ -320,33 +483,53 @@ function renderHeroBenchmark(bench) {
       Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
     if (reduced) {
-      renderedCycles = 0;
-      if (cyclesSvg) cyclesSvg.textContent = "";
+      clearAllCycleSvgs();
       renderCompletedState(true);
       return;
     }
 
+    runToken += 1;
+    const myToken = runToken;
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
 
-    renderedCycles = 0;
-    if (cyclesSvg) cyclesSvg.textContent = "";
-    mongoBarEl.style.width = "0%";
-    if (rawRatio >= 1.05) {
+    clearAllCycleSvgs();
+
+    if (eyebrowEl) eyebrowEl.textContent = "SAME TIME WINDOW";
+    if (scaleEl) scaleEl.textContent = "Linear axis";
+    if (mongoMsEl) mongoMsEl.textContent = fmtMs(mongoms);
+    if (bloodbMsEl) bloodbMsEl.textContent = fmtMs(bloodbMem);
+
+    if (direction === "faster") {
+      mongoBarEl.style.width = "0%";
+      mongoBarEl.style.visibility = "visible";
       bloodbBarEl.style.visibility = "hidden";
+    } else if (direction === "slower") {
+      mongoBarEl.style.visibility = "hidden";
+      bloodbBarEl.style.width = "0%";
+      bloodbBarEl.style.visibility = "visible";
     } else {
+      mongoBarEl.style.width = "0%";
+      mongoBarEl.style.visibility = "visible";
       bloodbBarEl.style.width = "0%";
       bloodbBarEl.style.visibility = "visible";
     }
 
+    if (elapsedEl) elapsedEl.textContent = `Elapsed: 0.0 / ${fmtMs(maxMs)}`;
+    if (equivEl) {
+      equivEl.textContent =
+        direction === "faster"
+          ? `Equivalent lifecycles: 0 / ${equivCountDisplay}`
+          : direction === "slower"
+            ? `Baseline lifecycles: 0 / ${equivCountDisplay}`
+            : `Comparable: 0% of ${fmtMs(maxMs)}`;
+    }
+
     timelineEl.dataset.timelineState = "playing";
     delete timelineEl.dataset.reducedMotion;
-    if (replayBtn) {
-      replayBtn.textContent = "■ Stop";
-      replayBtn.setAttribute("aria-pressed", "true");
-    }
+    setControls({ playing: true, canReset: true });
     if (liveEl) {
       liveEl.textContent = "Playing linear lifecycle time comparison.";
     }
@@ -354,26 +537,36 @@ function renderHeroBenchmark(bench) {
     const startTs = performance.now();
 
     function frame(now) {
-      if (timelineEl.dataset.timelineState !== "playing") return;
+      if (myToken !== runToken || timelineEl.dataset.timelineState !== "playing") return;
       const progress = Math.min(1, Math.max(0, (now - startTs) / DURATION_MS));
       const elapsedMs = progress * maxMs;
 
-      const curMongoPct = Math.min(mongoPct, (elapsedMs / maxMs) * 100);
-      mongoBarEl.style.width = `${curMongoPct.toFixed(4)}%`;
-
-      if (rawRatio >= 1.05) {
-        const cyclesNow = Math.min(equivCount, Math.floor(elapsedMs / bloodbMem));
-        appendCyclesUpTo(cyclesNow);
+      if (direction === "faster") {
+        const curMongoPct = Math.min(mongoPct, (elapsedMs / maxMs) * 100);
+        mongoBarEl.style.width = `${curMongoPct.toFixed(4)}%`;
+        syncCycleTicks(elapsedMs, false);
         if (equivEl) {
-          equivEl.textContent = `≈ ${cyclesNow} / ${equivCount} equivalent lifecycles`;
+          equivEl.textContent = `Equivalent lifecycles: ${renderedFullCycles} / ${equivCountDisplay}`;
         }
-      } else {
+      } else if (direction === "slower") {
         const curBloodbPct = Math.min(bloodbPct, (elapsedMs / maxMs) * 100);
         bloodbBarEl.style.width = `${curBloodbPct.toFixed(4)}%`;
+        syncCycleTicks(elapsedMs, false);
+        if (equivEl) {
+          equivEl.textContent = `Baseline lifecycles: ${renderedFullCycles} / ${equivCountDisplay}`;
+        }
+      } else {
+        const curMongoPct = Math.min(mongoPct, (elapsedMs / maxMs) * 100);
+        const curBloodbPct = Math.min(bloodbPct, (elapsedMs / maxMs) * 100);
+        mongoBarEl.style.width = `${curMongoPct.toFixed(4)}%`;
+        bloodbBarEl.style.width = `${curBloodbPct.toFixed(4)}%`;
+        if (equivEl) {
+          equivEl.textContent = `Comparable: ${Math.round(progress * 100)}% of ${fmtMs(maxMs)}`;
+        }
       }
 
       if (elapsedEl) {
-        elapsedEl.textContent = `${fmtMs(elapsedMs)} / ${fmtMs(maxMs)}`;
+        elapsedEl.textContent = `Elapsed: ${elapsedMs.toFixed(1)} / ${fmtMs(maxMs)}`;
       }
 
       if (progress >= 1) {
@@ -388,7 +581,7 @@ function renderHeroBenchmark(bench) {
   }
 
   // Initial static state: exact proportional bars visible immediately, never auto-plays
-  applyIdleState();
+  applyIdleState(false);
 
   if (replayBtn && !replayBtn.dataset.boundTimeline) {
     replayBtn.dataset.boundTimeline = "true";
@@ -397,6 +590,16 @@ function renderHeroBenchmark(bench) {
         stopPlayback();
       } else {
         startPlayback();
+      }
+    });
+  }
+
+  if (resetBtn && !resetBtn.dataset.boundTimeline) {
+    resetBtn.dataset.boundTimeline = "true";
+    resetBtn.addEventListener("click", () => {
+      applyIdleState(true);
+      if (replayBtn && typeof replayBtn.focus === "function") {
+        replayBtn.focus();
       }
     });
   }

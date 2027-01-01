@@ -1,7 +1,7 @@
 // Main entrypoint for the BlooDB official website:
-// - Dark/Light theme switcher with <meta name="color-scheme"> and brand SVG sync
+// - System color-scheme driven UI (no manual theme override)
 // - Responsive mobile navigation drawer
-// - Copy-to-clipboard buttons with live region announcements
+// - Copy-to-clipboard buttons (text & SVG icon) with live region announcements
 // - Accessible ARIA tablists with keyboard navigation
 // - Interactive "How it works" test lifecycle diagram
 // - Data-driven Hero, Benchmark, and Compatibility visualizations
@@ -9,64 +9,6 @@
 
 import { initDashboards } from "./dashboard.js";
 import { initPlayground } from "./playground.js";
-
-function initTheme() {
-  const toggleBtn = document.getElementById("theme-toggle");
-  const toggleLabel = document.getElementById("theme-toggle-label");
-  const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
-  const root = document.documentElement;
-
-  function applyTheme(theme) {
-    const normalized = theme === "light" ? "light" : "dark";
-    root.dataset.theme = normalized;
-    if (colorSchemeMeta) {
-      colorSchemeMeta.content = normalized;
-    }
-    if (toggleBtn) {
-      const isLight = normalized === "light";
-      toggleBtn.setAttribute("aria-pressed", String(isLight));
-      toggleBtn.setAttribute("aria-label", isLight ? "Switch to dark theme" : "Switch to light theme");
-      if (toggleLabel) {
-        toggleLabel.textContent = isLight ? "Dark" : "Light";
-      } else {
-        toggleBtn.textContent = isLight ? "Dark" : "Light";
-      }
-    }
-    for (const img of document.querySelectorAll("img[data-dark-src][data-light-src]")) {
-      img.src = normalized === "light" ? img.dataset.lightSrc : img.dataset.darkSrc;
-    }
-  }
-
-  let initial = root.dataset.theme === "light" ? "light" : "dark";
-  try {
-    const saved = window.localStorage.getItem("bloodb-theme");
-    if (saved === "light" || saved === "dark") {
-      initial = saved;
-    }
-  } catch {
-    /* ignore storage errors */
-  }
-
-  applyTheme(initial);
-
-  if (toggleBtn) {
-    toggleBtn.addEventListener("click", () => {
-      const next = root.dataset.theme === "light" ? "dark" : "light";
-      applyTheme(next);
-      try {
-        window.localStorage.setItem("bloodb-theme", next);
-      } catch {
-        /* ignore storage errors */
-      }
-    });
-  }
-
-  window.addEventListener("storage", (ev) => {
-    if (ev.key === "bloodb-theme" && (ev.newValue === "light" || ev.newValue === "dark")) {
-      applyTheme(ev.newValue);
-    }
-  });
-}
 
 function initMobileNav() {
   const menuBtn = document.getElementById("nav-menu-btn");
@@ -106,9 +48,13 @@ function initMobileNav() {
 function initCopyButtons() {
   const announceEl = document.getElementById("copy-live-region");
   for (const btn of document.querySelectorAll("[data-copy-text]")) {
+    let resetTimer = null;
+    const origAriaLabel = btn.getAttribute("aria-label");
+    const labelSpan = btn.querySelector(".copy-label");
+    const origLabel = labelSpan ? labelSpan.textContent : btn.textContent;
+
     btn.addEventListener("click", async () => {
       const text = btn.dataset.copyText || "";
-      const orig = btn.textContent;
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           await navigator.clipboard.writeText(text);
@@ -122,10 +68,30 @@ function initCopyButtons() {
           document.execCommand("copy");
           ta.remove();
         }
-        btn.textContent = "Copied";
+        if (resetTimer !== null) window.clearTimeout(resetTimer);
+        btn.classList.add("is-copied");
+        btn.dataset.copied = "true";
+        if (labelSpan) {
+          labelSpan.textContent = "Copied";
+        } else {
+          btn.textContent = "Copied";
+        }
+        if (origAriaLabel) {
+          btn.setAttribute("aria-label", "Copied to clipboard");
+        }
         if (announceEl) announceEl.textContent = "Copied to clipboard.";
-        window.setTimeout(() => {
-          btn.textContent = orig;
+        resetTimer = window.setTimeout(() => {
+          btn.classList.remove("is-copied");
+          delete btn.dataset.copied;
+          if (labelSpan) {
+            labelSpan.textContent = origLabel;
+          } else {
+            btn.textContent = origLabel;
+          }
+          if (origAriaLabel) {
+            btn.setAttribute("aria-label", origAriaLabel);
+          }
+          resetTimer = null;
         }, 1600);
       } catch {
         if (announceEl) announceEl.textContent = "Copy failed; select text manually.";
@@ -341,7 +307,6 @@ function initLifecycleDiagram() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  initTheme();
   initMobileNav();
   initCopyButtons();
   initTabs();

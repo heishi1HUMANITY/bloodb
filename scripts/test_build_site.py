@@ -111,6 +111,235 @@ for (const preset of PLAYGROUND_PRESETS) {
         )
         self.assertEqual(proc.returncode, 0, f"Node check failed:\n{proc.stderr}\n{proc.stdout}")
 
+    def test_hero_comparison_ratio_and_boundary_cases(self) -> None:
+        import subprocess
+
+        script = r"""
+import assert from "node:assert/strict";
+import { computeHeroComparison } from "./site/js/dashboard.js";
+
+// Independent expected outputs (do not duplicate implementation formulas)
+const cases = [
+  {
+    name: "current-json-medians",
+    baseline: 519.37,
+    bloodb: 4.47,
+    mult: "116×",
+    dir: "faster",
+    title: "faster lifecycle",
+    fullCycles: 116,
+    hasPartial: true,
+    equivDisplay: "116",
+    mongoPct: 100,
+    bloodbPctApprox: (4.47 / 519.37) * 100,
+  },
+  {
+    name: "2.5x-faster-fractional",
+    baseline: 100,
+    bloodb: 40,
+    mult: "2.5×",
+    dir: "faster",
+    title: "faster lifecycle",
+    fullCycles: 2,
+    hasPartial: true,
+    equivDisplay: "2.5",
+    mongoPct: 100,
+    bloodbPctApprox: 40,
+  },
+  {
+    name: "exact-tie-comparable",
+    baseline: 100,
+    bloodb: 100,
+    mult: "~1.0×",
+    dir: "comparable",
+    title: "comparable lifecycle",
+    fullCycles: 1,
+    hasPartial: false,
+    equivDisplay: "1.0",
+    mongoPct: 100,
+    bloodbPctApprox: 100,
+  },
+  {
+    name: "within-5pct-comparable",
+    baseline: 100,
+    bloodb: 102,
+    mult: "~1.0×",
+    dir: "comparable",
+    title: "comparable lifecycle",
+    fullCycles: 1,
+    hasPartial: false,
+    equivDisplay: "1.0",
+    mongoPct: (100 / 102) * 100,
+    bloodbPctApprox: 100,
+  },
+  {
+    name: "2x-slower",
+    baseline: 100,
+    bloodb: 200,
+    mult: "2.0×",
+    dir: "slower",
+    title: "slower lifecycle",
+    fullCycles: 2,
+    hasPartial: false,
+    equivDisplay: "2.0",
+    mongoPct: 50,
+    bloodbPctApprox: 100,
+  },
+  {
+    name: "10x-slower",
+    baseline: 10,
+    bloodb: 100,
+    mult: "10×",
+    dir: "slower",
+    title: "slower lifecycle",
+    fullCycles: 10,
+    hasPartial: false,
+    equivDisplay: "10",
+    mongoPct: 10,
+    bloodbPctApprox: 100,
+  },
+  // Boundary cases: 1.05, 0.95, 10, and exact .5 rounding (JS Math.round half-up)
+  {
+    name: "boundary-1.05-faster",
+    baseline: 105,
+    bloodb: 100,
+    mult: "1.1×",
+    dir: "faster",
+    title: "faster lifecycle",
+    fullCycles: 1,
+    hasPartial: true,
+    equivDisplay: "1.1",
+    mongoPct: 100,
+    bloodbPctApprox: (100 / 105) * 100,
+  },
+  {
+    name: "boundary-below-1.05-comparable",
+    baseline: 104.9,
+    bloodb: 100,
+    mult: "~1.0×",
+    dir: "comparable",
+    title: "comparable lifecycle",
+    fullCycles: 1,
+    hasPartial: false,
+    equivDisplay: "1.0",
+    mongoPct: 100,
+    bloodbPctApprox: (100 / 104.9) * 100,
+  },
+  {
+    name: "boundary-0.95-slower",
+    baseline: 95,
+    bloodb: 100,
+    mult: "1.1×",
+    dir: "slower",
+    title: "slower lifecycle",
+    fullCycles: 1,
+    hasPartial: true,
+    equivDisplay: "1.1",
+    mongoPct: 95,
+    bloodbPctApprox: 100,
+  },
+  {
+    name: "boundary-above-0.95-comparable",
+    baseline: 95.1,
+    bloodb: 100,
+    mult: "~1.0×",
+    dir: "comparable",
+    title: "comparable lifecycle",
+    fullCycles: 1,
+    hasPartial: false,
+    equivDisplay: "1.0",
+    mongoPct: 95.1,
+    bloodbPctApprox: 100,
+  },
+  {
+    name: "boundary-9.94-decimal",
+    baseline: 99.4,
+    bloodb: 10,
+    mult: "9.9×",
+    dir: "faster",
+    title: "faster lifecycle",
+    fullCycles: 9,
+    hasPartial: true,
+    equivDisplay: "9.9",
+    mongoPct: 100,
+    bloodbPctApprox: (10 / 99.4) * 100,
+  },
+  {
+    name: "boundary-9.95-rounds-to-10x",
+    baseline: 99.5,
+    bloodb: 10,
+    mult: "10×",
+    dir: "faster",
+    title: "faster lifecycle",
+    fullCycles: 9,
+    hasPartial: true,
+    equivDisplay: "9.9", // IEEE-754 9.95 = 9.9499999...; does not over-claim 10 full lifecycles
+    mongoPct: 100,
+    bloodbPctApprox: (10 / 99.5) * 100,
+  },
+  {
+    name: "half-up-10.5-faster",
+    baseline: 105,
+    bloodb: 10,
+    mult: "11×",
+    dir: "faster",
+    title: "faster lifecycle",
+    fullCycles: 10,
+    hasPartial: true,
+    equivDisplay: "10.5",
+    mongoPct: 100,
+    bloodbPctApprox: (10 / 105) * 100,
+  },
+  {
+    name: "half-up-11.5-faster",
+    baseline: 115,
+    bloodb: 10,
+    mult: "12×",
+    dir: "faster",
+    title: "faster lifecycle",
+    fullCycles: 11,
+    hasPartial: true,
+    equivDisplay: "11.5",
+    mongoPct: 100,
+    bloodbPctApprox: (10 / 115) * 100,
+  },
+  {
+    name: "half-up-10.5-slower",
+    baseline: 10,
+    bloodb: 105,
+    mult: "11×",
+    dir: "slower",
+    title: "slower lifecycle",
+    fullCycles: 10,
+    hasPartial: true,
+    equivDisplay: "10.5",
+    mongoPct: (10 / 105) * 100,
+    bloodbPctApprox: 100,
+  },
+];
+
+for (const c of cases) {
+  const got = computeHeroComparison(c.baseline, c.bloodb);
+  assert.ok(got, `Expected valid result for ${c.name}`);
+  assert.equal(got.multDisplay, c.mult, `${c.name}: multDisplay`);
+  assert.equal(got.direction, c.dir, `${c.name}: direction`);
+  assert.equal(got.directionTitle, c.title, `${c.name}: directionTitle`);
+  assert.equal(got.fullCycles, c.fullCycles, `${c.name}: fullCycles`);
+  assert.equal(got.hasVisiblePartial, c.hasPartial, `${c.name}: hasVisiblePartial`);
+  assert.equal(got.equivCountDisplay, c.equivDisplay, `${c.name}: equivCountDisplay`);
+  assert.ok(Math.abs(got.mongoPct - c.mongoPct) < 1e-6, `${c.name}: mongoPct`);
+  assert.ok(Math.abs(got.bloodbPct - c.bloodbPctApprox) < 1e-6, `${c.name}: bloodbPct`);
+}
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Hero ratio unit tests failed:\n{proc.stderr}\n{proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

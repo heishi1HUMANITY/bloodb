@@ -1,21 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <script>
-    try {
-      var t = localStorage.getItem("bloodb-theme");
-      if (t === "light" || t === "dark") {
-        document.documentElement.dataset.theme = t;
-        var m = document.querySelector('meta[name="color-scheme"]');
-        if (m) m.content = t;
-      }
-    } catch (e) {}
-  </script>
   <title>BlooDB — MongoDB for tests. Ready in milliseconds.</title>
-  <meta name="description" content="A lightweight MongoDB-compatible database for local development and CI. Single binary, zero runtime dependencies, no Docker required. Try it live in your browser via WebAssembly.">
+  <meta name="description" content="A lightweight MongoDB-compatible database for development and CI. Single binary, zero runtime dependencies, no Docker required. Try it live in your browser via WebAssembly.">
   <meta name="bloodb-wasm-url" content="./wasm/bloodb.wasm">
   <link rel="icon" type="image/svg+xml" href="./assets/svg/favicon.svg">
   <link rel="stylesheet" href="./css/style.css">
@@ -28,15 +18,16 @@
   <header class="site-header" id="site-header">
     <div class="container header-inner">
       <a class="brand-link" href="#top" aria-label="BlooDB Home">
-        <img
-          class="brand-logo"
-          src="./assets/svg/logo-dark.svg"
-          data-dark-src="./assets/svg/logo-dark.svg"
-          data-light-src="./assets/svg/logo-light.svg"
-          alt="BlooDB"
-          width="108"
-          height="28"
-        >
+        <picture>
+          <source srcset="./assets/svg/logo-light.svg" media="(prefers-color-scheme: light)">
+          <img
+            class="brand-logo"
+            src="./assets/svg/logo-dark.svg"
+            alt="BlooDB"
+            width="108"
+            height="28"
+          >
+        </picture>
       </a>
 
       <nav class="site-nav" aria-label="Primary">
@@ -51,9 +42,6 @@
       </nav>
 
       <div class="header-actions">
-        <button id="theme-toggle" type="button" class="btn-ghost" aria-pressed="false" aria-label="Switch to light theme">
-          <span id="theme-toggle-label">Light</span>
-        </button>
         <button
           id="nav-menu-btn"
           type="button"
@@ -85,7 +73,7 @@
         <div class="hero-copy">
           <h1 id="hero-heading">MongoDB for tests.<br>Ready in milliseconds.</h1>
           <p class="hero-lead">
-            A lightweight MongoDB-compatible database for local development and CI. No Docker required.
+            A lightweight MongoDB-compatible database for development and CI. No Docker required.
           </p>
 
           <div class="install-bar" role="group" aria-label="Install command">
@@ -94,11 +82,21 @@
               <code id="hero-install-cmd">npm install -D @bloodb/bloodb</code>
             </div>
             <button
+              id="hero-copy-btn"
               type="button"
-              class="btn-copy"
+              class="btn-copy btn-copy-install"
               data-copy-text="npm install -D @bloodb/bloodb"
               aria-label="Copy npm install command"
-            >Copy</button>
+            >
+              <svg class="copy-icon copy-icon-default" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1"/>
+                <path d="M10.5 5.5V3.5C10.5 2.95 10.05 2.5 9.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V9.5C2.5 10.05 2.95 10.5 3.5 10.5H5.5"/>
+              </svg>
+              <svg class="copy-icon copy-icon-done" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true">
+                <path d="M3 8.5L6.5 12L13 4.5"/>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
           </div>
 
           <div class="hero-actions">
@@ -107,8 +105,8 @@
           </div>
 
           <p class="hero-scope-note" role="note">
-            <strong>Development &amp; testing only:</strong> BlooDB v0.3 is not recommended for production yet.
-            <a href="#docs-nonprod" data-open-details="docs-nonprod">Scope &amp; limitations</a>.
+            <strong>Development &amp; testing only</strong> (not recommended for production).
+            <a href="#docs-nonprod" data-open-details="docs-nonprod">Limitations</a>.
           </p>
         </div>
 
@@ -130,7 +128,7 @@
           >
             <div class="tl-head">
               <span id="hero-tl-eyebrow" class="tl-eyebrow">START + PING + STOP</span>
-              <span class="tl-scale-note">Linear scale · Lower is better</span>
+              <span id="hero-tl-scale" class="tl-scale-note">Lower is better</span>
             </div>
 
             <div class="tl-row">
@@ -140,6 +138,13 @@
               </div>
               <div id="hero-track-mongo" class="tl-track">
                 <div id="hero-bar-mongo" class="tl-bar tl-bar-baseline"></div>
+                <svg
+                  id="hero-mongo-cycles-svg"
+                  class="tl-cycles-svg"
+                  viewBox="0 0 1000 14"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                ></svg>
               </div>
             </div>
 
@@ -161,13 +166,26 @@
             </div>
 
             <div class="tl-summary-row">
-              <span id="hero-equiv-readout" class="tl-equiv">≈ — equivalent lifecycles</span>
-              <span id="hero-elapsed-readout" class="tl-elapsed" aria-hidden="true"></span>
+              <span id="hero-elapsed-readout" class="tl-elapsed" aria-hidden="true">Measured: —</span>
+              <span id="hero-equiv-readout" class="tl-equiv">Equivalent lifecycles: —</span>
             </div>
           </div>
 
           <div class="hero-perf-actions">
-            <button id="hero-replay-btn" type="button" class="btn-ghost btn-sm">▶ Replay comparison</button>
+            <div class="hero-tl-controls">
+              <button
+                id="hero-replay-btn"
+                type="button"
+                class="btn-ghost btn-sm hero-replay-btn"
+                aria-pressed="false"
+              >▶ Replay comparison</button>
+              <button
+                id="hero-reset-btn"
+                type="button"
+                class="btn-text-subtle hero-reset-btn"
+                disabled
+              >Reset</button>
+            </div>
             <a
               id="hero-methodology-link"
               class="text-link text-link-sm"
