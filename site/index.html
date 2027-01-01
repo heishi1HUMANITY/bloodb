@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BlooDB — Fast, Zero-Dependency MongoDB-Compatible Dev/Test Database &amp; WASM Playground</title>
-  <meta name="description" content="BlooDB is a fast, zero-dependency, single-binary MongoDB-compatible dev/test database written in pure safe Blood. Try it live in your browser via WebAssembly.">
+  <meta name="color-scheme" content="dark light">
+  <title>BlooDB — MongoDB for tests. Ready in milliseconds.</title>
+  <meta name="description" content="A lightweight MongoDB-compatible database for development and CI. Single binary, zero runtime dependencies, no Docker required. Try it live in your browser via WebAssembly.">
   <meta name="bloodb-wasm-url" content="./wasm/bloodb.wasm">
   <link rel="icon" type="image/svg+xml" href="./assets/svg/favicon.svg">
   <link rel="stylesheet" href="./css/style.css">
@@ -13,131 +14,382 @@
   <a class="skip-link" href="#main-content">Skip to main content</a>
   <div id="copy-live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-  <header class="site-header">
+  <!-- 1. Navigation -->
+  <header class="site-header" id="site-header">
     <div class="container header-inner">
       <a class="brand-link" href="#top" aria-label="BlooDB Home">
-        <img
-          class="brand-logo"
-          src="./assets/svg/logo-dark.svg"
-          data-dark-src="./assets/svg/logo-dark.svg"
-          data-light-src="./assets/svg/logo-light.svg"
-          alt="BlooDB"
-          width="140"
-          height="36"
-        >
+        <picture>
+          <source srcset="./assets/svg/logo-light.svg" media="(prefers-color-scheme: light)">
+          <img
+            class="brand-logo"
+            src="./assets/svg/logo-dark.svg"
+            alt="BlooDB"
+            width="108"
+            height="28"
+          >
+        </picture>
       </a>
 
-      <nav class="primary-nav" aria-label="Primary">
-        <a href="#playground">Playground</a>
-        <a href="#compatibility">Compatibility</a>
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="#docs">Docs</a>
-        <a href="https://github.com/heishi1HUMANITY/bloodb" rel="noopener noreferrer">GitHub</a>
+      <nav class="site-nav" aria-label="Primary">
+        <ul id="site-menu" class="nav-list">
+          <li><a href="#how-it-works">How it works</a></li>
+          <li><a href="#playground">Playground</a></li>
+          <li><a href="#benchmarks">Benchmarks</a></li>
+          <li><a href="#compatibility">Compatibility</a></li>
+          <li><a href="#docs">Docs</a></li>
+          <li><a href="https://github.com/heishi1HUMANITY/bloodb" rel="noopener noreferrer">GitHub <span aria-hidden="true">↗</span></a></li>
+        </ul>
       </nav>
 
       <div class="header-actions">
-        <button id="theme-toggle" type="button" class="btn btn-sm" aria-pressed="false">Light Mode</button>
+        <button
+          id="nav-menu-btn"
+          type="button"
+          class="btn-ghost nav-menu-btn"
+          aria-expanded="false"
+          aria-controls="mobile-nav-drawer"
+        >Menu</button>
       </div>
     </div>
+
+    <nav id="mobile-nav-drawer" class="mobile-nav-drawer" aria-label="Mobile" hidden>
+      <div class="container">
+        <ul class="mobile-nav-list">
+          <li><a href="#how-it-works">How it works</a></li>
+          <li><a href="#playground">Playground</a></li>
+          <li><a href="#benchmarks">Benchmarks</a></li>
+          <li><a href="#compatibility">Compatibility</a></li>
+          <li><a href="#docs">Docs</a></li>
+          <li><a href="https://github.com/heishi1HUMANITY/bloodb" rel="noopener noreferrer">GitHub <span aria-hidden="true">↗</span></a></li>
+        </ul>
+      </div>
+    </nav>
   </header>
 
   <main id="main-content" tabindex="-1">
-    <!-- Hero -->
+    <!-- 2. Hero + Performance Comparison -->
     <section id="top" class="section hero" aria-labelledby="hero-heading">
-      <div class="container">
-        <div class="hero-badges">
-          <span class="badge badge-crimson">Blood 0.0.28 · 0 unsafe · 0 C FFI</span>
-          <span class="badge badge-success">97/97 Live Driver Parity</span>
-          <span class="badge badge-warn">v0.3 Test-Ready (Non-Production)</span>
-          <span class="badge">MIT License</span>
-        </div>
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1 id="hero-heading">MongoDB for tests.<br>Ready in milliseconds.</h1>
+          <p class="hero-lead">
+            A lightweight MongoDB-compatible database for development and CI. No Docker required.
+          </p>
 
-        <h1 id="hero-heading">Drop-in MongoDB-compatible dev &amp; test database in a single 6.5 MiB binary.</h1>
-        <p class="lead">
-          Written in pure safe <a href="https://github.com/anomalyco/blood" rel="noopener noreferrer">Blood</a> with zero npm runtime dependencies and no Docker required.
-          <code>@bloodb/bloodb</code> spawns a lightweight standalone <code>bloodb</code> child process with ephemeral ports and <code>--in-memory</code> (<code>MemFs</code>) mode — starting in 2.9 ms with 7.3 MiB peak RSS.
-        </p>
-
-        <div class="install-bar" role="group" aria-label="Install command">
-          <code id="hero-install-cmd">npm install -D @bloodb/bloodb</code>
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            data-copy-text="npm install -D @bloodb/bloodb"
-            aria-label="Copy npm install command"
-          >Copy</button>
-        </div>
-
-        <div class="hero-ctas">
-          <a class="btn btn-primary" href="#playground">Try Live WASM Playground</a>
-          <a class="btn" href="#docs">Read Quickstart &amp; Migration Guide</a>
-          <a class="btn" href="#compatibility">Explore Compatibility Matrix</a>
-        </div>
-
-        <div class="notice-box" role="note" aria-label="Non-Production Notice">
-          <strong>Non-Production Notice:</strong> BlooDB <code>v0.3</code> is built for local development, CI, and integration testing — <strong>not recommended for production deployments yet</strong>. Blood <code>0.0.28</code> is pre-alpha, its <code>tls</code>/crypto packages are unaudited, and bulk-ingest RSS / 50k checkpoint scaling improvements are planned for <code>v0.4</code>.
-        </div>
-
-        <div class="kpi-grid" aria-label="Headline performance and footprint metrics">
-          <div class="kpi-card">
-            <div class="kpi-label">In-Memory Startup</div>
-            <div class="kpi-value">2.9 ms</div>
-            <div class="kpi-sub">4.5 ms start+ping+stop (116.3× vs mongod)</div>
+          <div class="install-bar" role="group" aria-label="Install command">
+            <div class="install-cmd-wrap">
+              <span class="install-prompt" aria-hidden="true">$</span>
+              <code id="hero-install-cmd">npm install -D @bloodb/bloodb</code>
+            </div>
+            <button
+              id="hero-copy-btn"
+              type="button"
+              class="btn-copy btn-copy-install"
+              data-copy-text="npm install -D @bloodb/bloodb"
+              aria-label="Copy npm install command"
+            >
+              <svg class="copy-icon copy-icon-default" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1"/>
+                <path d="M10.5 5.5V3.5C10.5 2.95 10.05 2.5 9.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V9.5C2.5 10.05 2.95 10.5 3.5 10.5H5.5"/>
+              </svg>
+              <svg class="copy-icon copy-icon-done" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true">
+                <path d="M3 8.5L6.5 12L13 4.5"/>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label">Peak Memory (RSS)</div>
-            <div class="kpi-value">7.3 MiB</div>
-            <div class="kpi-sub">~25× less than mongod (185.5 MiB)</div>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#playground">Try in browser <span aria-hidden="true">→</span></a>
+            <a class="text-link" href="#docs">Read docs <span aria-hidden="true">↗</span></a>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label">Binary &amp; npm Size</div>
-            <div class="kpi-value">6.5 MiB / 0 deps</div>
-            <div class="kpi-sub">66.7 KiB npm wrapper vs 13.9 MiB (50 pkgs)</div>
+
+          <p class="hero-scope-note" role="note">
+            <strong>Development &amp; testing only.</strong>
+            <a href="#docs-limitations" data-open-details="docs-limitations">Limitations</a>.
+          </p>
+        </div>
+
+        <div class="hero-perf" id="hero-bench-panel" aria-labelledby="hero-perf-label">
+          <div class="hero-stat-header">
+            <div id="hero-multiplier-value" class="hero-multiplier">—</div>
+            <div class="hero-multiplier-meta">
+              <p id="hero-perf-label" class="hero-multiplier-title">Lifecycle comparison</p>
+              <p class="hero-multiplier-sub">Start + Ping + Stop vs <code>mongodb-memory-server</code></p>
+            </div>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label">WASM Browser Bundle</div>
-            <div class="kpi-value">0.58 MiB</div>
-            <div class="kpi-sub">Brotli-11 (~22 ms cold init in Web Worker)</div>
+
+          <div
+            id="hero-timeline"
+            class="hero-timeline"
+            role="figure"
+            aria-label="Start, ping, and stop latency comparison loading from benchmark data"
+          >
+            <div class="tl-row">
+              <div class="tl-row-meta">
+                <span class="tl-label">mongodb-memory-server</span>
+                <span id="hero-mongo-ms" class="tl-val">—</span>
+              </div>
+              <div id="hero-track-mongo" class="tl-track">
+                <div id="hero-bar-mongo" class="tl-bar tl-bar-baseline"></div>
+              </div>
+            </div>
+
+            <div class="tl-row">
+              <div class="tl-row-meta">
+                <span class="tl-label tl-label-strong">BlooDB · In-memory</span>
+                <span id="hero-bloodb-ms" class="tl-val tl-val-accent">—</span>
+              </div>
+              <div id="hero-track-bloodb" class="tl-track">
+                <div id="hero-bar-bloodb" class="tl-bar tl-bar-accent"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hero-perf-actions">
+            <p id="hero-bench-meta" class="hero-perf-footnote"></p>
+            <a
+              id="hero-methodology-link"
+              class="text-link text-link-sm"
+              href="#bench-method-details"
+              data-open-details="bench-method-details"
+            >View methodology <span aria-hidden="true">↗</span></a>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Interactive Browser Playground -->
-    <section id="playground" class="section" aria-labelledby="playground-heading">
+    <!-- 3. How it works -->
+    <section id="how-it-works" class="section" aria-labelledby="how-heading">
       <div class="container">
-        <div class="section-header">
-          <p class="eyebrow">100% Client-Side WebAssembly · Plan A</p>
-          <h2 id="playground-heading">Interactive Browser Playground</h2>
-          <p class="lead">
-            Runs the real <code>bloodb.doc</code>, <code>bloodb.engine</code> (with <code>MemFs</code>), and <code>bloodb.command</code> engine compiled to <code>wasm32-unknown-unknown</code> inside a non-blocking Web Worker. Zero server roundtrips — state persists across commands until you reset.
+        <header class="section-head">
+          <h2 id="how-heading">How it works</h2>
+          <p class="section-lead">
+            Your existing MongoDB driver connects to a local BlooDB process over the MongoDB Wire Protocol.
           </p>
+        </header>
+
+        <!-- Simplified Architecture Schematic: Desktop horizontal + Mobile vertical -->
+        <figure class="arch-figure" aria-labelledby="arch-caption">
+          <svg
+            class="arch-svg arch-svg-desktop"
+            viewBox="0 0 860 226"
+            role="img"
+            aria-labelledby="arch-svg-title arch-svg-desc"
+          >
+            <title id="arch-svg-title">BlooDB test runtime architecture</title>
+            <desc id="arch-svg-desc">Your tests connect via a MongoDB driver over TCP Wire Protocol to a local BlooDB process running the query engine and in-memory or disk storage, with bidirectional query and result flow.</desc>
+            <defs>
+              <marker id="arrow-muted-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--border-control)" stroke-width="1.7" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-query-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--crimson)" stroke-width="1.9" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-result-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--st-verified)" stroke-width="1.9" stroke-linecap="square"/>
+              </marker>
+            </defs>
+
+            <!-- BlooDB Process boundary -->
+            <rect class="svg-boundary" x="582" y="14" width="262" height="198" rx="3" stroke-dasharray="4 4"/>
+            <text class="svg-boundary-label" x="596" y="32">BLOODB PROCESS</text>
+
+            <!-- Node 1: Your tests -->
+            <g class="arch-node" data-arch-node="app">
+              <rect x="16" y="44" width="180" height="72" rx="3"/>
+              <text class="svg-node-title" x="106" y="75" text-anchor="middle">Your tests</text>
+              <text class="svg-node-sub" x="106" y="96" text-anchor="middle">Vitest · Jest · Pytest</text>
+            </g>
+
+            <!-- Bidirectional edges 1 <-> 2 -->
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-driver" x1="196" y1="69" x2="274" y2="69" marker-end="url(#arrow-muted-h)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-driver" x1="278" y1="91" x2="200" y2="91" marker-end="url(#arrow-muted-h)"/>
+
+            <!-- Node 2: MongoDB Driver -->
+            <g class="arch-node" data-arch-node="driver">
+              <rect x="280" y="44" width="196" height="72" rx="3"/>
+              <text class="svg-node-title" x="378" y="75" text-anchor="middle">MongoDB Driver</text>
+              <text class="svg-node-sub" x="378" y="96" text-anchor="middle">mongodb · mongoose · pymongo</text>
+            </g>
+
+            <!-- Bidirectional edges 2 <-> 3 (Wire Protocol) -->
+            <text class="svg-edge-label" x="529" y="54" text-anchor="middle">Wire Protocol</text>
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-wire" x1="476" y1="69" x2="590" y2="69" marker-end="url(#arrow-muted-h)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-wire" x1="594" y1="91" x2="480" y2="91" marker-end="url(#arrow-muted-h)"/>
+            <text class="svg-edge-sub" x="529" y="111" text-anchor="middle">OP_MSG · TCP</text>
+
+            <!-- Node 3: BlooDB Engine -->
+            <g class="arch-node arch-node-accent" data-arch-node="engine">
+              <rect x="596" y="44" width="234" height="72" rx="3"/>
+              <text class="svg-node-title" x="713" y="75" text-anchor="middle">BlooDB Engine</text>
+              <text class="svg-node-sub" x="713" y="96" text-anchor="middle">MQL · Aggregation · Search</text>
+            </g>
+
+            <!-- Bidirectional vertical edges 3 <-> 4 -->
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-storage" x1="699" y1="116" x2="699" y2="146" marker-end="url(#arrow-muted-h)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-storage" x1="727" y1="150" x2="727" y2="120" marker-end="url(#arrow-muted-h)"/>
+
+            <!-- Node 4: Storage -->
+            <g class="arch-node arch-node-storage" data-arch-node="storage">
+              <rect x="596" y="152" width="234" height="48" rx="3"/>
+              <text class="svg-node-title" x="713" y="173" text-anchor="middle">Storage</text>
+              <text class="svg-node-sub" x="713" y="190" text-anchor="middle">In-memory / Disk</text>
+            </g>
+          </svg>
+
+          <!-- Mobile vertical diagram (shown <= 760px) -->
+          <svg
+            class="arch-svg arch-svg-mobile"
+            viewBox="0 0 300 412"
+            role="img"
+            aria-labelledby="arch-svg-m-title arch-svg-m-desc"
+          >
+            <title id="arch-svg-m-title">BlooDB test runtime architecture</title>
+            <desc id="arch-svg-m-desc">Vertical flow from Your tests through MongoDB Driver over Wire Protocol into the BlooDB Engine and In-memory or Disk storage.</desc>
+            <defs>
+              <marker id="arrow-muted-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--border-control)" stroke-width="1.7" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-query-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--crimson)" stroke-width="1.9" stroke-linecap="square"/>
+              </marker>
+              <marker id="arrow-result-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--st-verified)" stroke-width="1.9" stroke-linecap="square"/>
+              </marker>
+            </defs>
+
+            <rect class="svg-boundary" x="14" y="216" width="272" height="186" rx="3" stroke-dasharray="4 4"/>
+            <text class="svg-boundary-label" x="28" y="233">BLOODB PROCESS</text>
+
+            <g class="arch-node" data-arch-node="app">
+              <rect x="28" y="10" width="244" height="56" rx="3"/>
+              <text class="svg-node-title" x="150" y="34" text-anchor="middle">Your tests</text>
+              <text class="svg-node-sub" x="150" y="52" text-anchor="middle">Vitest · Jest · Pytest</text>
+            </g>
+
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-driver" x1="138" y1="66" x2="138" y2="100" marker-end="url(#arrow-muted-v)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-driver" x1="162" y1="104" x2="162" y2="70" marker-end="url(#arrow-muted-v)"/>
+
+            <g class="arch-node" data-arch-node="driver">
+              <rect x="28" y="106" width="244" height="56" rx="3"/>
+              <text class="svg-node-title" x="150" y="130" text-anchor="middle">MongoDB Driver</text>
+              <text class="svg-node-sub" x="150" y="148" text-anchor="middle">mongodb · mongoose · pymongo</text>
+            </g>
+
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-wire" x1="138" y1="162" x2="138" y2="238" marker-end="url(#arrow-muted-v)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-wire" x1="162" y1="242" x2="162" y2="166" marker-end="url(#arrow-muted-v)"/>
+            <text class="svg-edge-label" x="176" y="192" text-anchor="start">Wire Protocol</text>
+            <text class="svg-edge-sub" x="176" y="206" text-anchor="start">OP_MSG · TCP</text>
+
+            <g class="arch-node arch-node-accent" data-arch-node="engine">
+              <rect x="28" y="244" width="244" height="56" rx="3"/>
+              <text class="svg-node-title" x="150" y="268" text-anchor="middle">BlooDB Engine</text>
+              <text class="svg-node-sub" x="150" y="286" text-anchor="middle">MQL · Aggregation · Search</text>
+            </g>
+
+            <line class="arch-edge arch-edge-query" data-arch-edge="q-storage" x1="138" y1="300" x2="138" y2="332" marker-end="url(#arrow-muted-v)"/>
+            <line class="arch-edge arch-edge-result" data-arch-edge="r-storage" x1="162" y1="336" x2="162" y2="304" marker-end="url(#arrow-muted-v)"/>
+
+            <g class="arch-node arch-node-storage" data-arch-node="storage">
+              <rect x="28" y="338" width="244" height="52" rx="3"/>
+              <text class="svg-node-title" x="150" y="360" text-anchor="middle">Storage</text>
+              <text class="svg-node-sub" x="150" y="378" text-anchor="middle">In-memory / Disk</text>
+            </g>
+          </svg>
+          <figcaption id="arch-caption" class="sr-only">
+            Bidirectional flow between your tests, a MongoDB driver, the Wire Protocol, and a local BlooDB process with in-memory or disk storage.
+          </figcaption>
+        </figure>
+
+        <!-- Compact Test Lifecycle Rail -->
+        <div class="lifecycle-block">
+          <ol class="lifecycle-steps" id="lifecycle-steps" aria-label="Test lifecycle phases">
+            <li class="lifecycle-step" data-step="0" data-dir="idle" data-nodes="app,engine" data-edges="">
+              <button type="button" class="lifecycle-step-btn" aria-pressed="false">
+                <span class="step-num">01</span>
+                <span class="step-phase">Start</span>
+              </button>
+            </li>
+            <li class="lifecycle-step" data-step="1" data-dir="query" data-nodes="driver,engine" data-edges="q-driver,q-wire">
+              <button type="button" class="lifecycle-step-btn" aria-pressed="false">
+                <span class="step-num">02</span>
+                <span class="step-phase">Connect</span>
+              </button>
+            </li>
+            <li class="lifecycle-step" data-step="2" data-dir="query" data-nodes="app,driver,engine,storage" data-edges="q-driver,q-wire,q-storage">
+              <button type="button" class="lifecycle-step-btn" aria-pressed="false">
+                <span class="step-num">03</span>
+                <span class="step-phase">Query <span aria-hidden="true">→</span></span>
+              </button>
+            </li>
+            <li class="lifecycle-step" data-step="3" data-dir="result" data-nodes="storage,engine,driver,app" data-edges="r-storage,r-wire,r-driver">
+              <button type="button" class="lifecycle-step-btn" aria-pressed="false">
+                <span class="step-num">04</span>
+                <span class="step-phase"><span aria-hidden="true">←</span> Result</span>
+              </button>
+            </li>
+            <li class="lifecycle-step" data-step="4" data-dir="idle" data-nodes="app,engine,storage" data-edges="">
+              <button type="button" class="lifecycle-step-btn" aria-pressed="false">
+                <span class="step-num">05</span>
+                <span class="step-phase">Dispose</span>
+              </button>
+            </li>
+          </ol>
+
+          <div class="lifecycle-bar">
+            <p id="lifecycle-status" class="lifecycle-caption" aria-live="polite">
+              <code>await start()</code> → connect via <code>getUri()</code> → run queries → <code>await db.stop()</code>
+            </p>
+            <div class="lifecycle-controls">
+              <button id="lifecycle-play-btn" type="button" class="btn-ghost btn-sm">▶ Run lifecycle</button>
+              <button id="lifecycle-reset-btn" type="button" class="btn-ghost btn-sm">Reset</button>
+            </div>
+          </div>
         </div>
 
+        <p class="how-footnote">
+          <code>@bloodb/bloodb</code> spawns a native <code>bloodb</code> child process over TCP; the browser Playground below runs the same core engine via WebAssembly.
+          <a href="#docs-architecture" data-open-details="docs-architecture">Architecture details <span aria-hidden="true">↓</span></a>
+        </p>
+      </div>
+    </section>
+
+    <!-- 4. Interactive Playground -->
+    <section id="playground" class="section" aria-labelledby="playground-heading">
+      <div class="container">
+        <header class="section-head">
+          <h2 id="playground-heading">Try BlooDB in your browser.</h2>
+          <p class="section-lead">
+            Runs locally via WebAssembly in a background worker. No installation or server required.
+          </p>
+        </header>
+
         <div class="playground-shell">
-          <div class="playground-topbar">
-            <div class="engine-status-group">
-              <span id="pg-status-dot" class="status-dot" aria-hidden="true"></span>
-              <span id="pg-status-text" class="badge">Initializing Web Worker…</span>
-              <span id="pg-timing" class="badge badge-neutral">Ready</span>
-            </div>
-            <div class="engine-status-group">
-              <button id="pg-reset-btn" type="button" class="btn btn-sm" disabled>Reset Session</button>
+          <div class="pg-toolbar">
+            <div class="pg-presets" id="pg-presets" role="group" aria-label="Query presets"></div>
+            <div class="pg-meta-controls">
+              <div class="pg-engine-meta">
+                <span id="pg-status-dot" class="status-dot" aria-hidden="true"></span>
+                <span id="pg-status-text" class="pg-status-text" data-engine-state="loading">Starting engine…</span>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span id="pg-timing" class="pg-timing">Idle</span>
+              </div>
+              <button id="pg-reset-btn" type="button" class="btn-ghost btn-sm" disabled>Reset</button>
             </div>
           </div>
 
           <div id="pg-fallback-banner" class="fallback-banner hidden" role="status">
-            <strong>Plan C Static Fallback Notice:</strong>
-            <span id="pg-fallback-detail">Live WebAssembly execution is unavailable in this environment. Build and stage <code>site/wasm/bloodb.wasm</code> via <code>python3 scripts/build_site.py sync --build-wasm</code> or pass <code>?wasmUrl=</code>.</span>
+            <strong>Static preview mode:</strong>
+            <span id="pg-fallback-detail">WebAssembly execution is unavailable in this environment. Showing pre-executed results for each preset; custom execution is disabled.</span>
           </div>
 
-          <div class="playground-presets" id="pg-presets" role="group" aria-label="Curated Playground presets"></div>
-
           <div class="playground-grid">
+            <!-- Left: Query Editor -->
             <div class="pg-pane">
-              <div class="pg-pane-header">
-                <label for="pg-editor">Command Editor (JSON object or array)</label>
-                <button id="pg-format-btn" type="button" class="btn btn-sm">Format JSON</button>
+              <div class="pg-pane-head">
+                <label for="pg-editor" class="pg-pane-label">Query Editor</label>
+                <button id="pg-format-btn" type="button" class="btn-ghost btn-xs">Format JSON</button>
               </div>
               <div id="pg-preset-desc" class="pg-desc"></div>
               <textarea
@@ -146,26 +398,32 @@
                 spellcheck="false"
                 aria-label="BlooDB JSON command editor"
               ></textarea>
-              <div class="pg-controls">
-                <button id="pg-run-btn" type="button" class="btn btn-primary btn-sm" disabled>Run Commands</button>
-                <span class="pg-hint">Shortcut: Ctrl+Enter / Cmd+Enter</span>
+              <div class="pg-actions">
+                <button id="pg-run-btn" type="button" class="btn btn-primary btn-sm" disabled>Run</button>
+                <span class="pg-hint">Ctrl+Enter / ⌘+Enter</span>
               </div>
             </div>
 
+            <!-- Right: Result Viewer -->
             <div class="pg-pane">
-              <div class="pg-pane-header">
-                <span>Output Inspector</span>
-                <div class="tablist" role="tablist" aria-label="Output format">
-                  <button id="pg-tab-json" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="pg-panel-json">JSON</button>
-                  <button id="pg-tab-table" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="pg-panel-table">Table</button>
+              <div class="pg-pane-head">
+                <span class="pg-pane-label">Result Viewer</span>
+                <div class="seg-tabs" role="tablist" aria-label="Result format">
+                  <button id="pg-tab-table" type="button" class="seg-tab" role="tab" aria-selected="true" tabindex="0">Table</button>
+                  <button id="pg-tab-json" type="button" class="seg-tab" role="tab" aria-selected="false" tabindex="-1">JSON</button>
                 </div>
               </div>
+
               <div id="pg-steps" class="pg-steps" role="group" aria-label="Executed command steps"></div>
+              <div id="pg-insight" class="pg-insight hidden" aria-live="polite"></div>
+
               <div class="pg-output-area">
-                <div id="pg-panel-json" role="tabpanel" aria-labelledby="pg-tab-json">
-                  <pre id="pg-json-output" class="pg-json-pre">// Initializing bloodb.wasm…</pre>
+                <div id="pg-panel-table" role="tabpanel" aria-labelledby="pg-tab-table">
+                  <p class="pg-empty">Initializing local WebAssembly engine…</p>
                 </div>
-                <div id="pg-panel-table" class="hidden" role="tabpanel" aria-labelledby="pg-tab-table"></div>
+                <div id="pg-panel-json" class="hidden" role="tabpanel" aria-labelledby="pg-tab-json">
+                  <pre id="pg-json-output" class="pg-json-pre">// Initializing local WebAssembly engine…</pre>
+                </div>
               </div>
             </div>
           </div>
@@ -175,277 +433,344 @@
       </div>
     </section>
 
-    <!-- Live Compatibility Dashboard -->
-    <section id="compatibility" class="section" aria-labelledby="compat-heading">
-      <div class="container">
-        <div class="section-header">
-          <p class="eyebrow">Auto-Generated from benchmarks/results/compat_coverage.json</p>
-          <h2 id="compat-heading">Live MongoDB Compatibility Dashboard</h2>
-          <p class="lead">
-            Symmetric differential testing against real <code>mongod 8.3.16</code> across Python <code>pymongo</code>, Node.js <code>mongodb</code>, and <code>mongoose</code>. Unsupported Wire options fail closed with explicit MongoDB error codes and zero silent ignores.
-          </p>
-        </div>
-
-        <div id="compat-kpis" class="kpi-grid" aria-label="Compatibility summary metrics"></div>
-
-        <h3>Category Coverage Breakdown</h3>
-        <div id="compat-categories" class="category-bars" aria-label="Compatibility breakdown by category"></div>
-
-        <h3>Search &amp; Filter Cataloged Features</h3>
-        <div class="filter-toolbar">
-          <label class="sr-only" for="compat-search">Search commands and operators</label>
-          <input
-            id="compat-search"
-            type="search"
-            class="input-control"
-            placeholder="Search commands, operators, stages (e.g. $lookup, insertOne, Decimal128)…"
-          >
-          <label class="sr-only" for="compat-category-filter">Filter by category</label>
-          <select id="compat-category-filter" class="select-control">
-            <option value="all">All Categories (9)</option>
-          </select>
-        </div>
-
-        <div id="compat-status-pills" class="status-pills" role="group" aria-label="Filter by support status"></div>
-        <div id="compat-result-meta" class="compat-meta" aria-live="polite">Loading compatibility catalog…</div>
-
-        <div class="table-wrap">
-          <table aria-label="MongoDB compatibility feature matrix">
-            <thead>
-              <tr>
-                <th scope="col">Feature / ID</th>
-                <th scope="col">Category</th>
-                <th scope="col">Status</th>
-                <th scope="col">Evidence &amp; Notes</th>
-              </tr>
-            </thead>
-            <tbody id="compat-table-body">
-              <tr><td colspan="4">Loading compatibility data…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- Benchmarks -->
+    <!-- 5. Benchmarks -->
     <section id="benchmarks" class="section" aria-labelledby="bench-heading">
       <div class="container">
-        <div class="section-header">
-          <p class="eyebrow">Reproducible Benchmarks · benchmarks/results/bench_compare.json</p>
-          <h2 id="bench-heading">BlooDB vs <code>mongodb-memory-server</code> (<code>mongod 8.3.16</code>)</h2>
-          <p class="lead">
-            Measured across 5 interleaved runs comparing lifecycle startup/teardown, 140-op <code>OP_MSG</code> CRUD workloads, real Mongoose v9 app suites, and memory/distribution footprint.
+        <header class="section-head">
+          <h2 id="bench-heading">Benchmarks</h2>
+          <p class="section-lead">
+            Measured against <code>mongodb-memory-server</code> (<span id="bench-mongo-ver">mongod 8.3.16</span>) across both durable disk mode (per-append <code>fsync</code>) and in-memory mode.
           </p>
+        </header>
+
+        <div class="underline-tabs" id="bench-tabs" role="tablist" aria-label="Benchmark categories" data-managed-tabs>
+          <button id="bench-tab-lifecycle" type="button" class="u-tab" role="tab" aria-selected="true" aria-controls="bench-panel-lifecycle" tabindex="0">Lifecycle</button>
+          <button id="bench-tab-crud" type="button" class="u-tab" role="tab" aria-selected="false" aria-controls="bench-panel-crud" tabindex="-1">CRUD</button>
+          <button id="bench-tab-mongoose" type="button" class="u-tab" role="tab" aria-selected="false" aria-controls="bench-panel-mongoose" tabindex="-1">Mongoose</button>
+          <button id="bench-tab-memory" type="button" class="u-tab" role="tab" aria-selected="false" aria-controls="bench-panel-memory" tabindex="-1">Memory</button>
+          <button id="bench-tab-size" type="button" class="u-tab" role="tab" aria-selected="false" aria-controls="bench-panel-size" tabindex="-1">Binary Size</button>
         </div>
 
-        <div class="bench-svg-grid">
-          <figure class="bench-figure">
-            <img
-              src="./assets/svg/bench-lifecycle-dark.svg"
-              data-dark-src="./assets/svg/bench-lifecycle-dark.svg"
-              data-light-src="./assets/svg/bench-lifecycle-light.svg"
-              alt="BlooDB vs mongodb-memory-server lifecycle and test suite speed comparison chart"
-              width="840"
-              height="420"
-            >
-            <figcaption>Lifecycle startup + ping + stop, 140-op OP_MSG CRUD total, and 13-case Mongoose v9 suite total.</figcaption>
-          </figure>
-          <figure class="bench-figure">
-            <img
-              src="./assets/svg/bench-footprint-dark.svg"
-              data-dark-src="./assets/svg/bench-footprint-dark.svg"
-              data-light-src="./assets/svg/bench-footprint-light.svg"
-              alt="BlooDB vs mongodb-memory-server memory and distribution footprint comparison chart"
-              width="840"
-              height="420"
-            >
-            <figcaption>Peak RSS (VmHWM), uncompressed binary size, and npm package footprint (0 dependencies).</figcaption>
-          </figure>
+        <div class="bench-panels">
+          <div id="bench-panel-lifecycle" class="bench-panel" role="tabpanel" aria-labelledby="bench-tab-lifecycle">
+            <div class="chart-loading">Loading lifecycle benchmark…</div>
+          </div>
+          <div id="bench-panel-crud" class="bench-panel hidden" role="tabpanel" aria-labelledby="bench-tab-crud"></div>
+          <div id="bench-panel-mongoose" class="bench-panel hidden" role="tabpanel" aria-labelledby="bench-tab-mongoose"></div>
+          <div id="bench-panel-memory" class="bench-panel hidden" role="tabpanel" aria-labelledby="bench-tab-memory"></div>
+          <div id="bench-panel-size" class="bench-panel hidden" role="tabpanel" aria-labelledby="bench-tab-size"></div>
         </div>
 
-        <div class="table-wrap">
-          <table aria-label="Benchmark comparison summary table">
-            <thead>
-              <tr>
-                <th scope="col">Benchmark / Footprint</th>
-                <th scope="col"><code>mongodb-memory-server</code> (<code>mongod 8.3.16</code>)</th>
-                <th scope="col">BlooDB (<code>disk</code>, <code>SyncMode.Stable</code>)</th>
-                <th scope="col">BlooDB (<code>--in-memory</code>, <code>MemFs</code>)</th>
-              </tr>
-            </thead>
-            <tbody id="bench-table-body">
-              <tr><td colspan="4">Loading benchmark summary…</td></tr>
-            </tbody>
-          </table>
-        </div>
+        <div class="bench-disclosures">
+          <details id="bench-raw-details" class="disclosure">
+            <summary>Raw benchmark data (median and min–max ranges)</summary>
+            <div class="disclosure-body">
+              <div class="table-wrap" tabindex="0" role="region" aria-label="Raw benchmark summary table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Metric</th>
+                      <th scope="col">mongodb-memory-server</th>
+                      <th scope="col">BlooDB · Disk (fsync)</th>
+                      <th scope="col">BlooDB · In-memory</th>
+                    </tr>
+                  </thead>
+                  <tbody id="bench-table-body">
+                    <tr><td colspan="4">Loading benchmark data…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </details>
 
-        <p id="bench-provenance" class="kpi-sub" style="margin-top: 12px;"></p>
+          <details id="bench-method-details" class="disclosure">
+            <summary>Environment, methodology &amp; reproduction</summary>
+            <div class="disclosure-body">
+              <p id="bench-provenance" class="body-note"></p>
+              <dl id="bench-durability-list" class="spec-dl"></dl>
+              <div class="code-block">
+                <div class="code-block-head">
+                  <span>Reproduce locally</span>
+                  <button
+                    id="bench-repro-copy"
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    data-copy-text="blood run scripts/build.blood && python3 scripts/render_benchmarks.py check"
+                  >Copy</button>
+                </div>
+                <pre><code id="bench-repro-cmd">blood run scripts/build.blood
+python3 scripts/render_benchmarks.py check</code></pre>
+              </div>
+              <p class="body-note">
+                <a class="text-link text-link-sm" href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/benchmarks.md" rel="noopener noreferrer">Full methodology &amp; strace limiter analysis <span aria-hidden="true">↗</span></a>
+              </p>
+            </div>
+          </details>
+        </div>
       </div>
     </section>
 
-    <!-- Documentation -->
+    <!-- 6. MongoDB Compatibility -->
+    <section id="compatibility" class="section" aria-labelledby="compat-heading">
+      <div class="container">
+        <header class="section-head">
+          <h2 id="compat-heading">MongoDB Compatibility</h2>
+          <p class="section-lead">
+            Differentially tested against real <code id="compat-mongo-ver">mongod 8.3.16</code> across Python <code>pymongo</code>, Node.js <code>mongodb</code>, and <code>mongoose</code>. Unsupported Wire options fail closed with explicit MongoDB error codes.
+          </p>
+        </header>
+
+        <!-- Layer 1: Overview bars distinguishing Driver Parity vs Catalog Coverage -->
+        <div id="compat-overview" class="compat-overview" aria-label="Compatibility summary">
+          <div class="chart-loading">Loading compatibility coverage…</div>
+        </div>
+
+        <p class="compat-honesty-note">
+          <strong>Distinction:</strong> Driver parity tracks live differential test cases run against real <code>mongod</code>; verified features track coverage across a broad MongoDB feature catalog. BlooDB does not claim full MongoDB feature parity.
+        </p>
+
+        <!-- Layer 2: Category coverage list -->
+        <div class="compat-cat-section">
+          <div class="compat-cat-head">
+            <h3>Coverage by category</h3>
+            <div class="status-legend" aria-label="Status key">
+              <span class="legend-item"><span class="sym sym-verified" aria-hidden="true">●</span> Verified</span>
+              <span class="legend-item"><span class="sym sym-partial" aria-hidden="true">◐</span> Partial</span>
+              <span class="legend-item"><span class="sym sym-http" aria-hidden="true">↗</span> HTTP/CLI</span>
+              <span class="legend-item"><span class="sym sym-failclosed" aria-hidden="true">⊘</span> Fail-closed</span>
+              <span class="legend-item"><span class="sym sym-unverified" aria-hidden="true">○</span> Unverified</span>
+              <span class="legend-item"><span class="sym sym-notimpl" aria-hidden="true">–</span> Not impl</span>
+            </div>
+          </div>
+          <div id="compat-categories" class="compat-cat-list" aria-label="Compatibility breakdown by category"></div>
+        </div>
+
+        <!-- Layer 3: Progressive disclosure for all cataloged features -->
+        <details id="compat-explorer" class="disclosure compat-explorer">
+          <summary id="compat-explorer-summary">Explore all cataloged features</summary>
+          <div class="disclosure-body">
+            <div class="filter-toolbar">
+              <label class="sr-only" for="compat-search">Search commands and operators</label>
+              <input
+                id="compat-search"
+                type="search"
+                class="input-control"
+                placeholder="Search commands, operators, stages (e.g. $lookup, insertOne, Decimal128)…"
+              >
+              <label class="sr-only" for="compat-category-filter">Filter by category</label>
+              <select id="compat-category-filter" class="select-control">
+                <option value="all">All categories</option>
+              </select>
+            </div>
+
+            <div id="compat-status-pills" class="status-filters" role="group" aria-label="Filter by support status"></div>
+            <div id="compat-result-meta" class="compat-meta" aria-live="polite">Loading compatibility catalog…</div>
+
+            <div class="table-wrap" tabindex="0" role="region" aria-label="MongoDB compatibility feature matrix">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Feature</th>
+                    <th scope="col">Category</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Notes</th>
+                  </tr>
+                </thead>
+                <tbody id="compat-table-body">
+                  <tr><td colspan="4">Loading compatibility data…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 7. Documentation -->
     <section id="docs" class="section" aria-labelledby="docs-heading">
       <div class="container">
-        <div class="section-header">
-          <p class="eyebrow">Grounded in README.md &amp; docs/</p>
+        <header class="section-head">
           <h2 id="docs-heading">Documentation</h2>
-          <p class="lead">
-            Everything you need to drop BlooDB into Vitest, Jest, Mongoose, or PyMongo test suites and understand its pure-safe Blood storage engine.
+          <p class="section-lead">
+            Start a local in-memory instance in three lines, or expand the technical reference below.
           </p>
-        </div>
+        </header>
 
-        <div class="tablist" role="tablist" aria-label="Documentation sections" data-managed-tabs>
-          <button id="doc-tab-quickstart" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="doc-panel-quickstart" tabindex="0">Quickstart</button>
-          <button id="doc-tab-migration" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="doc-panel-migration" tabindex="-1">Migration Guide</button>
-          <button id="doc-tab-architecture" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="doc-panel-architecture" tabindex="-1">Architecture</button>
-          <button id="doc-tab-methodology" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="doc-panel-methodology" tabindex="-1">Benchmarks &amp; Methodology</button>
-        </div>
-
-        <!-- Quickstart -->
-        <div id="doc-panel-quickstart" class="docs-panel" role="tabpanel" aria-labelledby="doc-tab-quickstart">
-          <h3>Quickstart (Node.js / Mongoose)</h3>
-          <p>
-            Install <code>@bloodb/bloodb</code> as a dev dependency. On install, it downloads and SHA-256-verifies a ~3.1 MiB prebuilt binary for <code>linux-x64</code>, <code>linux-arm64</code> (glibc &gt;= 2.36), or <code>darwin-arm64</code> (Apple Silicon) — no Blood toolchain required.
-          </p>
-          <div class="code-block">
-            <pre><code>npm install -D @bloodb/bloodb</code></pre>
+        <!-- Minimal always-visible Quickstart -->
+        <div class="quickstart-grid">
+          <div>
+            <h3>Quickstart</h3>
+            <p class="body-note">
+              Install <code>@bloodb/bloodb</code> as a dev dependency. It downloads and SHA-256-verifies a prebuilt standalone binary (~3.1 MiB compressed) for Linux (<code>x64</code> / <code>arm64</code>, glibc &gt;= 2.36) and Apple Silicon (<code>darwin-arm64</code>).
+            </p>
+            <div class="example-links">
+              <span class="example-links-label">Examples:</span>
+              <a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/mongoose" rel="noopener noreferrer">Mongoose</a>
+              <a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/vitest" rel="noopener noreferrer">Vitest</a>
+              <a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/jest" rel="noopener noreferrer">Jest</a>
+              <a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/pymongo" rel="noopener noreferrer">PyMongo</a>
+            </div>
           </div>
+
           <div class="code-block">
+            <div class="code-block-head">
+              <span>test-setup.mjs</span>
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
+                data-copy-text="import { start } from &quot;@bloodb/bloodb&quot;;
+import mongoose from &quot;mongoose&quot;;
+
+const db = await start();
+await mongoose.connect(db.getUri(&quot;test&quot;));
+// ... run your tests ...
+await mongoose.disconnect();
+await db.stop();"
+                aria-label="Copy Quickstart code snippet"
+              >Copy</button>
+            </div>
             <pre><code>import { start } from "@bloodb/bloodb";
 import mongoose from "mongoose";
 
-const db = await start(); // --in-memory + ephemeral ports by default
+const db = await start(); // --in-memory + ephemeral ports
 await mongoose.connect(db.getUri("test"));
 // ... run your tests ...
 await mongoose.disconnect();
 await db.stop();</code></pre>
           </div>
-          <div class="docs-grid">
-            <div class="doc-card">
-              <h4>Five Modes, One Binary</h4>
-              <ul>
-                <li><strong>HTTP / TLS 1.3 Server</strong>: <code>bloodb serve</code> (RPC, REST, SSE, Prometheus, Studio)</li>
-                <li><strong>MongoDB Wire Gateway</strong>: <code>bloodb serve --mongo-port 0 --ready-json</code></li>
-                <li><strong>CLI</strong>: <code>bloodb query | import | export | backup | pitr</code></li>
-                <li><strong>Interactive Shell</strong>: <code>bloodb shell --in-memory</code></li>
-                <li><strong>RFC 3875 CGI</strong>: <code>bloodb.cgi</code> zero-daemon mode with <code>flock</code></li>
-              </ul>
-            </div>
-            <div class="doc-card">
-              <h4>Runnable Examples</h4>
-              <p>Explore complete CI-verified reference projects in the repository:</p>
-              <ul>
-                <li><a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/mongoose" rel="noopener noreferrer">examples/mongoose</a> — Mongoose v9 CRUD, unique indexes, aggregation</li>
-                <li><a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/vitest" rel="noopener noreferrer">examples/vitest</a> — Vitest <code>threads</code> &amp; <code>forks</code> lifecycle</li>
-                <li><a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/jest" rel="noopener noreferrer">examples/jest</a> — Jest <code>BloodbMemoryServer</code> setup</li>
-                <li><a href="https://github.com/heishi1HUMANITY/bloodb/tree/main/examples/pymongo" rel="noopener noreferrer">examples/pymongo</a> — Python <code>pymongo</code> integration</li>
-              </ul>
-            </div>
-          </div>
         </div>
 
-        <!-- Migration Guide -->
-        <div id="doc-panel-migration" class="docs-panel hidden" role="tabpanel" aria-labelledby="doc-tab-migration">
-          <h3>Migrating from <code>mongodb-memory-server</code></h3>
-          <p>
-            Swap <code>MongoMemoryServer.create()</code> for <code>BloodbMemoryServer.create()</code> (or <code>start()</code>). Both bind ephemeral ports by default and expose <code>getUri(dbName?)</code> plus <code>db.httpUrl</code> for BlooDB's embedded HTTP API &amp; Studio.
-          </p>
-          <div class="code-block">
-            <pre><code>// Before: import { MongoMemoryServer } from "mongodb-memory-server";
-import { BloodbMemoryServer } from "@bloodb/bloodb";
+        <!-- Expandable detailed documentation -->
+        <div class="docs-accordion">
+          <details id="docs-migration" class="disclosure">
+            <summary>Migration Guide — switching from mongodb-memory-server</summary>
+            <div class="disclosure-body">
+              <p class="body-note">
+                Swap <code>MongoMemoryServer.create()</code> for <code>BloodbMemoryServer.create()</code> (or <code>start()</code>). Both bind ephemeral ports by default and expose <code>getUri(dbName?)</code> plus <code>db.httpUrl</code> for the embedded HTTP API and Studio UI.
+              </p>
+              <div class="code-block">
+                <div class="code-block-head">
+                  <span>Drop-in replacement</span>
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    data-copy-text="import { BloodbMemoryServer } from &quot;@bloodb/bloodb&quot;;
+import mongoose from &quot;mongoose&quot;;
+
+const mongod = await BloodbMemoryServer.create({ dbName: &quot;myapp_test&quot; });
+await mongoose.connect(mongod.getUri(&quot;myapp_test&quot;));
+// ... run tests ...
+await mongoose.disconnect();
+await mongod.stop();"
+                    aria-label="Copy migration snippet"
+                  >Copy</button>
+                </div>
+                <pre><code>import { BloodbMemoryServer } from "@bloodb/bloodb";
 import mongoose from "mongoose";
 
 const mongod = await BloodbMemoryServer.create({ dbName: "myapp_test" });
 await mongoose.connect(mongod.getUri("myapp_test"));
 // ... run tests ...
 await mongoose.disconnect();
-await mongod.stop(); // Mandatory in Vitest threads &amp; Jest workers</code></pre>
-          </div>
-          <div class="docs-grid">
-            <div class="doc-card">
-              <h4>Storage Modes</h4>
-              <ul>
-                <li><code>inMemory: true</code> (default): <code>std.sys.MemFs</code>, 0 host disk writes, 0 <code>fsync</code> calls.</li>
-                <li><code>inMemory: false</code>: auto-temp <code>SyncMode.Stable</code> disk dir deleted on <code>stop()</code>.</li>
-                <li><code>dataDir: "./tmp/db"</code>: persistent durable disk mode preserved across restarts.</li>
+await mongod.stop(); // Required in Vitest threads &amp; Jest workers</code></pre>
+              </div>
+              <ul class="clean-list">
+                <li><code>inMemory: true</code> (default): zero host disk writes and zero <code>fsync</code> calls.</li>
+                <li><code>inMemory: false</code>: durable disk mode in an auto-cleaned temp directory.</li>
+                <li><code>dataDir: "./tmp/db"</code>: durable disk mode preserved across restarts.</li>
               </ul>
-            </div>
-            <div class="doc-card">
-              <h4>Worker Lifecycle Safety</h4>
-              <p>
-                Always call <code>await db.stop()</code> in <code>afterAll</code> (or <code>try...finally</code>). Vitest <code>pool: 'threads'</code> and Jest's sandboxed <code>jest-environment-node</code> do not forward OS exit signals to worker contexts.
-              </p>
-              <p>
-                <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/migration.md" rel="noopener noreferrer">Read full docs/migration.md →</a>
+              <p class="body-note">
+                <a class="text-link text-link-sm" href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/migration.md" rel="noopener noreferrer">Full Migration Guide <span aria-hidden="true">↗</span></a>
               </p>
             </div>
-          </div>
-        </div>
+          </details>
 
-        <!-- Architecture -->
-        <div id="doc-panel-architecture" class="docs-panel hidden" role="tabpanel" aria-labelledby="doc-tab-architecture">
-          <h3>Pure Safe Blood Five-Package Architecture</h3>
-          <p>
-            BlooDB is written in pure safe <strong>Blood <code>0.0.28</code></strong> with zero <code>unsafe</code> blocks, zero raw C FFI in core packages, compile-time linear/affine ownership, and explicit capability narrowing across a strict five-package DAG:
-          </p>
-          <div class="docs-grid">
-            <div class="doc-card">
-              <h4>Workspace DAG</h4>
-              <ul>
-                <li><code>bloodb.doc</code> (<code>caps: []</code>): <code>DocValue</code> AST, Extended JSON v2, BSON codec (<code>ObjectId</code>, <code>Binary</code>, <code>DateTime</code>, IEEE 754-2008 BID <code>Decimal128</code>).</li>
-                <li><code>bloodb.engine</code> (<code>.Fs, .Clock, .Random</code>): <code>BPAG</code> Zstd slotted pages, <code>BW4L</code> WAL, <code>BLOODB03</code> checkpoints, MVCC/OSI transactions, 12-stage aggregation, B-tree/BM25/NSW indexes.</li>
-                <li><code>bloodb.command</code>: RPC router, RBAC enforcement, <code>CommandHost</code> facade.</li>
-                <li><code>bloodb.wire</code> (<code>+.Net, .Scheduler</code>): Non-blocking <code>std.sys.Poll</code> TCP reactor for <code>OP_MSG</code>/<code>OP_QUERY</code>.</li>
-                <li><code>app/bloodb</code>: Unified 5-mode binary entrypoint.</li>
-              </ul>
-            </div>
-            <div class="doc-card">
-              <h4>Fail-Closed Durability &amp; Security</h4>
-              <ul>
-                <li><strong>WAL Rollback</strong>: Failed <code>fsync</code> truncates <code>wal.log</code> back to <code>prev_size</code> under lock; interior corruption fails closed until explicit <code>repair-wal</code>.</li>
-                <li><strong>Index Equivalence</strong>: <code>IXSCAN</code> guarantees identical results and ordering to <code>COLLSCAN</code> across mixed BSON types and multikey arrays.</li>
-                <li><strong>WASM Bridge</strong>: Isolated in <code>packages/wasm</code> using <code>std.sys.MemFs</code> + <code>std.hot</code> handles with zero modifications to core packages.</li>
-              </ul>
-              <p>
-                <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/architecture.md" rel="noopener noreferrer">Read full docs/architecture.md →</a>
+          <details id="docs-architecture" class="disclosure">
+            <summary>Architecture &amp; Internals — pure safe Blood engine and five runtime modes</summary>
+            <div class="disclosure-body">
+              <p class="body-note">
+                BlooDB is written in pure safe <a href="https://github.com/anomalyco/blood" rel="noopener noreferrer">Blood</a> (<code id="doc-toolchain-ver">0.0.28</code>) with zero <code>unsafe</code> blocks, zero raw C FFI in core packages, compile-time ownership, and explicit capability grants across five packages:
+              </p>
+              <dl class="spec-dl">
+                <dt><code>bloodb.doc</code></dt>
+                <dd>Pure document AST, Extended JSON v2, and BSON codec (<code>ObjectId</code>, <code>Binary</code>, <code>DateTime</code>, IEEE 754-2008 BID <code>Decimal128</code>).</dd>
+                <dt><code>bloodb.engine</code></dt>
+                <dd><code>BPAG</code> Zstd slotted pages, <code>BW4L</code> WAL with fail-closed rollback, <code>BLOODB03</code> checkpoints, MVCC/OSI transactions, 12-stage aggregation, B-tree / EN+JA BM25 / NSW vector indexes.</dd>
+                <dt><code>bloodb.command</code></dt>
+                <dd>Action router, RBAC enforcement, and <code>CommandHost</code> facade.</dd>
+                <dt><code>bloodb.wire</code></dt>
+                <dd>Non-blocking TCP reactor for MongoDB <code>OP_MSG</code> / <code>OP_QUERY</code>.</dd>
+                <dt><code>app/bloodb</code> &amp; <code>packages/wasm</code></dt>
+                <dd>Unified 5-mode binary (HTTP/TLS 1.3 Server, MongoDB Wire Gateway, CLI, Interactive Shell, RFC 3875 CGI) plus an isolated <code>wasm32-unknown-unknown</code> browser bridge (~0.58 MiB Brotli-11).</dd>
+              </dl>
+              <p class="body-note">
+                <a class="text-link text-link-sm" href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/architecture.md" rel="noopener noreferrer">Full Architecture Reference <span aria-hidden="true">↗</span></a>
               </p>
             </div>
-          </div>
-        </div>
+          </details>
 
-        <!-- Benchmarks & Methodology -->
-        <div id="doc-panel-methodology" class="docs-panel hidden" role="tabpanel" aria-labelledby="doc-tab-methodology">
-          <h3>Benchmarks &amp; Methodology</h3>
-          <p>
-            All benchmark numbers are deterministically rendered from <code>benchmarks/results/bench_compare.json</code> and vetted against BlooDB's 7-question benchmark checklist (including <code>strace -c -w -f</code> primary-limiter analysis):
-          </p>
-          <ul>
-            <li><strong>Honesty disclosure (disk vs in-memory):</strong> In durable disk mode (<code>SyncMode.Stable</code>), BlooDB executes per-append WAL <code>fsync</code> (~85 sync calls, 413 ms in <code>strace</code>), so its 140-op workload-only time (397.8 ms) is slower than <code>mongoms</code> <code>j:false</code> (201.3 ms), while 21.2 ms startup yields a 1.62× faster total test run.</li>
-            <li><strong><code>--in-memory</code> (<code>MemFs</code>):</strong> Eliminates host disk files and sync syscalls (0 <code>fsync</code> calls), leaving synchronous TCP/BSON roundtrips as the limiter (15.6 ms workload, 44.7 ms total — 16.3× faster than <code>mongoms</code> <code>j:false</code>).</li>
-            <li><strong>Zero silent degradation:</strong> Every benchmark verifies exact document counts, updated values, and all 13 Mongoose v9 cases inside the timed window.</li>
-          </ul>
-          <div class="code-block">
-            <pre><code># Reproduce locally and verify benchmark freshness:
-blood run scripts/build.blood
-python3 scripts/render_benchmarks.py check</code></pre>
-          </div>
-          <p>
-            <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/benchmarks.md" rel="noopener noreferrer">Read full docs/benchmarks.md →</a>
-          </p>
+          <details id="docs-methodology" class="disclosure">
+            <summary>Benchmark Methodology — measurement protocol and disk vs in-memory tradeoffs</summary>
+            <div class="disclosure-body">
+              <p class="body-note">
+                Every benchmark runs 5 interleaved pairs against <code>mongod 8.3.16</code> on loopback, verifying exact document counts, updated values, and all 13 Mongoose v9 cases inside the timed window.
+              </p>
+              <ul class="clean-list">
+                <li><strong>Durable disk mode:</strong> executes synchronous per-append WAL <code>fsync</code> (<code>SyncMode.Stable</code>, 85 sync calls in <code>strace</code>). As a result, 140-op workload-only time is slower than <code>mongodb-memory-server</code>, while fast startup keeps total test suite time faster.</li>
+                <li><strong>In-memory mode:</strong> runs the exact same query, index, and BSON paths over an in-memory filesystem with 0 sync calls, leaving local TCP/BSON roundtrips as the primary limiter.</li>
+              </ul>
+              <p class="body-note">
+                <a class="text-link text-link-sm" href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/benchmarks.md" rel="noopener noreferrer">Full Benchmarks Report <span aria-hidden="true">↗</span></a>
+              </p>
+            </div>
+          </details>
+
+          <details id="docs-limitations" class="disclosure">
+            <summary>Limitations &amp; Out of Scope</summary>
+            <div class="disclosure-body">
+              <p class="body-note">
+                <strong>Platform boundaries:</strong> Prebuilt npm binaries support <code>linux-x64</code>, <code>linux-arm64</code> (glibc &gt;= 2.36), and <code>darwin-arm64</code> (Apple Silicon). Alpine/musl Linux, Intel macOS, and Windows are not yet shipped as prebuilt binaries.
+              </p>
+              <ul id="docs-oos-list" class="clean-list">
+                <li>Loading out-of-scope catalog items…</li>
+              </ul>
+              <p class="body-note">
+                <a class="text-link text-link-sm" href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/compatibility.md" rel="noopener noreferrer">Full Compatibility Report <span aria-hidden="true">↗</span></a>
+              </p>
+            </div>
+          </details>
+
+          <details id="docs-nonprod" class="disclosure">
+            <summary>Non-Production Notice — v0.3 scope and safety boundaries</summary>
+            <div class="disclosure-body">
+              <p class="body-note">
+                <strong>BlooDB v0.3 is intended for local development, CI, and integration testing — not recommended for production deployments yet.</strong>
+              </p>
+              <ul class="clean-list">
+                <li><strong>Toolchain maturity:</strong> Blood <code>0.0.28</code> is pre-alpha, and its <code>tls</code> and cryptography packages are unaudited. Terminate TLS in front of BlooDB on untrusted networks.</li>
+                <li><strong>Planned for v0.4:</strong> Crash-injection WAL/page proofs, reducing bulk-ingest RSS retention, and replacing <code>O(N^2)</code> 50k checkpoint key-LSN construction.</li>
+                <li><strong>Isolation &amp; filesystem permissions:</strong> Implements Optimistic Snapshot Isolation (not full SSI for range phantoms). Keep durable <code>--data</code> directories <code>chmod 700</code> owned by the BlooDB OS user.</li>
+              </ul>
+            </div>
+          </details>
         </div>
       </div>
     </section>
   </main>
 
+  <!-- 8. Footer -->
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>
-        <strong>BlooDB</strong> — Written in pure safe Blood <code>0.0.28</code> · MIT License · Test-ready (non-production)
+      <div class="footer-meta">
+        <strong class="footer-brand">BlooDB</strong>
+        <span id="footer-colophon">Pure safe Blood · MIT License · Development &amp; testing release</span>
       </div>
       <div class="footer-links">
-        <a href="https://github.com/heishi1HUMANITY/bloodb" rel="noopener noreferrer">Repository</a>
-        <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/compatibility.md" rel="noopener noreferrer">Compatibility Report</a>
-        <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/wasm-playground-spike.md" rel="noopener noreferrer">WASM Spike Report</a>
+        <a href="https://github.com/heishi1HUMANITY/bloodb" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/migration.md" rel="noopener noreferrer">Migration</a>
+        <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/compatibility.md" rel="noopener noreferrer">Compatibility</a>
+        <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/benchmarks.md" rel="noopener noreferrer">Benchmarks</a>
+        <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/docs/architecture.md" rel="noopener noreferrer">Architecture</a>
         <a href="https://github.com/heishi1HUMANITY/bloodb/blob/main/assets/VI_GUIDELINES.md" rel="noopener noreferrer">Brand Guidelines</a>
       </div>
     </div>
