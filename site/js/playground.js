@@ -261,7 +261,9 @@ function renderTableInto(container, stepResult) {
 
   // Handle $facet results (object whose keys are arrays of documents) cleanly
   if (Array.isArray(res.documents)) {
-    const facets = extractFacetGroups(res.documents);
+    const facets = stepResult.action === "aggregate" && stepResult.pipelineStages?.at(-1) === "$facet"
+      ? extractFacetGroups(res.documents)
+      : null;
     if (facets) {
       for (const group of facets) {
         const heading = document.createElement("div");

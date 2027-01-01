@@ -141,7 +141,9 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             assert f"{bloodb_med:.1f} ms" in hero_panel_text, f"Hero missing BlooDB median: {hero_panel_text}"
             assert f"Median of {bench_data['provenance']['pairs']} runs" in hero_panel_text
             assert page.locator("#hero-bench-panel button").count() == 0
-            assert page.locator(".hero-scope-note a").get_attribute("href") == "#docs-nonprod"
+            limitations = page.locator(".hero-scope-note a")
+            assert limitations.get_attribute("href") == "#docs-limitations"
+            assert limitations.get_attribute("data-open-details") == "docs-limitations"
             hero_geom = page.evaluate("""() => {
                 const mTrack = document.getElementById('hero-track-mongo').getBoundingClientRect();
                 const bTrack = document.getElementById('hero-track-bloodb').getBoundingClientRect();
@@ -191,6 +193,12 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 f"Opened methodology disclosure not scrolled into view: {method_pos}"
             )
             page.locator("#bench-method-details > summary").click()
+            page.evaluate("window.scrollTo(0, 0)")
+
+            limitations.click()
+            assert page.locator("#docs-limitations").evaluate("el => el.open")
+            assert not page.locator("#docs-nonprod").evaluate("el => el.open")
+            page.locator("#docs-limitations > summary").click()
             page.evaluate("window.scrollTo(0, 0)")
 
             # Confirm internal jargon is absent from Hero and Playground headings/copy
@@ -389,6 +397,30 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 timing = page.locator("#pg-timing").inner_text()
                 print(f"[PASS] Preset '{preset_id}' verified live in Table + JSON ({timing})")
 
+            # The same single array field is a document unless the last stage is $facet.
+            collection = "facet_display"
+            projection = {"_id": 0, "items": 1}
+            commands = [
+                {"action": "insertMany", "collection": collection, "documents": [{"_id": 1, "items": []}]},
+                {"action": "find", "collection": collection, "filter": {}, "projection": projection},
+                {"action": "aggregate", "collection": collection, "pipeline": [{"$project": projection}]},
+                {"action": "aggregate", "collection": collection,
+                 "pipeline": [{"$facet": {"items": [{"$match": {"_id": 2}}]}}]},
+            ]
+            page.fill("#pg-editor", json.dumps(commands))
+            page.locator("#pg-run-btn").click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('.step-chip').length === 4 && !document.getElementById('pg-run-btn').disabled"
+            )
+            panel = page.locator("#pg-panel-table")
+            assert panel.locator(".pg-subtable-title").inner_text() == "items (0)"
+            for index in (1, 2):
+                page.locator(".step-chip").nth(index).click()
+                assert panel.locator(".pg-subtable-title").count() == 0
+                assert panel.locator("thead th").all_text_contents() == ["items"]
+                assert panel.locator("tbody tr").count() == 1
+            print("[PASS] Find and project preserve array-valued documents; terminal $facet renders groups")
+
             # Verify human-readable error message on invalid JSON
             page.fill("#pg-editor", "{invalid json")
             page.locator("#pg-run-btn").click()
@@ -432,6 +464,13 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 assert not page.locator(f"#{panel_id}").evaluate("el => el.classList.contains('hidden')")
                 assert page.locator(f"#{panel_id} .bar-row").count() >= 2
                 if tab_id == "bench-tab-crud":
+                    charts = page.locator(f'#{panel_id} [role="img"]')
+                    assert charts.count() == 2
+                    for chart, metric in zip(charts.all(), ("workload_ms", "total_ms")):
+                        summary = chart.get_attribute("aria-label") or ""
+                        for key, mode in (("mongoms_default", "j:false"), ("mongoms_j_true", "j:true")):
+                            median = bench_data["crud_140"][key][metric]["median"]
+                            assert f"mongodb-memory-server w:1, {mode} {median:.1f} ms" in summary, summary
                     crud_text = page.locator(f"#{panel_id}").inner_text()
                     disk_w = f"{bench_data['crud_140']['bloodb_disk']['workload_ms']['median']:.1f} ms"
                     assert disk_w in crud_text and "slower" in crud_text.lower(), (

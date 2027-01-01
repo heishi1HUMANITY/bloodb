@@ -132,7 +132,9 @@ function buildBenchBlock({ title, direction, rows, unit, noteHtml }) {
   dir.textContent = direction;
   head.append(h, dir);
 
-  const summary = `${title} (${direction}): ` + rows.map((r) => `${r.label} ${r.displayValue}`).join(", ");
+  const summary = `${title} (${direction}): ` + rows
+    .map((r) => [r.label, r.sublabel, r.displayValue, r.ratioText].filter(Boolean).join(" "))
+    .join(", ");
   const chart = buildLinearBarChart({ rows, unit, accessibleSummary: summary });
 
   block.append(head, chart);
