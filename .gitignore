@@ -13,3 +13,4 @@ npm/node_modules/
 npm/*.tgz
 examples/*/node_modules/
 examples/*/.venv/
+site/wasm/*.wasm

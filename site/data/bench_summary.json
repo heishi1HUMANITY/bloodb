@@ -1,0 +1,178 @@
+{
+  "provenance": {
+    "bloodb_version": "0.3.1",
+    "bloodb_commit": "f0b396f",
+    "blood_toolchain": "0.0.27",
+    "measured_date": "2026-12-30",
+    "os": "Ubuntu 24.04",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "nproc": 4,
+    "kernel": "6.18.65",
+    "mongo_version": "8.3.16",
+    "pairs": 5,
+    "durability_modes": {
+      "bloodb_memory": "--in-memory (std.sys.MemFs, 0 host disk files, 0 sync calls)",
+      "bloodb_disk": "disk (SyncMode.Stable per-append WAL fsync)",
+      "mongoms_default": "WiredTiger {w:1, j:false}",
+      "mongoms_j_true": "WiredTiger with {w:1, j:true} write concern requested on CRUD writes (drop uses default write concern; strace profiled on bloodb only)"
+    },
+    "reproduction_command": "blood run scripts/build.blood && bash scripts/mongo_compat/setup.sh && .cache/mongo_compat/venv/bin/python scripts/mongo_compat/bench_compare.py --pairs 5 && python3 scripts/render_benchmarks.py import --report .cache/mongo_compat/reports/bench_report.json --write"
+  },
+  "lifecycle": {
+    "mongoms": {
+      "startup_ms": {
+        "median": 355.36,
+        "min": 320.11,
+        "max": 372.94
+      },
+      "teardown_ms": {
+        "median": 163.26,
+        "min": 158.51,
+        "max": 171.64
+      },
+      "total_ms": {
+        "median": 519.37,
+        "min": 479.34,
+        "max": 542.1
+      }
+    },
+    "bloodb_disk": {
+      "startup_ms": {
+        "median": 23.48,
+        "min": 21.29,
+        "max": 24.96
+      },
+      "teardown_ms": {
+        "median": 26.08,
+        "min": 1.14,
+        "max": 27.52
+      },
+      "total_ms": {
+        "median": 50.07,
+        "min": 22.76,
+        "max": 52.97
+      }
+    },
+    "bloodb_memory": {
+      "startup_ms": {
+        "median": 2.88,
+        "min": 2.85,
+        "max": 3.25
+      },
+      "teardown_ms": {
+        "median": 1.26,
+        "min": 1.03,
+        "max": 26.39
+      },
+      "total_ms": {
+        "median": 4.47,
+        "min": 4.22,
+        "max": 29.86
+      }
+    }
+  },
+  "crud_140": {
+    "mongoms_default": {
+      "workload_ms": {
+        "median": 201.27,
+        "min": 181.65,
+        "max": 221.26
+      },
+      "total_ms": {
+        "median": 729.22,
+        "min": 674.93,
+        "max": 783.35
+      }
+    },
+    "mongoms_j_true": {
+      "workload_ms": {
+        "median": 352.52,
+        "min": 350.05,
+        "max": 367.58
+      },
+      "total_ms": {
+        "median": 874.06,
+        "min": 833.57,
+        "max": 906.72
+      }
+    },
+    "bloodb_disk": {
+      "workload_ms": {
+        "median": 397.83,
+        "min": 396.61,
+        "max": 480.63
+      },
+      "total_ms": {
+        "median": 448.88,
+        "min": 444.02,
+        "max": 526.09
+      }
+    },
+    "bloodb_memory": {
+      "workload_ms": {
+        "median": 15.6,
+        "min": 14.81,
+        "max": 19.95
+      },
+      "total_ms": {
+        "median": 44.7,
+        "min": 43.64,
+        "max": 49.15
+      }
+    }
+  },
+  "mongoose_suite": {
+    "cases": 13,
+    "mongoms": {
+      "suite_ms": {
+        "median": 237.25,
+        "min": 235.31,
+        "max": 248.83
+      },
+      "total_ms": {
+        "median": 719.21,
+        "min": 710.1,
+        "max": 759.82
+      },
+      "peak_rss_mib": 185.51
+    },
+    "bloodb_disk": {
+      "suite_ms": {
+        "median": 173.8,
+        "min": 167.56,
+        "max": 181.66
+      },
+      "total_ms": {
+        "median": 213.05,
+        "min": 208.89,
+        "max": 220.24
+      },
+      "peak_rss_mib": 7.34
+    },
+    "bloodb_memory": {
+      "suite_ms": {
+        "median": 81.4,
+        "min": 79.03,
+        "max": 90.07
+      },
+      "total_ms": {
+        "median": 102.18,
+        "min": 99.72,
+        "max": 109.3
+      },
+      "peak_rss_mib": 7.34
+    }
+  },
+  "footprint": {
+    "mongod_binary_mib": 161.43,
+    "bloodb_portable_mib": 6.53,
+    "bloodb_native_mib": 6.28,
+    "bloodb_tarball_mib": 3.1,
+    "mongoms_npm_mib": 13.86,
+    "mongoms_npm_packages": 50,
+    "bloodb_npm_kib": 66.66,
+    "bloodb_npm_deps": 0,
+    "peak_rss_mongoms_mib": 185.51,
+    "peak_rss_bloodb_mib": 7.34
+  }
+}
