@@ -1,0 +1,262 @@
+name: Release Prepare
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump level (select 'explicit' and set version for an explicit X.Y.Z)"
+        type: choice
+        required: false
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - explicit
+      version:
+        description: "Explicit SemVer version (X.Y.Z) when bump is 'explicit'"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Validate bump, changelog generation, sync, and checks without pushing a branch or opening a PR"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-prepare
+  cancel-in-progress: false
+
+jobs:
+  prepare-pr:
+    name: Prepare Release PR
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    timeout-minutes: 15
+    steps:
+      - name: Verify workflow triggered on main
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "ERROR: Release Prepare must be triggered on refs/heads/main (got '${GITHUB_REF}')" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute and apply version bump and artifact sync
+        id: bump
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${INPUT_BUMP}" == "explicit" ]]; then
+            if [[ -z "${INPUT_VERSION}" ]]; then
+              echo "ERROR: 'version' input is required when bump='explicit'" >&2
+              exit 1
+            fi
+            if [[ ! "${INPUT_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "ERROR: explicit version '${INPUT_VERSION}' must be strict SemVer X.Y.Z" >&2
+              exit 1
+            fi
+            PREP_ARGS=(--version "${INPUT_VERSION}")
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              echo "ERROR: 'version' input ('${INPUT_VERSION}') is only allowed when bump='explicit'" >&2
+              exit 1
+            fi
+            PREP_ARGS=(--bump "${INPUT_BUMP}")
+          fi
+
+          PREP_JSON="$(python3 scripts/release.py --json prepare "${PREP_ARGS[@]}")"
+          echo "$PREP_JSON"
+          OLD_VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["current_version"])' "$PREP_JSON")"
+          NEW_VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["target_version"])' "$PREP_JSON")"
+
+          python3 scripts/release.py sync
+
+          echo "old_version=${OLD_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "new_version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "branch=release/v${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate and write CHANGELOG.md section
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_notes.py generate \
+            --version "$NEW_VERSION" \
+            --source gh \
+            --repo "$GITHUB_REPOSITORY" \
+            --write
+
+      - name: Verify site parity, release hygiene, and compatibility provenance status
+        id: checks
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/build_site.py check
+          python3 scripts/release.py check
+
+          CHECK_JSON="$(python3 scripts/release.py --json check)"
+          COMPAT_VERSION="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("provenance", {}).get("benchmarks/results/compat_coverage.json", {}).get("bloodb_version", "unknown"))' "$CHECK_JSON")"
+          COMPAT_MATCHES="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("true" if d.get("provenance", {}).get("benchmarks/results/compat_coverage.json", {}).get("matches_product_version") else "false")' "$CHECK_JSON")"
+
+          echo "compat_version=${COMPAT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "compat_matches=${COMPAT_MATCHES}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$COMPAT_MATCHES" == "true" ]]; then
+            echo "provenance_status=FRESH (matches v${NEW_VERSION})" >> "$GITHUB_OUTPUT"
+          else
+            echo "provenance_status=STALE (measured at v${COMPAT_VERSION}; refresh required before tagging v${NEW_VERSION})" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Print dry-run diff and step summary
+        if: inputs.dry_run == true
+        env:
+          OLD_VERSION: ${{ steps.bump.outputs.old_version }}
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+          COMPAT_VERSION: ${{ steps.checks.outputs.compat_version }}
+          COMPAT_MATCHES: ${{ steps.checks.outputs.compat_matches }}
+          PROVENANCE_STATUS: ${{ steps.checks.outputs.provenance_status }}
+        run: |
+          set -euo pipefail
+          echo "=== Dry-Run Git Status ==="
+          git status --short
+          echo "=== Dry-Run Git Diff Stat ==="
+          git diff --stat
+
+          {
+            echo "## Release Prepare (Dry Run)"
+            echo ""
+            echo "- **Version bump:** \`v${OLD_VERSION}\` -> \`v${NEW_VERSION}\`"
+            echo "- **Branch (not pushed):** \`release/v${NEW_VERSION}\`"
+            echo "- **Compatibility provenance:** ${PROVENANCE_STATUS}"
+            if [[ "$COMPAT_MATCHES" != "true" ]]; then
+              echo "- **Action required before tagging:** Refresh compatibility scorecard provenance (\`compat_coverage.py --update-scorecard\` / \`.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard\`) so \`verify_version_parity.py --strict-provenance\` passes on tag push."
+            fi
+            echo ""
+            echo "### Changed Files"
+            echo '```text'
+            git diff --stat
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push release branch and open or update Release PR
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_VERSION: ${{ steps.bump.outputs.old_version }}
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+          BRANCH: ${{ steps.bump.outputs.branch }}
+          COMPAT_VERSION: ${{ steps.checks.outputs.compat_version }}
+          COMPAT_MATCHES: ${{ steps.checks.outputs.compat_matches }}
+          PROVENANCE_STATUS: ${{ steps.checks.outputs.provenance_status }}
+        run: |
+          set -euo pipefail
+          if git status --porcelain -- package.lock | grep -q .; then
+            echo "ERROR: package.lock was unexpectedly modified during release preparation" >&2
+            exit 1
+          fi
+
+          git checkout -B "$BRANCH"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "ERROR: no changes staged for release preparation v${NEW_VERSION}" >&2
+            exit 1
+          fi
+          git commit -m "chore(release): prepare v${NEW_VERSION}"
+
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            fetch --no-tags origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" >/dev/null 2>&1; then
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push --force-with-lease="refs/heads/${BRANCH}" origin "HEAD:refs/heads/${BRANCH}"
+          else
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push origin "HEAD:refs/heads/${BRANCH}"
+          fi
+
+          gh label create "release-note:skip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --color "cfd3d7" \
+            --description "Exclude PR from automated release notes coverage checks" \
+            --force
+
+          PR_TITLE="chore(release): prepare v${NEW_VERSION}"
+          BODY_FILE="$RUNNER_TEMP/release-pr-body.md"
+          {
+            echo "## Summary"
+            echo ""
+            echo "Automated release preparation for **v${NEW_VERSION}** (bumped from \`v${OLD_VERSION}\`)."
+            echo ""
+            echo "### Compatibility Provenance Status"
+            echo ""
+            if [[ "$COMPAT_MATCHES" == "true" ]]; then
+              echo "- **Status:** ${PROVENANCE_STATUS}"
+            else
+              echo "- **Status:** ${PROVENANCE_STATUS}"
+              echo "- **Required before tagging:** \`benchmarks/results/compat_coverage.json\` is measured at \`v${COMPAT_VERSION}\`. Refresh provenance via \`compat_coverage.py --update-scorecard\` (e.g. \`.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard\`) so \`python3 scripts/verify_version_parity.py --strict-provenance\` passes before tagging."
+            fi
+            echo ""
+            echo "### Release Checklist"
+            echo ""
+            echo "- [ ] Review the generated \`CHANGELOG.md\` section for accuracy, categorization, and completeness"
+            echo "- [ ] Verify breaking-change migration notes (if any) in \`docs/migration.md\`"
+            echo "- [ ] Refresh compatibility provenance (\`compat_coverage.py --update-scorecard\`) if stale so \`verify_version_parity.py --strict-provenance\` passes on tag push"
+            echo "- [ ] Confirm all required CI checks pass before squash-merging to \`main\`"
+            echo ""
+            echo "release-note:skip"
+          } > "$BODY_FILE"
+
+          EXISTING_PR="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BRANCH" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')"
+
+          if [[ -n "$EXISTING_PR" ]]; then
+            PR_URL="$(gh pr edit "$EXISTING_PR" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$PR_TITLE" \
+              --body-file "$BODY_FILE" \
+              --add-label "release-note:skip")"
+          else
+            PR_URL="$(gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$BRANCH" \
+              --title "$PR_TITLE" \
+              --body-file "$BODY_FILE" \
+              --label "release-note:skip")"
+          fi
+
+          {
+            echo "## Release Prepare"
+            echo ""
+            echo "- **Version bump:** \`v${OLD_VERSION}\` -> \`v${NEW_VERSION}\`"
+            echo "- **Branch:** \`${BRANCH}\`"
+            echo "- **Pull Request:** ${PR_URL}"
+            echo "- **Compatibility provenance:** ${PROVENANCE_STATUS}"
+            if [[ "$COMPAT_MATCHES" != "true" ]]; then
+              echo "- **Action required before tagging:** Refresh compatibility provenance (\`compat_coverage.py --update-scorecard\`) so \`verify_version_parity.py --strict-provenance\` passes on tag push."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,181 @@
+name: Release Tag
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional target SemVer version (X.Y.Z); defaults to app/bloodb/package.blood on main"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-tag-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag-release:
+    name: Validate & Tag Release
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/v') && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    timeout-minutes: 15
+    steps:
+      - name: Verify manual dispatch targets main
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "ERROR: Manual Release Tag dispatch must target refs/heads/main (got '${GITHUB_REF}')" >&2
+            exit 1
+          fi
+
+      - name: Checkout target commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and validate target release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          text = Path("app/bloodb/package.blood").read_text(encoding="utf-8")
+          matches = re.findall(r'(?m)^\s*version:\s*"([^"]+)"', text)
+          if len(matches) != 1:
+              raise SystemExit(f"ERROR: expected 1 version in app/bloodb/package.blood, found {len(matches)}")
+          print(matches[0])
+          PY
+          )"
+
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "ERROR: app/bloodb/package.blood version '${VERSION}' is not a strict release SemVer X.Y.Z" >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            EXPECTED_BRANCH="release/v${VERSION}"
+            if [[ "$PR_HEAD_REF" != "$EXPECTED_BRANCH" ]]; then
+              echo "ERROR: PR head branch '${PR_HEAD_REF}' does not match app/bloodb/package.blood version '${VERSION}' (expected '${EXPECTED_BRANCH}')" >&2
+              exit 1
+            fi
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            CLEAN_INPUT="${INPUT_VERSION#v}"
+            if [[ "$CLEAN_INPUT" != "$VERSION" ]]; then
+              echo "ERROR: workflow_dispatch version '${INPUT_VERSION}' does not match app/bloodb/package.blood version '${VERSION}'" >&2
+              exit 1
+            fi
+          fi
+
+          TARGET_SHA="$(git rev-parse HEAD)"
+          TAG="v${VERSION}"
+          echo "Resolved target tag ${TAG} at commit ${TARGET_SHA}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify strict version parity and compatibility provenance
+        run: python3 scripts/verify_version_parity.py --strict-provenance
+
+      - name: Verify release manifest parity and strict provenance
+        run: python3 scripts/release.py check --strict-provenance
+
+      - name: Verify static site parity
+        run: python3 scripts/build_site.py check
+
+      - name: Verify CHANGELOG.md release notes coverage and migration checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_notes.py check \
+            --version "$VERSION" \
+            --to-ref "$TARGET_SHA" \
+            --source gh \
+            --repo "$GITHUB_REPOSITORY" \
+            --changelog CHANGELOG.md
+
+      - name: Create and push annotated release tag (idempotent)
+        id: tag
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+          TAG_PUSH_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN || github.token }}
+          USED_RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$TAG_PUSH_TOKEN" | base64 | tr -d '\n')"
+          LS_OUT="$(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+
+          if [[ -n "$LS_OUT" ]]; then
+            REMOTE_COMMIT="$(printf '%s\n' "$LS_OUT" | awk -v t="refs/tags/${TAG}" '
+              $2 == t "^{}" { peeled = $1 }
+              $2 == t { direct = $1 }
+              END { print (peeled != "" ? peeled : direct) }
+            ')"
+            if [[ "$REMOTE_COMMIT" == "$TARGET_SHA" ]]; then
+              echo "Tag ${TAG} already exists on origin and points to ${TARGET_SHA}; succeeding as no-op."
+              echo "action=noop" >> "$GITHUB_OUTPUT"
+            else
+              echo "ERROR: tag ${TAG} already exists on origin pointing to '${REMOTE_COMMIT}', expected '${TARGET_SHA}'" >&2
+              exit 1
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" "$TARGET_SHA" -m "Release ${TAG}"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push origin "refs/tags/${TAG}"
+            echo "Created and pushed annotated tag ${TAG} at ${TARGET_SHA}."
+            echo "action=created" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write release tag step summary
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+          TAG_ACTION: ${{ steps.tag.outputs.action }}
+          USED_RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release Tag (${TAG})"
+            echo ""
+            echo "- **Version:** \`${VERSION}\`"
+            echo "- **Tag:** \`${TAG}\`"
+            echo "- **Commit:** \`${TARGET_SHA}\`"
+            echo "- **Result:** \`${TAG_ACTION}\`"
+            if [[ "$USED_RELEASE_TAG_TOKEN" == "true" ]]; then
+              echo "- **Token:** \`RELEASE_TAG_TOKEN\` (downstream \`on: push: tags\` workflow \`.github/workflows/release.yml\` is triggered automatically)."
+            else
+              echo "- **Token:** default \`GITHUB_TOKEN\` (\`RELEASE_TAG_TOKEN\` secret is not configured)."
+              echo "- **Important:** GitHub Actions suppresses downstream \`on: push: tags\` workflows when a tag is pushed with the default \`GITHUB_TOKEN\`."
+              echo "- **Next step:** Configure a \`RELEASE_TAG_TOKEN\` repository secret for automatic triggering, or dispatch \`.github/workflows/release.yml\` manually:"
+              echo '  ```bash'
+              echo "  gh workflow run release.yml --ref \"refs/tags/${TAG}\" -f \"tag=${TAG}\""
+              echo '  ```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
