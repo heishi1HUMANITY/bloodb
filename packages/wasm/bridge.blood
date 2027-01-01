@@ -1,0 +1,184 @@
+namespace bloodb.wasm
+
+// Isolated wasm32-unknown-unknown cdylib bridge for the browser Playground spike.
+// Pure Safe Blood: zero `std.Unsafe`, zero mutable globals.
+// Session state (Engine + persistent MemFs MemoryVolume) is stored behind opaque
+// `u64` handles in `std.hot`.
+
+shareable extern service WasmHost {
+    fn now_ns() -> u64 = "bloodb_host_now_ns"
+    fn wall_ms() -> i64 = "bloodb_host_wall_ms"
+    fn tz_offset_secs() -> i64 = "bloodb_host_tz_offset_secs"
+    fn random_fill(mut dst: [u8]) -> i32 = "bloodb_host_random_fill"
+}
+
+layer WasmClock: std.sys.Clock needs { WasmHost } {
+    fn now() -> u64 {
+        WasmHost.now_ns()
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: WasmHost.wall_ms() * 1_000_000i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        WasmHost.tz_offset_secs()
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+layer WasmRandom: std.sys.Random needs { WasmHost } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = []
+        if n == 0u64 {
+            return out
+        }
+        out.resize_u8(n, 0u8)
+        let rc = WasmHost.random_fill(mut out.view_of_mut())
+        if rc != 0 {
+            fail std.os.Errno { code: rc }
+        }
+        out
+    }
+}
+
+linear struct WasmSession {
+    eng: bloodb.engine.Engine,
+    vol: std.sys.MemoryVolume,
+    last_reply: Vec<u8>,
+    deterministic: bool,
+}
+
+priv fn new_session(deterministic: bool) -> WasmSession {
+    WasmSession {
+        eng: bloodb.engine.Engine.new_in_memory(.None),
+        vol: std.sys.MemoryVolume.new(),
+        last_reply: [],
+        deterministic: deterministic,
+    }
+}
+
+priv fn close_session(move s: WasmSession) {
+    let WasmSession { eng: _, vol, last_reply: _, deterministic: _ } = move s
+    std.sys.MemoryVolume.close(move vol)
+}
+
+priv fn restore_session(handle: u64, move s: WasmSession) {
+    if std.hot.try_box_put<WasmSession>(handle, move s) is .Some(returned) {
+        close_session(move returned)
+    }
+}
+
+priv fn run_mounted_command(mut s: WasmSession, req: [u8]) -> bloodb.command.CommandReply needs { std.sys.Fs, std.sys.VolumeSwap, std.sys.Clock, std.sys.Random } {
+    std.sys.VolumeSwap.swap(mut s.vol)
+    let reply = bloodb.command.execute_json_command(mut s.eng, req, .None)
+    std.sys.VolumeSwap.swap(mut s.vol)
+    reply
+}
+
+priv fn exec_in_session(mut s: WasmSession, req: [u8]) -> i32 needs { WasmHost } {
+    let reply = if s.deterministic {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            run_mounted_command(mut s, req)
+        }
+    } else {
+        provide { std.sys.MemFs(), WasmClock, WasmRandom } {
+            run_mounted_command(mut s, req)
+        }
+    }
+    s.last_reply = std.bytes.of_str(reply.body_json)
+    reply.status.to_i32()
+}
+
+/// Create a new in-memory BlooDB session and return its opaque `u64` handle (`0` on failure).
+/// Pass `deterministic != 0` to use `std.sys.Clock.Fixed` + `std.sys.Random.Fixed` for parity runs,
+/// or `0` to use browser host imports (`WasmClock` + `WasmRandom`).
+@export("bloodb_session_create")
+pub fn bloodb_session_create(deterministic: u32) -> u64 {
+    let s = new_session(deterministic != 0u32)
+    match std.hot.try_box_new<WasmSession>(move s) {
+        .Ok(handle) => handle
+        .Err(returned) => {
+            close_session(move returned)
+            0u64
+        }
+    }
+}
+
+/// Reset an existing session to a fresh `Engine.new_in_memory` and empty `MemoryVolume`.
+/// Returns `1` on success, `0` if invalid handle, `-2` if busy.
+@export("bloodb_session_reset")
+pub fn bloodb_session_reset(handle: u64) -> i32 {
+    match std.hot.try_box_claim<WasmSession>(handle) {
+        .Claimed { value } => {
+            let det = value.deterministic
+            close_session(move value)
+            restore_session(handle, move new_session(det))
+            1
+        }
+        .Invalid => 0
+        .Busy => -2
+    }
+}
+
+/// Drop a session handle and release its `Engine` and `MemoryVolume`.
+/// Returns `1` if dropped, `0` if invalid/already dropped.
+@export("bloodb_session_drop")
+pub fn bloodb_session_drop(handle: u64) -> i32 {
+    if std.hot.try_box_into_inner<WasmSession>(handle) is .Some(s) {
+        close_session(move s)
+        return 1
+    }
+    0
+}
+
+/// Execute a JSON RPC command against `handle`.
+/// Stores the JSON response inside the session; read its length with `bloodb_reply_len`
+/// and copy it out with `bloodb_reply_copy`.
+/// Returns HTTP status code (`200`, `400`, `404`, ...) or `-1` (invalid handle) / `-2` (busy).
+@export("bloodb_exec_json")
+pub fn bloodb_exec_json(handle: u64, req: [u8]) -> i32 {
+    match std.hot.try_box_claim<WasmSession>(handle) {
+        .Claimed { value } => {
+            let status = provide { WasmHost } {
+                exec_in_session(mut value, req)
+            }
+            restore_session(handle, move value)
+            status
+        }
+        .Invalid => -1
+        .Busy => -2
+    }
+}
+
+/// Return the byte length of the last JSON reply stored in `handle` (`0` if empty or invalid).
+@export("bloodb_reply_len")
+pub fn bloodb_reply_len(handle: u64) -> u32 {
+    match std.hot.try_box_claim<WasmSession>(handle) {
+        .Claimed { value } => {
+            let n = value.last_reply.len().to_u32()
+            restore_session(handle, move value)
+            n
+        }
+        .Invalid => 0u32
+        .Busy => 0u32
+    }
+}
+
+/// Copy up to `dst.len()` bytes of the last JSON reply from `handle` into `dst`.
+/// Returns the number of bytes copied.
+@export("bloodb_reply_copy")
+pub fn bloodb_reply_copy(handle: u64, mut dst: [u8]) -> u32 {
+    match std.hot.try_box_claim<WasmSession>(handle) {
+        .Claimed { value } => {
+            let n = if dst.len() < value.last_reply.len() { dst.len() } else { value.last_reply.len() }
+            let i: u64 = 0u64
+            while i < n {
+                dst[i] = value.last_reply[i]
+                i = i + 1u64
+            }
+            restore_session(handle, move value)
+            n.to_u32()
+        }
+        .Invalid => 0u32
+        .Busy => 0u32
+    }
+}

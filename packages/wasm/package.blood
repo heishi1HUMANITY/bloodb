@@ -1,0 +1,26 @@
+Package {
+    name: "bloodb.wasm"
+    caps: [.Fs, .Clock, .Random]
+    deps: [
+        Dep { name: "bloodb.doc", caps: [] }
+        Dep { name: "bloodb.engine", caps: [.Fs, .Clock, .Random] }
+        Dep { name: "bloodb.command", caps: [.Fs, .Clock, .Random] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bloodb_host_now_ns"
+            "bloodb_host_wall_ms"
+            "bloodb_host_tz_offset_secs"
+            "bloodb_host_random_fill"
+            "bloodb_session_create"
+            "bloodb_session_reset"
+            "bloodb_session_drop"
+            "bloodb_exec_json"
+            "bloodb_reply_len"
+            "bloodb_reply_copy"
+        ]
+        common: Link {
+            ld_flags: ["--allow-undefined"]
+        }
+    }
+}

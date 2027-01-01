@@ -244,6 +244,7 @@ ALLOWED_PACKAGE_DEPS = {
     "packages/engine": {"packages/doc"},
     "packages/command": {"packages/doc", "packages/engine"},
     "packages/wire": {"packages/doc", "packages/command"},
+    "packages/wasm": {"packages/doc", "packages/engine", "packages/command"},
     "app/bloodb": {"packages/doc", "packages/engine", "packages/command", "packages/wire"},
 }
 
@@ -252,6 +253,7 @@ ALLOWED_MANIFEST_DEPS = {
     "packages/engine": {"bloodb.doc", "regex"},
     "packages/command": {"bloodb.doc", "bloodb.engine"},
     "packages/wire": {"bloodb.doc", "bloodb.command"},
+    "packages/wasm": {"bloodb.doc", "bloodb.engine", "bloodb.command"},
     "app/bloodb": {"bloodb.doc", "bloodb.engine", "bloodb.command", "bloodb.wire", "http", "tls"},
 }
 
@@ -260,6 +262,7 @@ ALLOWED_MANIFEST_TEST_DEPS = {
     "packages/engine": set(),
     "packages/command": set(),
     "packages/wire": set(),
+    "packages/wasm": set(),
     "app/bloodb": {"tls.io"},
 }
 
