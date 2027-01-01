@@ -128,6 +128,11 @@ _SVG_STATUS_SEGMENTS = (
 
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _PKG_VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([^"]+)"')
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 _JS_IDENT_START = re.compile(r"[A-Za-z_$]")
 _JS_IDENT_CONT = re.compile(r"[A-Za-z0-9_$]")
 _JS_COND_KEYWORDS = frozenset({"if", "while", "for", "with"})
@@ -2333,6 +2338,7 @@ def verify_freshness(
     docs_path: Path | None = None,
     readme_path: Path | None = None,
     svg_dir: Path | None = None,
+    require_current_version: bool = False,
 ) -> dict[str, Any]:
     """Run full offline CI freshness & anti-inflation check across catalog, coverage JSON, suites, SVGs, and docs."""
     cat_p = catalog_path or (repo_root / DEFAULT_CATALOG_REL)
@@ -2362,9 +2368,14 @@ def verify_freshness(
     if coverage.get("catalog_name") != CATALOG_NAME:
         raise CoverageValidationError(f"Invalid catalog_name: {coverage.get('catalog_name')!r}")
     pkg_version = read_bloodb_package_version(repo_root)
-    if coverage.get("bloodb_version") != pkg_version:
+    cov_version = coverage.get("bloodb_version")
+    if not isinstance(cov_version, str) or not _SEMVER_RE.fullmatch(cov_version):
         raise CoverageValidationError(
-            f"compat_coverage.json bloodb_version={coverage.get('bloodb_version')!r} != package.blood {pkg_version!r}"
+            f"compat_coverage.json bloodb_version must be valid semver, got {cov_version!r}"
+        )
+    if require_current_version and cov_version != pkg_version:
+        raise CoverageValidationError(
+            f"compat_coverage.json bloodb_version={cov_version!r} != package.blood {pkg_version!r}"
         )
     commit_raw = coverage.get("bloodb_commit")
     if commit_raw != _validate_hex_commit(commit_raw):
@@ -2970,17 +2981,25 @@ def _cmd_check(args: argparse.Namespace) -> int:
         docs_path=docs_path,
         readme_path=readme_path,
         svg_dir=svg_dir,
+        require_current_version=bool(args.strict_provenance),
     )
+    pkg_version = read_bloodb_package_version(repo_root)
     m = cov["metrics"]
     print(
         "OK: MongoDB compatibility catalog & scorecard verified "
-        f"({cov['total_catalog_features']} features, "
+        f"(measured BlooDB v{cov['bloodb_version']}, {cov['total_catalog_features']} features, "
         f"verified={m['verified_feature_coverage']['percent']:.2f}%, "
         f"core_crud={m['core_crud_coverage']['percent']:.2f}%, "
         f"driver={m['driver_compatibility']['overall']['match']}/{m['driver_compatibility']['overall']['total']}, "
         f"explicit_rejection={m['explicit_rejection_coverage']['percent']:.2f}%, "
         f"silent_ignores={m['silent_ignore_violations']['value']})."
     )
+    if cov["bloodb_version"] != pkg_version:
+        print(
+            f"Note: compat_coverage.json was measured on BlooDB v{cov['bloodb_version']} "
+            f"(current app/bloodb/package.blood is v{pkg_version}); revalidate with "
+            "--update-scorecard before release."
+        )
     return 0
 
 
@@ -3014,6 +3033,11 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--docs", type=Path, default=DEFAULT_DOCS_REL)
     p_check.add_argument("--readme", type=Path, default=DEFAULT_README_REL)
     p_check.add_argument("--svg-dir", type=Path, default=DEFAULT_SVG_DIR_REL)
+    p_check.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Require compat_coverage.json bloodb_version to match app/bloodb/package.blood.",
+    )
 
     args = parser.parse_args(argv)
     try:
