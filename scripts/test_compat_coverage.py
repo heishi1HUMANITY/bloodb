@@ -203,6 +203,44 @@ class CompatCoverageAccessibilityTests(unittest.TestCase):
             )
             self.assertIn(expected_row, compat_block)
 
+    def test_verify_freshness_separates_measured_provenance_from_product_version(self) -> None:
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_copy = Path(tmp) / "bloodb"
+            shutil.copytree(
+                REPO_ROOT,
+                repo_copy,
+                ignore=shutil.ignore_patterns(".git", "dist", "node_modules", "__pycache__", ".blood"),
+            )
+            pkg_path = repo_copy / "app" / "bloodb" / "package.blood"
+            pkg_path.write_text(
+                pkg_path.read_text(encoding="utf-8").replace('version: "0.3.2"', 'version: "0.4.0"'),
+                encoding="utf-8",
+            )
+
+            # Default check passes because compat_coverage.json and rendered docs match the measured v0.3.2 run
+            cov = cc.verify_freshness(repo_copy)
+            self.assertEqual(cov["bloodb_version"], "0.3.2")
+            self.assertEqual(cc.main(["--repo-root", str(repo_copy), "check"]), 0)
+
+            # Strict provenance gate fails closed when measured version lags package.blood
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(repo_copy, require_current_version=True)
+            self.assertEqual(
+                cc.main(["--repo-root", str(repo_copy), "check", "--strict-provenance"]),
+                1,
+            )
+
+            # Invalid SemVer in compat_coverage.json still fails closed in default mode
+            cov_path = repo_copy / cc.DEFAULT_COVERAGE_REL
+            bad_cov = json.loads(cov_path.read_text(encoding="utf-8"))
+            bad_cov["bloodb_version"] = "not-semver"
+            cov_path.write_text(json.dumps(bad_cov, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(cc.CoverageValidationError):
+                cc.verify_freshness(repo_copy)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,83 @@ class BuildSiteTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_site._read_version_and_toolchain(root)
 
+            # Invalid SemVer version or toolchain must also fail closed
+            (root / "app" / "bloodb" / "package.blood").write_text('Package { version: "v0.3.2" }\n', encoding="utf-8")
+            (root / "workspace.blood").write_text('Workspace { toolchain: "0.0.28" }\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_site._read_version_and_toolchain(root)
+
+            (root / "app" / "bloodb" / "package.blood").write_text('Package { version: "0.3.2" }\n', encoding="utf-8")
+            (root / "workspace.blood").write_text('Workspace { toolchain: "not-semver" }\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_site._read_version_and_toolchain(root)
+
+    def test_build_compat_payload_fails_closed_on_invalid_provenance(self) -> None:
+        base = {
+            "schema_version": "1.0.0",
+            "bloodb_version": "0.3.2",
+            "bloodb_commit": "3b743fb4f0660749a5ce0930af16381b08d94715",
+            "target_mongodb_version": "8.3.16",
+            "last_verified_date": "2026-12-30",
+            "features": [],
+        }
+        payload = build_site._build_compat_payload(base)
+        self.assertEqual(payload["provenance"]["bloodb_version"], "0.3.2")
+        self.assertEqual(payload["provenance"]["bloodb_commit"], "3b743fb")
+        self.assertEqual(payload["provenance"]["last_verified_date"], "2026-12-30")
+
+        for field, bad_val in (
+            ("bloodb_version", ""),
+            ("bloodb_version", "v0.3.2"),
+            ("bloodb_commit", "not-hex"),
+            ("target_mongodb_version", ""),
+            ("last_verified_date", "2026/12/30"),
+        ):
+            bad = dict(base)
+            bad[field] = bad_val
+            with self.assertRaises(ValueError, msg=f"Expected failure for {field}={bad_val!r}"):
+                build_site._build_compat_payload(bad)
+
+    def test_site_meta_separates_product_version_from_measured_provenance_and_sync_is_idempotent(self) -> None:
+        import shutil
+        import tempfile
+
+        expected = build_site.compute_expected_files(REPO_ROOT)
+        meta = json.loads(expected[Path("site/data/site_meta.json")].decode("utf-8"))
+        compat = json.loads(expected[Path("site/data/compat_coverage.json")].decode("utf-8"))
+        self.assertIn("compat_bloodb_version", meta)
+        self.assertIn("bench_bloodb_version", meta)
+        self.assertEqual(compat["provenance"]["bloodb_version"], meta["compat_bloodb_version"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_copy = Path(tmp) / "bloodb"
+            shutil.copytree(
+                REPO_ROOT,
+                repo_copy,
+                ignore=shutil.ignore_patterns(".git", "dist", "node_modules", "__pycache__", ".blood"),
+            )
+            # Bump product version only; measured compat/bench provenance must remain unchanged
+            pkg_path = repo_copy / "app" / "bloodb" / "package.blood"
+            pkg_path.write_text(
+                pkg_path.read_text(encoding="utf-8").replace('version: "0.3.2"', 'version: "0.4.0"'),
+                encoding="utf-8",
+            )
+            # Check must detect drift before sync
+            self.assertEqual(build_site.main(["--repo-root", str(repo_copy), "check"]), 1)
+
+            first_written = build_site.sync_site(repo_copy)
+            self.assertIn("site/data/site_meta.json", first_written)
+            # Second sync must be strictly idempotent
+            self.assertEqual(build_site.sync_site(repo_copy), [])
+            self.assertEqual(build_site.main(["--repo-root", str(repo_copy), "check"]), 0)
+
+            updated_meta = json.loads(
+                (repo_copy / "site" / "data" / "site_meta.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(updated_meta["bloodb_version"], "0.4.0")
+            self.assertEqual(updated_meta["compat_bloodb_version"], "0.3.2")
+            self.assertEqual(updated_meta["bench_bloodb_version"], "0.3.1")
+
     def test_compat_payload_has_all_127_features(self) -> None:
         expected = build_site.compute_expected_files(REPO_ROOT)
         compat = json.loads(expected[Path("site/data/compat_coverage.json")].decode("utf-8"))

@@ -58,10 +58,13 @@ class TestVerifyVersionParity(unittest.TestCase):
             self.assertEqual(res["sources"]["app/bloodb/package.blood"], "0.3.2")
             self.assertEqual(res["sources"]["packages/doc/doc.blood"], "0.3.2")
             self.assertEqual(res["sources"]["npm/package.json"], "0.3.2")
-            self.assertEqual(
-                res["sources"]["benchmarks/results/compat_coverage.json"], "0.3.2"
-            )
+            self.assertNotIn("benchmarks/results/compat_coverage.json", res["sources"])
+            compat_prov = res["provenance"]["benchmarks/results/compat_coverage.json"]
+            self.assertEqual(compat_prov["bloodb_version"], "0.3.2")
+            self.assertTrue(compat_prov["matches_product_version"])
+            self.assertEqual(res["provenance_warnings"], [])
             self.assertEqual(vvp.main(["--repo-root", str(root)]), 0)
+            self.assertEqual(vvp.main(["--repo-root", str(root), "--strict-provenance"]), 0)
 
     def test_mismatch_in_doc_blood_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -78,12 +81,22 @@ class TestVerifyVersionParity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"npm/package\.json"):
                 vvp.check_static_parity(root)
 
-    def test_mismatch_in_compat_coverage_json_fails(self) -> None:
+    def test_older_compat_coverage_provenance_warns_by_default_and_fails_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_fake_repo(root, pkg_ver="0.3.2", doc_ver="0.3.2", npm_ver="0.3.2", compat_ver="0.3.1")
+            res = vvp.check_static_parity(root)
+            self.assertEqual(res["version"], "0.3.2")
+            compat_prov = res["provenance"]["benchmarks/results/compat_coverage.json"]
+            self.assertEqual(compat_prov["bloodb_version"], "0.3.1")
+            self.assertFalse(compat_prov["matches_product_version"])
+            self.assertEqual(len(res["provenance_warnings"]), 1)
+            self.assertIn("compat_coverage.json", res["provenance_warnings"][0])
+            self.assertEqual(vvp.main(["--repo-root", str(root)]), 0)
+
             with self.assertRaisesRegex(ValueError, r"compat_coverage\.json"):
-                vvp.check_static_parity(root)
+                vvp.check_static_parity(root, strict_provenance=True)
+            self.assertEqual(vvp.main(["--repo-root", str(root), "--strict-provenance"]), 1)
 
     def test_malformed_package_blood_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

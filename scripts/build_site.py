@@ -41,6 +41,18 @@ SVG_ASSETS = (
 
 _VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([^"]+)"')
 _TOOLCHAIN_RE = re.compile(r'(?m)^\s*toolchain:\s*"([^"]+)"')
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+)
+_HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _require_semver_str(val: Any, label: str) -> str:
+    if not isinstance(val, str) or not _SEMVER_RE.fullmatch(val):
+        raise ValueError(f"Invalid SemVer for {label}: {val!r}")
+    return val
 
 
 def _read_version_and_toolchain(repo_root: Path) -> tuple[str, str]:
@@ -58,11 +70,24 @@ def _read_version_and_toolchain(repo_root: Path) -> tuple[str, str]:
         raise ValueError(
             f"Expected exactly 1 toolchain field in {ws_path}, found {len(tc_matches)}"
         )
-    return ver_matches[0], tc_matches[0]
+    version = _require_semver_str(ver_matches[0], str(app_pkg_path))
+    toolchain = _require_semver_str(tc_matches[0], str(ws_path))
+    return version, toolchain
 
 
 def _build_compat_payload(compat_raw: dict[str, Any]) -> dict[str, Any]:
     """Produce a clean, deterministic compatibility dashboard payload."""
+    compat_ver = _require_semver_str(compat_raw.get("bloodb_version"), "compat_coverage.bloodb_version")
+    compat_commit = compat_raw.get("bloodb_commit")
+    if not isinstance(compat_commit, str) or not _HEX_COMMIT_RE.fullmatch(compat_commit):
+        raise ValueError(f"Invalid compat_coverage.bloodb_commit: {compat_commit!r}")
+    target_mongo = compat_raw.get("target_mongodb_version")
+    if not isinstance(target_mongo, str) or not target_mongo.strip():
+        raise ValueError(f"Invalid compat_coverage.target_mongodb_version: {target_mongo!r}")
+    verified_date = compat_raw.get("last_verified_date")
+    if not isinstance(verified_date, str) or not _ISO_DATE_RE.fullmatch(verified_date):
+        raise ValueError(f"Invalid compat_coverage.last_verified_date: {verified_date!r}")
+
     features = []
     for feat in compat_raw.get("features", []):
         entry: dict[str, Any] = {
@@ -83,9 +108,15 @@ def _build_compat_payload(compat_raw: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "schema_version": compat_raw.get("schema_version", "1.0.0"),
-        "bloodb_version": compat_raw.get("bloodb_version", ""),
-        "target_mongodb_version": compat_raw.get("target_mongodb_version", ""),
-        "last_verified_date": compat_raw.get("last_verified_date", ""),
+        "bloodb_version": compat_ver,
+        "target_mongodb_version": target_mongo,
+        "last_verified_date": verified_date,
+        "provenance": {
+            "bloodb_version": compat_ver,
+            "bloodb_commit": compat_commit[:7].lower(),
+            "target_mongodb_version": target_mongo,
+            "last_verified_date": verified_date,
+        },
         "total_catalog_features": compat_raw.get("total_catalog_features", len(features)),
         "driver_versions": compat_raw.get("driver_versions", {}),
         "status_counts": compat_raw.get("status_counts", {}),
@@ -214,8 +245,10 @@ def compute_expected_files(repo_root: Path = REPO_ROOT) -> dict[Path, bytes]:
     meta_payload = {
         "bloodb_version": version,
         "blood_toolchain": toolchain,
-        "compat_verified_date": compat_raw.get("last_verified_date", ""),
-        "bench_measured_date": bench_raw["provenance"]["measured_date"],
+        "compat_bloodb_version": compat_payload["provenance"]["bloodb_version"],
+        "compat_verified_date": compat_payload["provenance"]["last_verified_date"],
+        "bench_bloodb_version": bench_payload["provenance"]["bloodb_version"],
+        "bench_measured_date": bench_payload["provenance"]["measured_date"],
         "repo_url": "https://github.com/heishi1HUMANITY/bloodb",
     }
 
@@ -289,8 +322,14 @@ def check_site(repo_root: Path = REPO_ROOT) -> list[str]:
     return drifts
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build/sync and verify BlooDB static website assets")
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=REPO_ROOT,
+        help="Path to repository root (default: auto-detected).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_sync = sub.add_parser("sync", help="Generate/sync site data, SVGs, and optional WASM bundle")
@@ -300,10 +339,11 @@ def main() -> int:
 
     sub.add_parser("check", help="Verify generated site data, SVGs, and WASM client are in sync")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    repo_root = args.repo_root.resolve()
     if args.command == "sync":
         written = sync_site(
-            REPO_ROOT,
+            repo_root,
             wasm_src=args.wasm_src,
             build_wasm=args.build_wasm,
             opt=args.opt,
@@ -313,7 +353,7 @@ def main() -> int:
             print(f"  - {item}")
         return 0
 
-    drifts = check_site(REPO_ROOT)
+    drifts = check_site(repo_root)
     if drifts:
         print("Site generated assets are out of sync with repo sources:", file=sys.stderr)
         for d in drifts:

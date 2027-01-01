@@ -88,6 +88,9 @@ jobs:
       - name: Verify benchmark provenance, SVGs & docs freshness
         run: python3 scripts/render_benchmarks.py check
 
+      - name: Verify static site data, SVGs & WASM client sync
+        run: python3 scripts/build_site.py check
+
       - name: Run Quality V3 Zero-Gate (CC <= 20, 0 prod lints, 0 dead/test-only)
         run: |
           set -euo pipefail
