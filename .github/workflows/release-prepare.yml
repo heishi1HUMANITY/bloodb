@@ -159,7 +159,8 @@ jobs:
       - name: Push release branch and open or update Release PR
         if: inputs.dry_run != true
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_PREPARE_TOKEN || github.token }}
+          USED_RELEASE_PREPARE_TOKEN: ${{ secrets.RELEASE_PREPARE_TOKEN != '' }}
           OLD_VERSION: ${{ steps.bump.outputs.old_version }}
           NEW_VERSION: ${{ steps.bump.outputs.new_version }}
           BRANCH: ${{ steps.bump.outputs.branch }}
@@ -173,6 +174,46 @@ jobs:
             exit 1
           fi
 
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          LS_STATUS=0
+          REMOTE_BRANCH_LINE="$(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            ls-remote --exit-code --heads origin "refs/heads/${BRANCH}")" || LS_STATUS=$?
+
+          if [[ "$LS_STATUS" -eq 0 ]]; then
+            REMOTE_SHA="$(printf '%s\n' "$REMOTE_BRANCH_LINE" | awk '{print $1}')"
+            echo "ERROR: Remote branch '${BRANCH}' already exists on origin (at ${REMOTE_SHA})."
+            echo "Refusing to overwrite or force-push '${BRANCH}' to protect existing maintainer commits (such as refreshed compatibility/benchmark provenance or manual CHANGELOG.md edits)."
+            echo ""
+            echo "Choose one of the following actions:"
+            echo "  1. Continue updating the existing branch/PR manually:"
+            echo "     git fetch origin \"${BRANCH}\" && git checkout \"${BRANCH}\""
+            echo "  2. If a clean regeneration from main is genuinely intended and no maintainer commits on '${BRANCH}' need to be preserved, explicitly delete the remote branch first and rerun Release Prepare:"
+            echo "     git push origin --delete \"${BRANCH}\""
+
+            {
+              echo "## Release Prepare Blocked: Branch Already Exists"
+              echo ""
+              echo "- **Target version:** \`v${NEW_VERSION}\` (from \`v${OLD_VERSION}\`)"
+              echo "- **Existing remote branch:** \`${BRANCH}\` (\`${REMOTE_SHA}\`)"
+              echo "- **Reason:** Refusing to overwrite or force-push \`${BRANCH}\` so maintainer commits already on the branch (such as refreshed compatibility/benchmark provenance or manual \`CHANGELOG.md\` edits) are preserved."
+              echo ""
+              echo "### How to Proceed"
+              echo ""
+              echo "1. **Continue on the existing release PR/branch manually:**"
+              echo '   ```bash'
+              echo "   git fetch origin \"${BRANCH}\" && git checkout \"${BRANCH}\""
+              echo '   ```'
+              echo "2. **Or, if a clean regeneration from \`main\` is genuinely intended** (and no maintainer commits on \`${BRANCH}\` need to be kept), explicitly delete the remote branch and rerun **Release Prepare**:"
+              echo '   ```bash'
+              echo "   git push origin --delete \"${BRANCH}\""
+              echo '   ```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          elif [[ "$LS_STATUS" -ne 2 ]]; then
+            echo "ERROR: failed to query remote branch 'refs/heads/${BRANCH}' on origin (git ls-remote exited ${LS_STATUS})" >&2
+            exit "$LS_STATUS"
+          fi
+
           git checkout -B "$BRANCH"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -184,15 +225,8 @@ jobs:
           fi
           git commit -m "chore(release): prepare v${NEW_VERSION}"
 
-          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            fetch --no-tags origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" >/dev/null 2>&1; then
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              push --force-with-lease="refs/heads/${BRANCH}" origin "HEAD:refs/heads/${BRANCH}"
-          else
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              push origin "HEAD:refs/heads/${BRANCH}"
-          fi
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push origin "HEAD:refs/heads/${BRANCH}"
 
           gh label create "release-note:skip" \
             --repo "$GITHUB_REPOSITORY" \
@@ -214,6 +248,20 @@ jobs:
             else
               echo "- **Status:** ${PROVENANCE_STATUS}"
               echo "- **Required before tagging:** \`benchmarks/results/compat_coverage.json\` is measured at \`v${COMPAT_VERSION}\`. Refresh provenance via \`compat_coverage.py --update-scorecard\` (e.g. \`.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard\`) so \`python3 scripts/verify_version_parity.py --strict-provenance\` passes before tagging."
+            fi
+            echo ""
+            echo "### Required CI Checks & Token Path"
+            echo ""
+            if [[ "$USED_RELEASE_PREPARE_TOKEN" == "true" ]]; then
+              echo "- **Token:** \`RELEASE_PREPARE_TOKEN\` (downstream \`pull_request\` CI checks are triggered automatically on this PR)."
+            else
+              echo "- **Token:** default \`GITHUB_TOKEN\` (\`RELEASE_PREPARE_TOKEN\` secret is not configured)."
+              echo "- **Important:** GitHub suppresses automatic \`pull_request\` CI workflow runs (or requires approval) when a PR is created or updated with the default \`GITHUB_TOKEN\`."
+              echo "- **How to trigger required CI checks on this head commit:**"
+              echo "  1. Close and reopen this PR as a maintainer to re-emit the \`pull_request\` event, **or**"
+              echo "  2. Push a follow-up commit with a maintainer token (for example, refreshed compatibility provenance or \`git commit --allow-empty -m \"chore(ci): trigger release checks\" && git push\`), **or**"
+              echo "  3. Approve any pending workflow run if prompted by GitHub."
+              echo "  4. To trigger CI automatically on future runs, configure the optional \`RELEASE_PREPARE_TOKEN\` repository secret."
             fi
             echo ""
             echo "### Release Checklist"
@@ -259,5 +307,12 @@ jobs:
             echo "- **Compatibility provenance:** ${PROVENANCE_STATUS}"
             if [[ "$COMPAT_MATCHES" != "true" ]]; then
               echo "- **Action required before tagging:** Refresh compatibility provenance (\`compat_coverage.py --update-scorecard\`) so \`verify_version_parity.py --strict-provenance\` passes on tag push."
+            fi
+            if [[ "$USED_RELEASE_PREPARE_TOKEN" == "true" ]]; then
+              echo "- **Token:** \`RELEASE_PREPARE_TOKEN\` (downstream \`pull_request\` CI checks are triggered automatically on the release PR)."
+            else
+              echo "- **Token:** default \`GITHUB_TOKEN\` (\`RELEASE_PREPARE_TOKEN\` secret is not configured)."
+              echo "- **Important:** GitHub suppresses automatic \`pull_request\` CI runs when a PR is created or updated with the default \`GITHUB_TOKEN\`."
+              echo "- **Action required for CI checks:** Trigger required checks on the exact PR head commit by closing and reopening the PR as a maintainer, pushing a follow-up commit with a maintainer token (such as refreshed provenance or \`git commit --allow-empty -m \"chore(ci): trigger release checks\" && git push\`), approving any pending workflow run if prompted, or configuring the \`RELEASE_PREPARE_TOKEN\` repository secret for future runs."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

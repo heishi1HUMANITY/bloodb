@@ -216,7 +216,21 @@ class ReleasePrepareWorkflowTests(unittest.TestCase):
         )
         self.assertIsNotNone(pr_step)
         assert pr_step is not None
+        pr_env = pr_step.get("env")
+        assert isinstance(pr_env, dict)
+        self.assertEqual(
+            pr_env.get("GH_TOKEN"),
+            "${{ secrets.RELEASE_PREPARE_TOKEN || github.token }}",
+        )
+        self.assertEqual(
+            pr_env.get("USED_RELEASE_PREPARE_TOKEN"),
+            "${{ secrets.RELEASE_PREPARE_TOKEN != '' }}",
+        )
         pr_run = str(pr_step.get("run", ""))
+        self.assertIn("ls-remote --exit-code --heads origin", pr_run)
+        self.assertNotIn("--force-with-lease", pr_run)
+        self.assertNotIn("push --force", pr_run)
+        self.assertNotIn("push -f", pr_run)
         self.assertIn("gh label create \"release-note:skip\"", pr_run)
         self.assertIn("--label \"release-note:skip\"", pr_run)
         self.assertIn("--add-label \"release-note:skip\"", pr_run)
@@ -226,6 +240,10 @@ class ReleasePrepareWorkflowTests(unittest.TestCase):
         self.assertIn("CHANGELOG.md", pr_run)
         self.assertIn("package.lock", pr_run)
         self.assertIn("GITHUB_STEP_SUMMARY", pr_run)
+        self.assertIn("RELEASE_PREPARE_TOKEN", pr_run)
+        self.assertIn("GITHUB_TOKEN", pr_run)
+        self.assertIn("suppresses automatic", pr_run)
+        self.assertIn("--allow-empty", pr_run)
 
         # Verify the trailer emitted into the PR body is recognized by release_notes.is_pr_skipped
         pr_with_trailer = rn.PullRequest(
@@ -243,6 +261,161 @@ class ReleasePrepareWorkflowTests(unittest.TestCase):
             labels=("release-note:skip",),
         )
         self.assertTrue(rn.is_pr_skipped(pr_with_label))
+
+    def test_rerun_refuses_to_overwrite_existing_remote_branch(self) -> None:
+        """Hermetic git test: rerunning fails closed and preserves maintainer commits on origin/release/vX.Y.Z."""
+        pr_step = next(
+            (s for s in self.steps if str(s.get("if", "")).strip() == "inputs.dry_run != true"),
+            None,
+        )
+        assert pr_step is not None
+        pr_run = str(pr_step.get("run", ""))
+        # Replace GitHub-specific extraheader flag only for local file:// remote execution
+        local_script = re.sub(
+            r'git -c "http\.https://github\.com/\.extraheader=AUTHORIZATION: basic \$\{AUTH_B64\}"',
+            "git",
+            pr_run,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="bloodb_prepare_rerun_") as td:
+            root = Path(td)
+            origin = root / "origin.git"
+            work = root / "work"
+            runner_temp = root / "runner_temp"
+            runner_temp.mkdir()
+            summary_file = root / "step_summary.md"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+
+            # Lightweight gh stub so fresh-branch runs can also verify PR body and summary generation
+            gh_stub = fake_bin / "gh"
+            gh_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [[ \"$1\" == \"label\" ]]; then\n"
+                "  exit 0\n"
+                "elif [[ \"$1\" == \"pr\" && \"$2\" == \"list\" ]]; then\n"
+                "  exit 0\n"
+                "elif [[ \"$1\" == \"pr\" && \"$2\" == \"create\" ]]; then\n"
+                "  echo 'https://github.com/owner/repo/pull/123'\n"
+                "  exit 0\n"
+                "fi\n"
+                "echo \"unexpected gh invocation: $*\" >&2\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            gh_stub.chmod(0o755)
+
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(
+                ["git", "clone", str(origin), str(work)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(["git", "config", "user.name", "Maintainer"], cwd=str(work), check=True)
+            subprocess.run(["git", "config", "user.email", "maintainer@example.com"], cwd=str(work), check=True)
+            subprocess.run(["git", "checkout", "-b", "main"], cwd=str(work), check=True, stderr=subprocess.DEVNULL)
+
+            (work / "CHANGELOG.md").write_text("# Changelog\n\n## [9.9.8]\n", encoding="utf-8")
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=str(work), check=True)
+            subprocess.run(["git", "commit", "-m", "initial main"], cwd=str(work), check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(work), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            # Create an existing release/v9.9.9 branch with a maintainer commit on origin before rerun
+            subprocess.run(["git", "checkout", "-b", "release/v9.9.9"], cwd=str(work), check=True, stderr=subprocess.DEVNULL)
+            (work / "CHANGELOG.md").write_text("# Changelog\n\n## [9.9.9]\n- Maintainer manual edit\n", encoding="utf-8")
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=str(work), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "docs(release): manual CHANGELOG edit and refreshed provenance"],
+                cwd=str(work),
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            maintainer_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(work), text=True).strip()
+            subprocess.run(
+                ["git", "push", "origin", "HEAD:refs/heads/release/v9.9.9"],
+                cwd=str(work),
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            # Simulate a fresh CI checkout of main with uncommitted generated release changes
+            subprocess.run(["git", "checkout", "main"], cwd=str(work), check=True, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "branch", "-D", "release/v9.9.9"], cwd=str(work), check=True, stdout=subprocess.DEVNULL)
+            (work / "CHANGELOG.md").write_text("# Changelog\n\n## [9.9.9]\n- Automated regeneration\n", encoding="utf-8")
+
+            def _run_prepare_script(branch: str, new_version: str, used_custom_token: bool) -> subprocess.CompletedProcess[str]:
+                summary_file.write_text("", encoding="utf-8")
+                env = dict(os.environ)
+                env.update(
+                    {
+                        "PATH": f"{fake_bin}:{env.get('PATH', '')}",
+                        "GH_TOKEN": "dummy-token",
+                        "USED_RELEASE_PREPARE_TOKEN": "true" if used_custom_token else "false",
+                        "OLD_VERSION": "9.9.8",
+                        "NEW_VERSION": new_version,
+                        "BRANCH": branch,
+                        "COMPAT_VERSION": "9.9.8",
+                        "COMPAT_MATCHES": "false",
+                        "PROVENANCE_STATUS": f"STALE (measured at v9.9.8; refresh required before tagging v{new_version})",
+                        "GITHUB_REPOSITORY": "owner/repo",
+                        "GITHUB_STEP_SUMMARY": str(summary_file),
+                        "RUNNER_TEMP": str(runner_temp),
+                    }
+                )
+                return subprocess.run(
+                    ["bash", "-c", local_script],
+                    cwd=str(work),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+
+            # 1. Rerun against existing origin/release/v9.9.9 must fail closed and preserve maintainer_sha
+            res_rerun = _run_prepare_script("release/v9.9.9", "9.9.9", used_custom_token=False)
+            self.assertNotEqual(res_rerun.returncode, 0, "Rerun must fail closed when remote release branch exists")
+            self.assertIn("already exists on origin", res_rerun.stdout)
+            self.assertIn("git push origin --delete", res_rerun.stdout)
+            rerun_summary = summary_file.read_text(encoding="utf-8")
+            self.assertIn("Branch Already Exists", rerun_summary)
+            self.assertIn("release/v9.9.9", rerun_summary)
+            self.assertIn("git push origin --delete", rerun_summary)
+
+            remote_sha_after = subprocess.check_output(
+                ["git", "--git-dir", str(origin), "rev-parse", "refs/heads/release/v9.9.9"],
+                text=True,
+            ).strip()
+            self.assertEqual(
+                remote_sha_after,
+                maintainer_sha,
+                "Maintainer commit on origin/release/v9.9.9 must remain untouched after rerun",
+            )
+
+            # 2. Fresh branch with default GITHUB_TOKEN pushes cleanly and emits explicit CI trigger guidance
+            res_default_tok = _run_prepare_script("release/v9.9.10", "9.9.10", used_custom_token=False)
+            self.assertEqual(res_default_tok.returncode, 0, msg=res_default_tok.stderr)
+            pr_body_default = (runner_temp / "release-pr-body.md").read_text(encoding="utf-8")
+            summary_default = summary_file.read_text(encoding="utf-8")
+            for text in (pr_body_default, summary_default):
+                self.assertIn("default `GITHUB_TOKEN`", text)
+                self.assertIn("RELEASE_PREPARE_TOKEN", text)
+                self.assertIn("suppresses automatic", text)
+                self.assertIn("--allow-empty", text)
+
+            # 3. Fresh branch with RELEASE_PREPARE_TOKEN emits automatic CI trigger status
+            subprocess.run(["git", "checkout", "main"], cwd=str(work), check=True, stderr=subprocess.DEVNULL)
+            (work / "CHANGELOG.md").write_text("# Changelog\n\n## [9.9.11]\n- Automated\n", encoding="utf-8")
+            res_custom_tok = _run_prepare_script("release/v9.9.11", "9.9.11", used_custom_token=True)
+            self.assertEqual(res_custom_tok.returncode, 0, msg=res_custom_tok.stderr)
+            pr_body_custom = (runner_temp / "release-pr-body.md").read_text(encoding="utf-8")
+            summary_custom = summary_file.read_text(encoding="utf-8")
+            for text in (pr_body_custom, summary_custom):
+                self.assertIn("`RELEASE_PREPARE_TOKEN`", text)
+                self.assertIn("triggered automatically", text)
+                self.assertNotIn("suppresses automatic", text)
 
 
 class ReleaseTagWorkflowTests(unittest.TestCase):
