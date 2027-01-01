@@ -1082,6 +1082,84 @@ class StudioUiTests(unittest.TestCase):
             self.assertRegex(markup, rf'<span[^>]*id="{live_id}"[^>]*role="status"[^>]*aria-live="polite"')
         self.assertRegex(markup, r'<dialog[^>]*id="confirm-dialog"[^>]*aria-labelledby="confirm-title"[^>]*aria-describedby="confirm-msg"')
 
+    def test_studio_dark_mode_contrast_focus_landmarks_and_reflow(self) -> None:
+        html, _ = extract_studio_html_and_script()
+        markup = html.split("<script>", 1)[0]
+        style_m = re.search(r"<style>(.*?)</style>", markup, re.DOTALL)
+        self.assertIsNotNone(style_m, "Studio HTML must include embedded <style> block")
+        css = style_m.group(1)
+
+        # 1. Dark-mode color-scheme & accessible placeholder contrast (>= 4.5:1)
+        self.assertIn('<meta name="color-scheme" content="dark">', markup)
+        self.assertRegex(css, r":root\{[^}]*color-scheme:\s*dark")
+        self.assertRegex(css, r"::placeholder\{[^}]*color:\s*#949eb8[^}]*opacity:\s*1")
+
+        # 2. High-contrast :focus-visible outlines across interactive controls, links, tabs, .col-item, and <pre>
+        focus_m = re.search(r"([^{}]*:focus-visible[^{}]*)\{([^}]*)\}", css)
+        self.assertIsNotNone(focus_m, "Studio CSS must define a :focus-visible rule")
+        focus_sel, focus_body = focus_m.group(1), focus_m.group(2)
+        for token in (
+            "a:focus-visible",
+            "button:focus-visible",
+            "input:focus-visible",
+            "textarea:focus-visible",
+            "select:focus-visible",
+            ".col-item:focus-visible",
+            ".tab:focus-visible",
+            "pre:focus-visible",
+        ):
+            self.assertIn(token, focus_sel, msg=f":focus-visible selector missing {token}")
+        self.assertIn("outline:2px solid var(--blue)", focus_body)
+        self.assertIn("outline-offset:2px", focus_body)
+
+        # 3. Accessible control/input border contrast token (>= 3:1)
+        self.assertIn("--border-control:#636e8c", css)
+        self.assertRegex(css, r"button,input,textarea,select\{[^}]*border:1px solid var\(--border-control\)")
+        self.assertRegex(css, r"\.tab\.active\{[^}]*border-color:var\(--border-control\)")
+
+        # 4. Skip link, top-level <header>, <nav>, <main id="main-content">, and <h1>/<h2>/<h3> headings
+        self.assertRegex(markup, r"""<a[^>]*class="skip-link"[^>]*href=['"]#main-content['"][^>]*>Skip to main content</a>""")
+        self.assertIn(".skip-link:focus", css)
+        self.assertRegex(markup, r'<nav[^>]*aria-label="Collections"')
+        self.assertRegex(markup, r'<main[^>]*id="main-content"')
+        self.assertNotIn('<section class="main">', markup)
+
+        # Top-level <header class="top"> must not be nested inside <main> or <aside>
+        body_markup = markup.split("<body>", 1)[1]
+        header_idx = body_markup.find('<header class="top">')
+        header_end = body_markup.find("</header>")
+        aside_idx = body_markup.find("<aside ")
+        main_idx = body_markup.find('<main id="main-content"')
+        self.assertGreaterEqual(header_idx, 0, "Missing <header class=\"top\">")
+        self.assertGreater(header_end, header_idx)
+        self.assertLess(header_end, aside_idx, "<header class=\"top\"> must close before <aside>")
+        self.assertLess(header_end, main_idx, "<header class=\"top\"> must close before <main>")
+
+        # Logical heading hierarchy: exactly one <h1>, plus <h2> and <h3> headings
+        h1_matches = re.findall(r"<h1\b[^>]*>.*?</h1>", body_markup, re.DOTALL)
+        h2_matches = re.findall(r"<h2\b[^>]*>.*?</h2>", body_markup, re.DOTALL)
+        h3_matches = re.findall(r"<h3\b[^>]*>.*?</h3>", body_markup, re.DOTALL)
+        self.assertEqual(len(h1_matches), 1, msg=f"Expected exactly 1 <h1>, found {len(h1_matches)}")
+        self.assertIn('class="brand"', h1_matches[0])
+        self.assertIn("0.3.2-test", h1_matches[0], "<h1> brand must preserve BLOODB_VERSION concatenation")
+        self.assertGreaterEqual(len(h2_matches), 8)
+        self.assertGreaterEqual(len(h3_matches), 8)
+
+        # 5. Responsive 400% zoom reflow rules
+        self.assertRegex(css, r"\.tabs\{[^}]*flex-wrap:\s*wrap")
+        self.assertIn("calc(100vw - 32px)", css)
+        m768 = re.search(r"@media\s*\(max-width:\s*768px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(m768, "Missing @media (max-width:768px) block")
+        css768 = m768.group(1)
+        self.assertRegex(css768, r"\.app\{[^}]*grid-template-columns:\s*1fr")
+        self.assertRegex(css768, r"\.app\{[^}]*min-height:\s*100vh")
+        self.assertRegex(css768, r"\.main\{[^}]*overflow:\s*visible")
+        self.assertRegex(css768, r"\.grid2\{[^}]*grid-template-columns:\s*1fr")
+        self.assertRegex(css, r"@media\s*\(max-width:\s*480px\)\{")
+        # Fixed pixel widths on inputs must be accompanied by fluid max-width constraints
+        for inp_id in ("q-limit", "bk-dest", "pitr-src", "pitr-dest", "pitr-lsn"):
+            self.assertRegex(markup, rf'<input[^>]*id="{inp_id}"[^>]*max-width:')
+
     def test_studio_backup_and_pitr_js_behavior(self) -> None:
         node_bin = shutil.which("node")
         self.assertIsNotNone(node_bin, "Node.js is required to execute Studio UI behavioral tests")
