@@ -105,16 +105,16 @@
           </div>
 
           <p class="hero-scope-note" role="note">
-            <strong>Development &amp; testing only</strong> (not recommended for production).
+            <strong>Development &amp; testing only.</strong>
             <a href="#docs-nonprod" data-open-details="docs-nonprod">Limitations</a>.
           </p>
         </div>
 
         <div class="hero-perf" id="hero-bench-panel" aria-labelledby="hero-perf-label">
           <div class="hero-stat-header">
-            <div id="hero-multiplier-value" class="hero-multiplier" aria-label="Lifecycle speedup multiplier">—</div>
+            <div id="hero-multiplier-value" class="hero-multiplier">—</div>
             <div class="hero-multiplier-meta">
-              <p id="hero-perf-label" class="hero-multiplier-title">faster lifecycle</p>
+              <p id="hero-perf-label" class="hero-multiplier-title">Lifecycle comparison</p>
               <p class="hero-multiplier-sub">Start + Ping + Stop vs <code>mongodb-memory-server</code></p>
             </div>
           </div>
@@ -122,15 +122,9 @@
           <div
             id="hero-timeline"
             class="hero-timeline"
-            data-timeline-state="idle"
             role="figure"
             aria-label="Start, ping, and stop latency comparison loading from benchmark data"
           >
-            <div class="tl-head">
-              <span id="hero-tl-eyebrow" class="tl-eyebrow">START + PING + STOP</span>
-              <span id="hero-tl-scale" class="tl-scale-note">Lower is better</span>
-            </div>
-
             <div class="tl-row">
               <div class="tl-row-meta">
                 <span class="tl-label">mongodb-memory-server</span>
@@ -138,13 +132,6 @@
               </div>
               <div id="hero-track-mongo" class="tl-track">
                 <div id="hero-bar-mongo" class="tl-bar tl-bar-baseline"></div>
-                <svg
-                  id="hero-mongo-cycles-svg"
-                  class="tl-cycles-svg"
-                  viewBox="0 0 1000 14"
-                  preserveAspectRatio="none"
-                  aria-hidden="true"
-                ></svg>
               </div>
             </div>
 
@@ -155,37 +142,12 @@
               </div>
               <div id="hero-track-bloodb" class="tl-track">
                 <div id="hero-bar-bloodb" class="tl-bar tl-bar-accent"></div>
-                <svg
-                  id="hero-cycles-svg"
-                  class="tl-cycles-svg"
-                  viewBox="0 0 1000 14"
-                  preserveAspectRatio="none"
-                  aria-hidden="true"
-                ></svg>
               </div>
-            </div>
-
-            <div class="tl-summary-row">
-              <span id="hero-elapsed-readout" class="tl-elapsed" aria-hidden="true">Measured: —</span>
-              <span id="hero-equiv-readout" class="tl-equiv">Equivalent lifecycles: —</span>
             </div>
           </div>
 
           <div class="hero-perf-actions">
-            <div class="hero-tl-controls">
-              <button
-                id="hero-replay-btn"
-                type="button"
-                class="btn-ghost btn-sm hero-replay-btn"
-                aria-pressed="false"
-              >▶ Replay comparison</button>
-              <button
-                id="hero-reset-btn"
-                type="button"
-                class="btn-text-subtle hero-reset-btn"
-                disabled
-              >Reset</button>
-            </div>
+            <p id="hero-bench-meta" class="hero-perf-footnote"></p>
             <a
               id="hero-methodology-link"
               class="text-link text-link-sm"
@@ -193,11 +155,6 @@
               data-open-details="bench-method-details"
             >View methodology <span aria-hidden="true">↗</span></a>
           </div>
-
-          <p id="hero-bench-meta" class="hero-perf-footnote">
-            Equivalent lifecycles calculated from median benchmark times.
-          </p>
-          <div id="hero-tl-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
         </div>
       </div>
     </section>

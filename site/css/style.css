@@ -432,31 +432,6 @@ td code {
   font-size: 0.75rem;
 }
 
-.btn-text-subtle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 6px 8px;
-  min-height: 34px;
-  border: 0;
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 0.78rem;
-  font-weight: 500;
-  text-decoration: underline;
-  text-decoration-color: var(--border-control);
-  text-underline-offset: 3px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.btn-text-subtle:hover {
-  color: var(--ink-strong);
-  text-decoration-color: var(--ink-strong);
-}
-
 .text-link {
   display: inline-flex;
   align-items: center;
@@ -487,7 +462,6 @@ td code {
   .btn-sm,
   .btn-xs,
   .btn-copy,
-  .btn-text-subtle,
   .u-tab,
   .seg-tab,
   .preset-btn {
@@ -685,7 +659,7 @@ td code {
   font-weight: 600;
 }
 
-/* Hero Right Column: Bold Performance Typography + Borderless Interactive Timeline */
+/* Hero Right Column: Bold Performance Typography + Static Lifecycle Comparison */
 .hero-perf {
   display: flex;
   flex-direction: column;
@@ -734,31 +708,6 @@ td code {
   gap: 14px;
   padding-top: 18px;
   border-top: 1px solid var(--border);
-}
-
-.tl-head {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.tl-eyebrow {
-  font-family: var(--mono);
-  font-size: 0.72rem;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.tl-scale-note {
-  font-family: var(--mono);
-  font-size: 0.72rem;
-  color: var(--muted);
-  white-space: nowrap;
 }
 
 .tl-row {
@@ -827,82 +776,12 @@ td code {
   background: var(--crimson);
 }
 
-.tl-cycles-svg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-  pointer-events: none;
-}
-
-.tl-cycle-rect {
-  fill: var(--crimson);
-}
-
-.tl-cycle-rect-baseline {
-  fill: var(--bar-baseline);
-}
-
-.tl-cycle-partial {
-  opacity: 0.35;
-}
-
-/* Fixed 2-row readout grid so height never shifts between idle, playing, stopped, and completed */
-.tl-summary-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  row-gap: 2px;
-  font-family: var(--mono);
-  font-size: 0.76rem;
-  line-height: 1.4;
-  font-variant-numeric: tabular-nums;
-}
-
-.tl-elapsed {
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.tl-equiv {
-  color: var(--ink);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
 .hero-perf-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px 14px;
-}
-
-.hero-tl-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-/* Fixed button width prevents shifting when switching Replay comparison <-> Stop */
-.hero-replay-btn {
-  width: 23ch;
-  justify-content: center;
-}
-
-/* Reserve exact Reset layout slot in idle state so revealing Reset causes 0px shift */
-.hero-reset-btn:disabled {
-  visibility: hidden;
-  pointer-events: none;
-}
-
-@media (max-width: 479px) {
-  .hero-perf-actions {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    justify-items: start;
-    gap: 4px;
-  }
+  flex-wrap: wrap;
 }
 
 .hero-perf-footnote {
@@ -913,8 +792,6 @@ td code {
   color: var(--muted);
 }
 
-/* Mobile Hero vertical density refinement — keeps 116x, bars, and Replay above the fold on 390x844
-   while preserving readable font sizes, touch targets, and generous desktop spacing */
 @media (max-width: 680px) {
   .header-inner {
     min-height: 50px;
@@ -925,23 +802,27 @@ td code {
   }
 
   .hero {
-    padding-block: 18px 26px;
+    padding-block: 44px 64px;
   }
 
   .hero h1 {
     font-size: clamp(1.5rem, 6.2vw, 2.1rem);
-    margin-bottom: 8px;
+    margin-bottom: 16px;
   }
 
   .hero-lead {
     font-size: 0.94rem;
-    line-height: 1.45;
-    margin-bottom: 12px;
+    line-height: 1.5;
+    margin-bottom: 24px;
+  }
+
+  .hero .install-bar {
+    margin-bottom: 16px;
   }
 
   .hero-actions {
     gap: 10px 18px;
-    margin-bottom: 10px;
+    margin-bottom: 16px;
   }
 
   .hero-scope-note {
@@ -950,19 +831,19 @@ td code {
   }
 
   .hero-grid {
-    gap: 18px;
+    gap: 56px;
   }
 
   .hero-perf {
-    gap: 10px;
+    gap: 24px;
   }
 
   .hero-stat-header {
-    gap: 2px;
+    gap: 8px;
   }
 
   .hero-multiplier {
-    font-size: clamp(3.15rem, 12.5vw, 4.1rem);
+    font-size: clamp(4rem, 17vw, 5rem);
   }
 
   .hero-multiplier-title {
@@ -974,12 +855,12 @@ td code {
   }
 
   .hero-timeline {
-    gap: 8px;
-    padding-top: 10px;
+    gap: 18px;
+    padding-top: 20px;
   }
 
   .tl-row {
-    gap: 4px;
+    gap: 8px;
   }
 
   .tl-label,
@@ -991,9 +872,9 @@ td code {
     height: 12px;
   }
 
-  .hero-perf-footnote {
-    font-size: 0.7rem;
-    line-height: 1.4;
+  .hero-perf-actions {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }
 
@@ -2478,7 +2359,6 @@ tbody tr:last-child td {
 @media (forced-colors: active) {
   .bar-fill,
   .tl-bar,
-  .tl-cycle-rect,
   .stacked-bar > span,
   .score-mini-fill {
     forced-color-adjust: none;
