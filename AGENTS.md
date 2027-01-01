@@ -5,7 +5,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 ## Environment & Toolchain
 
 - Ensure `~/.blood/bin` is on `PATH` in shell commands: `export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"`.
-- Pinned toolchain: **Blood `0.0.28`** ([`workspace.blood`](workspace.blood)). Do not upgrade toolchain or add external dependencies without explicit approval.
+- Pinned toolchain: **Blood `0.0.30`** ([`workspace.blood`](workspace.blood)). Do not upgrade toolchain or add external dependencies without explicit approval.
 
 ## Non-Negotiable Invariants
 

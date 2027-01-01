@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Blood toolchain upgrade (`0.0.28` -> `0.0.30`):** Updated the pinned Blood toolchain in [`workspace.blood`](workspace.blood), refreshed [`package.lock`](package.lock) to `v0.0.30` stdlib packages, extracted `wire_reactor_drain_one_pending_rx` in [`packages/wire/wire_reactor.blood`](packages/wire/wire_reactor.blood) for Blood `0.0.30` BIR ownership lowering, updated the fail-closed SHA-256 digest table in [`scripts/install_blood_ci.sh`](scripts/install_blood_ci.sh), and synced site metadata and pinned toolchain references across docs and workspace skills.
+
 ## [0.3.2] - 2026-12-31
 
 ### Breaking Changes

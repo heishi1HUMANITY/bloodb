@@ -87,7 +87,7 @@ npx bloodb serve --in-memory --port 0 --mongo-port 0 --ready-json
 
 ## Non-Production Disclaimer
 
-BlooDB is **not recommended for production** yet. Blood `0.0.28` is pre-alpha, its TLS/crypto packages are unaudited, and bulk-ingest RSS / 50k checkpoint scaling improvements are planned for v0.4.
+BlooDB is **not recommended for production** yet. Blood `0.0.30` is pre-alpha, its TLS/crypto packages are unaudited, and bulk-ingest RSS / 50k checkpoint scaling improvements are planned for v0.4.
 
 ## Release Checklist (Maintainers)
 

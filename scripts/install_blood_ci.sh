@@ -51,14 +51,14 @@ fi
 # Pinned SHA-256 digests from official anomalyco/blood release SHA256SUMS.txt.
 # Updating `package.blood` requires updating this table deliberately.
 case "${VER}:${HOST}" in
-  "0.0.28:linux-x86_64")
-    EXPECTED_SHA256="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  "0.0.30:linux-x86_64")
+    EXPECTED_SHA256="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
     ;;
-  "0.0.28:linux-arm64")
-    EXPECTED_SHA256="657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+  "0.0.30:linux-arm64")
+    EXPECTED_SHA256="db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387"
     ;;
-  "0.0.28:macos-arm64")
-    EXPECTED_SHA256="67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+  "0.0.30:macos-arm64")
+    EXPECTED_SHA256="302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
     ;;
   *)
     die "no pinned SHA-256 digest configured for Blood ${VER} (${HOST}); update scripts/install_blood_ci.sh"

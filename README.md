@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.28" src="https://img.shields.io/badge/Blood-0.0.28-dc1f3a?style=flat-square&labelColor=090909"></a>
+  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.30" src="https://img.shields.io/badge/Blood-0.0.30-dc1f3a?style=flat-square&labelColor=090909"></a>
   <a href="app/bloodb/package.blood"><img alt="Version 0.3.2" src="https://img.shields.io/badge/Version-0.3.2-2a3042?style=flat-square&labelColor=090909"></a>
   <a href="#why-bloodb"><img alt="Safety: 0 unsafe, no C FFI" src="https://img.shields.io/badge/Safety-0%20unsafe%20%C2%B7%20no%20C%20FFI-2ea043?style=flat-square&labelColor=090909"></a>
   <a href="#non-production-notice"><img alt="Status: test-ready (non-production)" src="https://img.shields.io/badge/Status-test--ready%20(non--production)-d29922?style=flat-square&labelColor=090909"></a>
@@ -161,13 +161,13 @@ BlooDB refuses unsupported Wire commands and options with explicit MongoDB error
 
 > **BlooDB is NOT recommended for production deployments yet.**
 >
-> - **Toolchain maturity**: Blood `0.0.28` itself is pre-alpha, and its `tls` and cryptography packages are unaudited; terminate TLS in front of BlooDB (e.g., Caddy, nginx, HAProxy) on untrusted networks.
+> - **Toolchain maturity**: Blood `0.0.30` itself is pre-alpha, and its `tls` and cryptography packages are unaudited; terminate TLS in front of BlooDB (e.g., Caddy, nginx, HAProxy) on untrusted networks.
 > - **Planned for v0.4**: Crash-injection `SimFs` WAL/page proofs, reducing bulk-ingest worker-pool RSS retention, and replacing `O(N^2)` 50k checkpoint `keyLsns` construction.
 > - **Isolation & permissions**: Implements Optimistic Snapshot Isolation (plus scan/DDL conflict detection), not full SSI for range phantoms. Always keep `--data` directories `chmod 700` owned by the BlooDB OS user.
 
 ## Why BlooDB?
 
-- **Pure Safe Blood (`v0.0.28`)** — Zero `unsafe`, zero raw C FFI, compile-time ownership, and explicit capability grants (`Fs`, `Net`, `Clock`, `Random`) in [`workspace.blood`](workspace.blood).
+- **Pure Safe Blood (`v0.0.30`)** — Zero `unsafe`, zero raw C FFI, compile-time ownership, and explicit capability grants (`Fs`, `Net`, `Clock`, `Random`) in [`workspace.blood`](workspace.blood).
 - **MongoDB Wire + Ergonomics Without Cluster Overhead** — Concurrent TCP reactor for `OP_MSG` / `OP_QUERY` (`--mongo-port 0` ephemeral support, arbitrary DB namespaces, BSON `ObjectId`/`DateTime`/`Binary`/`Decimal128`), 12-stage aggregation pipelines, and full-parity indexes (`B-tree`, unique, compound, sparse, partial, TTL, covered).
 - **Built-In Hybrid Search & ACID** — EN/JA BM25 full-text search (NFKC + CJK bigrams), 64d NSW vector similarity search, and single-node multi-document ACID transactions over HTTP/CLI/Shell.
 - **Crash-Safe Disk Mode & Zero-Disk Test Mode** — Generational Zstd-compressed slotted pages (`BPAG`), SHA-256 checksummed snapshots (`BLOODB03`) and WAL (`BW4L`), atomic differential checkpoints, hot backups, PITR, plus opt-in `--in-memory` (`std.sys.MemFs`), `--port 0`, `--mongo-port 0`, and `--ready-json`.
@@ -184,7 +184,7 @@ BlooDB refuses unsupported Wire commands and options with explicit MongoDB error
 
 ## Build from Source
 
-Requires **[Blood `0.0.28`](https://github.com/anomalyco/blood)** (pinned in [`workspace.blood`](workspace.blood)) and **Clang 16+**:
+Requires **[Blood `0.0.30`](https://github.com/anomalyco/blood)** (pinned in [`workspace.blood`](workspace.blood)) and **Clang 16+** (Clang 18+ on Linux arm64, Apple Clang 17+ on macOS arm64):
 
 ```bash
 blood pkg fetch
