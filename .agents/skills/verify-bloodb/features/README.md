@@ -1,6 +1,6 @@
 # BlooDB Verification Feature Map
 
-Index of user-facing surfaces in BlooDB `0.3.1` across all 51 production `.blood` modules (`packages/doc/`, `packages/engine/`, `packages/command/`, `packages/wire/`, and `app/bloodb/`). When proving a change, verify every entry point affected by the touched modules rather than stopping at a single convenient path.
+Index of user-facing surfaces in BlooDB across all 51 production `.blood` modules (`packages/doc/`, `packages/engine/`, `packages/command/`, `packages/wire/`, and `app/bloodb/`). When proving a change, verify every entry point affected by the touched modules rather than stopping at a single convenient path.
 
 | Feature Guide | Primary Modules | E2E Filter Hints (`scripts/e2e_review_suite.py --filter`) |
 | :--- | :--- | :--- |

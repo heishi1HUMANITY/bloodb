@@ -21,6 +21,22 @@ class BuildSiteTests(unittest.TestCase):
         drifts = build_site.check_site(REPO_ROOT)
         self.assertEqual(drifts, [], f"Site assets out of sync: {drifts}")
 
+    def test_read_version_and_toolchain_fails_closed_when_missing(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app" / "bloodb").mkdir(parents=True, exist_ok=True)
+            (root / "app" / "bloodb" / "package.blood").write_text('Package { name: "bloodb" }\n', encoding="utf-8")
+            (root / "workspace.blood").write_text('Workspace { toolchain: "0.0.28" }\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_site._read_version_and_toolchain(root)
+
+            (root / "app" / "bloodb" / "package.blood").write_text('Package { version: "0.3.2" }\n', encoding="utf-8")
+            (root / "workspace.blood").write_text("Workspace {}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_site._read_version_and_toolchain(root)
+
     def test_compat_payload_has_all_127_features(self) -> None:
         expected = build_site.compute_expected_files(REPO_ROOT)
         compat = json.loads(expected[Path("site/data/compat_coverage.json")].decode("utf-8"))

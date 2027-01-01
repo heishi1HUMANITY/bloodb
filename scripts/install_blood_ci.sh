@@ -116,7 +116,7 @@ else
     URL="https://github.com/${RELEASE_REPO}/releases/download/v${VER}/${ARCHIVE_NAME}"
     printf 'install_blood_ci: downloading %s ...\n' "$URL"
     DL_TMP="$WORK_TMP/download.tar.gz"
-    CURL_UA="${BLOOD_CURL_USER_AGENT:-BlooDB-CI/0.3.2}"
+    CURL_UA="${BLOOD_CURL_USER_AGENT:-BlooDB-CI}"
     curl -q --proto '=https' --tlsv1.2 --max-redirs 5 -fsSL -A "$CURL_UA" \
       --connect-timeout 30 --max-time 600 --retry 3 --retry-delay 2 \
       -o "$DL_TMP" -- "$URL" || die "failed to download $URL"

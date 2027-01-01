@@ -79,6 +79,9 @@ jobs:
       - name: Verify static version parity across manifests & doc constant
         run: python3 scripts/verify_version_parity.py
 
+      - name: Verify release manifest parity & unmanaged version hygiene
+        run: python3 scripts/release.py check
+
       - name: Verify MongoDB compatibility catalog & scorecard freshness
         run: python3 scripts/mongo_compat/compat_coverage.py check
 

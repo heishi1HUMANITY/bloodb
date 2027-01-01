@@ -44,13 +44,21 @@ _TOOLCHAIN_RE = re.compile(r'(?m)^\s*toolchain:\s*"([^"]+)"')
 
 
 def _read_version_and_toolchain(repo_root: Path) -> tuple[str, str]:
-    app_pkg = (repo_root / "app" / "bloodb" / "package.blood").read_text(encoding="utf-8")
-    ws_text = (repo_root / "workspace.blood").read_text(encoding="utf-8")
-    ver_match = _VERSION_RE.search(app_pkg)
-    tc_match = _TOOLCHAIN_RE.search(ws_text)
-    version = ver_match.group(1) if ver_match else "0.3.2"
-    toolchain = tc_match.group(1) if tc_match else "0.0.28"
-    return version, toolchain
+    app_pkg_path = repo_root / "app" / "bloodb" / "package.blood"
+    ws_path = repo_root / "workspace.blood"
+    app_pkg = app_pkg_path.read_text(encoding="utf-8")
+    ws_text = ws_path.read_text(encoding="utf-8")
+    ver_matches = _VERSION_RE.findall(app_pkg)
+    if len(ver_matches) != 1 or not ver_matches[0].strip():
+        raise ValueError(
+            f"Expected exactly 1 version field in {app_pkg_path}, found {len(ver_matches)}"
+        )
+    tc_matches = _TOOLCHAIN_RE.findall(ws_text)
+    if len(tc_matches) != 1 or not tc_matches[0].strip():
+        raise ValueError(
+            f"Expected exactly 1 toolchain field in {ws_path}, found {len(tc_matches)}"
+        )
+    return ver_matches[0], tc_matches[0]
 
 
 def _build_compat_payload(compat_raw: dict[str, Any]) -> dict[str, Any]:
