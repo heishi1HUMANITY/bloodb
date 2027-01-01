@@ -1,92 +1,660 @@
-// Data-driven Live Compatibility Dashboard & Benchmark Summary loader.
-// Reads site/data/compat_coverage.json and site/data/bench_summary.json.
+// Data-driven Hero benchmark chart, tabbed Benchmarks section,
+// progressive MongoDB Compatibility explorer, and dynamic metadata loader.
+// Single Source of Truth:
+//   - ./data/bench_summary.json
+//   - ./data/compat_coverage.json
+//   - ./data/site_meta.json
 
 const STATUS_META = {
-  supported_verified: { label: "Verified", badge: "badge-success" },
-  supported_partial: { label: "Partial", badge: "badge-warn" },
-  supported_http_only: { label: "HTTP / CLI Only", badge: "badge-info" },
-  fail_closed_unsupported: { label: "Fail-Closed", badge: "badge-crimson" },
-  unverified: { label: "Unverified", badge: "badge-neutral" },
-  not_implemented: { label: "Not Implemented", badge: "badge-neutral" },
+  supported_verified: { label: "Verified", symbol: "●", cls: "sym-verified" },
+  supported_partial: { label: "Partial", symbol: "◐", cls: "sym-partial" },
+  supported_http_only: { label: "HTTP / CLI", symbol: "↗", cls: "sym-http" },
+  fail_closed_unsupported: { label: "Fail-Closed", symbol: "⊘", cls: "sym-failclosed" },
+  unverified: { label: "Unverified", symbol: "○", cls: "sym-unverified" },
+  not_implemented: { label: "Not Impl", symbol: "–", cls: "sym-notimpl" },
 };
 
+function fmtMs(val) {
+  return `${Number(val).toFixed(1)} ms`;
+}
+
+function fmtRangeMs(stat) {
+  return `${stat.median.toFixed(1)} ms (${stat.min.toFixed(1)}–${stat.max.toFixed(1)})`;
+}
+
+function fmtRatio(baseline, candidate) {
+  if (!candidate || candidate <= 0) return "";
+  const ratio = baseline / candidate;
+  if (ratio >= 1.05) return `${ratio.toFixed(1)}× faster`;
+  if (ratio <= 0.95) return `${(candidate / baseline).toFixed(1)}× slower`;
+  return "~1.0×";
+}
+
+function fmtSizeRatio(baseline, candidate) {
+  if (!candidate || candidate <= 0) return "";
+  const ratio = baseline / candidate;
+  if (ratio >= 10) return `~${Math.round(ratio)}× smaller`;
+  if (ratio >= 1.05) return `${ratio.toFixed(1)}× smaller`;
+  return "";
+}
+
+/**
+ * Render a shared-linear-scale horizontal bar chart block.
+ * Every numeric value is passed directly from JSON; zero hardcoded numbers.
+ */
+function buildLinearBarChart({ rows, unit, scaleMax, accessibleSummary }) {
+  const maxVal = scaleMax || Math.max(...rows.map((r) => r.value), 1);
+  const chart = document.createElement("div");
+  chart.className = "bar-chart";
+  chart.setAttribute("role", "img");
+  chart.setAttribute("aria-label", accessibleSummary);
+
+  for (const row of rows) {
+    const item = document.createElement("div");
+    item.className = "bar-row";
+
+    const meta = document.createElement("div");
+    meta.className = "bar-row-meta";
+
+    const labelWrap = document.createElement("span");
+    labelWrap.className = row.emphasis ? "bar-label bar-label-emphasis" : "bar-label";
+    labelWrap.textContent = row.label;
+    if (row.sublabel) {
+      const sub = document.createElement("span");
+      sub.className = "bar-sublabel";
+      sub.textContent = row.sublabel;
+      labelWrap.appendChild(sub);
+    }
+
+    const valGroup = document.createElement("span");
+    valGroup.className = "bar-value-group";
+    const valSpan = document.createElement("span");
+    valSpan.className = row.accentValue ? "bar-value bar-value-accent" : "bar-value";
+    valSpan.textContent = row.displayValue;
+    valGroup.appendChild(valSpan);
+
+    if (row.ratioText) {
+      const ratioSpan = document.createElement("span");
+      ratioSpan.className = "bar-ratio";
+      ratioSpan.textContent = row.ratioText;
+      valGroup.appendChild(ratioSpan);
+    }
+
+    meta.append(labelWrap, valGroup);
+
+    const track = document.createElement("div");
+    track.className = "bar-track";
+    const fill = document.createElement("div");
+    fill.className = `bar-fill ${row.barClass || "bar-fill-baseline"}`;
+    const pct = Math.max(0, Math.min(100, (row.value / maxVal) * 100));
+    fill.style.width = `${pct.toFixed(2)}%`;
+    track.appendChild(fill);
+
+    item.append(meta, track);
+    chart.appendChild(item);
+  }
+
+  const scale = document.createElement("div");
+  scale.className = "bar-scale";
+  scale.setAttribute("aria-hidden", "true");
+  const ticks = [
+    `0 ${unit}`,
+    `${(maxVal / 2).toFixed(maxVal < 20 ? 1 : 0)} ${unit}`,
+    `${maxVal.toFixed(maxVal < 20 ? 1 : 0)} ${unit}`,
+  ];
+  for (const t of ticks) {
+    const span = document.createElement("span");
+    span.textContent = t;
+    scale.appendChild(span);
+  }
+  chart.appendChild(scale);
+
+  return chart;
+}
+
+function buildBenchBlock({ title, direction, rows, unit, noteHtml }) {
+  const block = document.createElement("div");
+  block.className = "bench-chart-block";
+
+  const head = document.createElement("div");
+  head.className = "bench-chart-head";
+  const h = document.createElement("h3");
+  h.className = "chart-title";
+  h.style.margin = "0";
+  h.textContent = title;
+  const dir = document.createElement("span");
+  dir.className = "chart-direction";
+  dir.textContent = direction;
+  head.append(h, dir);
+
+  const summary = `${title} (${direction}): ` + rows.map((r) => `${r.label} ${r.displayValue}`).join(", ");
+  const chart = buildLinearBarChart({ rows, unit, accessibleSummary: summary });
+
+  block.append(head, chart);
+
+  if (noteHtml) {
+    const p = document.createElement("p");
+    p.className = "bench-chart-sub";
+    p.innerHTML = noteHtml;
+    block.appendChild(p);
+  }
+
+  return block;
+}
+
+function renderHeroBenchmark(bench) {
+  const container = document.getElementById("hero-bench-bars");
+  const metaEl = document.getElementById("hero-bench-meta");
+  if (!container) return;
+
+  const lc = bench.lifecycle;
+  const p = bench.provenance;
+  const mongoms = lc.mongoms.total_ms.median;
+  const disk = lc.bloodb_disk.total_ms.median;
+  const mem = lc.bloodb_memory.total_ms.median;
+
+  const rows = [
+    {
+      label: "mongodb-memory-server",
+      sublabel: `mongod ${p.mongo_version}`,
+      value: mongoms,
+      displayValue: fmtMs(mongoms),
+      barClass: "bar-fill-baseline",
+    },
+    {
+      label: "BlooDB · Disk",
+      sublabel: "fsync",
+      value: disk,
+      displayValue: fmtMs(disk),
+      ratioText: fmtRatio(mongoms, disk),
+      barClass: "bar-fill-disk",
+      emphasis: true,
+    },
+    {
+      label: "BlooDB · In-memory",
+      sublabel: "default",
+      value: mem,
+      displayValue: fmtMs(mem),
+      ratioText: fmtRatio(mongoms, mem),
+      barClass: "bar-fill-memory",
+      emphasis: true,
+      accentValue: true,
+    },
+  ];
+
+  const summary =
+    `Start + Ping + Stop latency (median of ${p.pairs} runs, lower is better): ` +
+    `mongodb-memory-server ${fmtMs(mongoms)}, BlooDB Disk ${fmtMs(disk)} (${fmtRatio(mongoms, disk)}), ` +
+    `BlooDB In-memory ${fmtMs(mem)} (${fmtRatio(mongoms, mem)}).`;
+
+  const chart = buildLinearBarChart({ rows, unit: "ms", accessibleSummary: summary });
+  container.replaceWith(chart);
+  chart.id = "hero-bench-bars";
+
+  if (metaEl) {
+    metaEl.textContent = `Median of ${p.pairs} runs · mongod ${p.mongo_version} vs BlooDB v${p.bloodb_version}`;
+  }
+}
+
+function renderBenchmarksSection(bench) {
+  const mongoVerEl = document.getElementById("bench-mongo-ver");
+  const p = bench.provenance;
+  const lc = bench.lifecycle;
+  const crud = bench.crud_140;
+  const mg = bench.mongoose_suite;
+  const fp = bench.footprint;
+
+  if (mongoVerEl) {
+    mongoVerEl.textContent = `mongod ${p.mongo_version}`;
+  }
+
+  // 1. Lifecycle Panel
+  const lcPanel = document.getElementById("bench-panel-lifecycle");
+  if (lcPanel) {
+    lcPanel.textContent = "";
+    const grid = document.createElement("div");
+    grid.className = "bench-group-grid";
+
+    const mTot = lc.mongoms.total_ms.median;
+    const dTot = lc.bloodb_disk.total_ms.median;
+    const iTot = lc.bloodb_memory.total_ms.median;
+    grid.appendChild(
+      buildBenchBlock({
+        title: "Start + Ping + Stop (Total)",
+        direction: `Median of ${p.pairs} · Lower is better`,
+        unit: "ms",
+        rows: [
+          { label: "mongodb-memory-server", sublabel: `mongod ${p.mongo_version}`, value: mTot, displayValue: fmtMs(mTot), barClass: "bar-fill-baseline" },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dTot, displayValue: fmtMs(dTot), ratioText: fmtRatio(mTot, dTot), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iTot, displayValue: fmtMs(iTot), ratioText: fmtRatio(mTot, iTot), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml: "End-to-end test fixture lifecycle from child process spawn through readiness ping to clean shutdown.",
+      })
+    );
+
+    const mStart = lc.mongoms.startup_ms.median;
+    const dStart = lc.bloodb_disk.startup_ms.median;
+    const iStart = lc.bloodb_memory.startup_ms.median;
+    grid.appendChild(
+      buildBenchBlock({
+        title: "Cold Startup to Ready",
+        direction: `Median of ${p.pairs} · Lower is better`,
+        unit: "ms",
+        rows: [
+          { label: "mongodb-memory-server", value: mStart, displayValue: fmtMs(mStart), barClass: "bar-fill-baseline" },
+          { label: "BlooDB · Disk", value: dStart, displayValue: fmtMs(dStart), ratioText: fmtRatio(mStart, dStart), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", value: iStart, displayValue: fmtMs(iStart), ratioText: fmtRatio(mStart, iStart), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml: `Teardown medians: mongodb-memory-server ${fmtMs(lc.mongoms.teardown_ms.median)}, BlooDB Disk ${fmtMs(lc.bloodb_disk.teardown_ms.median)}, BlooDB In-memory ${fmtMs(lc.bloodb_memory.teardown_ms.median)}.`,
+      })
+    );
+    lcPanel.appendChild(grid);
+  }
+
+  // 2. CRUD Panel (explicitly exposes both workload-only & total including disk fsync tradeoff)
+  const crudPanel = document.getElementById("bench-panel-crud");
+  if (crudPanel) {
+    crudPanel.textContent = "";
+    const grid = document.createElement("div");
+    grid.className = "bench-group-grid";
+
+    const mDefW = crud.mongoms_default.workload_ms.median;
+    const mJTW = crud.mongoms_j_true.workload_ms.median;
+    const dW = crud.bloodb_disk.workload_ms.median;
+    const iW = crud.bloodb_memory.workload_ms.median;
+
+    grid.appendChild(
+      buildBenchBlock({
+        title: "140-op OP_MSG CRUD — Workload Only",
+        direction: `Median of ${p.pairs} · Lower is better`,
+        unit: "ms",
+        rows: [
+          { label: "mongodb-memory-server", sublabel: "w:1, j:false", value: mDefW, displayValue: fmtMs(mDefW), barClass: "bar-fill-baseline" },
+          { label: "mongodb-memory-server", sublabel: "w:1, j:true", value: mJTW, displayValue: fmtMs(mJTW), barClass: "bar-fill-baseline-alt" },
+          { label: "BlooDB · Disk", sublabel: "per-append fsync", value: dW, displayValue: fmtMs(dW), ratioText: `${(dW / mDefW).toFixed(1)}× slower vs j:false`, barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "0 sync calls", value: iW, displayValue: fmtMs(iW), ratioText: fmtRatio(mDefW, iW), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml:
+          "<strong>Tradeoff disclosure:</strong> Durable disk mode executes synchronous per-append WAL <code>fsync</code>, so its workload-only latency is slower than <code>mongod</code>. In-memory mode eliminates disk sync syscalls.",
+      })
+    );
+
+    const mDefT = crud.mongoms_default.total_ms.median;
+    const mJTT = crud.mongoms_j_true.total_ms.median;
+    const dT = crud.bloodb_disk.total_ms.median;
+    const iT = crud.bloodb_memory.total_ms.median;
+
+    grid.appendChild(
+      buildBenchBlock({
+        title: "140-op OP_MSG CRUD — Total (Start + Ops + Stop)",
+        direction: `Median of ${p.pairs} · Lower is better`,
+        unit: "ms",
+        rows: [
+          { label: "mongodb-memory-server", sublabel: "w:1, j:false", value: mDefT, displayValue: fmtMs(mDefT), barClass: "bar-fill-baseline" },
+          { label: "mongodb-memory-server", sublabel: "w:1, j:true", value: mJTT, displayValue: fmtMs(mJTT), barClass: "bar-fill-baseline-alt" },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dT, displayValue: fmtMs(dT), ratioText: `${(mDefT / dT).toFixed(1)}× faster vs j:false`, barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iT, displayValue: fmtMs(iT), ratioText: `${(mDefT / iT).toFixed(1)}× faster vs j:false`, barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml:
+          "Includes startup, 140 verified Wire operations (~80 writes + read/count checks), and process teardown inside the timed window.",
+      })
+    );
+
+    crudPanel.appendChild(grid);
+  }
+
+  // 3. Mongoose Suite Panel
+  const mgPanel = document.getElementById("bench-panel-mongoose");
+  if (mgPanel) {
+    mgPanel.textContent = "";
+    const grid = document.createElement("div");
+    grid.className = "bench-group-grid";
+
+    const mTot = mg.mongoms.total_ms.median;
+    const dTot = mg.bloodb_disk.total_ms.median;
+    const iTot = mg.bloodb_memory.total_ms.median;
+    grid.appendChild(
+      buildBenchBlock({
+        title: `Mongoose v9 Suite (${mg.cases} cases) — Total`,
+        direction: `Median of ${p.pairs} · Lower is better`,
+        unit: "ms",
+        rows: [
+          { label: "mongodb-memory-server", value: mTot, displayValue: fmtMs(mTot), barClass: "bar-fill-baseline" },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dTot, displayValue: fmtMs(dTot), ratioText: fmtRatio(mTot, dTot), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iTot, displayValue: fmtMs(iTot), ratioText: fmtRatio(mTot, iTot), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml: `Full end-to-end test run (start + all ${mg.cases} verified Mongoose v9 cases + stop).`,
+      })
+    );
+
+    const mSuite = mg.mongoms.suite_ms.median;
+    const dSuite = mg.bloodb_disk.suite_ms.median;
+    const iSuite = mg.bloodb_memory.suite_ms.median;
+    grid.appendChild(
+      buildBenchBlock({
+        title: `Mongoose v9 Suite (${mg.cases} cases) — Suite Only`,
+        direction: `Median of ${p.pairs} · Lower is better`,
+        unit: "ms",
+        rows: [
+          { label: "mongodb-memory-server", value: mSuite, displayValue: fmtMs(mSuite), barClass: "bar-fill-baseline" },
+          { label: "BlooDB · Disk", sublabel: "fsync", value: dSuite, displayValue: fmtMs(dSuite), ratioText: fmtRatio(mSuite, dSuite), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", sublabel: "default", value: iSuite, displayValue: fmtMs(iSuite), ratioText: fmtRatio(mSuite, iSuite), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml: "Timed execution of CRUD, unique indexes, validation, and aggregation cases after connection is established.",
+      })
+    );
+
+    mgPanel.appendChild(grid);
+  }
+
+  // 4. Memory Panel
+  const memPanel = document.getElementById("bench-panel-memory");
+  if (memPanel) {
+    memPanel.textContent = "";
+    const grid = document.createElement("div");
+    grid.className = "bench-group-grid single-col";
+
+    const mRss = mg.mongoms.peak_rss_mib;
+    const dRss = mg.bloodb_disk.peak_rss_mib;
+    const iRss = mg.bloodb_memory.peak_rss_mib;
+
+    grid.appendChild(
+      buildBenchBlock({
+        title: "Peak Resident Memory (VmHWM · Mongoose Suite)",
+        direction: "Lower is better",
+        unit: "MiB",
+        rows: [
+          { label: "mongodb-memory-server", sublabel: `mongod ${p.mongo_version}`, value: mRss, displayValue: `${mRss.toFixed(1)} MiB`, barClass: "bar-fill-baseline" },
+          { label: "BlooDB · Disk", value: dRss, displayValue: `${dRss.toFixed(1)} MiB`, ratioText: `~${Math.round(mRss / dRss)}× less`, barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB · In-memory", value: iRss, displayValue: `${iRss.toFixed(1)} MiB`, ratioText: `~${Math.round(mRss / iRss)}× less`, barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml:
+          "Measured via Linux <code>VmHWM</code> across the 13-case Mongoose v9 suite. Both disk and in-memory modes stay under 8 MiB peak RSS for typical test workloads.",
+      })
+    );
+
+    memPanel.appendChild(grid);
+  }
+
+  // 5. Binary Size Panel
+  const sizePanel = document.getElementById("bench-panel-size");
+  if (sizePanel) {
+    sizePanel.textContent = "";
+    const grid = document.createElement("div");
+    grid.className = "bench-group-grid";
+
+    grid.appendChild(
+      buildBenchBlock({
+        title: "Executable Binary & Download Archive",
+        direction: "Lower is better",
+        unit: "MiB",
+        rows: [
+          { label: `mongod ${p.mongo_version}`, sublabel: "uncompressed binary", value: fp.mongod_binary_mib, displayValue: `${fp.mongod_binary_mib.toFixed(1)} MiB`, barClass: "bar-fill-baseline" },
+          { label: "BlooDB portable binary", sublabel: "uncompressed", value: fp.bloodb_portable_mib, displayValue: `${fp.bloodb_portable_mib.toFixed(2)} MiB`, ratioText: fmtSizeRatio(fp.mongod_binary_mib, fp.bloodb_portable_mib), barClass: "bar-fill-disk", emphasis: true },
+          { label: "BlooDB release archive", sublabel: ".tar.gz download", value: fp.bloodb_tarball_mib, displayValue: `${fp.bloodb_tarball_mib.toFixed(2)} MiB`, ratioText: fmtSizeRatio(fp.mongod_binary_mib, fp.bloodb_tarball_mib), barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml: `Host-native build size is ${fp.bloodb_native_mib.toFixed(2)} MiB; npm installs verify the ${fp.bloodb_tarball_mib.toFixed(2)} MiB portable archive against SHA256SUMS.`,
+      })
+    );
+
+    const bloodbNpmMib = fp.bloodb_npm_kib / 1024.0;
+    grid.appendChild(
+      buildBenchBlock({
+        title: "npm Package Size (node_modules)",
+        direction: "Lower is better",
+        unit: "MiB",
+        rows: [
+          { label: "mongodb-memory-server", sublabel: `${fp.mongoms_npm_packages} packages`, value: fp.mongoms_npm_mib, displayValue: `${fp.mongoms_npm_mib.toFixed(2)} MiB`, barClass: "bar-fill-baseline" },
+          { label: "@bloodb/bloodb", sublabel: `${fp.bloodb_npm_deps} dependencies`, value: bloodbNpmMib, displayValue: `${fp.bloodb_npm_kib.toFixed(1)} KiB`, ratioText: `~${Math.round(fp.mongoms_npm_mib / bloodbNpmMib)}× smaller`, barClass: "bar-fill-memory", emphasis: true, accentValue: true },
+        ],
+        noteHtml:
+          "<code>@bloodb/bloodb</code> ships zero transitive npm dependencies and downloads only the single platform executable on install.",
+      })
+    );
+
+    sizePanel.appendChild(grid);
+  }
+
+  // Raw Data Table
+  const tbody = document.getElementById("bench-table-body");
+  if (tbody) {
+    const rows = [
+      [
+        "Startup (cold to ready)",
+        fmtRangeMs(lc.mongoms.startup_ms),
+        fmtRangeMs(lc.bloodb_disk.startup_ms),
+        fmtRangeMs(lc.bloodb_memory.startup_ms),
+      ],
+      [
+        "Teardown (clean stop)",
+        fmtRangeMs(lc.mongoms.teardown_ms),
+        fmtRangeMs(lc.bloodb_disk.teardown_ms),
+        fmtRangeMs(lc.bloodb_memory.teardown_ms),
+      ],
+      [
+        "Start + Ping + Stop (Total)",
+        fmtRangeMs(lc.mongoms.total_ms),
+        `${fmtRangeMs(lc.bloodb_disk.total_ms)} · ${fmtRatio(lc.mongoms.total_ms.median, lc.bloodb_disk.total_ms.median)}`,
+        `${fmtRangeMs(lc.bloodb_memory.total_ms)} · ${fmtRatio(lc.mongoms.total_ms.median, lc.bloodb_memory.total_ms.median)}`,
+      ],
+      [
+        "140-op OP_MSG CRUD (Workload only)",
+        `${fmtMs(crud.mongoms_default.workload_ms.median)} (j:false) / ${fmtMs(crud.mongoms_j_true.workload_ms.median)} (j:true)`,
+        `${fmtRangeMs(crud.bloodb_disk.workload_ms)} (per-append fsync)`,
+        fmtRangeMs(crud.bloodb_memory.workload_ms),
+      ],
+      [
+        "140-op OP_MSG CRUD (Total)",
+        `${fmtMs(crud.mongoms_default.total_ms.median)} (j:false) / ${fmtMs(crud.mongoms_j_true.total_ms.median)} (j:true)`,
+        fmtRangeMs(crud.bloodb_disk.total_ms),
+        fmtRangeMs(crud.bloodb_memory.total_ms),
+      ],
+      [
+        `Mongoose v9 Suite (${mg.cases} cases · Suite only)`,
+        fmtRangeMs(mg.mongoms.suite_ms),
+        fmtRangeMs(mg.bloodb_disk.suite_ms),
+        fmtRangeMs(mg.bloodb_memory.suite_ms),
+      ],
+      [
+        `Mongoose v9 Suite (${mg.cases} cases · Total)`,
+        fmtRangeMs(mg.mongoms.total_ms),
+        fmtRangeMs(mg.bloodb_disk.total_ms),
+        fmtRangeMs(mg.bloodb_memory.total_ms),
+      ],
+      [
+        "Peak RSS (VmHWM · Mongoose Suite)",
+        `${fp.peak_rss_mongoms_mib.toFixed(1)} MiB`,
+        `${mg.bloodb_disk.peak_rss_mib.toFixed(1)} MiB`,
+        `${fp.peak_rss_bloodb_mib.toFixed(1)} MiB`,
+      ],
+      [
+        "Executable binary / npm package",
+        `${fp.mongod_binary_mib.toFixed(1)} MiB / ${fp.mongoms_npm_mib.toFixed(2)} MiB (${fp.mongoms_npm_packages} pkgs)`,
+        `${fp.bloodb_portable_mib.toFixed(2)} MiB / ${fp.bloodb_npm_kib.toFixed(1)} KiB (${fp.bloodb_npm_deps} deps)`,
+        `${fp.bloodb_portable_mib.toFixed(2)} MiB / ${fp.bloodb_npm_kib.toFixed(1)} KiB (${fp.bloodb_npm_deps} deps)`,
+      ],
+    ];
+
+    tbody.textContent = "";
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      r.forEach((cell, idx) => {
+        const el = document.createElement(idx === 0 ? "th" : "td");
+        if (idx === 0) el.scope = "row";
+        el.textContent = cell;
+        tr.appendChild(el);
+      });
+      tbody.appendChild(tr);
+    }
+  }
+
+  // Provenance & Methodology disclosure
+  const provEl = document.getElementById("bench-provenance");
+  if (provEl) {
+    provEl.textContent =
+      `Measured ${p.measured_date} on ${p.os} (${p.nproc} vCPU ${p.cpu_model}, Linux ${p.kernel}) ` +
+      `comparing mongod ${p.mongo_version} vs BlooDB v${p.bloodb_version} (${p.bloodb_commit}, Blood ${p.blood_toolchain}) across ${p.pairs} interleaved runs.`;
+  }
+
+  const durList = document.getElementById("bench-durability-list");
+  if (durList && p.durability_modes) {
+    durList.textContent = "";
+    const labels = [
+      ["BlooDB In-memory", p.durability_modes.bloodb_memory],
+      ["BlooDB Disk", p.durability_modes.bloodb_disk],
+      ["mongodb-memory-server (default)", p.durability_modes.mongoms_default],
+      ["mongodb-memory-server (j:true)", p.durability_modes.mongoms_j_true],
+    ];
+    for (const [k, v] of labels) {
+      if (!v) continue;
+      const dt = document.createElement("dt");
+      dt.textContent = k;
+      const dd = document.createElement("dd");
+      dd.textContent = v;
+      durList.append(dt, dd);
+    }
+  }
+
+  const reproCmd = document.getElementById("bench-repro-cmd");
+  const reproCopy = document.getElementById("bench-repro-copy");
+  if (reproCmd && p.reproduction_command) {
+    reproCmd.textContent = p.reproduction_command;
+    if (reproCopy) reproCopy.dataset.copyText = p.reproduction_command;
+  }
+}
+
 function renderCompatDashboard(data) {
-  const kpiWrap = document.getElementById("compat-kpis");
+  const mongoVerEl = document.getElementById("compat-mongo-ver");
+  const overviewWrap = document.getElementById("compat-overview");
   const catWrap = document.getElementById("compat-categories");
+  const explorerDetails = document.getElementById("compat-explorer");
+  const explorerSummary = document.getElementById("compat-explorer-summary");
   const searchInput = document.getElementById("compat-search");
   const catSelect = document.getElementById("compat-category-filter");
   const pillsWrap = document.getElementById("compat-status-pills");
   const tbody = document.getElementById("compat-table-body");
   const metaLine = document.getElementById("compat-result-meta");
 
-  if (!kpiWrap || !catWrap || !tbody) return;
+  if (!overviewWrap || !catWrap || !tbody) return;
+
+  if (mongoVerEl && data.target_mongodb_version) {
+    mongoVerEl.textContent = `mongod ${data.target_mongodb_version}`;
+  }
+  if (explorerSummary) {
+    explorerSummary.textContent = `Explore all ${data.total_catalog_features} cataloged features`;
+  }
 
   const m = data.metrics;
-  const kpis = [
+  const driver = m.driver_compatibility.overall;
+  const crud = m.core_crud_coverage;
+  const verified = m.verified_feature_coverage;
+
+  // Layer 1: 3 high-level ratio bars clearly distinguishing driver parity vs catalog coverage
+  const summaryItems = [
     {
-      label: "Live Driver Parity",
-      value: `${m.driver_compatibility.overall.match}/${m.driver_compatibility.overall.total} (${m.driver_compatibility.overall.pass_rate_percent.toFixed(0)}%)`,
-      sub: `pymongo ${data.driver_versions.pymongo} · mongodb ${data.driver_versions.node_driver} · mongoose ${data.driver_versions.mongoose_app}`,
+      label: "Driver parity (live vs mongod)",
+      ratio: `${driver.match} / ${driver.total}`,
+      pct: driver.pass_rate_percent,
+      partialPct: 0,
+      sub: `pymongo ${data.driver_versions.pymongo} · mongodb ${data.driver_versions.node_driver} · mongoose ${data.driver_versions.mongoose_app} · ${driver.silent_ignore_violations} silent ignores`,
+      barClass: "bar-fill-memory",
     },
     {
-      label: "Core CRUD Verified",
-      value: `${m.core_crud_coverage.percent.toFixed(2)}%`,
-      sub: `${m.core_crud_coverage.numerator}/${m.core_crud_coverage.denominator} strict (${m.core_crud_coverage.including_partial_numerator}/${m.core_crud_coverage.denominator} incl. partial)`,
+      label: "Core CRUD",
+      ratio: `${crud.numerator} / ${crud.denominator}`,
+      pct: crud.percent,
+      partialPct: Math.max(0, crud.including_partial_percent - crud.percent),
+      sub: `${crud.percent.toFixed(1)}% verified (${crud.including_partial_numerator}/${crud.denominator} incl. partial)`,
+      barClass: "bar-fill-memory",
     },
     {
-      label: "Catalog Coverage",
-      value: `${m.verified_feature_coverage.percent.toFixed(2)}%`,
-      sub: `${m.verified_feature_coverage.numerator}/${m.verified_feature_coverage.denominator} strict (${m.verified_feature_coverage.including_partial_percent.toFixed(2)}% incl. partial)`,
-    },
-    {
-      label: "Silent-Ignore Violations",
-      value: String(m.driver_compatibility.overall.silent_ignore_violations),
-      sub: `Verified ${data.last_verified_date} vs mongod ${data.target_mongodb_version}`,
+      label: "Verified features",
+      ratio: `${verified.numerator} / ${verified.denominator}`,
+      pct: verified.percent,
+      partialPct: Math.max(0, verified.including_partial_percent - verified.percent),
+      sub: `${verified.percent.toFixed(1)}% strict (${verified.including_partial_numerator}/${verified.denominator} = ${verified.including_partial_percent.toFixed(1)}% incl. partial)`,
+      barClass: "bar-fill-disk",
     },
   ];
 
-  kpiWrap.textContent = "";
-  for (const item of kpis) {
-    const card = document.createElement("div");
-    card.className = "kpi-card";
-    const lbl = document.createElement("div");
-    lbl.className = "kpi-label";
-    lbl.textContent = item.label;
-    const val = document.createElement("div");
-    val.className = "kpi-value";
-    val.textContent = item.value;
-    const sub = document.createElement("div");
-    sub.className = "kpi-sub";
-    sub.textContent = item.sub;
-    card.append(lbl, val, sub);
-    kpiWrap.appendChild(card);
-  }
-
-  // Category breakdown bars
-  catWrap.textContent = "";
-  const catTitles = new Map();
-  for (const cat of data.categories) {
-    catTitles.set(cat.id, cat.title);
-    const total = Math.max(1, cat.counts.total);
-    const card = document.createElement("div");
-    card.className = "cat-card";
+  overviewWrap.textContent = "";
+  for (const item of summaryItems) {
+    const col = document.createElement("div");
+    col.className = "compat-metric";
 
     const head = document.createElement("div");
-    head.className = "cat-card-head";
-    const title = document.createElement("span");
-    title.className = "cat-card-title";
-    title.textContent = cat.title;
-    const stat = document.createElement("span");
-    stat.className = "cat-card-stat";
-    stat.textContent = `${cat.counts.supported_verified}/${cat.counts.total} verified`;
-    head.append(title, stat);
+    head.className = "compat-metric-head";
+    const lbl = document.createElement("span");
+    lbl.className = "compat-metric-label";
+    lbl.textContent = item.label;
+    const val = document.createElement("span");
+    val.className = "compat-metric-val";
+    val.textContent = item.ratio;
+    head.append(lbl, val);
 
     const bar = document.createElement("div");
     bar.className = "stacked-bar";
     bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", `${item.label}: ${item.ratio} (${item.pct.toFixed(1)}%)`);
+    if (item.pct > 0) {
+      const seg = document.createElement("span");
+      seg.className = item.barClass;
+      seg.style.width = `${item.pct.toFixed(2)}%`;
+      bar.appendChild(seg);
+    }
+    if (item.partialPct > 0) {
+      const pseg = document.createElement("span");
+      pseg.className = "seg-partial";
+      pseg.style.width = `${item.partialPct.toFixed(2)}%`;
+      bar.appendChild(pseg);
+    }
+
+    const sub = document.createElement("span");
+    sub.className = "compat-metric-sub";
+    sub.textContent = item.sub;
+
+    col.append(head, bar, sub);
+    overviewWrap.appendChild(col);
+  }
+
+  // Layer 2: Category breakdown rows (clicking opens Explorer filtered to that category)
+  let activeStatus = "all";
+  let activeCategory = "all";
+  let queryText = "";
+
+  catWrap.textContent = "";
+  const catTitles = new Map();
+  if (catSelect) {
+    catSelect.textContent = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "all";
+    allOpt.textContent = `All categories (${data.categories.length})`;
+    catSelect.appendChild(allOpt);
+  }
+
+  for (const cat of data.categories) {
+    catTitles.set(cat.id, cat.title);
+    const total = Math.max(1, cat.counts.total);
+
+    const rowBtn = document.createElement("button");
+    rowBtn.type = "button";
+    rowBtn.className = "compat-cat-row";
+    rowBtn.dataset.catId = cat.id;
+
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "compat-cat-title";
+    titleSpan.textContent = cat.title;
+
+    const barCol = document.createElement("span");
+    barCol.className = "compat-cat-bar-col";
+    const bar = document.createElement("span");
+    bar.className = "stacked-bar";
+    bar.setAttribute("role", "img");
     bar.setAttribute(
       "aria-label",
-      `${cat.title}: ${cat.counts.supported_verified} verified, ${cat.counts.supported_partial} partial, ${cat.counts.supported_http_only} HTTP-only, ${cat.counts.fail_closed_unsupported} fail-closed, ${cat.counts.unverified} unverified, ${cat.counts.not_implemented} not implemented out of ${cat.counts.total}`
+      `${cat.title}: ${cat.counts.supported_verified} verified, ${cat.counts.supported_partial} partial, ` +
+        `${cat.counts.supported_http_only} HTTP/CLI only, ${cat.counts.fail_closed_unsupported} fail-closed, ` +
+        `${cat.counts.unverified} unverified, ${cat.counts.not_implemented} not implemented out of ${cat.counts.total}`
     );
 
     const segs = [
@@ -105,8 +673,27 @@ function renderCompatDashboard(data) {
         bar.appendChild(seg);
       }
     }
-    card.append(head, bar);
-    catWrap.appendChild(card);
+    barCol.appendChild(bar);
+
+    const statSpan = document.createElement("span");
+    statSpan.className = "compat-cat-stat";
+    if (cat.counts.fail_closed_unsupported === cat.counts.total && cat.counts.total > 0) {
+      statSpan.textContent = `${cat.counts.fail_closed_unsupported}/${cat.counts.total} fail-closed`;
+    } else {
+      statSpan.textContent = `${cat.counts.supported_verified}/${cat.counts.total} verified`;
+    }
+
+    rowBtn.append(titleSpan, barCol, statSpan);
+    rowBtn.addEventListener("click", () => {
+      activeCategory = cat.id;
+      if (catSelect) catSelect.value = cat.id;
+      if (explorerDetails) {
+        explorerDetails.open = true;
+        explorerDetails.scrollIntoView({ block: "nearest" });
+      }
+      renderRows();
+    });
+    catWrap.appendChild(rowBtn);
 
     if (catSelect) {
       const opt = document.createElement("option");
@@ -116,31 +703,36 @@ function renderCompatDashboard(data) {
     }
   }
 
-  let activeStatus = "all";
-  let activeCategory = "all";
-  let queryText = "";
-
-  // Status filter pills
+  // Layer 3: Status filter controls with non-color symbol + label
   if (pillsWrap) {
     pillsWrap.textContent = "";
     const statusEntries = [
-      ["all", `All (${data.total_catalog_features})`],
-      ...Object.entries(STATUS_META).map(([key, info]) => [
+      { key: "all", label: `All (${data.total_catalog_features})`, symbol: "" },
+      ...Object.entries(STATUS_META).map(([key, info]) => ({
         key,
-        `${info.label} (${data.status_counts[key] || 0})`,
-      ]),
+        label: `${info.label} (${data.status_counts[key] || 0})`,
+        symbol: info.symbol,
+        cls: info.cls,
+      })),
     ];
-    for (const [key, label] of statusEntries) {
+    for (const entry of statusEntries) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "pill-btn";
-      btn.dataset.status = key;
-      btn.setAttribute("aria-pressed", String(key === activeStatus));
-      btn.textContent = label;
+      btn.className = "status-filter-btn";
+      btn.dataset.status = entry.key;
+      btn.setAttribute("aria-pressed", String(entry.key === activeStatus));
+      if (entry.symbol) {
+        const sym = document.createElement("span");
+        sym.className = `sym ${entry.cls}`;
+        sym.setAttribute("aria-hidden", "true");
+        sym.textContent = entry.symbol;
+        btn.appendChild(sym);
+      }
+      btn.appendChild(document.createTextNode(entry.label));
       btn.addEventListener("click", () => {
-        activeStatus = key;
-        for (const p of pillsWrap.querySelectorAll(".pill-btn")) {
-          p.setAttribute("aria-pressed", String(p.dataset.status === activeStatus));
+        activeStatus = entry.key;
+        for (const b of pillsWrap.querySelectorAll(".status-filter-btn")) {
+          b.setAttribute("aria-pressed", String(b.dataset.status === activeStatus));
         }
         renderRows();
       });
@@ -181,22 +773,24 @@ function renderCompatDashboard(data) {
       const tdName = document.createElement("td");
       const nameStrong = document.createElement("strong");
       nameStrong.textContent = feat.name;
-      const idCode = document.createElement("div");
-      idCode.className = "kpi-sub";
-      const code = document.createElement("code");
-      code.textContent = feat.id;
-      idCode.appendChild(code);
-      tdName.append(nameStrong, idCode);
+      const idSpan = document.createElement("span");
+      idSpan.className = "feat-id";
+      idSpan.textContent = feat.id;
+      tdName.append(nameStrong, idSpan);
 
       const tdCat = document.createElement("td");
       tdCat.textContent = catTitles.get(feat.category) || feat.category;
 
       const tdStatus = document.createElement("td");
-      const meta = STATUS_META[feat.status] || { label: feat.status, badge: "badge-neutral" };
-      const badge = document.createElement("span");
-      badge.className = `badge ${meta.badge}`;
-      badge.textContent = meta.label;
-      tdStatus.appendChild(badge);
+      const meta = STATUS_META[feat.status] || { label: feat.status, symbol: "•", cls: "sym-unverified" };
+      const statusWrap = document.createElement("span");
+      statusWrap.className = "status-cell";
+      const sym = document.createElement("span");
+      sym.className = `sym ${meta.cls}`;
+      sym.setAttribute("aria-hidden", "true");
+      sym.textContent = meta.symbol;
+      statusWrap.append(sym, document.createTextNode(meta.label));
+      tdStatus.appendChild(statusWrap);
 
       const tdNotes = document.createElement("td");
       const parts = [];
@@ -233,82 +827,52 @@ function renderCompatDashboard(data) {
   }
 
   renderRows();
+
+  // Populate Out of Scope items in Documentation -> Limitations
+  const oosList = document.getElementById("docs-oos-list");
+  if (oosList && Array.isArray(data.out_of_scope) && data.out_of_scope.length > 0) {
+    oosList.textContent = "";
+    for (const item of data.out_of_scope) {
+      const li = document.createElement("li");
+      const strong = document.createElement("strong");
+      strong.textContent = `${item.name}: `;
+      li.append(strong, document.createTextNode(item.reason));
+      oosList.appendChild(li);
+    }
+  }
 }
 
-function renderBenchSummary(data) {
-  const tbody = document.getElementById("bench-table-body");
-  const provEl = document.getElementById("bench-provenance");
-  if (!tbody) return;
-
-  const lc = data.lifecycle;
-  const crud = data.crud_140;
-  const mg = data.mongoose_suite;
-  const fp = data.footprint;
-
-  const rows = [
-    [
-      "Startup + Ping + Stop (median of 5)",
-      `${lc.mongoms.total_ms.median.toFixed(1)} ms`,
-      `${lc.bloodb_disk.total_ms.median.toFixed(1)} ms (${(lc.mongoms.total_ms.median / lc.bloodb_disk.total_ms.median).toFixed(1)}×)`,
-      `${lc.bloodb_memory.total_ms.median.toFixed(1)} ms (${(lc.mongoms.total_ms.median / lc.bloodb_memory.total_ms.median).toFixed(1)}×)`,
-    ],
-    [
-      "140-op OP_MSG CRUD Total (median of 5)",
-      `${crud.mongoms_default.total_ms.median.toFixed(1)} ms (j:false) / ${crud.mongoms_j_true.total_ms.median.toFixed(1)} ms (j:true)`,
-      `${crud.bloodb_disk.total_ms.median.toFixed(1)} ms (${(crud.mongoms_default.total_ms.median / crud.bloodb_disk.total_ms.median).toFixed(1)}× vs j:false)`,
-      `${crud.bloodb_memory.total_ms.median.toFixed(1)} ms (${(crud.mongoms_default.total_ms.median / crud.bloodb_memory.total_ms.median).toFixed(1)}× vs j:false)`,
-    ],
-    [
-      `Mongoose v9 Suite (${mg.cases} cases) Total`,
-      `${mg.mongoms.total_ms.median.toFixed(1)} ms`,
-      `${mg.bloodb_disk.total_ms.median.toFixed(1)} ms (${(mg.mongoms.total_ms.median / mg.bloodb_disk.total_ms.median).toFixed(1)}×)`,
-      `${mg.bloodb_memory.total_ms.median.toFixed(1)} ms (${(mg.mongoms.total_ms.median / mg.bloodb_memory.total_ms.median).toFixed(1)}×)`,
-    ],
-    [
-      "Peak RSS (VmHWM, Mongoose Suite)",
-      `${fp.peak_rss_mongoms_mib.toFixed(1)} MiB`,
-      `${fp.peak_rss_bloodb_mib.toFixed(1)} MiB (~${Math.round(fp.peak_rss_mongoms_mib / fp.peak_rss_bloodb_mib)}× less)`,
-      `${fp.peak_rss_bloodb_mib.toFixed(1)} MiB (~${Math.round(fp.peak_rss_mongoms_mib / fp.peak_rss_bloodb_mib)}× less)`,
-    ],
-    [
-      "Binary / npm Footprint",
-      `${fp.mongod_binary_mib.toFixed(1)} MiB binary / ${fp.mongoms_npm_mib.toFixed(1)} MiB npm (${fp.mongoms_npm_packages} pkgs)`,
-      `${fp.bloodb_portable_mib.toFixed(2)} MiB binary / ${fp.bloodb_npm_kib.toFixed(1)} KiB npm (${fp.bloodb_npm_deps} deps)`,
-      `${fp.bloodb_portable_mib.toFixed(2)} MiB binary / ${fp.bloodb_npm_kib.toFixed(1)} KiB npm (${fp.bloodb_npm_deps} deps)`,
-    ],
-  ];
-
-  tbody.textContent = "";
-  for (const r of rows) {
-    const tr = document.createElement("tr");
-    r.forEach((cell, idx) => {
-      const td = document.createElement(idx === 0 ? "th" : "td");
-      if (idx === 0) td.scope = "row";
-      td.textContent = cell;
-      tr.appendChild(td);
-    });
-    tbody.appendChild(tr);
+function renderSiteMeta(meta) {
+  const tcEl = document.getElementById("doc-toolchain-ver");
+  if (tcEl && meta.blood_toolchain) {
+    tcEl.textContent = meta.blood_toolchain;
   }
-
-  if (provEl) {
-    const p = data.provenance;
-    provEl.textContent = `Measured ${p.measured_date} on ${p.os} (${p.nproc} vCPU, Linux ${p.kernel}) comparing mongod ${p.mongo_version} vs BlooDB v${p.bloodb_version} (${p.bloodb_commit}, Blood ${p.blood_toolchain}). Disk mode uses per-append WAL fsync (SyncMode.Stable); --in-memory uses std.sys.MemFs with 0 sync calls.`;
+  const colophonEl = document.getElementById("footer-colophon");
+  if (colophonEl && meta.bloodb_version) {
+    colophonEl.textContent =
+      `v${meta.bloodb_version} · Pure safe Blood ${meta.blood_toolchain} · MIT License · Development & testing release`;
   }
 }
 
 export async function initDashboards() {
   try {
-    const [compatResp, benchResp] = await Promise.all([
+    const [compatResp, benchResp, metaResp] = await Promise.all([
       fetch("./data/compat_coverage.json"),
       fetch("./data/bench_summary.json"),
+      fetch("./data/site_meta.json"),
     ]);
+    if (benchResp.ok) {
+      const benchData = await benchResp.json();
+      renderHeroBenchmark(benchData);
+      renderBenchmarksSection(benchData);
+    }
     if (compatResp.ok) {
       const compatData = await compatResp.json();
       renderCompatDashboard(compatData);
     }
-    if (benchResp.ok) {
-      const benchData = await benchResp.json();
-      renderBenchSummary(benchData);
+    if (metaResp.ok) {
+      const metaData = await metaResp.json();
+      renderSiteMeta(metaData);
     }
   } catch (err) {
     console.error("Failed to load site data:", err);

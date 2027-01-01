@@ -22,12 +22,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SITE_DIR = REPO_ROOT / "site"
 
 EXPECTED_PRESETS = [
-    ("crud", '"count": 2'),
-    ("aggregation", '"categoryCount": 2'),
-    ("indexes", "IXSCAN(idx_service_latency)"),
-    ("text_search", "BlooDB WebAssembly 全文検索エンジン"),
-    ("vector_search", '"similarity"'),
-    ("bson_ejson", '"$numberDecimal": "48500"'),
+    ("crud", '"count": 2', "2"),
+    ("aggregation", '"categoryCount": 2', "topCategories"),
+    ("indexes", "IXSCAN(idx_service_latency)", "tr-102"),
+    ("text_search", "BlooDB WebAssembly 全文検索エンジン", "BlooDB WebAssembly"),
+    ("vector_search", '"similarity"', "Slotted Pages & WAL"),
+    ("bson_ejson", '"$numberDecimal": "48500"', "settlement-jpy"),
 ]
 
 
@@ -71,6 +71,9 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
     if screenshots_dir is not None:
         screenshots_dir.mkdir(parents=True, exist_ok=True)
 
+    bench_data = json.loads((SITE_DIR / "data" / "bench_summary.json").read_text(encoding="utf-8"))
+    compat_data = json.loads((SITE_DIR / "data" / "compat_coverage.json").read_text(encoding="utf-8"))
+
     server, port, _thread = start_site_server(SITE_DIR)
     url = f"http://127.0.0.1:{port}/index.html"
     console_errors: list[str] = []
@@ -83,82 +86,114 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             if Path(chrome_path).is_file():
                 launch_kwargs["executable_path"] = chrome_path
             browser = p.chromium.launch(**launch_kwargs)
-            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
             page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
             page.goto(url, wait_until="networkidle")
 
-            # 1. Verify WASM Playground initializes live in Web Worker and runs initial preset
+            # 1. Verify WASM Playground initializes live in Web Worker and defaults to Table view
             page.wait_for_function(
-                "() => document.getElementById('pg-status-text')?.textContent?.includes('Live WASM · Ready')",
+                "() => document.getElementById('pg-status-text')?.dataset?.engineState === 'ready'",
                 timeout=15000,
             )
             page.wait_for_function(
-                "() => document.getElementById('pg-json-output')?.textContent?.includes('\"count\": 2')",
+                "() => (document.getElementById('pg-json-output')?.textContent || '').includes('\"count\": 2')",
                 timeout=15000,
             )
+            assert page.locator("#pg-tab-table").get_attribute("aria-selected") == "true", (
+                "Table view must be the default active tab in Result Viewer"
+            )
+            assert not page.locator("#pg-panel-table").evaluate("el => el.classList.contains('hidden')")
+            assert page.locator("#pg-panel-table tbody tr").count() >= 1
             status_text = page.locator("#pg-status-text").inner_text()
-            print(f"[PASS] Playground initialized: {status_text}")
+            print(f"[PASS] Playground initialized live (Table-first): {status_text}")
 
-            # 2. Verify Hero, Non-Production Notice, and Compatibility Dashboard (127 features)
+            # 2. Verify Hero copy, data-driven Hero benchmark chart, non-production note, and clean UI copy
             hero_h1 = page.locator("h1").inner_text()
-            assert "6.5 MiB" in hero_h1, f"Unexpected H1: {hero_h1}"
-            notice_text = page.locator(".notice-box").inner_text()
-            assert "Non-Production Notice" in notice_text
+            assert "MongoDB for tests." in hero_h1 and "Ready in milliseconds." in hero_h1, f"Unexpected H1: {hero_h1}"
+            scope_note = page.locator(".hero-scope-note").inner_text()
+            assert "not recommended for production" in scope_note.lower()
+
             page.wait_for_function(
-                "() => document.getElementById('compat-result-meta')?.textContent?.includes('127 of 127')",
+                "() => document.querySelectorAll('#hero-bench-bars .bar-row').length === 3",
                 timeout=10000,
             )
-            print("[PASS] Compatibility Dashboard loaded 127/127 features")
+            hero_chart_text = page.locator("#hero-bench-panel").inner_text()
+            for expected_ms in (
+                f"{bench_data['lifecycle']['mongoms']['total_ms']['median']:.1f} ms",
+                f"{bench_data['lifecycle']['bloodb_disk']['total_ms']['median']:.1f} ms",
+                f"{bench_data['lifecycle']['bloodb_memory']['total_ms']['median']:.1f} ms",
+            ):
+                assert expected_ms in hero_chart_text, f"Hero chart missing {expected_ms}: {hero_chart_text}"
 
-            # Test compatibility search filter
-            page.fill("#compat-search", "$lookup")
-            page.wait_for_function(
-                "() => document.querySelectorAll('#compat-table-body tr').length >= 1 && !document.getElementById('compat-result-meta').textContent.includes('127 of 127')",
-                timeout=5000,
-            )
-            page.fill("#compat-search", "")
-            print("[PASS] Compatibility search & filter interactive")
+            # Confirm internal jargon is absent from Hero and Playground headings/copy
+            pg_visible = page.locator("#playground").inner_text()
+            for forbidden in ("Plan A", "Plan C", "wasm32-unknown-unknown", "bloodb.doc", "bloodb.engine"):
+                assert forbidden not in pg_visible, f"Internal term '{forbidden}' leaked into Playground UI"
+            print("[PASS] Hero copy, non-production scope note, and JSON-backed Hero chart verified")
 
-            # 3. Execute all 6 Playground presets live in WebAssembly Web Worker
-            for preset_id, expected_substr in EXPECTED_PRESETS:
+            # 3. Verify "How it works" SVG diagram and interactive lifecycle highlighting
+            assert page.locator(".arch-svg-desktop .arch-node").count() == 6
+            page.locator('#lifecycle-steps .lifecycle-step[data-step="2"] button').click()
+            assert page.locator(".arch-svg-desktop .arch-node.is-active").count() >= 2
+            page.locator("#lifecycle-reset-btn").click()
+            assert page.locator(".arch-svg-desktop .arch-node.is-active").count() == 0
+            print("[PASS] How it works SVG architecture and lifecycle controls verified")
+
+            # 4. Execute all 6 Playground presets live in WebAssembly Web Worker (both Table & JSON)
+            for preset_id, expected_json_substr, expected_table_substr in EXPECTED_PRESETS:
                 btn = page.locator(f'.preset-btn[data-preset-id="{preset_id}"]')
                 btn.click()
                 page.wait_for_function(
                     "(want) => (document.getElementById('pg-json-output')?.textContent || '').includes(want)",
-                    arg=expected_substr,
+                    arg=expected_json_substr,
                     timeout=15000,
                 )
                 steps_ok = page.evaluate(
-                    "() => Array.from(document.querySelectorAll('.step-chip')).every(el => el.textContent.includes('OK'))"
+                    "() => Array.from(document.querySelectorAll('.step-chip')).every(el => el.dataset.stepOk === 'true')"
                 )
                 assert steps_ok, f"Not all steps succeeded for preset {preset_id}"
+
+                # Verify Table output renders real data
+                table_text = page.locator("#pg-panel-table").inner_text()
+                assert expected_table_substr in table_text, (
+                    f"Table view missing '{expected_table_substr}' for preset {preset_id}: {table_text}"
+                )
+
+                # Verify JSON tab switch shows exact formatted JSON
+                page.locator("#pg-tab-json").click()
+                json_text = page.locator("#pg-json-output").inner_text()
+                assert expected_json_substr in json_text, (
+                    f"JSON view missing '{expected_json_substr}' for preset {preset_id}"
+                )
+                page.locator("#pg-tab-table").click()
                 timing = page.locator("#pg-timing").inner_text()
-                print(f"[PASS] Preset '{preset_id}' executed live in WASM ({timing})")
+                print(f"[PASS] Preset '{preset_id}' verified live in Table + JSON ({timing})")
 
-            # 4. Verify JSON / Table view toggle
-            page.locator("#pg-tab-table").click()
-            assert not page.locator("#pg-panel-table").evaluate("el => el.classList.contains('hidden')")
-            row_count = page.locator("#pg-panel-table tbody tr").count()
-            assert row_count >= 1, "Expected rows in Table output view"
-            print(f"[PASS] Table output inspector rendered {row_count} row(s)")
-            page.locator("#pg-tab-json").click()
+            # Verify human-readable error message on invalid JSON
+            page.fill("#pg-editor", "{invalid json")
+            page.locator("#pg-run-btn").click()
+            page.wait_for_function(
+                "() => Boolean(document.querySelector('#pg-panel-table .pg-error-box'))",
+                timeout=5000,
+            )
+            assert "JSON syntax error" in page.locator("#pg-panel-table .pg-error-box").inner_text()
+            print("[PASS] Playground renders structured error callout on invalid JSON")
 
-            # 5. Verify one-click Reset Session clears in-memory WASM state
+            # 5. Verify one-click Reset clears in-memory WASM state
             page.locator("#pg-reset-btn").click()
             page.wait_for_function(
                 "() => (document.getElementById('pg-timing')?.textContent || '').includes('Reset in')",
                 timeout=10000,
             )
-            # Query the previously populated 'ledger' collection after reset -> must be empty
             page.fill("#pg-editor", json.dumps({"action": "countDocuments", "collection": "ledger", "filter": {}}))
             page.locator("#pg-run-btn").click()
             page.wait_for_function(
                 "() => (document.getElementById('pg-json-output')?.textContent || '').includes('\"count\": 0')",
                 timeout=10000,
             )
-            print("[PASS] Reset Session cleanly wiped in-memory WASM state (count: 0)")
+            print("[PASS] Reset cleanly wiped in-memory WASM state (count: 0)")
 
             # Restore CRUD preset for clean screenshots
             page.locator('.preset-btn[data-preset-id="crud"]').click()
@@ -167,61 +202,130 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 timeout=10000,
             )
 
-            # 6. Verify Docs tabs keyboard/click switching
-            page.locator("#doc-tab-migration").click()
-            assert not page.locator("#doc-panel-migration").evaluate("el => el.classList.contains('hidden')")
-            page.locator("#doc-tab-architecture").click()
-            assert not page.locator("#doc-panel-architecture").evaluate("el => el.classList.contains('hidden')")
-            page.locator("#doc-tab-quickstart").click()
-            print("[PASS] Documentation ARIA tabs switch cleanly")
+            # 6. Verify 5-tab Benchmarks section and honest disk workload disclosure
+            for tab_id, panel_id in (
+                ("bench-tab-lifecycle", "bench-panel-lifecycle"),
+                ("bench-tab-crud", "bench-panel-crud"),
+                ("bench-tab-mongoose", "bench-panel-mongoose"),
+                ("bench-tab-memory", "bench-panel-memory"),
+                ("bench-tab-size", "bench-panel-size"),
+            ):
+                page.locator(f"#{tab_id}").click()
+                assert not page.locator(f"#{panel_id}").evaluate("el => el.classList.contains('hidden')")
+                assert page.locator(f"#{panel_id} .bar-row").count() >= 2
+                if tab_id == "bench-tab-crud":
+                    crud_text = page.locator(f"#{panel_id}").inner_text()
+                    disk_w = f"{bench_data['crud_140']['bloodb_disk']['workload_ms']['median']:.1f} ms"
+                    assert disk_w in crud_text and "slower" in crud_text.lower(), (
+                        f"CRUD tab must transparently disclose disk fsync workload latency ({disk_w}): {crud_text}"
+                    )
+            page.locator("#bench-tab-lifecycle").click()
+            assert page.locator("#bench-table-body tr").count() >= 8
+            print("[PASS] Benchmarks 5 tabs, JSON sync, and honest disk tradeoff verified")
 
-            # 7. Basic WCAG 2.2 AA structural & reflow checks
+            # 7. Verify MongoDB Compatibility progressive disclosure, summary numbers, search & filter
+            overview_text = page.locator("#compat-overview").inner_text()
+            driver = compat_data["metrics"]["driver_compatibility"]["overall"]
+            crud_m = compat_data["metrics"]["core_crud_coverage"]
+            ver_m = compat_data["metrics"]["verified_feature_coverage"]
+            assert f"{driver['match']} / {driver['total']}" in overview_text
+            assert f"{crud_m['numerator']} / {crud_m['denominator']}" in overview_text
+            assert f"{ver_m['numerator']} / {ver_m['denominator']}" in overview_text
+
+            # Feature explorer must be collapsed initially
+            assert page.locator("#compat-explorer").evaluate("el => el.open === false"), (
+                "Full feature matrix should be collapsed by default"
+            )
+            page.locator("#compat-explorer > summary").click()
+            assert page.locator("#compat-explorer").evaluate("el => el.open === true")
+            page.wait_for_function(
+                "() => (document.getElementById('compat-result-meta')?.textContent || '').includes('127 of 127')",
+                timeout=10000,
+            )
+            page.fill("#compat-search", "$lookup")
+            page.wait_for_function(
+                "() => document.querySelectorAll('#compat-table-body tr').length >= 1 && !document.getElementById('compat-result-meta').textContent.includes('127 of 127')",
+                timeout=5000,
+            )
+            page.fill("#compat-search", "")
+            page.select_option("#compat-category-filter", "core_crud")
+            page.wait_for_function(
+                "() => (document.getElementById('compat-result-meta')?.textContent || '').includes('17 of 127')",
+                timeout=5000,
+            )
+            page.select_option("#compat-category-filter", "all")
+            page.locator("#compat-explorer > summary").click()
+            print("[PASS] Compatibility overview, progressive disclosure, search & category filters verified")
+
+            # 8. Verify Documentation Quickstart and expandable disclosures
+            assert "npm install" in page.locator("#docs").inner_text() or "@bloodb/bloodb" in page.locator("#docs").inner_text()
+            for details_id in ("docs-migration", "docs-architecture", "docs-nonprod"):
+                page.locator(f"#{details_id} > summary").click()
+                assert page.locator(f"#{details_id}").evaluate("el => el.open === true")
+                page.locator(f"#{details_id} > summary").click()
+            print("[PASS] Documentation Quickstart and expandable reference sections verified")
+
+            # 9. Verify WCAG 2.2 AA landmarks, single H1, Dark/Light toggle, and 5-viewport reflow
             a11y = page.evaluate("""() => {
                 const skip = document.querySelector('a.skip-link[href="#main-content"]');
                 const main = document.querySelector('main#main-content');
-                const nav = document.querySelector('nav[aria-label]');
+                const nav = document.querySelector('nav[aria-label="Primary"]');
                 const header = document.querySelector('header');
                 const footer = document.querySelector('footer');
                 const h1Count = document.querySelectorAll('h1').length;
-                const overflowDesktop = document.documentElement.scrollWidth > window.innerWidth;
                 return {
                     hasSkip: Boolean(skip),
                     hasMain: Boolean(main),
                     hasNav: Boolean(nav),
                     hasHeader: Boolean(header),
                     hasFooter: Boolean(footer),
-                    h1Count,
-                    overflowDesktop
+                    h1Count
                 };
             }""")
             assert all([a11y["hasSkip"], a11y["hasMain"], a11y["hasNav"], a11y["hasHeader"], a11y["hasFooter"]]), f"Missing landmarks: {a11y}"
             assert a11y["h1Count"] == 1, f"Expected 1 H1, found {a11y['h1Count']}"
-            assert not a11y["overflowDesktop"], "Horizontal overflow detected at 1280px"
-            print("[PASS] Semantic landmarks, single H1, and desktop layout verified")
 
-            # Capture screenshots (dark hero, playground, compatibility top, light hero)
+            # Verify Dark <-> Light mode toggle
+            page.evaluate("window.scrollTo(0, 0)")
+            page.locator("#theme-toggle").click()
+            assert page.evaluate("document.documentElement.dataset.theme === 'light'")
             if screenshots_dir is not None:
-                page.evaluate("window.scrollTo(0, 0)")
+                page.screenshot(path=str(screenshots_dir / "site-hero-light.png"))
+            page.locator("#theme-toggle").click()
+            assert page.evaluate("document.documentElement.dataset.theme === 'dark'")
+
+            if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / "site-hero-dark.png"))
                 page.evaluate("document.getElementById('playground').scrollIntoView({ block: 'start' })")
                 page.screenshot(path=str(screenshots_dir / "site-playground-dark.png"))
                 page.evaluate("document.getElementById('compatibility').scrollIntoView({ block: 'start' })")
                 page.screenshot(path=str(screenshots_dir / "site-compat-dark.png"))
 
-                # Test Light Mode toggle and capture light screenshot
-                page.evaluate("window.scrollTo(0, 0)")
-                page.locator("#theme-toggle").click()
-                assert page.evaluate("document.documentElement.dataset.theme === 'light'")
-                page.screenshot(path=str(screenshots_dir / "site-hero-light.png"))
-                page.locator("#theme-toggle").click()
+            # Verify zero horizontal overflow AND zero right-edge clipping across all 5 required screen widths
+            for vw, vh in ((1440, 900), (1280, 800), (768, 1024), (390, 844), (320, 640)):
+                page.set_viewport_size({"width": vw, "height": vh})
+                layout_check = page.evaluate("""() => {
+                    const overflow = document.documentElement.scrollWidth > window.innerWidth;
+                    const menuVisible = getComputedStyle(document.getElementById('nav-menu-btn')).display !== 'none';
+                    const clipped = [];
+                    const sels = 'h1, h2, .install-bar, .hero-chart, .hero-scope-note, .playground-shell, .bench-chart-block, .compat-overview';
+                    for (const el of document.querySelectorAll(sels)) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.right > window.innerWidth + 1) {
+                            clipped.push({ tag: el.tagName, cls: el.className, right: Math.round(r.right), vw: window.innerWidth });
+                        }
+                    }
+                    return { overflow, menuVisible, clipped };
+                }""")
+                assert not layout_check["overflow"], f"Horizontal overflow detected at {vw}px width"
+                assert not layout_check["clipped"], f"Element clipped past viewport at {vw}px: {layout_check['clipped']}"
+                if vw >= 1280:
+                    assert not layout_check["menuVisible"], f"Mobile Menu button must be hidden at {vw}px"
+                else:
+                    assert layout_check["menuVisible"], f"Mobile Menu button must be visible at {vw}px"
+            print("[PASS] Landmarks, Dark/Light toggle, responsive nav, and 0 overflow/clipping at 1440/1280/768/390/320px verified")
 
-            # Check mobile / 400% zoom reflow (320px width)
-            page.set_viewport_size({"width": 320, "height": 640})
-            overflow_320 = page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
-            assert not overflow_320, "Horizontal overflow detected at 320px (400% zoom reflow)"
-            print("[PASS] Zero horizontal overflow at 320px (WCAG 2.2 Reflow)")
-
-            # 8. Verify 64-bit integer preservation end-to-end (Format JSON, Run, JSON + Table inspector)
+            # 10. Verify 64-bit integer preservation end-to-end (Format JSON, Run, Table + JSON)
             page.set_viewport_size({"width": 1280, "height": 900})
             page.locator("#pg-reset-btn").click()
             page.wait_for_function(
@@ -245,15 +349,14 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 "() => document.querySelectorAll('.step-chip').length === 3 && !document.getElementById('pg-run-btn').disabled",
                 timeout=10000,
             )
-            # Step 2: find _id 9007199254740993
+            # Step 2: find _id 9007199254740993 (Table active by default, then JSON)
             page.locator(".step-chip").nth(1).click()
-            step2_json = page.locator("#pg-json-output").inner_text()
-            assert "9007199254740993" in step2_json and '"tag": "odd"' in step2_json, f"Step 2 mismatch: {step2_json}"
-            assert "9007199254740992" not in step2_json, f"Step 2 leaked adjacent ID: {step2_json}"
-            page.locator("#pg-tab-table").click()
             step2_table = page.locator("#pg-panel-table").inner_text()
             assert "9007199254740993" in step2_table and "odd" in step2_table, f"Step 2 table mismatch: {step2_table}"
             page.locator("#pg-tab-json").click()
+            step2_json = page.locator("#pg-json-output").inner_text()
+            assert "9007199254740993" in step2_json and '"tag": "odd"' in step2_json, f"Step 2 mismatch: {step2_json}"
+            assert "9007199254740992" not in step2_json, f"Step 2 leaked adjacent ID: {step2_json}"
             # Step 3: find _id 9007199254740992
             page.locator(".step-chip").nth(2).click()
             step3_json = page.locator("#pg-json-output").inner_text()
@@ -261,7 +364,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             assert "9007199254740993" not in step3_json, f"Step 3 leaked adjacent ID: {step3_json}"
             print("[PASS] 64-bit adjacent IDs (9007199254740992 / 9007199254740993) preserved end-to-end")
 
-            # 9. Verify atomic command batching & Ctrl+Enter guard with a deterministic gated Worker stub
+            # 11. Verify atomic command batching & Ctrl+Enter guard with a deterministic gated Worker stub
             batch_page = browser.new_page(viewport={"width": 1280, "height": 900})
             batch_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
             batch_page.on("pageerror", lambda err: page_errors.append(str(err)))
@@ -314,7 +417,6 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 };
             """)
             batch_page.goto(url, wait_until="domcontentloaded")
-            # Wait until CRUD batch has started and the first exec reply is held in the stub
             batch_page.wait_for_function(
                 "() => window.__firstExecHeld && typeof window.__releaseFirstExec === 'function'",
                 timeout=10000,
@@ -322,7 +424,6 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             assert batch_page.locator("#pg-run-btn").is_disabled(), (
                 "Run button must be disabled while the first exec reply is held"
             )
-            # Rapidly click Aggregation, fire Ctrl+Enter while guaranteed busy, and click Indexes
             batch_page.locator('.preset-btn[data-preset-id="aggregation"]').click()
             assert batch_page.locator("#pg-run-btn").is_disabled(), (
                 "Run button must remain disabled before Ctrl+Enter"
@@ -333,9 +434,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             assert batch_page.evaluate("() => window.__workerLog") == ["init", "exec:insertMany"], (
                 "No additional Worker messages should be dispatched while the first exec is still held"
             )
-            # Release the held first exec reply and let all queued batches drain
             batch_page.evaluate("() => window.__releaseFirstExec()")
-            # Wait until all queued batches finish and Run button re-enables
             batch_page.wait_for_function(
                 "() => window.__workerLog.length >= 17 && !document.getElementById('pg-run-btn').disabled",
                 timeout=15000,
@@ -361,20 +460,19 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
                 "exec:find",
             ]
             assert worker_log == expected_log, f"Batch messages interleaved! got={worker_log} want={expected_log}"
-            # Also verify raw unquoted 64-bit integer reply is preserved in JSON and Table inspector
-            stub_json = batch_page.locator("#pg-json-output").inner_text()
-            assert "9007199254740993" in stub_json and "9007199254740992" in stub_json, (
-                f"JSON inspector failed to preserve raw bodyText integers: {stub_json}"
-            )
-            batch_page.locator("#pg-tab-table").click()
             stub_table = batch_page.locator("#pg-panel-table").inner_text()
             assert "9007199254740993" in stub_table and "9007199254740992" in stub_table, (
                 f"Table inspector failed to preserve raw bodyText integers: {stub_table}"
             )
+            batch_page.locator("#pg-tab-json").click()
+            stub_json = batch_page.locator("#pg-json-output").inner_text()
+            assert "9007199254740993" in stub_json and "9007199254740992" in stub_json, (
+                f"JSON inspector failed to preserve raw bodyText integers: {stub_json}"
+            )
             batch_page.close()
             print("[PASS] Gated Worker batching kept all batches atomic & guarded Ctrl+Enter")
 
-            # 10. Verify Plan C static fallback when WebAssembly is unavailable
+            # 12. Verify static preview fallback when WebAssembly is unavailable
             no_wasm_page = browser.new_page(viewport={"width": 1280, "height": 900})
             no_wasm_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
             no_wasm_page.on("pageerror", lambda err: page_errors.append(str(err)))
@@ -386,16 +484,16 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             )
             assert no_wasm_page.locator("#pg-run-btn").is_disabled(), "Run button must stay disabled without WebAssembly"
             assert no_wasm_page.locator("#pg-reset-btn").is_disabled(), "Reset button must stay disabled without WebAssembly"
+            no_wasm_page.locator("#pg-tab-json").click()
             initial_fallback_json = no_wasm_page.locator("#pg-json-output").inner_text()
-            assert "Initializing bloodb.wasm" not in initial_fallback_json, "Inspector stuck on initializing text"
+            assert "Initializing" not in initial_fallback_json, "Inspector stuck on initializing text"
             assert "Pre-executed static snapshot" in initial_fallback_json, "Missing pre-executed label"
             assert '"count": 2' in initial_fallback_json, f"Missing CRUD pre-executed output: {initial_fallback_json}"
-            for preset_id, expected_substr in EXPECTED_PRESETS:
+            for preset_id, expected_json_substr, _ in EXPECTED_PRESETS:
                 no_wasm_page.locator(f'.preset-btn[data-preset-id="{preset_id}"]').click()
                 out_text = no_wasm_page.locator("#pg-json-output").inner_text()
                 assert "Pre-executed static snapshot" in out_text, f"Missing pre-executed label for {preset_id}"
-                assert expected_substr in out_text, f"Missing fallback output for {preset_id}: {out_text}"
-            # Verify Ctrl+Enter keeps custom execution disabled
+                assert expected_json_substr in out_text, f"Missing fallback output for {preset_id}: {out_text}"
             no_wasm_page.fill("#pg-editor", '{"action":"ping"}')
             no_wasm_page.locator("#pg-editor").focus()
             no_wasm_page.keyboard.press("Control+Enter")
@@ -403,7 +501,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             no_wasm_page.close()
             print("[PASS] Static fallback (WebAssembly unavailable) renders all 6 pre-executed presets")
 
-            # 11. Verify Plan C static fallback when bloodb.wasm fails to load
+            # 13. Verify static preview fallback when bloodb.wasm fails to load
             bad_wasm_page = browser.new_page(viewport={"width": 1280, "height": 900})
             bad_wasm_page.on("pageerror", lambda err: page_errors.append(str(err)))
             bad_wasm_page.goto(f"{url}?wasmUrl=./wasm/does-not-exist.wasm", wait_until="networkidle")
@@ -413,6 +511,7 @@ def run_e2e(wasm_path: Path, screenshots_dir: Path | None) -> int:
             )
             assert bad_wasm_page.locator("#pg-run-btn").is_disabled(), "Run button must stay disabled on failed module load"
             assert bad_wasm_page.locator("#pg-reset-btn").is_disabled(), "Reset button must stay disabled on failed module load"
+            bad_wasm_page.locator("#pg-tab-json").click()
             assert '"count": 2' in bad_wasm_page.locator("#pg-json-output").inner_text()
             bad_wasm_page.locator('.preset-btn[data-preset-id="aggregation"]').click()
             agg_fallback = bad_wasm_page.locator("#pg-json-output").inner_text()
