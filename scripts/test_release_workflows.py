@@ -121,7 +121,7 @@ class ReleasePrepareWorkflowTests(unittest.TestCase):
         self.assertEqual(self.data.get("permissions"), {"contents": "read"})
         self.assertEqual(
             self.job.get("permissions"),
-            {"contents": "write", "pull-requests": "write"},
+            {"contents": "write", "issues": "write", "pull-requests": "write"},
         )
 
         concurrency = self.data.get("concurrency")
