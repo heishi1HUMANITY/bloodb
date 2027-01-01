@@ -720,6 +720,252 @@ class VerifyReleaseTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_verify_npm_propagation_retries_backoff_and_fail_closed_parity(self):
+        head = "a" * 40
+        host_plat = "linux-x64"
+
+        # Invalid retry parameters rejected immediately
+        with self.assertRaisesRegex(ValueError, "--retries"):
+            vr.verify_npm(version="0.3.2", expected_git_head=head, retries=-1)
+        with self.assertRaisesRegex(ValueError, "--retry-delay"):
+            vr.verify_npm(version="0.3.2", expected_git_head=head, retry_delay=-1.0)
+        with self.assertRaisesRegex(ValueError, "--retry-backoff"):
+            vr.verify_npm(version="0.3.2", expected_git_head=head, retry_backoff=0.5)
+
+        counts = {"view": 0, "tags": 0, "install": 0}
+        sleep_calls: list[float] = []
+
+        def fake_run_transient(cmd, cwd=None, env=None, text=None, capture_output=None, check=False):
+            if cmd[:2] == ["npm", "view"] and "dist-tags" not in cmd:
+                counts["view"] += 1
+                if counts["view"] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="E404 Not Found")
+                if counts["view"] == 2:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="   \n", stderr="")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"name": "@bloodb/bloodb", "version": "0.3.2", "gitHead": head}),
+                    stderr="",
+                )
+            if cmd[:2] == ["npm", "view"] and "dist-tags" in cmd:
+                counts["tags"] += 1
+                if counts["tags"] == 1:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"latest": "0.3.1"}), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"latest": "0.3.2"}), stderr="")
+            if cmd[:2] == ["npm", "install"]:
+                counts["install"] += 1
+                pkg_dir = Path(cwd) / "node_modules" / "@bloodb" / "bloodb"
+                if counts["install"] == 1:
+                    # Leave partial state to verify retry cleans node_modules
+                    pkg_dir.mkdir(parents=True, exist_ok=True)
+                    (pkg_dir / "partial.tmp").write_text("stale", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ETARGET no matching version")
+                self.assertFalse((pkg_dir / "partial.tmp").exists())
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                (pkg_dir / "package.json").write_text(
+                    json.dumps({"name": "@bloodb/bloodb", "version": "0.3.2"}),
+                    encoding="utf-8",
+                )
+                vendor_dir = pkg_dir / "vendor"
+                vendor_dir.mkdir(parents=True, exist_ok=True)
+                vb = vendor_dir / f"bloodb-{host_plat}"
+                vb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                vb.chmod(0o755)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:2] == ["npx", "--no-install"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="bloodb 0.3.2\n", stderr="")
+            if cmd[0] == "node":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"ok": True, "engine": "BlooDB 0.3.2", "httpUrl": "http://127.0.0.1:12345"}) + "\n",
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch.object(pr, "detect_host_platform", return_value=host_plat),
+            mock.patch.object(vr.os, "access", return_value=True),
+            mock.patch.object(vr.time, "sleep", side_effect=sleep_calls.append),
+            mock.patch.object(vr.subprocess, "run", side_effect=fake_run_transient),
+        ):
+            summary = vr.verify_npm(
+                version="0.3.2",
+                expected_git_head=head,
+                retries=3,
+                retry_delay=2.0,
+                retry_backoff=2.0,
+            )
+
+        self.assertEqual(summary["version"], "0.3.2")
+        self.assertEqual(counts, {"view": 3, "tags": 2, "install": 2})
+        # view slept 2.0 then 4.0; tags slept 2.0; install slept 2.0
+        self.assertEqual(sleep_calls, [2.0, 4.0, 2.0, 2.0])
+
+        # Permanent parity failure (gitHead mismatch) must NOT retry
+        sleep_calls.clear()
+        view_calls = 0
+
+        def fake_run_wrong_head(cmd, cwd=None, env=None, text=None, capture_output=None, check=False):
+            nonlocal view_calls
+            view_calls += 1
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"name": "@bloodb/bloodb", "version": "0.3.2", "gitHead": "b" * 40}),
+                stderr="",
+            )
+
+        with (
+            mock.patch.object(vr.time, "sleep", side_effect=sleep_calls.append),
+            mock.patch.object(vr.subprocess, "run", side_effect=fake_run_wrong_head),
+        ):
+            with self.assertRaisesRegex(ValueError, "gitHead mismatch"):
+                vr.verify_npm(version="0.3.2", expected_git_head=head, retries=3, retry_delay=1.0)
+
+        self.assertEqual(view_calls, 1)
+        self.assertEqual(sleep_calls, [])
+
+    def test_plan_and_publish_immutable_release_assets(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_dir = root / "release"
+            _build_full_release_dir(rel_dir, version="0.3.2")
+
+            ordered_names = [
+                "bloodb-v0.3.2-linux-x64.tar.gz",
+                "bloodb-v0.3.2-linux-arm64.tar.gz",
+                "bloodb-v0.3.2-darwin-arm64.tar.gz",
+                "SHA256SUMS.txt",
+            ]
+            local_sums = {name: pr.sha256_file(rel_dir / name) for name in ordered_names}
+
+            # 1. Release does not exist -> creates release without --clobber
+            recorded: list[list[str]] = []
+
+            def fake_create(cmd, text=None, capture_output=None, check=False):
+                recorded.append(list(cmd))
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="release not found")
+                if cmd[:3] == ["gh", "release", "create"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/o/r/releases/tag/v0.3.2\n", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_create):
+                res = vr.publish_release_assets(
+                    tag="v0.3.2",
+                    version="0.3.2",
+                    release_dir=rel_dir,
+                    repo="heishi1HUMANITY/bloodb",
+                )
+            self.assertEqual(res["action"], "created")
+            self.assertEqual(res["uploaded"], ordered_names)
+            self.assertEqual(res["skipped"], [])
+            self.assertTrue(all("--clobber" not in c for c in recorded))
+
+            # 2. Non-404 gh release view error (e.g. auth failure) fails closed without creating
+            recorded.clear()
+
+            def fake_auth_err(cmd, text=None, capture_output=None, check=False):
+                recorded.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 401: Bad credentials")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_auth_err):
+                with self.assertRaisesRegex(RuntimeError, "gh release view v0.3.2 failed"):
+                    vr.publish_release_assets(tag="v0.3.2", version="0.3.2", release_dir=rel_dir)
+            self.assertEqual(len(recorded), 1)
+
+            # 3. Published release already has all matching assets (via digest) -> idempotent noop
+            recorded.clear()
+            all_existing_payload = {
+                "tagName": "v0.3.2",
+                "isDraft": False,
+                "url": "https://github.com/heishi1HUMANITY/bloodb/releases/tag/v0.3.2",
+                "assets": [{"name": n, "digest": f"sha256:{local_sums[n]}"} for n in ordered_names],
+            }
+
+            def fake_all_match(cmd, text=None, capture_output=None, check=False):
+                recorded.append(list(cmd))
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(all_existing_payload), stderr="")
+                raise AssertionError(f"Unexpected command (should not upload or download): {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_all_match):
+                res = vr.publish_release_assets(tag="v0.3.2", version="0.3.2", release_dir=rel_dir)
+            self.assertEqual(res["action"], "noop_verified")
+            self.assertEqual(res["uploaded"], [])
+            self.assertEqual(res["skipped"], ordered_names)
+
+            # 4. Incomplete release (missing SHA256SUMS.txt, existing assets lack digest -> download fallback)
+            recorded.clear()
+            partial_payload = {
+                "tagName": "v0.3.2",
+                "isDraft": False,
+                "assets": [{"name": n} for n in ordered_names[:-1]],
+            }
+
+            def fake_partial(cmd, text=None, capture_output=None, check=False):
+                recorded.append(list(cmd))
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(partial_payload), stderr="")
+                if cmd[:3] == ["gh", "release", "download"]:
+                    pat = cmd[cmd.index("--pattern") + 1]
+                    out_p = Path(cmd[cmd.index("--output") + 1])
+                    out_p.write_bytes((rel_dir / pat).read_bytes())
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:3] == ["gh", "release", "upload"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_partial):
+                res = vr.publish_release_assets(tag="v0.3.2", version="0.3.2", release_dir=rel_dir)
+            self.assertEqual(res["action"], "uploaded_missing")
+            self.assertEqual(res["uploaded"], ["SHA256SUMS.txt"])
+            self.assertEqual(res["skipped"], ordered_names[:-1])
+            upload_cmds = [c for c in recorded if c[:3] == ["gh", "release", "upload"]]
+            self.assertEqual(len(upload_cmds), 1)
+            self.assertNotIn("--clobber", upload_cmds[0])
+            self.assertIn(str(rel_dir / "SHA256SUMS.txt"), upload_cmds[0])
+
+            # 5. Published release has mismatched checksum -> fail closed, never upload
+            recorded.clear()
+            mismatch_payload = {
+                "tagName": "v0.3.2",
+                "isDraft": False,
+                "assets": [
+                    {"name": ordered_names[0], "digest": f"sha256:{'0' * 64}"},
+                ],
+            }
+
+            def fake_mismatch(cmd, text=None, capture_output=None, check=False):
+                recorded.append(list(cmd))
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(mismatch_payload), stderr="")
+                raise AssertionError(f"Must fail closed before calling: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_mismatch):
+                with self.assertRaisesRegex(ValueError, "Refusing to overwrite existing published release asset"):
+                    vr.publish_release_assets(tag="v0.3.2", version="0.3.2", release_dir=rel_dir)
+
+            # 6. Draft release with mismatched checksum -> also fails closed without --clobber
+            draft_mismatch_payload = {
+                "tagName": "v0.3.2",
+                "isDraft": True,
+                "assets": [
+                    {"name": ordered_names[0], "digest": f"sha256:{'f' * 64}"},
+                ],
+            }
+
+            def fake_draft_mismatch(cmd, text=None, capture_output=None, check=False):
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(draft_mismatch_payload), stderr="")
+                raise AssertionError(f"Must fail closed before calling: {cmd}")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=fake_draft_mismatch):
+                with self.assertRaisesRegex(ValueError, "Refusing to overwrite existing draft release asset"):
+                    vr.publish_release_assets(tag="v0.3.2", version="0.3.2", release_dir=rel_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

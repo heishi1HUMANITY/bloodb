@@ -91,21 +91,27 @@ BlooDB v0.3 is **not recommended for production** yet. Blood `0.0.28` is pre-alp
 
 ## Release Checklist (Maintainers)
 
-Publish npm only **after** the GitHub Release assets are live and verified:
+Releases are automated via `.github/workflows/release.yml` using **npm Trusted Publishing (OIDC)** with strict GitHub Release -> npm publish ordering (no long-lived `NPM_TOKEN` secret):
 
-1. Push tag `vX.Y.Z` (matching `npm/package.json` and `app/bloodb/package.blood`) so `.github/workflows/release.yml` builds and publishes `bloodb-vX.Y.Z-linux-x64.tar.gz`, `bloodb-vX.Y.Z-linux-arm64.tar.gz`, `bloodb-vX.Y.Z-darwin-arm64.tar.gz`, and a unified `SHA256SUMS.txt` on GitHub Releases.
-2. Verify all published GitHub Release assets, checksums, and Git tag provenance before publishing to npm:
+- **One-time prerequisite on `npmjs.com`**: Configure `@bloodb/bloodb` Trusted Publisher settings to trust repository `heishi1HUMANITY/bloodb` and workflow `.github/workflows/release.yml`.
+
+1. Verify local static version parity and tag readiness before tagging `vX.Y.Z`:
    ```bash
-   python3 scripts/verify_release.py verify-assets --version X.Y.Z --check-git-tag
+   python3 scripts/verify_version_parity.py
+   python3 scripts/verify_release.py verify-tag --tag vX.Y.Z --require-clean
    ```
-3. Publish from `npm/` (from the exact tagged commit so npm `gitHead` matches the Git tag commit). `npm/package.json` defines a `prepublishOnly` hook (`python3 ../scripts/verify_release.py prepublish-gate`) that automatically enforces a clean working tree, Git tag == `HEAD`, and live GitHub Release asset verification before `npm publish` uploads anything:
+2. Push tag `vX.Y.Z` (matching `npm/package.json` and `app/bloodb/package.blood`). `.github/workflows/release.yml` automatically:
+   - Validates tag-to-commit and package version parity (`prepare`).
+   - Builds, packages, and verifies `linux-x64`, `linux-arm64`, and `darwin-arm64` tarballs + unified `SHA256SUMS.txt` (`build` -> `assemble` -> `verify-release`).
+   - Publishes GitHub Release assets immutably (never clobbering existing published assets) and downloads/checksum-verifies every live asset (`publish`).
+   - Publishes `@bloodb/bloodb` via OIDC (`npm publish --access public --provenance`) ONLY after live GitHub Release verification succeeds (`publish-npm`), with `prepublishOnly` (`python3 ../scripts/verify_release.py prepublish-gate`) enforcing tag/commit/asset parity.
+   - Smoke-tests the published npm package across Linux x64, Linux arm64, and macOS arm64 (`verify-npm`), verifying `gitHead` == Git tag commit, fresh `npm install -D`, binary execution, and `/health`.
+3. Optional manual post-publish verification:
    ```bash
-   cd npm && npm publish --access public
+   python3 scripts/verify_release.py verify-npm --version X.Y.Z --retries 6 --retry-delay 10
    ```
-4. Verify the published npm package tarball, `gitHead` == Git tag commit, and fresh install:
-   ```bash
-   python3 scripts/verify_release.py verify-npm --version X.Y.Z
-   ```
+
+> **Historical note:** The `v0.3.0` tag commit (`18a1be0`) vs published npm `gitHead` (`0402935`) is a documented one-time divergence from the scoped package rename; published tags are immutable and must never be altered.
 
 ## License
 
