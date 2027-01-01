@@ -31,6 +31,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import build_site  # noqa: E402
+import package_release as pr  # noqa: E402
 import verify_version_parity as vvp  # noqa: E402
 
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -47,6 +48,23 @@ SEMVER_STRICT_RE = re.compile(
 # "7.0.0-bloodb-..." where "bloodb" follows the MongoDB version).
 BRANDED_VERSION_RE = re.compile(
     r"(?i)(?<![0-9A-Za-z.-])bloodb(?:-[A-Za-z]+)?[\s/:-]+v?([0-9]+\.[0-9]+\.[0-9]+)(?!\.?[0-9])"
+)
+
+# Explicit BlooDB-branded 2-part release series pattern (catches e.g. "BlooDB vX.Y"
+# outside historical/generated files).
+BRANDED_SERIES_RE = re.compile(
+    r"(?i)(?<![0-9A-Za-z.-])bloodb(?:-[A-Za-z]+)?[\s/:-]+v([0-9]+\.[0-9]+)(?!\.?[0-9])"
+)
+
+# Non-product version contexts exempted for unbranded series_re matches
+# (never exempted for branded BlooDB version/series literals).
+SCHEMA_OR_CATALOG_VERSION_RE = re.compile(r"(?i)\b(?:schema|catalog)_version\b")
+PRIVATE_NPM_FLAG_RE = re.compile(r'"private"\s*:\s*(?:True|true)\b')
+
+COMPAT_REVALIDATE_HINT = (
+    "benchmarks/results/compat_coverage.json is a measured artifact and is never bumped automatically. "
+    "Commit the version bump cleanly, then revalidate with: "
+    ".cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard"
 )
 
 MANIFEST_CATEGORIES = (
@@ -116,6 +134,18 @@ def parse_semver(raw: str) -> tuple[int, int, int, tuple[str, ...]]:
     major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
     prerelease = tuple(match.group(4).split(".")) if match.group(4) else ()
     return major, minor, patch, prerelease
+
+
+def validate_release_version(raw: str) -> tuple[int, int, int, tuple[str, ...]]:
+    """Validate strict SemVer AND compatibility with package_release.SEMVER_RE."""
+    parsed = parse_semver(raw)
+    if not pr.SEMVER_RE.fullmatch(raw):
+        raise ValueError(
+            f"Version {raw!r} is incompatible with release packaging rules "
+            f"(package_release.SEMVER_RE: prerelease identifiers must be dot-separated "
+            f"alphanumeric segments without extra hyphens, e.g. 'X.Y.Z-rc.1')"
+        )
+    return parsed
 
 
 def compare_semver(left: str, right: str) -> int:
@@ -228,23 +258,18 @@ def validate_manifest(manifest: dict[str, Any], repo_root: Path) -> list[str]:
     return errors
 
 
-def _read_entry_versions(entry: dict[str, Any], repo_root: Path) -> list[tuple[str, str]]:
-    """Read (label, version) tuples from a version_source or synchronized manifest entry."""
+def _extract_entry_versions_from_text(entry: dict[str, Any], text: str) -> list[tuple[str, str]]:
+    """Extract (label, version) tuples from raw text for a version_source or synchronized entry."""
     rel = _norm_rel(entry["path"])
-    file_path = repo_root / rel
-    if not file_path.is_file():
-        raise FileNotFoundError(f"File not found: {rel}")
-
     kind = entry.get("kind")
     if kind == "json_field":
         field = entry["field"]
-        data = json.loads(file_path.read_text(encoding="utf-8"))
+        data = json.loads(text)
         if not isinstance(data, dict) or field not in data or not isinstance(data[field], str):
             raise ValueError(f"{rel}: missing string JSON field {field!r}")
         return [(f"{rel}:{field}", data[field])]
 
     if kind == "regex":
-        text = file_path.read_text(encoding="utf-8")
         results: list[tuple[str, str]] = []
         for rule in entry["rules"]:
             rule_name = rule.get("name", "rule")
@@ -264,6 +289,15 @@ def _read_entry_versions(entry: dict[str, Any], repo_root: Path) -> list[tuple[s
         return results
 
     raise ValueError(f"{rel}: unsupported entry kind {kind!r}")
+
+
+def _read_entry_versions(entry: dict[str, Any], repo_root: Path) -> list[tuple[str, str]]:
+    """Read (label, version) tuples from a version_source or synchronized manifest entry."""
+    rel = _norm_rel(entry["path"])
+    file_path = repo_root / rel
+    if not file_path.is_file():
+        raise FileNotFoundError(f"File not found: {rel}")
+    return _extract_entry_versions_from_text(entry, file_path.read_text(encoding="utf-8"))
 
 
 def _render_updated_entry(entry: dict[str, Any], repo_root: Path, new_version: str) -> str:
@@ -401,6 +435,19 @@ def _is_test_or_fixture_path(rel_posix: str) -> bool:
     return False
 
 
+def _is_non_product_version_context(lines: list[str], line_idx_0: int, token: str) -> bool:
+    """Return True when an unbranded X.Y.Z match is clearly a non-product version."""
+    line = lines[line_idx_0]
+    if SCHEMA_OR_CATALOG_VERSION_RE.search(line):
+        return True
+    if re.search(rf'"version"\s*:\s*"{re.escape(token)}"', line):
+        start = max(0, line_idx_0 - 2)
+        end = min(len(lines), line_idx_0 + 3)
+        if any(PRIVATE_NPM_FLAG_RE.search(lines[idx]) for idx in range(start, end)):
+            return True
+    return False
+
+
 def scan_unmanaged_versions(
     manifest: dict[str, Any], repo_root: Path, ssot_version: str
 ) -> list[dict[str, Any]]:
@@ -443,14 +490,21 @@ def scan_unmanaged_versions(
                 scan_text = _mask_synchronized_content(sync_by_path[rel_posix], raw_text)
 
             raw_lines = raw_text.splitlines()
-            for line_idx, line in enumerate(scan_text.splitlines(), start=1):
+            scan_lines = scan_text.splitlines()
+            for line_idx, line in enumerate(scan_lines, start=1):
                 matched_spans: list[tuple[int, int, str]] = []
                 for m in series_re.finditer(line):
+                    if _is_non_product_version_context(raw_lines, line_idx - 1, m.group(0)):
+                        continue
                     matched_spans.append((m.start(), m.end(), m.group(0)))
-                for m in BRANDED_VERSION_RE.finditer(line):
-                    # Avoid duplicate reporting when the same span was already matched by series_re
-                    if not any(s <= m.start() and m.end() <= e or m.start() <= s and e <= m.end() for s, e, _ in matched_spans):
-                        matched_spans.append((m.start(), m.end(), m.group(0)))
+                for branded_re in (BRANDED_VERSION_RE, BRANDED_SERIES_RE):
+                    for m in branded_re.finditer(line):
+                        # Avoid duplicate reporting when the same span was already matched
+                        if not any(
+                            s <= m.start() and m.end() <= e or m.start() <= s and e <= m.end()
+                            for s, e, _ in matched_spans
+                        ):
+                            matched_spans.append((m.start(), m.end(), m.group(0)))
                 for _s, _e, token in matched_spans:
                     orig_line = raw_lines[line_idx - 1].strip() if line_idx - 1 < len(raw_lines) else line.strip()
                     findings.append(
@@ -524,7 +578,7 @@ def cmd_prepare(
     current_version = read_ssot_version(manifest, repo_root)
     target_version = bump_semver(current_version, bump) if bump is not None else version
     assert target_version is not None
-    parse_semver(target_version)
+    validate_release_version(target_version)
 
     if compare_semver(target_version, current_version) <= 0:
         raise ValueError(
@@ -538,6 +592,18 @@ def cmd_prepare(
         file_path = repo_root / rel
         old_text = file_path.read_text(encoding="utf-8")
         new_text = _render_updated_entry(entry, repo_root, target_version)
+        # Preflight in-memory readback before writing any file on disk.
+        try:
+            readback = _extract_entry_versions_from_text(entry, new_text)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"Preflight readback failed for {rel} with target version {target_version!r}: {exc}"
+            ) from exc
+        for label, got_ver in readback:
+            if got_ver != target_version:
+                raise ValueError(
+                    f"Preflight readback mismatch for {label}: got {got_ver!r}, expected {target_version!r}"
+                )
         planned.append((rel, file_path, new_text, new_text != old_text))
 
     updated_files: list[str] = []
@@ -641,6 +707,7 @@ def cmd_check(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
     ssot_version: str | None = None
     sync_details: dict[str, list[dict[str, Any]]] = {}
     unmanaged: list[dict[str, Any]] = []
+    hints: list[str] = []
 
     if not manifest_errors:
         try:
@@ -655,7 +722,10 @@ def cmd_check(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
         try:
             vvp.check_static_parity(repo_root)
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"verify_version_parity: {exc}")
+            err_msg = f"verify_version_parity: {exc}"
+            errors.append(err_msg)
+            if "benchmarks/results/compat_coverage.json" in err_msg:
+                hints.append(COMPAT_REVALIDATE_HINT)
 
         unmanaged = scan_unmanaged_versions(manifest, repo_root, ssot_version)
         for item in unmanaged:
@@ -669,6 +739,7 @@ def cmd_check(repo_root: Path, manifest_path: Path) -> dict[str, Any]:
         "synchronized": sync_details,
         "unmanaged_versions": unmanaged,
         "errors": errors,
+        "hints": hints,
     }
 
 
@@ -751,6 +822,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  - {err}")
                 if res["static_parity_error"]:
                     print(f"  - {res['static_parity_error']}")
+                    if "benchmarks/results/compat_coverage.json" in res["static_parity_error"]:
+                        print(f"Hint: {COMPAT_REVALIDATE_HINT}")
             return 0
 
         if args.command == "prepare":
@@ -771,6 +844,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 for rel in res["updated_files"]:
                     print(f"  - {rel}")
+                if not res["dry_run"]:
+                    print(f"Hint: {COMPAT_REVALIDATE_HINT}")
             return 0
 
         if args.command == "sync":
@@ -800,6 +875,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("[RELEASE CHECK FAIL]", file=sys.stderr)
                 for err in res["errors"]:
                     print(f"  - {err}", file=sys.stderr)
+                for hint in res.get("hints", []):
+                    print(f"Hint: {hint}", file=sys.stderr)
             return 0 if res["ok"] else 1
     except Exception as exc:  # noqa: BLE001
         if args.json:

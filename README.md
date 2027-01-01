@@ -16,7 +16,7 @@
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.28" src="https://img.shields.io/badge/Blood-0.0.28-dc1f3a?style=flat-square&labelColor=090909"></a>
   <a href="app/bloodb/package.blood"><img alt="Version 0.3.2" src="https://img.shields.io/badge/Version-0.3.2-2a3042?style=flat-square&labelColor=090909"></a>
   <a href="#why-bloodb"><img alt="Safety: 0 unsafe, no C FFI" src="https://img.shields.io/badge/Safety-0%20unsafe%20%C2%B7%20no%20C%20FFI-2ea043?style=flat-square&labelColor=090909"></a>
-  <a href="#non-production-notice"><img alt="Status: v0.3 test-ready (non-production)" src="https://img.shields.io/badge/Status-v0.3%20test--ready%20(non--production)-d29922?style=flat-square&labelColor=090909"></a>
+  <a href="#non-production-notice"><img alt="Status: test-ready (non-production)" src="https://img.shields.io/badge/Status-test--ready%20(non--production)-d29922?style=flat-square&labelColor=090909"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/heishi1HUMANITY/bloodb?style=flat-square&label=License&labelColor=090909&color=2a3042"></a>
 </p>
 
@@ -159,7 +159,7 @@ BlooDB refuses unsupported Wire commands and options with explicit MongoDB error
 
 ## Non-Production Notice
 
-> **BlooDB v0.3 is NOT recommended for production deployments yet.**
+> **BlooDB is NOT recommended for production deployments yet.**
 >
 > - **Toolchain maturity**: Blood `0.0.28` itself is pre-alpha, and its `tls` and cryptography packages are unaudited; terminate TLS in front of BlooDB (e.g., Caddy, nginx, HAProxy) on untrusted networks.
 > - **Planned for v0.4**: Crash-injection `SimFs` WAL/page proofs, reducing bulk-ingest worker-pool RSS retention, and replacing `O(N^2)` 50k checkpoint `keyLsns` construction.

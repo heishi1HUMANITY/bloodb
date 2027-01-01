@@ -434,6 +434,187 @@ class ReleaseOrchestratorTests(unittest.TestCase):
             self.assertTrue(res["ok"], f"Unexpected check errors: {res['errors']}")
             self.assertEqual(res["unmanaged_versions"], [])
 
+    def test_prepare_rejects_packaging_incompatible_prerelease_without_modifying_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = _write_fake_repo(root, "0.3.2")
+            before_snapshot = {
+                p.relative_to(root).as_posix(): p.read_bytes()
+                for p in sorted(root.rglob("*"))
+                if p.is_file()
+            }
+
+            with self.assertRaises(ValueError) as ctx:
+                release.cmd_prepare(root, manifest_path, version="0.4.1-rc-test.1")
+            self.assertIn("package_release.SEMVER_RE", str(ctx.exception))
+
+            after_snapshot = {
+                p.relative_to(root).as_posix(): p.read_bytes()
+                for p in sorted(root.rglob("*"))
+                if p.is_file()
+            }
+            self.assertEqual(after_snapshot, before_snapshot)
+
+            # Subsequent valid bump still succeeds cleanly
+            res_patch = release.cmd_prepare(root, manifest_path, bump="patch")
+            self.assertEqual(res_patch["target_version"], "0.3.3")
+
+    def test_prepare_readback_failure_leaves_all_files_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = _write_fake_repo(root, "0.3.2")
+            # Narrow docs/architecture.md rule so 0.4.0 cannot be read back after substitution
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for entry in manifest["synchronized"]:
+                if entry["path"] == "docs/architecture.md":
+                    entry["rules"][0]["pattern"] = r"(internal architecture of BlooDB \(`)(0\.3\.[0-9]+)(`\))"
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+            before_snapshot = {
+                p.relative_to(root).as_posix(): p.read_bytes()
+                for p in sorted(root.rglob("*"))
+                if p.is_file()
+            }
+
+            with self.assertRaises(ValueError) as ctx:
+                release.cmd_prepare(root, manifest_path, bump="minor")
+            self.assertIn("Preflight readback failed", str(ctx.exception))
+
+            after_snapshot = {
+                p.relative_to(root).as_posix(): p.read_bytes()
+                for p in sorted(root.rglob("*"))
+                if p.is_file()
+            }
+            self.assertEqual(after_snapshot, before_snapshot)
+
+    def test_check_catches_unmanaged_branded_series_literals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = _write_fake_repo(root, "0.4.0")
+            (root / "site").mkdir(parents=True, exist_ok=True)
+            (root / "site" / "index.html").write_text(
+                "<strong>BlooDB v0.3 is not recommended for production.</strong>\n",
+                encoding="utf-8",
+            )
+            res = release.cmd_check(root, manifest_path)
+            self.assertFalse(res["ok"])
+            self.assertTrue(
+                any(
+                    item["path"] == "site/index.html" and item["match"] == "BlooDB v0.3"
+                    for item in res["unmanaged_versions"]
+                ),
+                f"Expected branded series finding, got: {res['unmanaged_versions']}",
+            )
+
+    def test_check_major_bump_filters_non_product_contexts_but_catches_real_product_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = _write_fake_repo(root, "1.0.0")
+
+            # Non-product 1.0.0 contexts (schema/catalog version + private temp npm consumer)
+            (root / "scripts" / "schema_helper.py").write_text(
+                (
+                    'SCHEMA_VERSION = "1.0.0"\n'
+                    'meta = {"schema_version": "1.0.0", "catalog_version": "1.0.0"}\n'
+                    'pkg = {\n'
+                    '    "name": "bloodb-temp-consumer",\n'
+                    '    "version": "1.0.0",\n'
+                    '    "private": True,\n'
+                    '}\n'
+                ),
+                encoding="utf-8",
+            )
+            res_ok = release.cmd_check(root, manifest_path)
+            self.assertTrue(res_ok["ok"], f"Unexpected check errors: {res_ok['errors']}")
+            self.assertEqual(res_ok["unmanaged_versions"], [])
+
+            # Genuine unmanaged BlooDB 1.0.0 references must still be caught
+            (root / "docs" / "stray.md").write_text(
+                "Download BlooDB 1.0.0 or version 1.0.0.\n",
+                encoding="utf-8",
+            )
+            res_fail = release.cmd_check(root, manifest_path)
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(
+                any(item["path"] == "docs/stray.md" for item in res_fail["unmanaged_versions"]),
+                f"Expected unmanaged finding in docs/stray.md, got: {res_fail['unmanaged_versions']}",
+            )
+
+    def test_real_repo_minor_and_major_bump_workflows(self) -> None:
+        for bump, expected_ver in (("minor", "0.4.0"), ("major", "1.0.0")):
+            with self.subTest(bump=bump, expected_ver=expected_ver):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo_copy = Path(tmp) / "bloodb"
+                    shutil.copytree(
+                        REPO_ROOT,
+                        repo_copy,
+                        ignore=shutil.ignore_patterns(".git", "dist", "node_modules", "__pycache__", ".blood"),
+                    )
+                    manifest_path = repo_copy / "scripts" / "release_manifest.json"
+                    bench_before = (repo_copy / "benchmarks" / "results" / "bench_compare.json").read_bytes()
+                    compat_before = (repo_copy / "benchmarks" / "results" / "compat_coverage.json").read_bytes()
+
+                    prep_out = io.StringIO()
+                    with mock.patch("sys.stdout", prep_out):
+                        rc_prep = release.main(
+                            ["--repo-root", str(repo_copy), "prepare", "--bump", bump]
+                        )
+                    self.assertEqual(rc_prep, 0)
+                    self.assertIn("--update-scorecard", prep_out.getvalue())
+
+                    sync_res = release.cmd_sync(repo_copy, manifest_path)
+                    self.assertGreaterEqual(sync_res["protected_verified"], 2)
+
+                    # Measured artifacts must remain untouched
+                    self.assertEqual(
+                        (repo_copy / "benchmarks" / "results" / "bench_compare.json").read_bytes(),
+                        bench_before,
+                    )
+                    self.assertEqual(
+                        (repo_copy / "benchmarks" / "results" / "compat_coverage.json").read_bytes(),
+                        compat_before,
+                    )
+
+                    # Check should have 0 unmanaged versions and only the expected compat_coverage parity error + hint
+                    check_res = release.cmd_check(repo_copy, manifest_path)
+                    self.assertEqual(check_res["version"], expected_ver)
+                    self.assertEqual(
+                        check_res["unmanaged_versions"],
+                        [],
+                        f"Unexpected unmanaged versions after --bump {bump}: {check_res['unmanaged_versions']}",
+                    )
+                    self.assertFalse(check_res["ok"])
+                    self.assertEqual(len(check_res["errors"]), 1)
+                    self.assertIn("benchmarks/results/compat_coverage.json", check_res["errors"][0])
+                    self.assertTrue(
+                        any("--update-scorecard" in h for h in check_res["hints"]),
+                        f"Expected --update-scorecard hint, got: {check_res['hints']}",
+                    )
+
+                    # CLI check prints the hint on stderr
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc_check = release.main(["--repo-root", str(repo_copy), "check"])
+                    self.assertEqual(rc_check, 1)
+                    self.assertIn("--update-scorecard", err_buf.getvalue())
+
+                    # Verify README / npm/README / site/index.html keep safety wording without stale v0.3 notices
+                    readme_text = (repo_copy / "README.md").read_text(encoding="utf-8")
+                    self.assertIn(f'alt="Version {expected_ver}"', readme_text)
+                    self.assertIn("NOT recommended for production deployments yet", readme_text)
+                    self.assertNotIn("BlooDB v0.3 is NOT recommended", readme_text)
+                    self.assertNotIn("Status: v0.3 test-ready", readme_text)
+
+                    npm_readme = (repo_copy / "npm" / "README.md").read_text(encoding="utf-8")
+                    self.assertIn("`v0.3.1+`", npm_readme)
+                    self.assertIn("**not recommended for production**", npm_readme)
+                    self.assertNotIn("BlooDB v0.3 is **not recommended", npm_readme)
+
+                    site_html = (repo_copy / "site" / "index.html").read_text(encoding="utf-8")
+                    self.assertIn("not recommended for production deployments yet", site_html)
+                    self.assertNotIn("BlooDB v0.3 is intended", site_html)
+                    self.assertNotIn("v0.3 scope and safety boundaries", site_html)
+
 
 if __name__ == "__main__":
     unittest.main()
