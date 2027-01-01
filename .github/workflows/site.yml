@@ -1,0 +1,142 @@
+name: Site & WASM Playground Smoke
+
+on:
+  push:
+    branches:
+      - main
+      - 'refactor/**'
+    paths:
+      - 'site/**'
+      - 'scripts/build_site.py'
+      - 'scripts/build_wasm.py'
+      - 'scripts/site_smoke.py'
+      - 'scripts/test_site_smoke.py'
+      - 'scripts/test_build_site.py'
+      - 'scripts/test_wasm_spike.py'
+      - 'scripts/wasm_parity.py'
+      - 'benchmarks/results/**'
+      - 'assets/**'
+      - 'app/bloodb/package.blood'
+      - 'workspace.blood'
+      - 'packages/wasm/**'
+      - 'wasm/**'
+      - '.github/workflows/site.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'scripts/build_site.py'
+      - 'scripts/build_wasm.py'
+      - 'scripts/site_smoke.py'
+      - 'scripts/test_site_smoke.py'
+      - 'scripts/test_build_site.py'
+      - 'scripts/test_wasm_spike.py'
+      - 'scripts/wasm_parity.py'
+      - 'benchmarks/results/**'
+      - 'assets/**'
+      - 'app/bloodb/package.blood'
+      - 'workspace.blood'
+      - 'packages/wasm/**'
+      - 'wasm/**'
+      - '.github/workflows/site.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  site-smoke:
+    name: Site Integrity & Playground Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Verify site generated data, SVGs, and WASM client parity
+        run: python3 scripts/build_site.py check
+
+      - name: Run site and WASM harness unit tests
+        run: |
+          python3 -m unittest \
+            scripts/test_build_site.py \
+            scripts/test_wasm_spike.py \
+            scripts/test_site_smoke.py \
+            -v
+
+      - name: Run HTTP static site & Playground fallback smoke check
+        run: python3 scripts/site_smoke.py -v
+
+  wasm-build-smoke:
+    name: WASM Build & Live Playground Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Ensure required system tools (wasm-ld, clang, python3)
+        run: |
+          set -euo pipefail
+          missing=()
+          command -v wasm-ld >/dev/null 2>&1 || missing+=(lld)
+          command -v clang >/dev/null 2>&1 || missing+=(clang)
+          command -v python3 >/dev/null 2>&1 || missing+=(python3)
+          command -v curl >/dev/null 2>&1 || missing+=(curl)
+          command -v tar >/dev/null 2>&1 || missing+=(tar)
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+          wasm-ld --version | head -n 1
+          node --version
+          python3 --version
+
+      - name: Cache verified Blood release archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/blood-ci-archives
+          key: blood-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'package.blood') }}
+
+      - name: Install pinned Blood toolchain
+        run: |
+          set -euo pipefail
+          bash scripts/install_blood_ci.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch locked Blood dependencies
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            echo "ERROR: blood pkg fetch modified tracked files (package.lock out of sync)" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+      - name: Build & stage bloodb.wasm into site/wasm/bloodb.wasm (<= 5 MiB gate)
+        run: python3 scripts/build_site.py sync --build-wasm --opt z
+
+      - name: Verify live WASM Playground presets & HTTP serving
+        run: python3 scripts/site_smoke.py --require-wasm -v
+
+      - name: Verify WASM parity cases, reset, and trap recovery
+        run: node wasm/harness/run_wasm_parity.mjs --wasm site/wasm/bloodb.wasm --out "$RUNNER_TEMP/wasm-parity.json"
