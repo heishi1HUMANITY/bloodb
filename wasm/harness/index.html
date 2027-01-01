@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BlooDB wasm32 Web Worker Spike Harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1419;
+      --panel: #171e26;
+      --border: #2a3441;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --btn: #21262d;
+      --btn-hover: #30363d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 18px; }
+    .metrics { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+    }
+    .badge.ok { border-color: var(--accent); color: var(--accent); }
+    .badge.err { border-color: var(--err); color: var(--err); }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    button {
+      background: var(--btn);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: var(--btn-hover); }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button.danger { background: #5a1e1e; border-color: var(--err); }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card-title { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    textarea, pre {
+      width: 100%;
+      min-height: 280px;
+      margin: 0;
+      padding: 10px;
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: inherit;
+      font-size: 12px;
+      line-height: 1.45;
+      overflow: auto;
+    }
+    #log { min-height: 120px; max-height: 200px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>BlooDB wasm32 Web Worker Spike Harness (Issue #24)</h1>
+      <div style="font-size:12px;color:var(--muted);margin-top:4px;">
+        Real <code>bloodb.doc</code> + <code>bloodb.engine</code> (<code>MemFs</code>) + <code>bloodb.command</code> compiled to <code>wasm32-unknown-unknown</code>
+      </div>
+    </div>
+    <div class="metrics">
+      <span id="status-badge" class="badge">Initializing Worker...</span>
+      <span id="init-metric" class="badge">Cold Init: --</span>
+      <span id="exec-metric" class="badge">Last Exec: --</span>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <button id="btn-run" class="primary">Run JSON Command</button>
+    <button id="btn-demo">Run Full Suite (CRUD + Index + Agg)</button>
+    <button id="btn-reset" class="danger">Reset State (1-Click)</button>
+    <button id="btn-trap">Test Trap Recovery</button>
+    <button data-preset="ping">Preset: ping</button>
+    <button data-preset="insert">Preset: insertMany</button>
+    <button data-preset="index">Preset: createIndex</button>
+    <button data-preset="agg">Preset: aggregate</button>
+    <button data-preset="find">Preset: find</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="card-title">JSON RPC Request</div>
+      <textarea id="req-input" spellcheck="false"></textarea>
+    </div>
+    <div class="card">
+      <div class="card-title">JSON RPC Response</div>
+      <pre id="res-output">{}</pre>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px;">
+    <div class="card-title">Session Event Log</div>
+    <pre id="log"></pre>
+  </div>
+
+  <script type="module">
+    const PRESETS = {
+      ping: { action: "ping" },
+      insert: {
+        action: "insertMany",
+        collection: "items",
+        documents: [
+          { _id: "a1", category: "db", price: 10, tags: ["wasm", "fast"] },
+          { _id: "a2", category: "db", price: 25, tags: ["wasm", "safe"] },
+          { _id: "a3", category: "cli", price: 15, tags: ["native"] },
+        ],
+      },
+      index: {
+        action: "createIndex",
+        collection: "items",
+        key: { category: 1, price: -1 },
+        name: "idx_cat_price",
+      },
+      agg: {
+        action: "aggregate",
+        collection: "items",
+        pipeline: [
+          { $match: { price: { $gte: 10 } } },
+          { $group: { _id: "$category", count: { $sum: 1 }, total: { $sum: "$price" } } },
+          { $sort: { total: -1 } },
+        ],
+      },
+      find: {
+        action: "find",
+        collection: "items",
+        filter: { category: "db" },
+        sort: { price: -1 },
+      },
+    };
+
+    const statusBadge = document.getElementById("status-badge");
+    const initMetric = document.getElementById("init-metric");
+    const execMetric = document.getElementById("exec-metric");
+    const reqInput = document.getElementById("req-input");
+    const resOutput = document.getElementById("res-output");
+    const logEl = document.getElementById("log");
+
+    reqInput.value = JSON.stringify(PRESETS.ping, null, 2);
+
+    const worker = new Worker("./worker.mjs", { type: "module" });
+    let nextId = 1;
+    const pending = new Map();
+
+    function appendLog(line) {
+      logEl.textContent += `[${new Date().toISOString().slice(11, 23)}] ${line}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function rpc(payload) {
+      return new Promise((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        worker.postMessage({ ...payload, id });
+      });
+    }
+
+    worker.onmessage = (event) => {
+      const msg = event.data;
+      const entry = pending.get(msg.id);
+      if (!entry) return;
+      pending.delete(msg.id);
+      if (msg.ok) entry.resolve(msg);
+      else entry.reject(new Error(msg.error || "Worker error"));
+    };
+
+    worker.onerror = (err) => {
+      statusBadge.textContent = "Worker Error";
+      statusBadge.className = "badge err";
+      appendLog(`Worker error: ${err.message}`);
+    };
+
+    async function initWorker() {
+      const params = new URLSearchParams(location.search);
+      const wasmUrl = params.get("wasm") || "../../dist/bloodb.wasm";
+      const deterministic = params.get("deterministic") === "1";
+      const res = await rpc({ type: "init", wasmUrl, deterministic });
+      statusBadge.textContent = "Worker Ready";
+      statusBadge.className = "badge ok";
+      initMetric.textContent = `Cold Init: ${res.initMs.toFixed(1)} ms`;
+      appendLog(`Initialized ${wasmUrl} in ${res.initMs.toFixed(1)} ms (deterministic=${deterministic})`);
+      window.__bloodbHarness = { rpc, PRESETS };
+    }
+
+    async function runCommand(raw) {
+      const res = await rpc({ type: "exec", request: raw });
+      execMetric.textContent = `Last Exec: ${res.elapsedMs.toFixed(2)} ms (HTTP ${res.status})`;
+      resOutput.textContent = res.body ? JSON.stringify(res.body, null, 2) : res.bodyText;
+      appendLog(`exec -> status=${res.status} (${res.elapsedMs.toFixed(2)} ms)`);
+      return res;
+    }
+
+    document.getElementById("btn-run").onclick = async () => {
+      try {
+        await runCommand(reqInput.value);
+      } catch (err) {
+        resOutput.textContent = String(err);
+        appendLog(`ERROR: ${err.message}`);
+      }
+    };
+
+    document.getElementById("btn-reset").onclick = async () => {
+      const res = await rpc({ type: "reset" });
+      appendLog(`reset -> ok (${res.resetMs.toFixed(2)} ms, recovered=${res.recovered})`);
+      resOutput.textContent = JSON.stringify({ ok: true, reset: true, resetMs: res.resetMs }, null, 2);
+    };
+
+    document.getElementById("btn-trap").onclick = async () => {
+      const res = await rpc({ type: "trap_test" });
+      appendLog(`trap_test -> trapped=${res.trapped}, recovered in ${res.recoverMs.toFixed(1)} ms`);
+      resOutput.textContent = JSON.stringify(res, null, 2);
+    };
+
+    document.getElementById("btn-demo").onclick = async () => {
+      await rpc({ type: "reset" });
+      for (const key of ["insert", "index", "find", "agg"]) {
+        reqInput.value = JSON.stringify(PRESETS[key], null, 2);
+        await runCommand(PRESETS[key]);
+      }
+      appendLog("Full demo suite completed cleanly.");
+    };
+
+    for (const btn of document.querySelectorAll("button[data-preset]")) {
+      btn.onclick = () => {
+        const key = btn.dataset.preset;
+        reqInput.value = JSON.stringify(PRESETS[key], null, 2);
+      };
+    }
+
+    initWorker().catch((err) => {
+      statusBadge.textContent = "Init Failed";
+      statusBadge.className = "badge err";
+      appendLog(`Init failed: ${err.message}`);
+    });
+  </script>
+</body>
+</html>
