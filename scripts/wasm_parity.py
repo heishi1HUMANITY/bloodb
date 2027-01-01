@@ -31,6 +31,7 @@ import urllib.request
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SELECTED_WASM_ROUTE = "/__selected_wasm__/selected.wasm"
 
 
 def find_free_port() -> int:
@@ -207,8 +208,9 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def _maybe_serve_selected_wasm(self, *, head_only: bool) -> bool:
         if not self._selected_wasm_route or self._selected_wasm_path is None:
             return False
-        req_path = urllib.parse.urlsplit(self.path).path
-        if req_path != self._selected_wasm_route:
+        req_path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        selected_route = urllib.parse.unquote(self._selected_wasm_route)
+        if req_path != selected_route:
             return False
         data = self._selected_wasm_path.read_bytes()
         self.send_response(200)
@@ -239,11 +241,11 @@ def build_browser_harness_url(
     resolved_root = repo_root.resolve()
     try:
         rel = resolved_wasm.relative_to(resolved_root)
-        wasm_route = "/" + rel.as_posix()
+        wasm_route = "/" + "/".join(urllib.parse.quote(part, safe="") for part in rel.parts)
         override_route: str | None = None
     except ValueError:
-        wasm_route = f"/__selected_wasm__/{resolved_wasm.name}"
-        override_route = wasm_route
+        wasm_route = SELECTED_WASM_ROUTE
+        override_route = SELECTED_WASM_ROUTE
     query = urllib.parse.urlencode({"deterministic": "1", "wasm": wasm_route})
     return f"http://127.0.0.1:{port}/wasm/harness/index.html?{query}", override_route
 

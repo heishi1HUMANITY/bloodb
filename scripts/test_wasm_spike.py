@@ -1,9 +1,9 @@
-import http.server
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 import urllib.request
 from functools import partial
 from pathlib import Path
@@ -93,30 +93,75 @@ class WasmParityHelpersTest(unittest.TestCase):
         self.assertIsNone(override_in)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            ext_wasm = Path(tmpdir) / "custom.wasm"
-            ext_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
-            port = wp.find_free_port()
-            url_ext, override_ext = wp.build_browser_harness_url(port, ext_wasm, repo_root)
-            self.assertEqual(override_ext, "/__selected_wasm__/custom.wasm")
-            self.assertIn("wasm=%2F__selected_wasm__%2Fcustom.wasm", url_ext)
+            for filename, payload in (
+                ("custom.wasm", b"\x00asm\x01\x00\x00\x00"),
+                ("size test.wasm", b"\x00asm\x01\x00\x00\x01"),
+                ("最小.wasm", b"\x00asm\x01\x00\x00\x02"),
+            ):
+                with self.subTest(filename=filename):
+                    ext_wasm = Path(tmpdir) / filename
+                    ext_wasm.write_bytes(payload)
+                    port = wp.find_free_port()
+                    url_ext, override_ext = wp.build_browser_harness_url(port, ext_wasm, repo_root)
+                    self.assertEqual(override_ext, wp.SELECTED_WASM_ROUTE)
+                    params = urllib.parse.parse_qs(urllib.parse.urlsplit(url_ext).query)
+                    wasm_param = params["wasm"][0]
+                    self.assertEqual(wasm_param, wp.SELECTED_WASM_ROUTE)
+                    encoded_request_path = urllib.parse.quote(wasm_param, safe="/%")
 
-            handler = partial(
-                wp.QuietHandler,
-                directory=str(repo_root),
-                selected_wasm_route=override_ext,
-                selected_wasm_path=ext_wasm.resolve(),
-            )
-            httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
-            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-            thread.start()
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}{override_ext}", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    self.assertEqual(resp.headers.get("Content-Type"), "application/wasm")
-                    self.assertEqual(resp.read(), b"\x00asm\x01\x00\x00\x00")
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
+                    handler = partial(
+                        wp.QuietHandler,
+                        directory=str(repo_root),
+                        selected_wasm_route=override_ext,
+                        selected_wasm_path=ext_wasm.resolve(),
+                    )
+                    httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
+                    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}{encoded_request_path}", timeout=5
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.headers.get("Content-Type"), "application/wasm")
+                            self.assertEqual(resp.read(), payload)
+                    finally:
+                        httpd.shutdown()
+                        httpd.server_close()
+
+    def test_quiet_handler_decodes_percent_encoded_selected_wasm_route(self):
+        repo_root = wp.REPO_ROOT
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for filename, payload in (
+                ("size test.wasm", b"\x00asm\x01\x00\x00\x10"),
+                ("最小.wasm", b"\x00asm\x01\x00\x00\x20"),
+            ):
+                with self.subTest(filename=filename):
+                    ext_wasm = Path(tmpdir) / filename
+                    ext_wasm.write_bytes(payload)
+                    port = wp.find_free_port()
+                    raw_route = f"/__selected_wasm__/{filename}"
+                    encoded_path = f"/__selected_wasm__/{urllib.parse.quote(filename, safe='')}"
+
+                    handler = partial(
+                        wp.QuietHandler,
+                        directory=str(repo_root),
+                        selected_wasm_route=raw_route,
+                        selected_wasm_path=ext_wasm.resolve(),
+                    )
+                    httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
+                    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}{encoded_path}", timeout=5
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.headers.get("Content-Type"), "application/wasm")
+                            self.assertEqual(resp.read(), payload)
+                    finally:
+                        httpd.shutdown()
+                        httpd.server_close()
 
     def test_worker_serialization_node_suite(self):
         test_file = wp.REPO_ROOT / "wasm" / "harness" / "worker.test.mjs"
