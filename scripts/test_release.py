@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shlex
 import shutil
 import sys
 import tempfile
@@ -19,6 +20,8 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import release  # noqa: E402
+import verify_examples as ve  # noqa: E402
+import verify_version_parity as vvp  # noqa: E402
 
 
 def _write_fake_repo(root: Path, version: str = "0.3.2") -> Path:
@@ -648,6 +651,122 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                     self.assertIn("not recommended for production deployments yet", site_html)
                     self.assertNotIn("BlooDB v0.3 is intended", site_html)
                     self.assertNotIn("v0.3 scope and safety boundaries", site_html)
+
+    def test_release_workflow_tag_path_enforces_strict_provenance(self) -> None:
+        release_wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        ci_wf_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+
+        release_wf = ve.validate_yaml_structure(
+            release_wf_path.read_text(encoding="utf-8"), str(release_wf_path)
+        )
+        ci_wf = ve.validate_yaml_structure(
+            ci_wf_path.read_text(encoding="utf-8"), str(ci_wf_path)
+        )
+
+        # Locate parity and tag-verification steps in release.yml prepare job
+        prepare_steps = release_wf["jobs"]["prepare"]["steps"]
+        release_parity_idx: int | None = None
+        release_parity_cmd: str | None = None
+        tag_verify_idx: int | None = None
+        for idx, step in enumerate(prepare_steps):
+            run_cmd = str(step.get("run", ""))
+            if "scripts/verify_version_parity.py" in run_cmd:
+                release_parity_idx = idx
+                release_parity_cmd = run_cmd.strip()
+            if "scripts/verify_release.py" in run_cmd:
+                tag_verify_idx = idx
+
+        self.assertIsNotNone(
+            release_parity_cmd,
+            ".github/workflows/release.yml prepare job must run scripts/verify_version_parity.py",
+        )
+        self.assertIsNotNone(
+            tag_verify_idx,
+            ".github/workflows/release.yml prepare job must run scripts/verify_release.py",
+        )
+        assert release_parity_idx is not None and tag_verify_idx is not None
+        assert release_parity_cmd is not None
+        self.assertLess(
+            release_parity_idx,
+            tag_verify_idx,
+            "Strict provenance parity gate must run before tag resolution/publication",
+        )
+
+        release_argv = shlex.split(release_parity_cmd)
+        self.assertEqual(release_argv[:2], ["python3", "scripts/verify_version_parity.py"])
+        self.assertIn("--strict-provenance", release_argv[2:])
+        release_parity_args = release_argv[2:]
+
+        # Ordinary PR checks in ci.yml must remain notice-only (no --strict-provenance)
+        ci_steps = ci_wf["jobs"]["verify"]["steps"]
+        ci_parity_cmd: str | None = None
+        saw_release_check = False
+        saw_compat_check = False
+        saw_site_check = False
+        for step in ci_steps:
+            run_cmd = str(step.get("run", "")).strip()
+            if run_cmd.startswith("python3 scripts/verify_version_parity.py") and "--binary" not in run_cmd:
+                ci_parity_cmd = run_cmd
+                self.assertNotIn("--strict-provenance", run_cmd)
+            elif run_cmd.startswith("python3 scripts/release.py check"):
+                saw_release_check = True
+                self.assertNotIn("--strict-provenance", run_cmd)
+            elif run_cmd.startswith("python3 scripts/mongo_compat/compat_coverage.py check"):
+                saw_compat_check = True
+                self.assertNotIn("--strict-provenance", run_cmd)
+            elif run_cmd.startswith("python3 scripts/build_site.py check"):
+                saw_site_check = True
+
+        self.assertIsNotNone(ci_parity_cmd, ".github/workflows/ci.yml must run static verify_version_parity.py")
+        self.assertTrue(saw_release_check, ".github/workflows/ci.yml must run scripts/release.py check")
+        self.assertTrue(saw_compat_check, ".github/workflows/ci.yml must run compat_coverage.py check")
+        self.assertTrue(saw_site_check, ".github/workflows/ci.yml must run scripts/build_site.py check")
+        assert ci_parity_cmd is not None
+        ci_parity_args = shlex.split(ci_parity_cmd)[2:]
+
+        # Unmodified repo passes both CI and release tag parity commands
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(vvp.main(["--repo-root", str(REPO_ROOT), *ci_parity_args]), 0)
+            self.assertEqual(vvp.main(["--repo-root", str(REPO_ROOT), *release_parity_args]), 0)
+
+        # After `prepare --bump minor` + `sync`, measured files stay untouched:
+        # CI's ordinary PR check exits 0 with a provenance notice, while release.yml's tag gate exits 1.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_copy = Path(tmp) / "bloodb"
+            shutil.copytree(
+                REPO_ROOT,
+                repo_copy,
+                ignore=shutil.ignore_patterns(".git", "dist", "node_modules", "__pycache__", ".blood"),
+            )
+            manifest_path = repo_copy / "scripts" / "release_manifest.json"
+            compat_before = (repo_copy / "benchmarks" / "results" / "compat_coverage.json").read_bytes()
+            bench_before = (repo_copy / "benchmarks" / "results" / "bench_compare.json").read_bytes()
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_prep = release.main(["--repo-root", str(repo_copy), "prepare", "--bump", "minor"])
+            self.assertEqual(rc_prep, 0)
+            release.cmd_sync(repo_copy, manifest_path)
+
+            self.assertEqual(
+                (repo_copy / "benchmarks" / "results" / "compat_coverage.json").read_bytes(),
+                compat_before,
+            )
+            self.assertEqual(
+                (repo_copy / "benchmarks" / "results" / "bench_compare.json").read_bytes(),
+                bench_before,
+            )
+
+            ci_out = io.StringIO()
+            with mock.patch("sys.stdout", ci_out):
+                rc_ci = vvp.main(["--repo-root", str(repo_copy), *ci_parity_args])
+            self.assertEqual(rc_ci, 0)
+            self.assertIn("[PROVENANCE NOTICE]", ci_out.getvalue())
+
+            rel_err = io.StringIO()
+            with mock.patch("sys.stderr", rel_err):
+                rc_rel = vvp.main(["--repo-root", str(repo_copy), *release_parity_args])
+            self.assertEqual(rc_rel, 1)
+            self.assertIn("compat_coverage.json", rel_err.getvalue())
 
 
 if __name__ == "__main__":
