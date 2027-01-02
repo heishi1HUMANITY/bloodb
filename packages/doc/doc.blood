@@ -1,7 +1,7 @@
 namespace bloodb.doc
 
 /// Canonical BlooDB release version (must match `app/bloodb/package.blood`).
-pub const BLOODB_VERSION: str = "0.3.2"
+pub const BLOODB_VERSION: str = "0.3.3"
 
 /// Maximum allowed nesting depth for parsed JSON/BSON documents to prevent stack exhaustion.
 pub const MAX_DOC_DEPTH: u64 = 64u64

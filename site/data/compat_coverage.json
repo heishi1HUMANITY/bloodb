@@ -1,13 +1,13 @@
 {
   "schema_version": "1.0.0",
-  "bloodb_version": "0.3.2",
+  "bloodb_version": "0.3.3",
   "target_mongodb_version": "8.3.16",
-  "last_verified_date": "2026-12-30",
+  "last_verified_date": "2027-01-02",
   "provenance": {
-    "bloodb_version": "0.3.2",
-    "bloodb_commit": "3b743fb",
+    "bloodb_version": "0.3.3",
+    "bloodb_commit": "67c6059",
     "target_mongodb_version": "8.3.16",
-    "last_verified_date": "2026-12-30"
+    "last_verified_date": "2027-01-02"
   },
   "total_catalog_features": 127,
   "driver_versions": {

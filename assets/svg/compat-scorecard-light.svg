@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 455" width="840" height="455" role="img" aria-labelledby="compat-scorecard-title compat-scorecard-desc">
   <title id="compat-scorecard-title">BlooDB MongoDB Wire Compatibility Scorecard</title>
-  <desc id="compat-scorecard-desc">BlooDB v0.3.2 vs real mongod 8.3.16 (verified 2026-12-30). Live driver differential tests: 97/97 (100.0%) matched with 0 silent ignores; Core CRUD 15/17 (88.2%). Catalog coverage across 127 features: 46 verified (36.2%), 9 partial (55/127 = 43.3% incl. partial), 6 HTTP-only, 9 fail-closed (10/40 rejections verified), 32 unverified, 25 not implemented.</desc>
+  <desc id="compat-scorecard-desc">BlooDB v0.3.3 vs real mongod 8.3.16 (verified 2027-01-02). Live driver differential tests: 97/97 (100.0%) matched with 0 silent ignores; Core CRUD 15/17 (88.2%). Catalog coverage across 127 features: 46 verified (36.2%), 9 partial (55/127 = 43.3% incl. partial), 6 HTTP-only, 9 fail-closed (10/40 rejections verified), 32 unverified, 25 not implemented.</desc>
   <defs>
     <clipPath id="compat-bar-0"><rect x="252" y="222" width="370" height="12" rx="3"/></clipPath>
     <clipPath id="compat-bar-1"><rect x="252" y="244" width="370" height="12" rx="3"/></clipPath>
@@ -15,7 +15,7 @@
   <rect x="0.5" y="0.5" width="839" height="454" rx="12" fill="#faf9f7" stroke="#c2bcb2"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <text x="24" y="28" font-size="16" font-weight="700" fill="#090909">MongoDB Wire Compatibility Scorecard</text>
-    <text x="24" y="47" font-size="11.5" fill="#565a66">BlooDB v0.3.2 vs real mongod 8.3.16 · Verified 2026-12-30 · 127 catalog features</text>
+    <text x="24" y="47" font-size="11.5" fill="#565a66">BlooDB v0.3.3 vs real mongod 8.3.16 · Verified 2027-01-02 · 127 catalog features</text>
     <rect x="20" y="60" width="800" height="96" rx="8" fill="#f0eee9"/>
     <text x="34" y="77" font-size="11.5" font-weight="700" fill="#090909">Live Driver Differential Tests</text>
     <text x="806" y="77" text-anchor="end" font-size="10.5" fill="#565a66">Overall: 97/97 (100.0%) · 0 silent ignores · Core CRUD 88.2% (15/17)</text>

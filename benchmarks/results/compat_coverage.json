@@ -3,10 +3,10 @@
   "catalog_name": "MongoDB Compatibility Catalog",
   "catalog_version": "1.0.0",
   "target_mongodb_version": "8.3.16",
-  "bloodb_version": "0.3.2",
-  "bloodb_commit": "3b743fb4f0660749a5ce0930af16381b08d94715",
+  "bloodb_version": "0.3.3",
+  "bloodb_commit": "67c6059d7a48c56527deb3a87691e777c8dd1f10",
   "total_catalog_features": 127,
-  "last_verified_date": "2026-12-30",
+  "last_verified_date": "2027-01-02",
   "driver_versions": {
     "pymongo": "4.20.3",
     "node_driver": "7.10.1",
