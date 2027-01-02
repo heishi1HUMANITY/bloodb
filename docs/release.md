@@ -169,6 +169,12 @@ prepare -> build (3 platforms) -> assemble -> verify-release (3 platforms) -> pu
 - **`site-smoke`:** Verifies `scripts/build_site.py check`, runs site/WASM unit tests (`test_build_site.py`, `test_wasm_spike.py`, `test_site_smoke.py`), and runs HTTP static site fallback smoke tests (`scripts/site_smoke.py`).
 - **`wasm-build-smoke`:** Builds `site/wasm/bloodb.wasm` (`scripts/build_site.py sync --build-wasm --opt z`, enforcing the `<= 5 MiB` gate), verifies live WASM playground presets (`site_smoke.py --require-wasm`), and runs `wasm/harness/run_wasm_parity.mjs`.
 
+### GitHub Pages Website Deployment (`.github/workflows/pages.yml`)
+
+- **Prerequisite repository setting:** Enable **Settings -> Pages -> Build and deployment -> Source: GitHub Actions**.
+- **Release-aligned automatic deployment (`workflow_run`):** Triggers automatically when `.github/workflows/release.yml` completes with `success` on the latest strict `vX.Y.Z` release tag commit (skipping non-tag `main` dispatches and older tag reruns to prevent silent rollbacks), checking out that exact published tag commit only after GitHub Release tarballs and npm `@bloodb/bloodb` are live while running under `refs/heads/main` OIDC claims for the `github-pages` environment.
+- **Decoupled manual deployment (`workflow_dispatch` on `main`):** Supports deploying `main` (default `ref: ""`) or any published `vX.Y.Z` tag independently of binary releases, with `include_wasm: true` (default Plan A live in-browser WASM Playground) or `include_wasm: false` (Plan C static interactive fallback mode).
+
 ### Periodic Release Health Audit (`.github/workflows/release-audit.yml`)
 
 - Runs weekly (`cron: '0 6 * * 1'`, Mondays 06:00 UTC) and on manual `workflow_dispatch` (`online` defaults to `true`, `strict` defaults to `false`).
