@@ -836,7 +836,7 @@ class ReleaseOrchestratorTests(unittest.TestCase):
     def _add_valid_workflows(self, root: Path) -> None:
         wf_dir = root / ".github" / "workflows"
         wf_dir.mkdir(parents=True, exist_ok=True)
-        checkout_sha = "11d5960a326750d5838078e36cf38b85af677262"
+        checkout_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
         (wf_dir / "ci.yml").write_text(
             (
                 "name: CI\n"
@@ -973,7 +973,7 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                 self.assertTrue(any("bench_compare.json" in e for e in prov_strict["errors"]))
 
     def test_audit_workflow_security_checks(self) -> None:
-        checkout_sha = "11d5960a326750d5838078e36cf38b85af677262"
+        checkout_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 
         # 1. Unpinned action tag fails
         with tempfile.TemporaryDirectory() as tmp:
