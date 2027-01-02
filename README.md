@@ -86,11 +86,11 @@ Prebuilt tarballs (`linux-x64` / `linux-arm64` glibc >= 2.36 and `darwin-arm64` 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/svg/compat-scorecard-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/svg/compat-scorecard-light.svg">
-    <img alt="BlooDB v0.3.2 MongoDB Wire Compatibility Scorecard vs mongod 8.3.16: 97/97 (100.00%) live driver cases matched, 0 silent ignores, 15/17 (88.24%) Core CRUD verified, 46/127 (36.22%) catalog features verified (55/127 = 43.31% incl. partial), 10/40 explicit rejections verified" src="assets/svg/compat-scorecard-light.svg" width="840">
+    <img alt="BlooDB v0.3.3 MongoDB Wire Compatibility Scorecard vs mongod 8.3.16: 97/97 (100.00%) live driver cases matched, 0 silent ignores, 15/17 (88.24%) Core CRUD verified, 46/127 (36.22%) catalog features verified (55/127 = 43.31% incl. partial), 10/40 explicit rejections verified" src="assets/svg/compat-scorecard-light.svg" width="840">
   </picture>
 </p>
 
-Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on `2026-12-30` (`127` cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):
+Verified via `scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` on `2027-01-02` (`127` cataloged features in [`scripts/mongo_compat/compat_catalog.json`](scripts/mongo_compat/compat_catalog.json); full report in [`docs/compatibility.md`](docs/compatibility.md) and [`benchmarks/results/compat_coverage.json`](benchmarks/results/compat_coverage.json)):
 
 | Metric | Value | Breakdown |
 | :--- | ---: | :--- |

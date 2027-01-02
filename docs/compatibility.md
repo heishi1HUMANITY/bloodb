@@ -8,9 +8,9 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
 | :--- | :--- |
 | **Catalog** | MongoDB Compatibility Catalog `v1.0.0` |
 | **Target MongoDB Version** | `mongod 8.3.16` |
-| **BlooDB Version** | `0.3.2` |
-| **BlooDB Commit** | `3b743fb4f0660749a5ce0930af16381b08d94715` |
-| **Last Verified Date** | `2026-12-30` |
+| **BlooDB Version** | `0.3.3` |
+| **BlooDB Commit** | `67c6059d7a48c56527deb3a87691e777c8dd1f10` |
+| **Last Verified Date** | `2027-01-02` |
 | **Total Catalog Features** | `127` |
 | **Reproduction Command** | `.cache/mongo_compat/venv/bin/python scripts/mongo_compat/run_compat.py --target both --strict --update-scorecard` |
 
@@ -20,7 +20,7 @@ Generated automatically from [`benchmarks/results/compat_coverage.json`](../benc
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/svg/compat-scorecard-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="../assets/svg/compat-scorecard-light.svg">
-    <img alt="BlooDB v0.3.2 MongoDB Wire Compatibility Scorecard vs mongod 8.3.16: 97/97 (100.00%) live driver cases matched, 0 silent ignores, 15/17 (88.24%) Core CRUD verified, 46/127 (36.22%) catalog features verified (55/127 = 43.31% incl. partial), 10/40 explicit rejections verified" src="../assets/svg/compat-scorecard-light.svg" width="840">
+    <img alt="BlooDB v0.3.3 MongoDB Wire Compatibility Scorecard vs mongod 8.3.16: 97/97 (100.00%) live driver cases matched, 0 silent ignores, 15/17 (88.24%) Core CRUD verified, 46/127 (36.22%) catalog features verified (55/127 = 43.31% incl. partial), 10/40 explicit rejections verified" src="../assets/svg/compat-scorecard-light.svg" width="840">
   </picture>
 </p>
 
