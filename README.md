@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.28" src="https://img.shields.io/badge/Blood-0.0.28-dc1f3a?style=flat-square&labelColor=090909"></a>
-  <a href="app/bloodb/package.blood"><img alt="Version 0.3.2" src="https://img.shields.io/badge/Version-0.3.2-2a3042?style=flat-square&labelColor=090909"></a>
+  <a href="app/bloodb/package.blood"><img alt="Version 0.3.3" src="https://img.shields.io/badge/Version-0.3.3-2a3042?style=flat-square&labelColor=090909"></a>
   <a href="#why-bloodb"><img alt="Safety: 0 unsafe, no C FFI" src="https://img.shields.io/badge/Safety-0%20unsafe%20%C2%B7%20no%20C%20FFI-2ea043?style=flat-square&labelColor=090909"></a>
   <a href="#non-production-notice"><img alt="Status: test-ready (non-production)" src="https://img.shields.io/badge/Status-test--ready%20(non--production)-d29922?style=flat-square&labelColor=090909"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/heishi1HUMANITY/bloodb?style=flat-square&label=License&labelColor=090909&color=2a3042"></a>
@@ -191,7 +191,7 @@ blood pkg fetch
 blood check --all-errors && blood test
 blood run scripts/build.blood          # outputs dist/bloodb (native) and dist/bloodb.cgi (portable generic CPU)
 blood run scripts/verify.blood         # runs 6-gate unit, DST, CLI, CGI, HTTP/TLS, Wire & replication suite
-python3 scripts/package_release.py     # auto-detects host platform (or pass --platform) -> dist/release/bloodb-v0.3.2-<platform>.tar.gz + SHA256SUMS.txt
+python3 scripts/package_release.py     # auto-detects host platform (or pass --platform) -> dist/release/bloodb-v0.3.3-<platform>.tar.gz + SHA256SUMS.txt
 ```
 
 ### Server & CLI Quick Reference

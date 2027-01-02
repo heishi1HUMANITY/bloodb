@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2027-01-02
+
+### Features
+- **wasm:** Add wasm32 cdylib spike, Web Worker harness, parity suite, and Go/No-Go report ([#84](https://github.com/heishi1HUMANITY/bloodb/pull/84))
+- **site:** Build official BlooDB website and interactive WASM Playground ([#86](https://github.com/heishi1HUMANITY/bloodb/pull/86))
+- **site:** Redesign official BlooDB website with minimal, evidence-first UI ([#87](https://github.com/heishi1HUMANITY/bloodb/pull/87))
+- **release:** Add release notes automation and wire CHANGELOG-sourced GitHub Release notes ([#93](https://github.com/heishi1HUMANITY/bloodb/pull/93))
+- **release:** Add release.py audit, weekly audit workflow, and maintainer runbook ([#96](https://github.com/heishi1HUMANITY/bloodb/pull/96))
+
+### Bug Fixes
+- **scripts:** Support npm 12+ array metadata and postinstall in verify_release.py ([#82](https://github.com/heishi1HUMANITY/bloodb/pull/82))
+
+### Documentation
+- **contributing:** Document branch, PR title, and automated changelog conventions ([#98](https://github.com/heishi1HUMANITY/bloodb/pull/98))
+
+### Maintenance
+- Make BlooDB Studio forms, keyboard navigation, ARIA states, focus, and confirmations WCAG 2.2 AA compliant ([#83](https://github.com/heishi1HUMANITY/bloodb/pull/83))
+- Fix BlooDB Studio dark-mode contrast, focus indicators, landmarks, and 400% zoom reflow ([#85](https://github.com/heishi1HUMANITY/bloodb/pull/85))
+- Configure npm OIDC Trusted Publishing, immutable release assets, and post-publish verification ([#89](https://github.com/heishi1HUMANITY/bloodb/pull/89))
+- **release:** Establish version SSOT manifest, release CLI, and CI hygiene check ([#90](https://github.com/heishi1HUMANITY/bloodb/pull/90))
+- Add website, WASM build, and Playground smoke workflow ([#91](https://github.com/heishi1HUMANITY/bloodb/pull/91))
+- **release:** Separate compatibility provenance from product version and wire site sync check into CI ([#92](https://github.com/heishi1HUMANITY/bloodb/pull/92))
+- **release:** Add automated release-prepare and guarded release-tag workflows ([#95](https://github.com/heishi1HUMANITY/bloodb/pull/95))
+- **release:** Decouple hardcoded version literals and stabilize redirect test ([#97](https://github.com/heishi1HUMANITY/bloodb/pull/97))
+- **pages:** Add decoupled GitHub Pages deployment workflow for site and WASM Playground ([#99](https://github.com/heishi1HUMANITY/bloodb/pull/99))
+
 ## [0.3.2] - 2026-12-31
 
 ### Breaking Changes
@@ -112,7 +138,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Security & operations:** `$jsonSchema` validation, Argon2id multi-user RBAC, HMAC-SHA256 sessions, per-user API keys, Change Streams (SSE & polling), Prometheus `/metrics`, and Primary-to-Replica WAL streaming replication.
   - **Visual identity:** Dark/light adaptive SVG and PNG brand assets ([`assets/`](assets/)) and generator tooling.
 
-[unreleased]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.2...HEAD
+[unreleased]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/heishi1HUMANITY/bloodb/compare/v0.2.1...v0.3.0
