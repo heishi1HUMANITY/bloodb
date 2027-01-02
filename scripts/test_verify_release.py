@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import socketserver
 import subprocess
 import sys
@@ -395,26 +396,41 @@ class VerifyReleaseTests(unittest.TestCase):
 
     def test_fetch_url_bytes_no_redirect_body_drain_and_status_200_enforcement(self):
         redirect_bytes_sent = 0
+        final_requested = threading.Event()
+        redir_finished = threading.Event()
 
         class _RedirectProbeHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 nonlocal redirect_bytes_sent
                 if self.path == "/huge-redir":
-                    total_len = 20 * 1024 * 1024
-                    self.send_response(302)
-                    self.send_header("Location", "/final")
-                    self.send_header("Content-Length", str(total_len))
-                    self.end_headers()
-                    chunk = b"R" * 65536
-                    for _ in range(total_len // len(chunk)):
+                    try:
                         try:
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                            redirect_bytes_sent += len(chunk)
-                        except (BrokenPipeError, ConnectionResetError, OSError):
-                            break
+                            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+                        except OSError:
+                            pass
+                        total_len = 20 * 1024 * 1024
+                        self.send_response(302)
+                        self.send_header("Location", "/final")
+                        self.send_header("Content-Length", str(total_len))
+                        self.end_headers()
+                        chunk = b"R" * 65536
+                        for idx in range(total_len // len(chunk)):
+                            try:
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                                redirect_bytes_sent += len(chunk)
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                break
+                            # Give a non-draining client a chance to close and hit /final
+                            # before kernel loopback buffers accept >2 MiB; a draining client
+                            # never hits /final during the 302 read and consumes all 20 MiB.
+                            if idx == 0:
+                                final_requested.wait(timeout=0.05)
+                    finally:
+                        redir_finished.set()
                     return
                 if self.path == "/final":
+                    final_requested.set()
                     body = b"ok-payload"
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
@@ -446,6 +462,7 @@ class VerifyReleaseTests(unittest.TestCase):
             base = f"http://127.0.0.1:{port}"
             data = vr.fetch_url_bytes(f"{base}/huge-redir", max_bytes=1024)
             self.assertEqual(data, b"ok-payload")
+            self.assertTrue(redir_finished.wait(timeout=5.0), "redirect handler thread did not terminate")
             self.assertLess(redirect_bytes_sent, 2 * 1024 * 1024)
 
             with self.assertRaisesRegex(ValueError, "Unexpected HTTP status 204"):
