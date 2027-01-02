@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -544,7 +545,16 @@ class ReleaseOrchestratorTests(unittest.TestCase):
             )
 
     def test_real_repo_minor_and_major_bump_workflows(self) -> None:
-        for bump, expected_ver in (("minor", "0.4.0"), ("major", "1.0.0")):
+        cur_ssot_ver = vvp.pr.read_package_version(REPO_ROOT)
+        expected_compat_ver = json.loads(
+            (REPO_ROOT / "benchmarks" / "results" / "compat_coverage.json").read_text(encoding="utf-8")
+        )["bloodb_version"]
+        expected_bench_ver = json.loads(
+            (REPO_ROOT / "benchmarks" / "results" / "bench_compare.json").read_text(encoding="utf-8")
+        )["provenance"]["bloodb_version"]
+
+        for bump in ("patch", "minor", "major"):
+            expected_ver = release.bump_semver(cur_ssot_ver, bump)
             with self.subTest(bump=bump, expected_ver=expected_ver):
                 with tempfile.TemporaryDirectory() as tmp:
                     repo_copy = Path(tmp) / "bloodb"
@@ -583,14 +593,15 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                         (repo_copy / "site" / "data" / "site_meta.json").read_text(encoding="utf-8")
                     )
                     self.assertEqual(site_meta["bloodb_version"], expected_ver)
-                    self.assertEqual(site_meta["compat_bloodb_version"], "0.3.2")
-                    self.assertEqual(site_meta["bench_bloodb_version"], "0.3.1")
+                    self.assertEqual(site_meta["compat_bloodb_version"], expected_compat_ver)
+                    self.assertEqual(site_meta["bench_bloodb_version"], expected_bench_ver)
+                    self.assertNotEqual(expected_ver, expected_compat_ver)
 
                     site_compat = json.loads(
                         (repo_copy / "site" / "data" / "compat_coverage.json").read_text(encoding="utf-8")
                     )
-                    self.assertEqual(site_compat["bloodb_version"], "0.3.2")
-                    self.assertEqual(site_compat["provenance"]["bloodb_version"], "0.3.2")
+                    self.assertEqual(site_compat["bloodb_version"], expected_compat_ver)
+                    self.assertEqual(site_compat["provenance"]["bloodb_version"], expected_compat_ver)
 
                     # Default check should pass with 0 unmanaged versions and report provenance staleness + hint
                     check_res = release.cmd_check(repo_copy, manifest_path)
@@ -724,13 +735,14 @@ class ReleaseOrchestratorTests(unittest.TestCase):
         assert ci_parity_cmd is not None
         ci_parity_args = shlex.split(ci_parity_cmd)[2:]
 
-        # Unmodified repo passes both CI and release tag parity commands
+        # Live repo always passes ordinary CI static parity check (whether provenance is aligned or notice-only)
         with mock.patch("sys.stdout", io.StringIO()):
             self.assertEqual(vvp.main(["--repo-root", str(REPO_ROOT), *ci_parity_args]), 0)
-            self.assertEqual(vvp.main(["--repo-root", str(REPO_ROOT), *release_parity_args]), 0)
 
         # After `prepare --bump minor` + `sync`, measured files stay untouched:
         # CI's ordinary PR check exits 0 with a provenance notice, while release.yml's tag gate exits 1.
+        # Once compat_coverage.json matches the bumped product version and artifacts are re-synced,
+        # both ordinary CI (without notice) and release.yml's --strict-provenance gate exit 0.
         with tempfile.TemporaryDirectory() as tmp:
             repo_copy = Path(tmp) / "bloodb"
             shutil.copytree(
@@ -767,6 +779,59 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                 rc_rel = vvp.main(["--repo-root", str(repo_copy), *release_parity_args])
             self.assertEqual(rc_rel, 1)
             self.assertIn("compat_coverage.json", rel_err.getvalue())
+
+            # Align compat_coverage.json provenance to the bumped product version and re-render/sync
+            bumped_ver = vvp.pr.read_package_version(repo_copy)
+            compat_path = repo_copy / "benchmarks" / "results" / "compat_coverage.json"
+            compat_data = json.loads(compat_path.read_text(encoding="utf-8"))
+            compat_data["bloodb_version"] = bumped_ver
+            compat_path.write_text(json.dumps(compat_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_copy / "scripts" / "mongo_compat" / "compat_coverage.py"),
+                    "--repo-root",
+                    str(repo_copy),
+                    "render",
+                    "--write",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            release.cmd_sync(repo_copy, manifest_path)
+
+            ci_aligned_out = io.StringIO()
+            with mock.patch("sys.stdout", ci_aligned_out):
+                rc_ci_aligned = vvp.main(["--repo-root", str(repo_copy), *ci_parity_args])
+            self.assertEqual(rc_ci_aligned, 0)
+            self.assertNotIn("[PROVENANCE NOTICE]", ci_aligned_out.getvalue())
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_rel_aligned = vvp.main(["--repo-root", str(repo_copy), *release_parity_args])
+            self.assertEqual(rc_rel_aligned, 0)
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_release_check_strict = release.main(
+                    ["--repo-root", str(repo_copy), "check", "--strict-provenance"]
+                )
+            self.assertEqual(rc_release_check_strict, 0)
+
+            compat_check_strict = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_copy / "scripts" / "mongo_compat" / "compat_coverage.py"),
+                    "--repo-root",
+                    str(repo_copy),
+                    "check",
+                    "--strict-provenance",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compat_check_strict.returncode, 0, msg=compat_check_strict.stderr)
+            self.assertNotIn("Note: compat_coverage.json was measured on", compat_check_strict.stdout)
 
     def _add_valid_workflows(self, root: Path) -> None:
         wf_dir = root / ".github" / "workflows"

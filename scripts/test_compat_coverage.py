@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 import xml.etree.ElementTree as ET
@@ -214,15 +217,36 @@ class CompatCoverageAccessibilityTests(unittest.TestCase):
                 repo_copy,
                 ignore=shutil.ignore_patterns(".git", "dist", "node_modules", "__pycache__", ".blood"),
             )
+            expected_compat_ver = json.loads(
+                (repo_copy / cc.DEFAULT_COVERAGE_REL).read_text(encoding="utf-8")
+            )["bloodb_version"]
             pkg_path = repo_copy / "app" / "bloodb" / "package.blood"
-            pkg_path.write_text(
-                pkg_path.read_text(encoding="utf-8").replace('version: "0.3.2"', 'version: "0.4.0"'),
-                encoding="utf-8",
-            )
+            old_pkg_text = pkg_path.read_text(encoding="utf-8")
+            ver_match = re.search(r'(?m)^\s*version:\s*"([^"]+)"', old_pkg_text)
+            self.assertIsNotNone(ver_match)
+            assert ver_match is not None
+            cur_ver = ver_match.group(1)
+            maj_s, min_s, _pat_s = cur_ver.split("-", 1)[0].split(".")
+            minor_num = int(min_s) + 1
+            bumped_ver = f"{int(maj_s)}.{minor_num}.0"
+            while bumped_ver in {cur_ver, expected_compat_ver}:
+                minor_num += 1
+                bumped_ver = f"{int(maj_s)}.{minor_num}.0"
 
-            # Default check passes because compat_coverage.json and rendered docs match the measured v0.3.2 run
+            new_pkg_text, sub_count = re.subn(
+                r'(?m)^(\s*version:\s*")([^"]+)(")',
+                rf"\g<1>{bumped_ver}\3",
+                old_pkg_text,
+                count=1,
+            )
+            self.assertEqual(sub_count, 1)
+            self.assertNotEqual(new_pkg_text, old_pkg_text)
+            pkg_path.write_text(new_pkg_text, encoding="utf-8")
+
+            # Default check passes because compat_coverage.json and rendered docs match the measured run
             cov = cc.verify_freshness(repo_copy)
-            self.assertEqual(cov["bloodb_version"], "0.3.2")
+            self.assertEqual(cov["bloodb_version"], expected_compat_ver)
+            self.assertNotEqual(cov["bloodb_version"], bumped_ver)
             self.assertEqual(cc.main(["--repo-root", str(repo_copy), "check"]), 0)
 
             # Strict provenance gate fails closed when measured version lags package.blood
@@ -233,8 +257,25 @@ class CompatCoverageAccessibilityTests(unittest.TestCase):
                 1,
             )
 
-            # Invalid SemVer in compat_coverage.json still fails closed in default mode
+            # Once compat_coverage.json is aligned to package.blood and rendered, strict provenance passes
             cov_path = repo_copy / cc.DEFAULT_COVERAGE_REL
+            aligned_cov = json.loads(cov_path.read_text(encoding="utf-8"))
+            aligned_cov["bloodb_version"] = bumped_ver
+            cov_path.write_text(json.dumps(aligned_cov, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cc.main(["--repo-root", str(repo_copy), "render", "--write"]), 0)
+            strict_cov = cc.verify_freshness(repo_copy, require_current_version=True)
+            self.assertEqual(strict_cov["bloodb_version"], bumped_ver)
+            strict_out = io.StringIO()
+            with contextlib.redirect_stdout(strict_out):
+                self.assertEqual(
+                    cc.main(["--repo-root", str(repo_copy), "check", "--strict-provenance"]),
+                    0,
+                )
+            self.assertIn(f"measured BlooDB v{bumped_ver}", strict_out.getvalue())
+            self.assertNotIn("Note: compat_coverage.json was measured on", strict_out.getvalue())
+
+            # Invalid SemVer in compat_coverage.json still fails closed in default mode
             bad_cov = json.loads(cov_path.read_text(encoding="utf-8"))
             bad_cov["bloodb_version"] = "not-semver"
             cov_path.write_text(json.dumps(bad_cov, indent=2) + "\n", encoding="utf-8")
