@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **BlooDB** — a tiny MongoDB-compatible database (`~6.7 MB`, zero npm dependencies, no Docker) written in pure safe [Blood](https://github.com/anomalyco/blood) for fast tests and local development.
 
-> **Non-Production Notice:** BlooDB `0.3.x` is intended for test suites and local development, not production deployments. The pinned Blood `0.0.28` toolchain is pre-alpha, and its `tls` and cryptography packages have not undergone an independent security audit.
+> **Non-Production Notice:** BlooDB `0.3.x` is intended for test suites and local development, not production deployments. The pinned Blood `0.0.30` toolchain is pre-alpha, and its `tls` and cryptography packages have not undergone an independent security audit.
 
 ---
 
@@ -42,7 +42,7 @@ BlooDB uses a standard **Fork -> Feature Branch -> Pull Request (Squash Merge)**
 ### Prerequisites
 
 - **Clang 16+**, **OpenSSL**, **Python 3.10+**, **Node.js 18.18+**, `curl`, and `tar`
-- **Pinned Blood toolchain (`0.0.28`)** as declared in [`workspace.blood`](workspace.blood)
+- **Pinned Blood toolchain (`0.0.30`)** as declared in [`workspace.blood`](workspace.blood)
 
 Install the pinned Blood toolchain using the repository's SHA-256-verified installer:
 

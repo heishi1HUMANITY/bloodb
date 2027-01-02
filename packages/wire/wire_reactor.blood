@@ -492,6 +492,34 @@ priv fn wire_reactor_handle_writable(mut reactor: WireReactor, mut poller: std.s
     }
 }
 
+priv fn wire_reactor_drain_one_pending_rx(
+    mut reactor: WireReactor,
+    mut poller: std.sys.Poller,
+    tok: u64,
+    host_shared: view std.sync.Shared<std.sync.Mutex<bloodb.command.CommandHost>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if wire_reactor_lookup_key(reactor, tok) is .Some(key) {
+        let max_conns = reactor.max_conns
+        let should_close = false
+        let push_pending = false
+        let upd_res = try {
+            reactor.conns.update(key, |mut conn| {
+                conn.in_pending_rx = false
+                let (close_now, enq) = wire_conn_finish_rx_step(mut conn, mut poller, tok, host_shared, max_conns)
+                should_close = close_now
+                push_pending = enq
+            })?
+        }
+        if upd_res is .Ok(_) {
+            if should_close {
+                wire_reactor_close_conn(mut reactor, mut poller, tok)
+            } else {
+                wire_reactor_enqueue_pending_rx(mut reactor, tok, push_pending)
+            }
+        }
+    }
+}
+
 priv fn wire_reactor_drain_pending_rx(
     mut reactor: WireReactor,
     mut poller: std.sys.Poller,
@@ -500,30 +528,10 @@ priv fn wire_reactor_drain_pending_rx(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if reactor.pending_rx.is_empty() { return }
     let batch = std.mem.take<Vec<u64>>(mut reactor.pending_rx)
-    let max_conns = reactor.max_conns
     let i: u64 = 0u64
     while i < batch.len() {
         if is_stopped() || std.tasks.scope_cancelled() { break }
-        let tok = batch[i]
-        if wire_reactor_lookup_key(reactor, tok) is .Some(key) {
-            let should_close = false
-            let push_pending = false
-            let upd_res = try {
-                reactor.conns.update(key, |mut conn| {
-                    conn.in_pending_rx = false
-                    let (close_now, enq) = wire_conn_finish_rx_step(mut conn, mut poller, tok, host_shared, max_conns)
-                    should_close = close_now
-                    push_pending = enq
-                })?
-            }
-            if upd_res is .Ok(_) {
-                if should_close {
-                    wire_reactor_close_conn(mut reactor, mut poller, tok)
-                } else {
-                    wire_reactor_enqueue_pending_rx(mut reactor, tok, push_pending)
-                }
-            }
-        }
+        wire_reactor_drain_one_pending_rx(mut reactor, mut poller, batch[i], host_shared)
         i = i + 1u64
     }
 }

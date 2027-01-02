@@ -6,7 +6,7 @@ This document describes the internal architecture of BlooDB (`0.3.3`), targeting
 
 ## 1. Design Principles & Pure Safe Blood Invariants
 
-BlooDB is written entirely in **pure safe Blood** (pinned toolchain `0.0.28` in [`workspace.blood`](../workspace.blood)) and compiled to a single ~6.6 MiB standalone native binary with zero external runtime dependencies.
+BlooDB is written entirely in **pure safe Blood** (pinned toolchain `0.0.30` in [`workspace.blood`](../workspace.blood)) and compiled to a single ~6.6 MiB standalone native binary with zero external runtime dependencies.
 
 | Invariant | Enforcement Mechanism |
 | :--- | :--- |
@@ -170,7 +170,7 @@ When `--mongo-port` is enabled, BlooDB runs a non-blocking TCP event loop via `s
 
 ## 7. Known v0.3 Boundaries & v0.4 Roadmap
 
-- **Pre-alpha Toolchain & Unaudited TLS**: Blood `0.0.28` is pre-alpha, and `tls` / cryptography packages carry `tls.Unaudited`. Terminate TLS in front of BlooDB (Caddy, nginx, HAProxy) on untrusted networks and keep `--data` directories `chmod 700`.
+- **Pre-alpha Toolchain & Unaudited TLS**: Blood `0.0.30` is pre-alpha, and `tls` / cryptography packages carry `tls.Unaudited`. Terminate TLS in front of BlooDB (Caddy, nginx, HAProxy) on untrusted networks and keep `--data` directories `chmod 700`.
 - **Optimistic Snapshot Isolation (OSI)**: BlooDB implements OSI with point-read, collection-scan, and DDL conflict detection—not full Serializable Snapshot Isolation (SSI) for arbitrary predicate range phantoms.
 - **Planned for v0.4**:
   1. `SimFs` crash-injection proofs exercising WAL torn writes, failed `fsync` rollbacks, and `BPAG`/`.idx` recovery invariants.

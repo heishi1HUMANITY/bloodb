@@ -689,7 +689,7 @@ await mongod.stop(); // Required in Vitest threads &amp; Jest workers</code></pr
             <summary>Architecture &amp; Internals — pure safe Blood engine and five runtime modes</summary>
             <div class="disclosure-body">
               <p class="body-note">
-                BlooDB is written in pure safe <a href="https://github.com/anomalyco/blood" rel="noopener noreferrer">Blood</a> (<code id="doc-toolchain-ver">0.0.28</code>) with zero <code>unsafe</code> blocks, zero raw C FFI in core packages, compile-time ownership, and explicit capability grants across five packages:
+                BlooDB is written in pure safe <a href="https://github.com/anomalyco/blood" rel="noopener noreferrer">Blood</a> (<code id="doc-toolchain-ver">0.0.30</code>) with zero <code>unsafe</code> blocks, zero raw C FFI in core packages, compile-time ownership, and explicit capability grants across five packages:
               </p>
               <dl class="spec-dl">
                 <dt><code>bloodb.doc</code></dt>
@@ -747,7 +747,7 @@ await mongod.stop(); // Required in Vitest threads &amp; Jest workers</code></pr
                 <strong>BlooDB is intended for local development, CI, and integration testing — not recommended for production deployments yet.</strong>
               </p>
               <ul class="clean-list">
-                <li><strong>Toolchain maturity:</strong> Blood <code>0.0.28</code> is pre-alpha, and its <code>tls</code> and cryptography packages are unaudited. Terminate TLS in front of BlooDB on untrusted networks.</li>
+                <li><strong>Toolchain maturity:</strong> Blood <code>0.0.30</code> is pre-alpha, and its <code>tls</code> and cryptography packages are unaudited. Terminate TLS in front of BlooDB on untrusted networks.</li>
                 <li><strong>Planned for v0.4:</strong> Crash-injection WAL/page proofs, reducing bulk-ingest RSS retention, and replacing <code>O(N^2)</code> 50k checkpoint key-LSN construction.</li>
                 <li><strong>Isolation &amp; filesystem permissions:</strong> Implements Optimistic Snapshot Isolation (not full SSI for range phantoms). Keep durable <code>--data</code> directories <code>chmod 700</code> owned by the BlooDB OS user.</li>
               </ul>
