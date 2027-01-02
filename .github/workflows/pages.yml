@@ -1,0 +1,252 @@
+name: Deploy Website
+
+on:
+  workflow_run:
+    workflows:
+      - Release
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Optional git ref to deploy (empty/'main' for main, or strict release tag vX.Y.Z)"
+        type: string
+        required: false
+        default: ""
+      include_wasm:
+        description: "Build and bundle bloodb.wasm for live in-browser Playground (false deploys Plan C static fallback)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build-site:
+    name: Build & Verify Static Website Bundle
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    outputs:
+      should_deploy: ${{ steps.target.outputs.should_deploy }}
+    steps:
+      - name: Verify manual dispatch targets main
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "ERROR: Manual Deploy Website dispatch must run from refs/heads/main so GitHub Pages OIDC environment claims match main (got '${GITHUB_REF}')" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and checkout target ref
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_INCLUDE_WASM: ${{ inputs.include_wasm }}
+        run: |
+          set -euo pipefail
+          SHOULD_DEPLOY="true"
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ ! "$WORKFLOW_RUN_HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "ERROR: invalid workflow_run.head_sha '${WORKFLOW_RUN_HEAD_SHA}'" >&2
+              exit 1
+            fi
+            if [[ ! "$WORKFLOW_RUN_HEAD_BRANCH" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "ERROR: workflow_run.head_branch '${WORKFLOW_RUN_HEAD_BRANCH}' is not a strict release tag vX.Y.Z" >&2
+              exit 1
+            fi
+            TAG_COMMIT="$(git rev-parse --verify --quiet "refs/tags/${WORKFLOW_RUN_HEAD_BRANCH}^{commit}" || true)"
+            if [[ -z "$TAG_COMMIT" || "$TAG_COMMIT" != "$WORKFLOW_RUN_HEAD_SHA" ]]; then
+              echo "ERROR: refs/tags/${WORKFLOW_RUN_HEAD_BRANCH} ('${TAG_COMMIT:-missing}') does not match workflow_run.head_sha '${WORKFLOW_RUN_HEAD_SHA}'" >&2
+              exit 1
+            fi
+            TAG_CHECK="$(python3 - "$WORKFLOW_RUN_HEAD_BRANCH" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          target = sys.argv[1]
+          sem_re = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          if not sem_re.fullmatch(target):
+              raise SystemExit(1)
+
+          def parse_ver(tag: str) -> tuple[int, int, int]:
+              return tuple(int(part) for part in tag[1:].split("."))  # type: ignore[return-value]
+
+          target_ver = parse_ver(target)
+          tags = subprocess.check_output(["git", "tag", "--list", "v*"], text=True).splitlines()
+          latest_ver = max((parse_ver(t) for t in tags if sem_re.fullmatch(t)), default=target_ver)
+          if target_ver < latest_ver:
+              print(f"SKIP:v{latest_ver[0]}.{latest_ver[1]}.{latest_ver[2]}")
+          else:
+              print("DEPLOY")
+          PY
+            )"
+            if [[ "$TAG_CHECK" == SKIP:* ]]; then
+              LATEST_TAG="${TAG_CHECK#SKIP:}"
+              echo "Skipping automatic website deploy for older tag '${WORKFLOW_RUN_HEAD_BRANCH}' (latest release tag is '${LATEST_TAG}'); use manual workflow_dispatch to roll back intentionally."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              echo "include_wasm=false" >> "$GITHUB_OUTPUT"
+              echo "resolved_label=${WORKFLOW_RUN_HEAD_BRANCH}" >> "$GITHUB_OUTPUT"
+              echo "resolved_sha=${TAG_COMMIT}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git checkout --detach "$TAG_COMMIT"
+            INCLUDE_WASM="true"
+            RESOLVED_LABEL="$WORKFLOW_RUN_HEAD_BRANCH"
+          else
+            TRIMMED_REF="${INPUT_REF}"
+            if [[ -z "$TRIMMED_REF" || "$TRIMMED_REF" == "main" || "$TRIMMED_REF" == "refs/heads/main" ]]; then
+              git checkout --detach origin/main
+              RESOLVED_LABEL="main"
+            elif [[ "$TRIMMED_REF" =~ ^(refs/tags/)?(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]; then
+              TAG_NAME="${BASH_REMATCH[2]}"
+              if ! git rev-parse --verify --quiet "refs/tags/${TAG_NAME}^{commit}" >/dev/null; then
+                echo "ERROR: release tag '${TAG_NAME}' does not exist in repository" >&2
+                exit 1
+              fi
+              git checkout --detach "refs/tags/${TAG_NAME}^{commit}"
+              RESOLVED_LABEL="${TAG_NAME}"
+            else
+              echo "ERROR: unsupported deploy ref '${TRIMMED_REF}' (expected empty/'main' or strict release tag vX.Y.Z)" >&2
+              exit 1
+            fi
+            if [[ "$INPUT_INCLUDE_WASM" == "false" ]]; then
+              INCLUDE_WASM="false"
+            else
+              INCLUDE_WASM="true"
+            fi
+          fi
+
+          if [[ ! -f site/index.html || ! -f scripts/build_site.py ]]; then
+            echo "ERROR: checked-out ref '${RESOLVED_LABEL}' ($(git rev-parse HEAD)) does not contain site/index.html and scripts/build_site.py" >&2
+            exit 1
+          fi
+
+          RESOLVED_SHA="$(git rev-parse HEAD)"
+          echo "Resolved website deploy target: ${RESOLVED_LABEL} (${RESOLVED_SHA}), include_wasm=${INCLUDE_WASM}"
+          echo "should_deploy=${SHOULD_DEPLOY}" >> "$GITHUB_OUTPUT"
+          echo "include_wasm=${INCLUDE_WASM}" >> "$GITHUB_OUTPUT"
+          echo "resolved_label=${RESOLVED_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "resolved_sha=${RESOLVED_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        if: steps.target.outputs.should_deploy == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Verify site generated data, SVGs, and static fallback smoke
+        if: steps.target.outputs.should_deploy == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/build_site.py check
+          python3 scripts/site_smoke.py -v
+
+      - name: Ensure required system tools for WASM build (wasm-ld, clang, python3)
+        if: steps.target.outputs.should_deploy == 'true' && steps.target.outputs.include_wasm == 'true'
+        run: |
+          set -euo pipefail
+          missing=()
+          command -v wasm-ld >/dev/null 2>&1 || missing+=(lld)
+          command -v clang >/dev/null 2>&1 || missing+=(clang)
+          command -v python3 >/dev/null 2>&1 || missing+=(python3)
+          command -v curl >/dev/null 2>&1 || missing+=(curl)
+          command -v tar >/dev/null 2>&1 || missing+=(tar)
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+          wasm-ld --version | head -n 1
+
+      - name: Cache verified Blood release archive
+        if: steps.target.outputs.should_deploy == 'true' && steps.target.outputs.include_wasm == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/blood-ci-archives
+          key: blood-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'package.blood') }}
+
+      - name: Install pinned Blood toolchain and fetch locked dependencies
+        if: steps.target.outputs.should_deploy == 'true' && steps.target.outputs.include_wasm == 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/install_blood_ci.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood pkg fetch
+          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            echo "ERROR: blood pkg fetch modified tracked files (package.lock out of sync)" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+      - name: Build, stage, and verify live WASM Playground
+        if: steps.target.outputs.should_deploy == 'true' && steps.target.outputs.include_wasm == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/build_site.py sync --build-wasm --opt z
+          python3 scripts/site_smoke.py --require-wasm -v
+          node wasm/harness/run_wasm_parity.mjs --wasm site/wasm/bloodb.wasm --out "$RUNNER_TEMP/wasm-parity.json"
+
+      - name: Stage clean static Pages directory
+        if: steps.target.outputs.should_deploy == 'true'
+        env:
+          INCLUDE_WASM: ${{ steps.target.outputs.include_wasm }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/pages-dist"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp -R site/index.html site/assets site/css site/data site/js "$STAGE_DIR/"
+          if [[ "$INCLUDE_WASM" == "true" ]]; then
+            test -s site/wasm/bloodb.wasm
+            mkdir -p "$STAGE_DIR/wasm"
+            cp site/wasm/bloodb.wasm "$STAGE_DIR/wasm/bloodb.wasm"
+          fi
+          for req in index.html css/style.css js/app.js data/site_meta.json data/compat_coverage.json data/bench_summary.json; do
+            if [[ ! -s "$STAGE_DIR/$req" ]]; then
+              echo "ERROR: staged Pages bundle is missing required asset '$req'" >&2
+              exit 1
+            fi
+          done
+
+      - name: Upload GitHub Pages artifact
+        if: steps.target.outputs.should_deploy == 'true'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/pages-dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: [build-site]
+    if: needs.build-site.outputs.should_deploy == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    timeout-minutes: 10
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
