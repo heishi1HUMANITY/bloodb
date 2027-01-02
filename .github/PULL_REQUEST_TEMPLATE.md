@@ -29,3 +29,4 @@ Run the checks relevant to your changes (CI runs the full suite):
 - [ ] `package.lock` is untouched (or toolchain/dependency changes were explicitly approved by a maintainer).
 - [ ] Any visual/brand or third-party assets are open/compatible-licensed and preserve BlooDB logo geometry (`assets/VI_GUIDELINES.md`, `assets/svg/`).
 - [ ] No unrelated files, temporary artifacts, or internal planning notes are included.
+- [ ] PR title follows Conventional Commits (`<type>(<scope>): <summary>`), and `CHANGELOG.md` is not hand-edited (`scripts/release_notes.py` generates it at release time; include a `## Migration` section if breaking, or `release-note:skip` if purely internal).

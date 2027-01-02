@@ -1,6 +1,6 @@
 # BlooDB Architecture
 
-This document describes the internal architecture of BlooDB (`0.3.2`), targeting systems and DBMS engineers as well as contributors working across the Blood workspace.
+This document describes the internal architecture of BlooDB (`0.3.3`), targeting systems and DBMS engineers as well as contributors working across the Blood workspace.
 
 ---
 

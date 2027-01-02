@@ -30,4 +30,4 @@ python3 scripts/build_site.py check
 python3 -m http.server 8080 --directory site
 ```
 
-For GitHub Pages or Cloudflare Pages deployment, run `python3 scripts/build_site.py sync --build-wasm --opt z` in your Pages build step and publish `site/` with `Content-Type: application/wasm` for `.wasm` assets.
+For GitHub Pages, enable **Settings -> Pages -> Build and deployment -> Source: GitHub Actions** and use [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) (deploys automatically after `.github/workflows/release.yml` succeeds, or independently via `workflow_dispatch` with an `include_wasm` toggle). For Cloudflare Pages or external hosts, run `python3 scripts/build_site.py sync --build-wasm --opt z` in your build step and publish `site/` with `Content-Type: application/wasm` for `.wasm` assets.

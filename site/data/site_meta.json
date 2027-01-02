@@ -1,8 +1,8 @@
 {
-  "bloodb_version": "0.3.2",
+  "bloodb_version": "0.3.3",
   "blood_toolchain": "0.0.30",
-  "compat_bloodb_version": "0.3.2",
-  "compat_verified_date": "2026-12-30",
+  "compat_bloodb_version": "0.3.3",
+  "compat_verified_date": "2027-01-02",
   "bench_bloodb_version": "0.3.1",
   "bench_measured_date": "2026-12-30",
   "repo_url": "https://github.com/heishi1HUMANITY/bloodb"

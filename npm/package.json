@@ -1,6 +1,6 @@
 {
   "name": "@bloodb/bloodb",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Fast ~6.7 MB standalone MongoDB-compatible database in pure safe Blood for tests & local dev",
   "license": "MIT",
   "repository": {

@@ -12,11 +12,14 @@ Subcommands:
            or historical files.
   check    Enforce manifest integrity, SemVer parity, and unmanaged product
            version literal detection.
+  audit    Run comprehensive offline (and optional --online) release health
+           and workflow security checks.
 """
 
 from __future__ import annotations
 
 import argparse
+from functools import cmp_to_key
 import hashlib
 import json
 import os
@@ -25,6 +28,9 @@ import re
 import subprocess
 import sys
 from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -32,10 +38,16 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import build_site  # noqa: E402
 import package_release as pr  # noqa: E402
+import release_notes as rn  # noqa: E402
+import verify_examples as ve  # noqa: E402
 import verify_version_parity as vvp  # noqa: E402
 
 REPO_ROOT = SCRIPTS_DIR.parent
 DEFAULT_MANIFEST_REL = Path("scripts/release_manifest.json")
+DEFAULT_GITHUB_REPO = "heishi1HUMANITY/bloodb"
+NPM_PACKAGE_NAME = "@bloodb/bloodb"
+RELEASE_PLATFORMS: tuple[str, ...] = ("linux-x64", "linux-arm64", "darwin-arm64")
+ACTION_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 SEMVER_STRICT_RE = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -765,6 +777,768 @@ def cmd_check(
     }
 
 
+def _make_audit_check(
+    check_id: str,
+    scope: str,
+    status: str,
+    summary: str,
+    *,
+    details: dict[str, Any] | None = None,
+    errors: list[str] | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": check_id,
+        "scope": scope,
+        "status": status,
+        "summary": summary,
+        "details": details or {},
+        "errors": list(errors or []),
+        "warnings": list(warnings or []),
+    }
+
+
+def _detect_github_repo(repo_root: Path) -> str:
+    try:
+        return rn.infer_github_repo(repo_root)
+    except Exception:  # noqa: BLE001
+        return DEFAULT_GITHUB_REPO
+
+
+def _read_bench_compare_provenance(repo_root: Path) -> dict[str, Any]:
+    bench_file = repo_root / "benchmarks" / "results" / "bench_compare.json"
+    if not bench_file.is_file():
+        raise FileNotFoundError(f"benchmarks/results/bench_compare.json not found: {bench_file}")
+    try:
+        data = json.loads(bench_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in {bench_file}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {bench_file}")
+    prov_raw = data.get("provenance")
+    if not isinstance(prov_raw, dict):
+        raise ValueError(f"Missing 'provenance' object in {bench_file}")
+    ver = prov_raw.get("bloodb_version")
+    if not isinstance(ver, str) or not pr.SEMVER_RE.fullmatch(ver):
+        raise ValueError(f"Invalid provenance.bloodb_version in {bench_file}: {ver!r}")
+    prov: dict[str, Any] = {"bloodb_version": ver}
+    if isinstance(prov_raw.get("bloodb_commit"), str) and prov_raw["bloodb_commit"].strip():
+        prov["bloodb_commit"] = prov_raw["bloodb_commit"].strip()
+    if isinstance(prov_raw.get("measured_date"), str) and prov_raw["measured_date"].strip():
+        prov["measured_date"] = prov_raw["measured_date"].strip()
+    return prov
+
+
+def _audit_version_parity(
+    repo_root: Path, manifest_path: Path
+) -> tuple[dict[str, Any], str | None]:
+    try:
+        res = cmd_check(repo_root, manifest_path, strict_provenance=False)
+    except Exception as exc:  # noqa: BLE001
+        return (
+            _make_audit_check(
+                "version_parity",
+                "offline",
+                "fail",
+                f"Version parity check failed: {exc}",
+                errors=[str(exc)],
+            ),
+            None,
+        )
+
+    ssot_version = res.get("version")
+    errors = list(res.get("errors", []))
+    n_sync = len(res.get("synchronized", {}))
+    n_unmanaged = len(res.get("unmanaged_versions", []))
+    details = {
+        "version": ssot_version,
+        "synchronized_count": n_sync,
+        "unmanaged_count": n_unmanaged,
+    }
+    if errors:
+        return (
+            _make_audit_check(
+                "version_parity",
+                "offline",
+                "fail",
+                f"Version SSOT parity failed with {len(errors)} error(s).",
+                details=details,
+                errors=errors,
+            ),
+            ssot_version,
+        )
+    return (
+        _make_audit_check(
+            "version_parity",
+            "offline",
+            "pass",
+            f"v{ssot_version} SSOT + {n_sync} synchronized targets in parity; 0 unmanaged version literals.",
+            details=details,
+        ),
+        ssot_version,
+    )
+
+
+def _audit_provenance_freshness(
+    repo_root: Path, ssot_version: str | None, *, strict: bool
+) -> dict[str, Any]:
+    if not ssot_version:
+        return _make_audit_check(
+            "provenance_freshness",
+            "offline",
+            "fail",
+            "Cannot verify provenance freshness because SSOT version could not be read.",
+            errors=["Missing SSOT version from app/bloodb/package.blood"],
+        )
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    details: dict[str, Any] = {"ssot_version": ssot_version}
+
+    try:
+        compat_prov = vvp.read_compat_coverage_provenance(repo_root)
+        compat_ver = compat_prov["bloodb_version"]
+        compat_matches = compat_ver == ssot_version
+        compat_prov["matches_ssot"] = compat_matches
+        details["compat_coverage"] = compat_prov
+        if not compat_matches:
+            msg = (
+                f"benchmarks/results/compat_coverage.json measured on v{compat_ver} "
+                f"(SSOT is v{ssot_version}); {COMPAT_REVALIDATE_HINT}"
+            )
+            if strict:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"compat_coverage.json provenance error: {exc}")
+
+    try:
+        bench_prov = _read_bench_compare_provenance(repo_root)
+        bench_ver = bench_prov["bloodb_version"]
+        bench_matches = bench_ver == ssot_version
+        bench_prov["matches_ssot"] = bench_matches
+        details["bench_compare"] = bench_prov
+        if not bench_matches:
+            msg = (
+                f"benchmarks/results/bench_compare.json measured on v{bench_ver} "
+                f"(SSOT is v{ssot_version})"
+            )
+            if strict:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"bench_compare.json provenance error: {exc}")
+
+    if errors:
+        return _make_audit_check(
+            "provenance_freshness",
+            "offline",
+            "fail",
+            f"Provenance freshness failed ({len(errors)} error(s)).",
+            details=details,
+            errors=errors,
+            warnings=warnings,
+        )
+    if warnings:
+        return _make_audit_check(
+            "provenance_freshness",
+            "offline",
+            "warn",
+            f"Measured provenance lags behind v{ssot_version} ({len(warnings)} notice(s); pass --strict to fail).",
+            details=details,
+            warnings=warnings,
+        )
+    return _make_audit_check(
+        "provenance_freshness",
+        "offline",
+        "pass",
+        f"compat_coverage.json and bench_compare.json match v{ssot_version}.",
+        details=details,
+    )
+
+
+def _audit_changelog_integrity(repo_root: Path, ssot_version: str | None) -> dict[str, Any]:
+    if not ssot_version:
+        return _make_audit_check(
+            "changelog_integrity",
+            "offline",
+            "fail",
+            "Cannot verify CHANGELOG.md because SSOT version could not be read.",
+            errors=["Missing SSOT version from app/bloodb/package.blood"],
+        )
+
+    changelog_path = repo_root / "CHANGELOG.md"
+    if not changelog_path.is_file():
+        return _make_audit_check(
+            "changelog_integrity",
+            "offline",
+            "fail",
+            "CHANGELOG.md not found.",
+            errors=[f"CHANGELOG.md not found: {changelog_path}"],
+        )
+
+    try:
+        changelog_text = changelog_path.read_text(encoding="utf-8")
+        extracted = rn.extract_version_notes(changelog_text=changelog_text, version=ssot_version)
+    except Exception as exc:  # noqa: BLE001
+        return _make_audit_check(
+            "changelog_integrity",
+            "offline",
+            "fail",
+            f"CHANGELOG.md missing or invalid section for v{ssot_version}.",
+            details={"version": ssot_version},
+            errors=[str(exc)],
+        )
+
+    if not extracted.strip():
+        return _make_audit_check(
+            "changelog_integrity",
+            "offline",
+            "fail",
+            f"CHANGELOG.md section for v{ssot_version} is empty.",
+            details={"version": ssot_version},
+            errors=[f"Extracted release notes for v{ssot_version} are empty"],
+        )
+
+    line_count = len(extracted.strip().splitlines())
+    return _make_audit_check(
+        "changelog_integrity",
+        "offline",
+        "pass",
+        f"CHANGELOG.md contains non-empty release notes for v{ssot_version} ({line_count} line(s)).",
+        details={"version": ssot_version, "lines": line_count},
+    )
+
+
+def _audit_site_sync(repo_root: Path) -> dict[str, Any]:
+    try:
+        drifts = build_site.check_site(repo_root)
+    except Exception as exc:  # noqa: BLE001
+        return _make_audit_check(
+            "site_sync",
+            "offline",
+            "fail",
+            f"Static site sync check failed: {exc}",
+            errors=[str(exc)],
+        )
+
+    if drifts:
+        return _make_audit_check(
+            "site_sync",
+            "offline",
+            "fail",
+            f"Static site assets out of sync ({len(drifts)} file(s)).",
+            details={"drifts": drifts},
+            errors=drifts,
+        )
+
+    return _make_audit_check(
+        "site_sync",
+        "offline",
+        "pass",
+        "site/data, site/assets/svg, and site/js/bloodb_wasm_client.mjs are in sync.",
+        details={"drifts": []},
+    )
+
+
+def _collect_yaml_tokens(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                out.append(k)
+            _collect_yaml_tokens(v, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_yaml_tokens(item, out)
+
+
+def _is_sha_pinned_action(uses_ref: str) -> bool:
+    ref = uses_ref.strip()
+    if not ref:
+        return False
+    if ref.startswith("./") or ref.startswith("../") or ref.startswith("docker://"):
+        return True
+    if "@" not in ref:
+        return False
+    _, pin = ref.rsplit("@", 1)
+    return bool(ACTION_SHA_RE.fullmatch(pin.strip()))
+
+
+def _audit_workflow_security(repo_root: Path) -> dict[str, Any]:
+    wf_dir = repo_root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return _make_audit_check(
+            "workflow_security",
+            "offline",
+            "fail",
+            "Workflow directory .github/workflows not found.",
+            errors=[f"Directory not found: {wf_dir}"],
+        )
+
+    wf_files = sorted(
+        p for p in wf_dir.iterdir() if p.is_file() and p.suffix in (".yml", ".yaml")
+    )
+    if not wf_files:
+        return _make_audit_check(
+            "workflow_security",
+            "offline",
+            "fail",
+            "No GitHub Actions workflow files found under .github/workflows.",
+            errors=["No .yml/.yaml workflow files found"],
+        )
+
+    errors: list[str] = []
+    audited_workflows: list[str] = []
+    checked_actions = 0
+
+    for wf_path in wf_files:
+        rel = wf_path.relative_to(repo_root).as_posix()
+        audited_workflows.append(rel)
+        raw_text = wf_path.read_text(encoding="utf-8")
+        try:
+            parsed = ve.validate_yaml_structure(raw_text, rel)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{rel}: YAML validation failed: {exc}")
+            continue
+
+        top_perms = parsed.get("permissions")
+        if not isinstance(top_perms, dict) or not top_perms:
+            errors.append(f"{rel}: missing explicit top-level 'permissions:' block")
+
+        jobs = parsed.get("jobs")
+        if not isinstance(jobs, dict) or not jobs:
+            errors.append(f"{rel}: missing or empty 'jobs:' mapping")
+            continue
+
+        for job_name, job_cfg in jobs.items():
+            if not isinstance(job_cfg, dict):
+                continue
+            job_uses = job_cfg.get("uses")
+            if isinstance(job_uses, str):
+                checked_actions += 1
+                if not _is_sha_pinned_action(job_uses):
+                    errors.append(
+                        f"{rel} (job {job_name}): unpinned reusable workflow uses={job_uses!r} (expected 40-hex SHA)"
+                    )
+            steps = job_cfg.get("steps")
+            if isinstance(steps, list):
+                for idx, step in enumerate(steps, start=1):
+                    if not isinstance(step, dict):
+                        continue
+                    step_uses = step.get("uses")
+                    if isinstance(step_uses, str):
+                        checked_actions += 1
+                        if not _is_sha_pinned_action(step_uses):
+                            step_label = step.get("name") or f"step #{idx}"
+                            errors.append(
+                                f"{rel} ({job_name} / {step_label}): unpinned action uses={step_uses!r} (expected 40-hex SHA)"
+                            )
+
+        if wf_path.name == "release.yml":
+            has_id_token_write = (
+                isinstance(top_perms, dict) and top_perms.get("id-token") == "write"
+            )
+            publish_npm_job = jobs.get("publish-npm")
+            if isinstance(publish_npm_job, dict):
+                job_perms = publish_npm_job.get("permissions")
+                if isinstance(job_perms, dict) and job_perms.get("id-token") == "write":
+                    has_id_token_write = True
+            else:
+                for job_cfg in jobs.values():
+                    if isinstance(job_cfg, dict):
+                        job_perms = job_cfg.get("permissions")
+                        if isinstance(job_perms, dict) and job_perms.get("id-token") == "write":
+                            has_id_token_write = True
+            if not has_id_token_write:
+                errors.append(
+                    f"{rel}: missing 'id-token: write' permission required for npm Trusted Publishing (OIDC)"
+                )
+
+            tokens: list[str] = []
+            _collect_yaml_tokens(parsed, tokens)
+            if any("NPM_TOKEN" in tok for tok in tokens):
+                errors.append(
+                    f"{rel}: references NPM_TOKEN (violates npm Trusted Publishing OIDC-only policy)"
+                )
+
+    details = {
+        "workflows": audited_workflows,
+        "actions_checked": checked_actions,
+    }
+    if errors:
+        return _make_audit_check(
+            "workflow_security",
+            "offline",
+            "fail",
+            f"Workflow security audit failed with {len(errors)} violation(s) across {len(audited_workflows)} workflow(s).",
+            details=details,
+            errors=errors,
+        )
+
+    return _make_audit_check(
+        "workflow_security",
+        "offline",
+        "pass",
+        f"Audited {len(audited_workflows)} workflow(s) and {checked_actions} action reference(s): all SHA-pinned, explicit permissions, OIDC policy verified.",
+        details=details,
+    )
+
+
+def _query_git_release_tags(repo_root: Path) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "tag", "--list", "v*"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git tag --list failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+    valid_versions: list[str] = []
+    for line in proc.stdout.splitlines():
+        tag = line.strip()
+        if not tag.startswith("v"):
+            continue
+        ver = tag[1:]
+        try:
+            parse_semver(ver)
+        except ValueError:
+            continue
+        valid_versions.append(ver)
+    valid_versions.sort(key=cmp_to_key(compare_semver))
+    return [f"v{ver}" for ver in valid_versions]
+
+
+def _fetch_github_release(repo: str, tag: str) -> dict[str, Any]:
+    proc = subprocess.run(
+        [
+            "gh",
+            "release",
+            "view",
+            tag,
+            "--repo",
+            repo,
+            "--json",
+            "tagName,isDraft,isPrerelease,assets,url",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"gh release view {tag} --repo {repo} failed ({proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Malformed JSON from gh release view: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected non-object response from gh release view")
+    return data
+
+
+def _fetch_npm_latest_version(package_name: str = NPM_PACKAGE_NAME) -> str:
+    encoded = urllib.parse.quote(package_name, safe="")
+    url = f"https://registry.npmjs.org/{encoded}/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "BlooDB-Release-Audit",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                raise RuntimeError(f"npm registry returned HTTP {status} for {url}")
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Failed to query npm registry {url}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Malformed JSON from npm registry {url}: {exc}") from exc
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("version"), str):
+        raise RuntimeError(f"npm registry response missing 'version' field for {package_name}")
+    ver = payload["version"].strip()
+    parse_semver(ver)
+    return ver
+
+
+def _audit_online_git_tag(repo_root: Path, ssot_version: str | None) -> dict[str, Any]:
+    if not ssot_version:
+        return _make_audit_check(
+            "online_git_tag",
+            "online",
+            "fail",
+            "Cannot check git tags because SSOT version could not be read.",
+            errors=["Missing SSOT version from app/bloodb/package.blood"],
+        )
+
+    expected_tag = f"v{ssot_version}"
+    try:
+        tags = _query_git_release_tags(repo_root)
+    except Exception as exc:  # noqa: BLE001
+        return _make_audit_check(
+            "online_git_tag",
+            "online",
+            "fail",
+            f"Failed to query git tags: {exc}",
+            details={"expected_tag": expected_tag},
+            errors=[str(exc)],
+        )
+
+    latest_tag = tags[-1] if tags else None
+    details = {
+        "expected_tag": expected_tag,
+        "latest_tag": latest_tag,
+        "tag_count": len(tags),
+    }
+    errors: list[str] = []
+    if not tags:
+        errors.append(f"No SemVer vX.Y.Z git tags found (expected {expected_tag})")
+    else:
+        if expected_tag not in tags:
+            errors.append(f"Expected release tag {expected_tag} not found (latest tag: {latest_tag})")
+        elif latest_tag != expected_tag:
+            errors.append(f"Latest git tag is {latest_tag}, which differs from SSOT tag {expected_tag}")
+
+    if errors:
+        return _make_audit_check(
+            "online_git_tag",
+            "online",
+            "fail",
+            f"Git tag drift detected (expected {expected_tag}, latest {latest_tag}).",
+            details=details,
+            errors=errors,
+        )
+
+    return _make_audit_check(
+        "online_git_tag",
+        "online",
+        "pass",
+        f"Latest git tag {latest_tag} matches SSOT v{ssot_version}.",
+        details=details,
+    )
+
+
+def _audit_online_github_release(repo: str, ssot_version: str | None) -> dict[str, Any]:
+    if not ssot_version:
+        return _make_audit_check(
+            "online_github_release",
+            "online",
+            "fail",
+            "Cannot check GitHub Release because SSOT version could not be read.",
+            errors=["Missing SSOT version from app/bloodb/package.blood"],
+        )
+
+    tag = f"v{ssot_version}"
+    expected_assets = [
+        "SHA256SUMS.txt",
+        *(f"bloodb-v{ssot_version}-{plat}.tar.gz" for plat in RELEASE_PLATFORMS),
+    ]
+    try:
+        rel_data = _fetch_github_release(repo, tag)
+    except Exception as exc:  # noqa: BLE001
+        return _make_audit_check(
+            "online_github_release",
+            "online",
+            "fail",
+            f"Failed to query GitHub Release {tag} in {repo}.",
+            details={"repo": repo, "tag": tag, "expected_assets": expected_assets},
+            errors=[str(exc)],
+        )
+
+    raw_assets = rel_data.get("assets")
+    asset_names: list[str] = []
+    if isinstance(raw_assets, list):
+        for item in raw_assets:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                asset_names.append(item["name"])
+            elif isinstance(item, str):
+                asset_names.append(item)
+
+    missing_assets = [name for name in expected_assets if name not in asset_names]
+    actual_tag = rel_data.get("tagName")
+    is_draft = rel_data.get("isDraft") is True
+    is_prerelease = rel_data.get("isPrerelease") is True
+    try:
+        is_stable_ssot = len(parse_semver(ssot_version)[3]) == 0
+    except ValueError:
+        is_stable_ssot = True
+
+    errors: list[str] = []
+    if not isinstance(actual_tag, str) or actual_tag != tag:
+        errors.append(
+            f"GitHub Release tagName mismatch: got {actual_tag!r}, expected {tag!r}"
+        )
+    if is_draft:
+        errors.append(f"GitHub Release {tag} is still a draft")
+    if is_stable_ssot and is_prerelease:
+        errors.append(
+            f"GitHub Release {tag} is marked as a prerelease for stable SSOT version {ssot_version}"
+        )
+    if missing_assets:
+        errors.append(f"GitHub Release {tag} missing required asset(s): {', '.join(missing_assets)}")
+
+    details = {
+        "repo": repo,
+        "tag": tag,
+        "tag_name": actual_tag,
+        "url": rel_data.get("url", ""),
+        "is_draft": is_draft,
+        "is_prerelease": is_prerelease,
+        "expected_assets": expected_assets,
+        "present_assets": sorted(asset_names),
+        "missing_assets": missing_assets,
+    }
+    if errors:
+        return _make_audit_check(
+            "online_github_release",
+            "online",
+            "fail",
+            f"GitHub Release {tag} verification failed ({len(errors)} issue(s)).",
+            details=details,
+            errors=errors,
+        )
+
+    return _make_audit_check(
+        "online_github_release",
+        "online",
+        "pass",
+        f"GitHub Release {tag} published with SHA256SUMS.txt and all {len(RELEASE_PLATFORMS)} platform tarballs.",
+        details=details,
+    )
+
+
+def _audit_online_npm_registry(ssot_version: str | None) -> dict[str, Any]:
+    if not ssot_version:
+        return _make_audit_check(
+            "online_npm_registry",
+            "online",
+            "fail",
+            "Cannot check npm registry because SSOT version could not be read.",
+            errors=["Missing SSOT version from app/bloodb/package.blood"],
+        )
+
+    try:
+        npm_ver = _fetch_npm_latest_version(NPM_PACKAGE_NAME)
+    except Exception as exc:  # noqa: BLE001
+        return _make_audit_check(
+            "online_npm_registry",
+            "online",
+            "fail",
+            f"Failed to query npm registry for {NPM_PACKAGE_NAME}.",
+            details={"package": NPM_PACKAGE_NAME, "expected_version": ssot_version},
+            errors=[str(exc)],
+        )
+
+    details = {
+        "package": NPM_PACKAGE_NAME,
+        "expected_version": ssot_version,
+        "published_version": npm_ver,
+    }
+    if npm_ver != ssot_version:
+        return _make_audit_check(
+            "online_npm_registry",
+            "online",
+            "fail",
+            f"npm registry drift: {NPM_PACKAGE_NAME}@latest is {npm_ver}, expected {ssot_version}.",
+            details=details,
+            errors=[f"{NPM_PACKAGE_NAME}@latest={npm_ver!r} (expected {ssot_version!r})"],
+        )
+
+    return _make_audit_check(
+        "online_npm_registry",
+        "online",
+        "pass",
+        f"npm registry {NPM_PACKAGE_NAME}@latest matches v{ssot_version}.",
+        details=details,
+    )
+
+
+def cmd_audit(
+    repo_root: Path,
+    manifest_path: Path,
+    *,
+    online: bool = False,
+    strict: bool = False,
+    repo: str | None = None,
+) -> dict[str, Any]:
+    resolved_repo = repo.strip() if isinstance(repo, str) and repo.strip() else _detect_github_repo(repo_root)
+
+    checks: list[dict[str, Any]] = []
+    parity_check, ssot_version = _audit_version_parity(repo_root, manifest_path)
+    checks.append(parity_check)
+    checks.append(_audit_provenance_freshness(repo_root, ssot_version, strict=strict))
+    checks.append(_audit_changelog_integrity(repo_root, ssot_version))
+    checks.append(_audit_site_sync(repo_root))
+    checks.append(_audit_workflow_security(repo_root))
+
+    if online:
+        checks.append(_audit_online_git_tag(repo_root, ssot_version))
+        checks.append(_audit_online_github_release(resolved_repo, ssot_version))
+        checks.append(_audit_online_npm_registry(ssot_version))
+
+    if strict:
+        for chk in checks:
+            if chk["status"] == "warn":
+                chk["status"] = "fail"
+                chk["errors"].extend(chk["warnings"])
+
+    counts = {
+        "pass": sum(1 for c in checks if c["status"] == "pass"),
+        "warn": sum(1 for c in checks if c["status"] == "warn"),
+        "fail": sum(1 for c in checks if c["status"] == "fail"),
+        "total": len(checks),
+    }
+    return {
+        "ok": counts["fail"] == 0,
+        "version": ssot_version,
+        "repo": resolved_repo,
+        "online": online,
+        "strict": strict,
+        "summary": counts,
+        "checks": checks,
+    }
+
+
+def _format_audit_human(report: dict[str, Any]) -> str:
+    counts = report["summary"]
+    ver_label = f"v{report['version']}" if report.get("version") else "unknown"
+    mode_bits = ["online" if report["online"] else "offline"]
+    if report["strict"]:
+        mode_bits.append("strict")
+    mode_str = ", ".join(mode_bits)
+
+    if not report["ok"]:
+        header = f"[RELEASE AUDIT FAIL] {ver_label} ({report['repo']}; {mode_str})"
+    elif counts["warn"] > 0:
+        header = f"[RELEASE AUDIT OK WITH WARNINGS] {ver_label} ({report['repo']}; {mode_str})"
+    else:
+        header = f"[RELEASE AUDIT OK] {ver_label} ({report['repo']}; {mode_str})"
+
+    lines = [
+        header,
+        f"Summary: {counts['pass']} passed, {counts['warn']} warning(s), {counts['fail']} failed ({counts['total']} total)",
+    ]
+    for chk in report["checks"]:
+        tag = chk["status"].upper()
+        lines.append(f"  [{tag}] {chk['id']} ({chk['scope']}): {chk['summary']}")
+        for warn in chk.get("warnings", []):
+            lines.append(f"    ! {warn}")
+        for err in chk.get("errors", []):
+            lines.append(f"    - {err}")
+    return "\n".join(lines)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="BlooDB release automation orchestrator (SSOT, sync, hygiene checks)."
@@ -816,12 +1590,40 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Require measured compatibility provenance in benchmarks/results/compat_coverage.json to match SSOT version (release gate).",
     )
+
+    p_audit = sub.add_parser(
+        "audit",
+        help="Run comprehensive offline (and optional --online) release health and workflow security checks.",
+    )
+    p_audit.add_argument(
+        "--online",
+        action="store_true",
+        help="Also query git release tags, GitHub Release assets, and npm registry version.",
+    )
+    p_audit.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat warnings (such as stale benchmark/compat provenance) as failures.",
+    )
+    p_audit.add_argument(
+        "--repo",
+        type=str,
+        default=None,
+        help=f"GitHub repository in owner/repo format (default: auto-detected from origin or {DEFAULT_GITHUB_REPO}).",
+    )
+    p_audit.add_argument(
+        "--json",
+        dest="audit_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    emit_json = bool(getattr(args, "json", False) or getattr(args, "audit_json", False))
     repo_root = args.repo_root.resolve()
     manifest_path = (
         args.manifest.resolve() if args.manifest is not None else (repo_root / DEFAULT_MANIFEST_REL)
@@ -830,7 +1632,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "status":
             res = cmd_status(repo_root, manifest_path)
-            if args.json:
+            if emit_json:
                 print(json.dumps(res, indent=2))
             else:
                 counts = res["manifest_counts"]
@@ -865,7 +1667,7 @@ def main(argv: list[str] | None = None) -> int:
                 version=args.version,
                 dry_run=args.dry_run,
             )
-            if args.json:
+            if emit_json:
                 print(json.dumps(res, indent=2))
             else:
                 mode = "DRY-RUN" if res["dry_run"] else "UPDATED"
@@ -881,7 +1683,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "sync":
             res = cmd_sync(repo_root, manifest_path)
-            if args.json:
+            if emit_json:
                 print(json.dumps(res, indent=2))
             else:
                 print(
@@ -898,7 +1700,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_path,
                 strict_provenance=bool(args.strict_provenance),
             )
-            if args.json:
+            if emit_json:
                 print(json.dumps(res, indent=2))
             elif res["ok"]:
                 n_sync = len(res["synchronized"])
@@ -917,8 +1719,23 @@ def main(argv: list[str] | None = None) -> int:
                 for hint in res.get("hints", []):
                     print(f"Hint: {hint}", file=sys.stderr)
             return 0 if res["ok"] else 1
+
+        if args.command == "audit":
+            res = cmd_audit(
+                repo_root,
+                manifest_path,
+                online=bool(args.online),
+                strict=bool(args.strict),
+                repo=args.repo,
+            )
+            if emit_json:
+                print(json.dumps(res, indent=2))
+            else:
+                out_stream = sys.stdout if res["ok"] else sys.stderr
+                print(_format_audit_human(res), file=out_stream)
+            return 0 if res["ok"] else 1
     except Exception as exc:  # noqa: BLE001
-        if args.json:
+        if emit_json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
             print(f"[RELEASE ERROR] {exc}", file=sys.stderr)

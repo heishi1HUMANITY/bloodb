@@ -1,6 +1,6 @@
 Package {
     name: "bloodb"
-    version: "0.3.2"
+    version: "0.3.3"
     entry: "bloodb.main"
     deps: [
         Dep { name: "bloodb.doc", caps: [] }

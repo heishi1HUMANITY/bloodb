@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -92,12 +93,35 @@ class BuildSiteTests(unittest.TestCase):
                 repo_copy,
                 ignore=shutil.ignore_patterns(".git", "dist", "node_modules", "__pycache__", ".blood"),
             )
+            # Read current product and measured provenance versions before mutating package.blood
+            cur_ver, _ = build_site._read_version_and_toolchain(repo_copy)
+            expected_compat_ver = json.loads(
+                (repo_copy / "benchmarks" / "results" / "compat_coverage.json").read_text(encoding="utf-8")
+            )["bloodb_version"]
+            expected_bench_ver = json.loads(
+                (repo_copy / "benchmarks" / "results" / "bench_compare.json").read_text(encoding="utf-8")
+            )["provenance"]["bloodb_version"]
+            maj_s, min_s, _pat_s = cur_ver.split("-", 1)[0].split(".")
+            minor_num = int(min_s) + 1
+            bumped_ver = f"{int(maj_s)}.{minor_num}.0"
+            while bumped_ver in {cur_ver, expected_compat_ver, expected_bench_ver}:
+                minor_num += 1
+                bumped_ver = f"{int(maj_s)}.{minor_num}.0"
+
             # Bump product version only; measured compat/bench provenance must remain unchanged
             pkg_path = repo_copy / "app" / "bloodb" / "package.blood"
-            pkg_path.write_text(
-                pkg_path.read_text(encoding="utf-8").replace('version: "0.3.2"', 'version: "0.4.0"'),
-                encoding="utf-8",
+            old_pkg_text = pkg_path.read_text(encoding="utf-8")
+            new_pkg_text, sub_count = re.subn(
+                r'(?m)^(\s*version:\s*")([^"]+)(")',
+                rf"\g<1>{bumped_ver}\3",
+                old_pkg_text,
+                count=1,
             )
+            self.assertEqual(sub_count, 1)
+            self.assertNotEqual(new_pkg_text, old_pkg_text)
+            pkg_path.write_text(new_pkg_text, encoding="utf-8")
+            self.assertEqual(build_site._read_version_and_toolchain(repo_copy)[0], bumped_ver)
+
             # Check must detect drift before sync
             self.assertEqual(build_site.main(["--repo-root", str(repo_copy), "check"]), 1)
 
@@ -110,9 +134,11 @@ class BuildSiteTests(unittest.TestCase):
             updated_meta = json.loads(
                 (repo_copy / "site" / "data" / "site_meta.json").read_text(encoding="utf-8")
             )
-            self.assertEqual(updated_meta["bloodb_version"], "0.4.0")
-            self.assertEqual(updated_meta["compat_bloodb_version"], "0.3.2")
-            self.assertEqual(updated_meta["bench_bloodb_version"], "0.3.1")
+            self.assertEqual(updated_meta["bloodb_version"], bumped_ver)
+            self.assertEqual(updated_meta["compat_bloodb_version"], expected_compat_ver)
+            self.assertEqual(updated_meta["bench_bloodb_version"], expected_bench_ver)
+            self.assertNotEqual(updated_meta["bloodb_version"], updated_meta["compat_bloodb_version"])
+            self.assertNotEqual(updated_meta["bloodb_version"], updated_meta["bench_bloodb_version"])
 
     def test_compat_payload_has_all_127_features(self) -> None:
         expected = build_site.compute_expected_files(REPO_ROOT)

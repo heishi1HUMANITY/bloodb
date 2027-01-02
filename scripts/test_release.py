@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -544,7 +545,16 @@ class ReleaseOrchestratorTests(unittest.TestCase):
             )
 
     def test_real_repo_minor_and_major_bump_workflows(self) -> None:
-        for bump, expected_ver in (("minor", "0.4.0"), ("major", "1.0.0")):
+        cur_ssot_ver = vvp.pr.read_package_version(REPO_ROOT)
+        expected_compat_ver = json.loads(
+            (REPO_ROOT / "benchmarks" / "results" / "compat_coverage.json").read_text(encoding="utf-8")
+        )["bloodb_version"]
+        expected_bench_ver = json.loads(
+            (REPO_ROOT / "benchmarks" / "results" / "bench_compare.json").read_text(encoding="utf-8")
+        )["provenance"]["bloodb_version"]
+
+        for bump in ("patch", "minor", "major"):
+            expected_ver = release.bump_semver(cur_ssot_ver, bump)
             with self.subTest(bump=bump, expected_ver=expected_ver):
                 with tempfile.TemporaryDirectory() as tmp:
                     repo_copy = Path(tmp) / "bloodb"
@@ -583,14 +593,15 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                         (repo_copy / "site" / "data" / "site_meta.json").read_text(encoding="utf-8")
                     )
                     self.assertEqual(site_meta["bloodb_version"], expected_ver)
-                    self.assertEqual(site_meta["compat_bloodb_version"], "0.3.2")
-                    self.assertEqual(site_meta["bench_bloodb_version"], "0.3.1")
+                    self.assertEqual(site_meta["compat_bloodb_version"], expected_compat_ver)
+                    self.assertEqual(site_meta["bench_bloodb_version"], expected_bench_ver)
+                    self.assertNotEqual(expected_ver, expected_compat_ver)
 
                     site_compat = json.loads(
                         (repo_copy / "site" / "data" / "compat_coverage.json").read_text(encoding="utf-8")
                     )
-                    self.assertEqual(site_compat["bloodb_version"], "0.3.2")
-                    self.assertEqual(site_compat["provenance"]["bloodb_version"], "0.3.2")
+                    self.assertEqual(site_compat["bloodb_version"], expected_compat_ver)
+                    self.assertEqual(site_compat["provenance"]["bloodb_version"], expected_compat_ver)
 
                     # Default check should pass with 0 unmanaged versions and report provenance staleness + hint
                     check_res = release.cmd_check(repo_copy, manifest_path)
@@ -724,13 +735,14 @@ class ReleaseOrchestratorTests(unittest.TestCase):
         assert ci_parity_cmd is not None
         ci_parity_args = shlex.split(ci_parity_cmd)[2:]
 
-        # Unmodified repo passes both CI and release tag parity commands
+        # Live repo always passes ordinary CI static parity check (whether provenance is aligned or notice-only)
         with mock.patch("sys.stdout", io.StringIO()):
             self.assertEqual(vvp.main(["--repo-root", str(REPO_ROOT), *ci_parity_args]), 0)
-            self.assertEqual(vvp.main(["--repo-root", str(REPO_ROOT), *release_parity_args]), 0)
 
         # After `prepare --bump minor` + `sync`, measured files stay untouched:
         # CI's ordinary PR check exits 0 with a provenance notice, while release.yml's tag gate exits 1.
+        # Once compat_coverage.json matches the bumped product version and artifacts are re-synced,
+        # both ordinary CI (without notice) and release.yml's --strict-provenance gate exit 0.
         with tempfile.TemporaryDirectory() as tmp:
             repo_copy = Path(tmp) / "bloodb"
             shutil.copytree(
@@ -767,6 +779,496 @@ class ReleaseOrchestratorTests(unittest.TestCase):
                 rc_rel = vvp.main(["--repo-root", str(repo_copy), *release_parity_args])
             self.assertEqual(rc_rel, 1)
             self.assertIn("compat_coverage.json", rel_err.getvalue())
+
+            # Align compat_coverage.json provenance to the bumped product version and re-render/sync
+            bumped_ver = vvp.pr.read_package_version(repo_copy)
+            compat_path = repo_copy / "benchmarks" / "results" / "compat_coverage.json"
+            compat_data = json.loads(compat_path.read_text(encoding="utf-8"))
+            compat_data["bloodb_version"] = bumped_ver
+            compat_path.write_text(json.dumps(compat_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_copy / "scripts" / "mongo_compat" / "compat_coverage.py"),
+                    "--repo-root",
+                    str(repo_copy),
+                    "render",
+                    "--write",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            release.cmd_sync(repo_copy, manifest_path)
+
+            ci_aligned_out = io.StringIO()
+            with mock.patch("sys.stdout", ci_aligned_out):
+                rc_ci_aligned = vvp.main(["--repo-root", str(repo_copy), *ci_parity_args])
+            self.assertEqual(rc_ci_aligned, 0)
+            self.assertNotIn("[PROVENANCE NOTICE]", ci_aligned_out.getvalue())
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_rel_aligned = vvp.main(["--repo-root", str(repo_copy), *release_parity_args])
+            self.assertEqual(rc_rel_aligned, 0)
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_release_check_strict = release.main(
+                    ["--repo-root", str(repo_copy), "check", "--strict-provenance"]
+                )
+            self.assertEqual(rc_release_check_strict, 0)
+
+            compat_check_strict = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_copy / "scripts" / "mongo_compat" / "compat_coverage.py"),
+                    "--repo-root",
+                    str(repo_copy),
+                    "check",
+                    "--strict-provenance",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compat_check_strict.returncode, 0, msg=compat_check_strict.stderr)
+            self.assertNotIn("Note: compat_coverage.json was measured on", compat_check_strict.stdout)
+
+    def _add_valid_workflows(self, root: Path) -> None:
+        wf_dir = root / ".github" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        checkout_sha = "11d5960a326750d5838078e36cf38b85af677262"
+        (wf_dir / "ci.yml").write_text(
+            (
+                "name: CI\n"
+                "on:\n"
+                "  pull_request:\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  verify:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - name: Checkout\n"
+                f"        uses: actions/checkout@{checkout_sha} # v4.4.0\n"
+            ),
+            encoding="utf-8",
+        )
+        (wf_dir / "release.yml").write_text(
+            (
+                "name: Release\n"
+                "on:\n"
+                "  push:\n"
+                "    tags:\n"
+                "      - 'v*'\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  publish-npm:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    permissions:\n"
+                "      contents: read\n"
+                "      id-token: write\n"
+                "    steps:\n"
+                "      - name: Checkout\n"
+                f"        uses: actions/checkout@{checkout_sha} # v4.4.0\n"
+                "      - name: Publish\n"
+                "        run: echo ok\n"
+            ),
+            encoding="utf-8",
+        )
+
+    def test_audit_offline_happy_path_and_json_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = _write_fake_repo(root, "0.3.2")
+            # Align bench_compare.json with SSOT for a clean zero-warning pass
+            (root / "benchmarks" / "results" / "bench_compare.json").write_text(
+                json.dumps({"provenance": {"bloodb_version": "0.3.2"}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            self._add_valid_workflows(root)
+
+            with mock.patch.object(release.build_site, "check_site", return_value=[]):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = release.main(
+                        [
+                            "--repo-root",
+                            str(root),
+                            "--manifest",
+                            str(manifest_path),
+                            "audit",
+                            "--json",
+                            "--repo",
+                            "heishi1HUMANITY/bloodb",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["version"], "0.3.2")
+            self.assertEqual(payload["repo"], "heishi1HUMANITY/bloodb")
+            self.assertFalse(payload["online"])
+            self.assertFalse(payload["strict"])
+            self.assertEqual(payload["summary"], {"pass": 5, "warn": 0, "fail": 0, "total": 5})
+
+            expected_ids = [
+                "version_parity",
+                "provenance_freshness",
+                "changelog_integrity",
+                "site_sync",
+                "workflow_security",
+            ]
+            self.assertEqual([c["id"] for c in payload["checks"]], expected_ids)
+            for chk in payload["checks"]:
+                self.assertEqual(chk["scope"], "offline")
+                self.assertEqual(chk["status"], "pass")
+                self.assertIn("summary", chk)
+                self.assertIsInstance(chk["details"], dict)
+                self.assertEqual(chk["errors"], [])
+                self.assertEqual(chk["warnings"], [])
+
+        # Real repo offline audit passes (with expected bench_compare provenance warning)
+        out_buf = io.StringIO()
+        with mock.patch("sys.stdout", out_buf):
+            rc_real = release.main(["--json", "audit"])
+        self.assertEqual(rc_real, 0)
+        real_payload = json.loads(out_buf.getvalue())
+        self.assertTrue(real_payload["ok"])
+        self.assertEqual(real_payload["summary"]["fail"], 0)
+        self.assertEqual(real_payload["summary"]["total"], 5)
+
+    def test_audit_strict_fails_on_stale_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = _write_fake_repo(root, "0.3.2")
+            # Default _write_fake_repo has bench_compare.json at 0.3.1 vs SSOT 0.3.2
+            self._add_valid_workflows(root)
+
+            with mock.patch.object(release.build_site, "check_site", return_value=[]):
+                # Non-strict: warning allowed, exits 0
+                out_default = io.StringIO()
+                with mock.patch("sys.stdout", out_default):
+                    rc_default = release.main(
+                        ["--repo-root", str(root), "audit", "--json"]
+                    )
+                self.assertEqual(rc_default, 0)
+                default_data = json.loads(out_default.getvalue())
+                self.assertTrue(default_data["ok"])
+                prov_default = next(c for c in default_data["checks"] if c["id"] == "provenance_freshness")
+                self.assertEqual(prov_default["status"], "warn")
+                self.assertTrue(any("bench_compare.json" in w for w in prov_default["warnings"]))
+
+                # Strict: stale provenance fails closed, exits 1
+                out_strict = io.StringIO()
+                with mock.patch("sys.stdout", out_strict):
+                    rc_strict = release.main(
+                        ["--repo-root", str(root), "audit", "--strict", "--json"]
+                    )
+                self.assertEqual(rc_strict, 1)
+                strict_data = json.loads(out_strict.getvalue())
+                self.assertFalse(strict_data["ok"])
+                prov_strict = next(c for c in strict_data["checks"] if c["id"] == "provenance_freshness")
+                self.assertEqual(prov_strict["status"], "fail")
+                self.assertTrue(any("bench_compare.json" in e for e in prov_strict["errors"]))
+
+    def test_audit_workflow_security_checks(self) -> None:
+        checkout_sha = "11d5960a326750d5838078e36cf38b85af677262"
+
+        # 1. Unpinned action tag fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._add_valid_workflows(root)
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                (
+                    "name: CI\n"
+                    "on:\n"
+                    "  pull_request:\n"
+                    "permissions:\n"
+                    "  contents: read\n"
+                    "jobs:\n"
+                    "  verify:\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    steps:\n"
+                    "      - name: Checkout\n"
+                    "        uses: actions/checkout@v4\n"
+                ),
+                encoding="utf-8",
+            )
+            chk = release._audit_workflow_security(root)
+            self.assertEqual(chk["status"], "fail")
+            self.assertTrue(any("unpinned action" in e for e in chk["errors"]))
+
+        # 2. Missing top-level permissions fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._add_valid_workflows(root)
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                (
+                    "name: CI\n"
+                    "on:\n"
+                    "  pull_request:\n"
+                    "jobs:\n"
+                    "  verify:\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    steps:\n"
+                    "      - name: Checkout\n"
+                    f"        uses: actions/checkout@{checkout_sha}\n"
+                ),
+                encoding="utf-8",
+            )
+            chk = release._audit_workflow_security(root)
+            self.assertEqual(chk["status"], "fail")
+            self.assertTrue(any("permissions" in e for e in chk["errors"]))
+
+        # 3. release.yml referencing NPM_TOKEN fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._add_valid_workflows(root)
+            (root / ".github" / "workflows" / "release.yml").write_text(
+                (
+                    "name: Release\n"
+                    "on:\n"
+                    "  push:\n"
+                    "    tags:\n"
+                    "      - 'v*'\n"
+                    "permissions:\n"
+                    "  contents: read\n"
+                    "jobs:\n"
+                    "  publish-npm:\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    permissions:\n"
+                    "      contents: read\n"
+                    "      id-token: write\n"
+                    "    steps:\n"
+                    "      - name: Publish\n"
+                    "        env:\n"
+                    "          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n"
+                    "        run: npm publish\n"
+                ),
+                encoding="utf-8",
+            )
+            chk = release._audit_workflow_security(root)
+            self.assertEqual(chk["status"], "fail")
+            self.assertTrue(any("NPM_TOKEN" in e for e in chk["errors"]))
+
+        # 4. release.yml missing id-token: write fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._add_valid_workflows(root)
+            (root / ".github" / "workflows" / "release.yml").write_text(
+                (
+                    "name: Release\n"
+                    "on:\n"
+                    "  push:\n"
+                    "    tags:\n"
+                    "      - 'v*'\n"
+                    "permissions:\n"
+                    "  contents: read\n"
+                    "jobs:\n"
+                    "  publish-npm:\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    permissions:\n"
+                    "      contents: read\n"
+                    "    steps:\n"
+                    "      - name: Checkout\n"
+                    f"        uses: actions/checkout@{checkout_sha}\n"
+                ),
+                encoding="utf-8",
+            )
+            chk = release._audit_workflow_security(root)
+            self.assertEqual(chk["status"], "fail")
+            self.assertTrue(any("id-token: write" in e for e in chk["errors"]))
+
+    def test_audit_online_checks_pass_and_drift_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = _write_fake_repo(root, "0.3.2")
+            (root / "benchmarks" / "results" / "bench_compare.json").write_text(
+                json.dumps({"provenance": {"bloodb_version": "0.3.2"}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            self._add_valid_workflows(root)
+
+            good_release = {
+                "tagName": "v0.3.2",
+                "isDraft": False,
+                "isPrerelease": False,
+                "url": "https://github.com/heishi1HUMANITY/bloodb/releases/tag/v0.3.2",
+                "assets": [
+                    {"name": "SHA256SUMS.txt"},
+                    {"name": "bloodb-v0.3.2-linux-x64.tar.gz"},
+                    {"name": "bloodb-v0.3.2-linux-arm64.tar.gz"},
+                    {"name": "bloodb-v0.3.2-darwin-arm64.tar.gz"},
+                ],
+            }
+
+            # Happy path: all 8 checks pass
+            with (
+                mock.patch.object(release.build_site, "check_site", return_value=[]),
+                mock.patch.object(release, "_query_git_release_tags", return_value=["v0.3.1", "v0.3.2"]),
+                mock.patch.object(release, "_fetch_github_release", return_value=good_release),
+                mock.patch.object(release, "_fetch_npm_latest_version", return_value="0.3.2"),
+            ):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = release.main(
+                        [
+                            "--repo-root",
+                            str(root),
+                            "--manifest",
+                            str(manifest_path),
+                            "audit",
+                            "--online",
+                            "--json",
+                            "--repo",
+                            "heishi1HUMANITY/bloodb",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            ok_data = json.loads(buf.getvalue())
+            self.assertTrue(ok_data["ok"])
+            self.assertTrue(ok_data["online"])
+            self.assertEqual(ok_data["summary"], {"pass": 8, "warn": 0, "fail": 0, "total": 8})
+
+            # Drift & missing asset: missing darwin-arm64 tarball + npm version drift
+            missing_asset_release = {
+                **good_release,
+                "assets": [
+                    {"name": "SHA256SUMS.txt"},
+                    {"name": "bloodb-v0.3.2-linux-x64.tar.gz"},
+                    {"name": "bloodb-v0.3.2-linux-arm64.tar.gz"},
+                ],
+            }
+            with (
+                mock.patch.object(release.build_site, "check_site", return_value=[]),
+                mock.patch.object(release, "_query_git_release_tags", return_value=["v0.3.1"]),
+                mock.patch.object(release, "_fetch_github_release", return_value=missing_asset_release),
+                mock.patch.object(release, "_fetch_npm_latest_version", return_value="0.3.1"),
+            ):
+                buf_fail = io.StringIO()
+                with mock.patch("sys.stdout", buf_fail):
+                    rc_fail = release.main(
+                        [
+                            "--repo-root",
+                            str(root),
+                            "--manifest",
+                            str(manifest_path),
+                            "audit",
+                            "--online",
+                            "--json",
+                            "--repo",
+                            "heishi1HUMANITY/bloodb",
+                        ]
+                    )
+            self.assertEqual(rc_fail, 1)
+            fail_data = json.loads(buf_fail.getvalue())
+            self.assertFalse(fail_data["ok"])
+            by_id = {c["id"]: c for c in fail_data["checks"]}
+            self.assertEqual(by_id["online_git_tag"]["status"], "fail")
+            self.assertEqual(by_id["online_github_release"]["status"], "fail")
+            self.assertIn("bloodb-v0.3.2-darwin-arm64.tar.gz", by_id["online_github_release"]["details"]["missing_assets"])
+            self.assertEqual(by_id["online_npm_registry"]["status"], "fail")
+            self.assertEqual(by_id["online_npm_registry"]["details"]["published_version"], "0.3.1")
+
+            # Fail closed on online network/gh errors
+            with (
+                mock.patch.object(release.build_site, "check_site", return_value=[]),
+                mock.patch.object(release, "_query_git_release_tags", return_value=["v0.3.2"]),
+                mock.patch.object(release, "_fetch_github_release", side_effect=RuntimeError("gh unavailable")),
+                mock.patch.object(release, "_fetch_npm_latest_version", side_effect=RuntimeError("network error")),
+            ):
+                err_res = release.cmd_audit(root, manifest_path, online=True, repo="heishi1HUMANITY/bloodb")
+            self.assertFalse(err_res["ok"])
+            err_by_id = {c["id"]: c for c in err_res["checks"]}
+            self.assertEqual(err_by_id["online_github_release"]["status"], "fail")
+            self.assertEqual(err_by_id["online_npm_registry"]["status"], "fail")
+
+            # Stable SSOT marked as prerelease on GitHub Release must fail closed
+            prerelease_release = {
+                **good_release,
+                "tagName": "v0.3.2",
+                "isDraft": False,
+                "isPrerelease": True,
+            }
+            with (
+                mock.patch.object(release.build_site, "check_site", return_value=[]),
+                mock.patch.object(release, "_query_git_release_tags", return_value=["v0.3.2"]),
+                mock.patch.object(release, "_fetch_github_release", return_value=prerelease_release),
+                mock.patch.object(release, "_fetch_npm_latest_version", return_value="0.3.2"),
+            ):
+                pre_res = release.cmd_audit(root, manifest_path, online=True, repo="heishi1HUMANITY/bloodb")
+            self.assertFalse(pre_res["ok"])
+            pre_chk = next(c for c in pre_res["checks"] if c["id"] == "online_github_release")
+            self.assertEqual(pre_chk["status"], "fail")
+            self.assertTrue(pre_chk["details"]["is_prerelease"])
+            self.assertTrue(any("prerelease" in e.lower() for e in pre_chk["errors"]))
+
+            # Mismatched or missing tagName on GitHub Release must fail closed
+            for bad_tag in ("v0.3.1", None):
+                bad_tag_release = {**good_release}
+                if bad_tag is None:
+                    bad_tag_release.pop("tagName")
+                else:
+                    bad_tag_release["tagName"] = bad_tag
+                with mock.patch.object(release, "_fetch_github_release", return_value=bad_tag_release):
+                    tag_chk = release._audit_online_github_release("heishi1HUMANITY/bloodb", "0.3.2")
+                self.assertEqual(tag_chk["status"], "fail")
+                self.assertTrue(any("tagName" in e for e in tag_chk["errors"]))
+
+    def test_release_audit_workflow_yaml_permissions_and_pins(self) -> None:
+        audit_wf_path = REPO_ROOT / ".github" / "workflows" / "release-audit.yml"
+        self.assertTrue(audit_wf_path.is_file(), "Missing .github/workflows/release-audit.yml")
+        raw_text = audit_wf_path.read_text(encoding="utf-8")
+        wf = ve.validate_yaml_structure(raw_text, str(audit_wf_path))
+
+        # Least-privilege permissions
+        self.assertEqual(wf.get("permissions"), {"contents": "read"})
+
+        # Triggers: weekly schedule + workflow_dispatch with online/strict boolean inputs
+        on_cfg = wf.get("on", wf.get(True))
+        self.assertIsInstance(on_cfg, dict)
+        assert isinstance(on_cfg, dict)
+        schedules = on_cfg.get("schedule")
+        self.assertIsInstance(schedules, list)
+        assert isinstance(schedules, list)
+        self.assertTrue(any(isinstance(s, dict) and s.get("cron") == "0 6 * * 1" for s in schedules))
+
+        dispatch = on_cfg.get("workflow_dispatch")
+        self.assertIsInstance(dispatch, dict)
+        assert isinstance(dispatch, dict)
+        inputs = dispatch.get("inputs")
+        self.assertIsInstance(inputs, dict)
+        assert isinstance(inputs, dict)
+        self.assertEqual(inputs["online"]["type"], "boolean")
+        self.assertIn(inputs["online"]["default"], (True, "true"))
+        self.assertEqual(inputs["strict"]["type"], "boolean")
+        self.assertIn(inputs["strict"]["default"], (False, "false"))
+
+        # SHA-pinned actions matching ci.yml/release.yml and audit command + step summary
+        ci_wf = ve.validate_yaml_structure(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"),
+            ".github/workflows/ci.yml",
+        )
+        ci_checkout = ci_wf["jobs"]["verify"]["steps"][0]["uses"]
+
+        jobs = wf["jobs"]
+        self.assertIn("audit", jobs)
+        steps = jobs["audit"]["steps"]
+        checkout_steps = [s for s in steps if isinstance(s, dict) and "uses" in s]
+        self.assertGreaterEqual(len(checkout_steps), 1)
+        for step in checkout_steps:
+            self.assertTrue(release._is_sha_pinned_action(step["uses"]))
+        self.assertEqual(checkout_steps[0]["uses"], ci_checkout)
+
+        run_steps = [s for s in steps if isinstance(s, dict) and "run" in s]
+        self.assertTrue(any("scripts/release.py" in s["run"] and "GITHUB_STEP_SUMMARY" in s["run"] for s in run_steps))
+        self.assertTrue(
+            any(
+                isinstance(s.get("env"), dict) and "GH_TOKEN" in s["env"]
+                for s in run_steps
+            )
+        )
 
 
 if __name__ == "__main__":
