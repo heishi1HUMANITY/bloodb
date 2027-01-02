@@ -260,7 +260,7 @@ class VerifyExamplesUnitTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", smoke_text)
         self.assertIn("workflow_dispatch:", smoke_text)
         self.assertIn("cron: '0 4 * * 1'", smoke_text)
-        self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", smoke_text)
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", smoke_text)
         self.assertIn("verify_examples.py", smoke_text)
         self.assertIn("--mode published", smoke_text)
 
