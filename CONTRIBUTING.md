@@ -12,9 +12,22 @@ BlooDB uses a standard **Fork -> Feature Branch -> Pull Request (Squash Merge)**
 
 1. **Check existing work first:** Search open [Issues](https://github.com/heishi1HUMANITY/bloodb/issues) and [Pull Requests](https://github.com/heishi1HUMANITY/bloodb/pulls) before starting so efforts are not duplicated.
 2. **Discuss larger changes upfront:** For major features, storage/wire protocol changes, or visual/design updates, open an issue with a brief proposal (or draft preview) before writing a large PR. Opening a PR does not pre-commit acceptance or merge prior to maintainer review.
-3. **Fork & branch:** Fork `heishi1HUMANITY/bloodb` and create a descriptive feature or fix branch from `main` (for example, `fix/wire-cursor-timeout` or `feat/agg-stage-fill`). Direct pushes to `main` are disabled, and collaborator/push permissions are not granted for routine contributions.
+3. **Fork & branch:** Fork `heishi1HUMANITY/bloodb` and create a `<type>/<kebab-slug>` branch from `main` (for example, `fix/wire-cursor-timeout`, `feat/agg-stage-fill`, `compat/bson-decimal128`, or `docs/migration-notes`). Do not use `release/v*`, which is reserved for maintainer release-preparation PRs. Direct pushes to `main` are disabled, and collaborator/push permissions are not granted for routine contributions.
 4. **Verify locally:** Run the required checks and tests before opening your PR.
 5. **Open a Pull Request:** Fill out [the PR template](.github/PULL_REQUEST_TEMPLATE.md) and link the related issue (`Closes #...`). All PRs require maintainer review and passing CI (`Quality V3 Zero-Gate, 6-Gate Verify & E2E`), and are integrated via **Squash Merge**.
+
+### PR Titles, Commits & Changelog
+
+- **Conventional Commit PR titles:** Because PRs land via **Squash Merge**, the **PR title** becomes the commit subject on `main` (`<type>(<scope>): <summary> (#<PR>)`) and drives automated release-note categorization in [`scripts/release_notes.py`](scripts/release_notes.py) (alongside GitHub PR labels, which take precedence when applied). Use a recognized type prefix so user-facing changes do not fall back to `Maintenance`:
+  - `feat`: new features (`Features`, or `Compatibility` when `<scope>` contains `compat`, `wire`, or `mongo`)
+  - `fix`: bug fixes (`Bug Fixes`, or `Compatibility` when `<scope>` contains `compat`, `wire`, or `mongo`)
+  - `compat`: MongoDB Wire/BSON/MQL/driver compatibility (`Compatibility`)
+  - `perf`: performance or memory improvements (`Performance`)
+  - `security` (or `sec`): security hardening (`Security`)
+  - `docs` (or `doc`): documentation updates (`Documentation`)
+  - `refactor`, `test` (or `tests`), `ci`, `build`, `deps`, `style`, `chore`, `revert`: internal engineering & tooling (`Maintenance`)
+- **Do not hand-edit `CHANGELOG.md` in routine PRs:** Leave [`CHANGELOG.md`](CHANGELOG.md) untouched in feature, fix, and docs PRs to avoid merge conflicts. Keep a Changelog sections are generated automatically from merged PRs during release preparation (see [`docs/release.md`](docs/release.md)), which enforces 100% PR coverage. For purely internal PRs with no user-facing release note, you may include a standalone `release-note:skip` line in the PR description.
+- **Breaking changes require migration notes:** Any PR marked breaking (`!:` in the PR title, a `BREAKING CHANGE:` line in the PR body, or a `breaking` / `breaking-change` label) cannot use `release-note:skip` and must include non-placeholder migration guidance (`## Migration` section or `Migration: ...` line in the PR body, or a valid [`docs/migration.md`](docs/migration.md) `#<anchor>` link).
 
 ### Brand & Visual Asset Policy
 
